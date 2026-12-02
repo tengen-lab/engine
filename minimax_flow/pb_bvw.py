@@ -4236,6 +4236,10 @@ def train_gumbel_az(
         from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model
 
         if start_round < end_round:
+            init_frac = min(1.0, float(cum_evals) / float(eff_tau_schedule_evals)) if eff_tau_schedule_evals > 0 else (start_round / max(1, rounds - 1))
+            init_tau = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** init_frac)
+            if cfg.tau_play_end <= cfg.tau_play_start and resumed:
+                init_tau = min(cur_tau_play, float(init_tau))
             publish_actor_model(
                 spool_path,
                 model=model,
@@ -4244,6 +4248,7 @@ def train_gumbel_az(
                 game_name=game.name,
                 arm_name=arm_name,
                 cfg=cfg,
+                tau_play=float(init_tau),
             )
 
     def _emit_local_trajectory(traj_data: dict[str, Any]) -> None:
@@ -4578,6 +4583,7 @@ def train_gumbel_az(
                 game_name=game.name,
                 arm_name=arm_name,
                 cfg=cfg,
+                tau_play=float(cur_tau_play),
             )
 
         if round_callback is not None:

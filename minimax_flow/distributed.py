@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import fcntl
+import gzip
 import json
 import os
 from pathlib import Path
@@ -56,9 +57,19 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _clean_cpu_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+def _clean_cpu_state_dict(
+    model: torch.nn.Module,
+    *,
+    dtype: torch.dtype | None = None,
+) -> dict[str, torch.Tensor]:
     raw = getattr(model, "_orig_mod", model)
-    return {k: v.detach().cpu().clone() for k, v in raw.state_dict().items()}
+    out: dict[str, torch.Tensor] = {}
+    for k, v in raw.state_dict().items():
+        t = v.detach().cpu()
+        if dtype is not None and t.is_floating_point():
+            t = t.to(dtype=dtype)
+        out[k] = t.clone()
+    return out
 
 
 def _save_torch_atomic(path: Path, obj: Any) -> None:
@@ -114,18 +125,21 @@ def publish_actor_model(
     game_name: str,
     arm_name: str,
     cfg: PBBVWConfig,
+    tau_play: float | None = None,
+    save_dtype: torch.dtype | None = torch.bfloat16,
 ) -> dict[str, Any]:
     """Atomically publish Learner's current weights (`.pt` first, then `.json` with SHA-256) for Actors."""
     spool = ActorSpool(spool_dir)
-    sd = _clean_cpu_state_dict(model)
+    sd = _clean_cpu_state_dict(model, dtype=save_dtype)
     _save_torch_atomic(spool.model_pt_path, sd)
     sha256 = compute_file_sha256(spool.model_pt_path)
     raw = getattr(model, "_orig_mod", model)
-    meta = {
+    meta: dict[str, Any] = {
         "schema_version": 1,
         "round": int(round_idx),
         "cum_evals": int(cum_evals),
         "sha256": sha256,
+        "save_dtype": (str(save_dtype).replace("torch.", "") if save_dtype is not None else "preserve"),
         "game_name": str(game_name),
         "arm_name": str(arm_name),
         "arch": str(cfg.arch),
@@ -135,6 +149,8 @@ def publish_actor_model(
         "rule_cond_modes": int(getattr(raw, "rule_cond_modes", 0)),
         "published_at": _utc_now_iso(),
     }
+    if tau_play is not None:
+        meta["tau_play"] = float(tau_play)
     save_json_atomic(spool.model_json_path, meta)
     return meta
 
@@ -485,16 +501,56 @@ class SelfPlayActorWorker:
         self.loaded_sha256: str | None = None
         self.loaded_round: int = 0
         self.loaded_cum_evals: int = 0
+        self.loaded_tau_play: float | None = None
         self.shard_seq: int = 0
 
     def pending_shard_count(self) -> int:
         return sum(1 for p in self.spool.incoming_dir.glob("*.npz") if not p.name.startswith("."))
 
+    def _maybe_assemble_chunked_model(self, meta: dict[str, Any], pt_fp: Path, target_sha: str) -> bool:
+        parts_name = str(meta.get("parts_dir") or "").strip()
+        n_parts = int(meta.get("parts_count", 0) or 0)
+        if not parts_name or n_parts <= 0:
+            return False
+        if Path(parts_name).is_absolute() or Path(parts_name).name != parts_name:
+            return False
+        parts_dir = self.spool.models_dir / parts_name
+        if not parts_dir.is_dir():
+            return False
+        part_paths = [parts_dir / f"part_{idx:03d}.bin" for idx in range(n_parts)]
+        if not all(p.is_file() for p in part_paths):
+            return False
+
+        tmp_gz = self.spool.models_dir / f".latest_actor_model.gz.tmp.{os.getpid()}"
+        tmp_pt = self.spool.models_dir / f".latest_actor_model.pt.tmp.{os.getpid()}"
+        try:
+            with tmp_gz.open("wb") as gfh:
+                for p in part_paths:
+                    with p.open("rb") as pfh:
+                        shutil.copyfileobj(pfh, gfh, length=8 * 1024 * 1024)
+            compression = str(meta.get("compression", "gzip")).lower()
+            if compression == "gzip":
+                with gzip.GzipFile(tmp_gz, "rb") as gz_in, tmp_pt.open("wb") as out_f:
+                    shutil.copyfileobj(gz_in, out_f, length=8 * 1024 * 1024)
+            else:
+                os.replace(tmp_gz, tmp_pt)
+            if compute_file_sha256(tmp_pt) != target_sha:
+                tmp_pt.unlink(missing_ok=True)
+                return False
+            os.replace(tmp_pt, pt_fp)
+            shutil.rmtree(parts_dir, ignore_errors=True)
+            return True
+        except Exception:
+            return False
+        finally:
+            tmp_gz.unlink(missing_ok=True)
+            tmp_pt.unlink(missing_ok=True)
+
     def maybe_reload_model(self) -> bool:
         """Hot-reload weights in-place (`assign=False`) when `latest_actor_model.json` changes SHA-256."""
         json_fp = self.spool.model_json_path
         pt_fp = self.spool.model_pt_path
-        if not json_fp.is_file() or not pt_fp.is_file():
+        if not json_fp.is_file():
             return False
         try:
             meta = json.loads(json_fp.read_text(encoding="utf-8"))
@@ -516,6 +572,13 @@ class SelfPlayActorWorker:
                 f"{self.cfg.d_model}, {self.cfg.depth}), got {meta}"
             )
 
+        if meta.get("parts_dir") and (not pt_fp.is_file() or compute_file_sha256(pt_fp) != target_sha):
+            if not self._maybe_assemble_chunked_model(meta, pt_fp, target_sha):
+                return False
+
+        if not pt_fp.is_file():
+            return False
+
         verified = False
         for attempt in range(4):
             if pt_fp.is_file() and compute_file_sha256(pt_fp) == target_sha:
@@ -534,6 +597,7 @@ class SelfPlayActorWorker:
         self.loaded_sha256 = target_sha
         self.loaded_round = int(meta.get("round", 0))
         self.loaded_cum_evals = int(meta.get("cum_evals", 0))
+        self.loaded_tau_play = float(meta["tau_play"]) if meta.get("tau_play") is not None else None
         return True
 
     def _empty_shard_arrays(self) -> dict[str, np.ndarray | None]:
@@ -562,7 +626,14 @@ class SelfPlayActorWorker:
             "traj_ids": np.empty((0,), dtype=np.int64),
         }
 
-    def run_one_shard(self, *, tau_play: float = 0.35, tau_m: float = 1.0) -> Path | None:
+    def resolve_tau_play(self, tau_play: float | None = 0.35) -> float:
+        if tau_play is None or float(tau_play) < 0.0:
+            if self.loaded_tau_play is not None:
+                return float(self.loaded_tau_play)
+            return 0.35
+        return float(tau_play)
+
+    def run_one_shard(self, *, tau_play: float | None = 0.35, tau_m: float = 1.0) -> Path | None:
         """Produce one self-play shard if model is available and spool is below backpressure limit."""
         if self.pending_shard_count() >= self.max_pending_shards:
             return None
@@ -570,6 +641,7 @@ class SelfPlayActorWorker:
         if self.loaded_sha256 is None:
             return None
 
+        eff_tau_play = self.resolve_tau_play(tau_play)
         collected_batches: list[dict[str, Any]] = []
         collected_tids: list[np.ndarray] = []
         local_tid_seq = 0
@@ -594,7 +666,7 @@ class SelfPlayActorWorker:
             self.amp_dtype,
             self.sp_slots,
             target_evals=self.evals_per_shard,
-            tau_play=float(tau_play),
+            tau_play=eff_tau_play,
             tau_m=float(tau_m),
             rng=self.rng,
             emit_trajectory=_emit_shard_trajectory,
@@ -630,6 +702,7 @@ class SelfPlayActorWorker:
             "model_round": int(self.loaded_round),
             "model_cum_evals": int(self.loaded_cum_evals),
             "model_sha256": str(self.loaded_sha256),
+            "tau_play": float(eff_tau_play),
             "game_name": str(self.game.name),
             "arch": str(self.cfg.arch),
             "d_model": int(self.cfg.d_model),
@@ -672,7 +745,7 @@ class SelfPlayActorWorker:
         max_shards: int = 0,
         poll_sec: float = 5.0,
         stop_sentinel: Path | None = None,
-        tau_play: float = 0.35,
+        tau_play: float | None = 0.35,
     ) -> int:
         """Continuously emit self-play shards until `max_shards` reached or `stop_sentinel` exists."""
         produced = 0
@@ -686,7 +759,8 @@ class SelfPlayActorWorker:
                 produced += 1
                 print(
                     f"[actor:{self.actor_id}] WROTE {shard_fp.name} "
-                    f"(model_r={self.loaded_round}, evals={self.evals_per_shard}, produced={produced})",
+                    f"(model_r={self.loaded_round}, tau={self.resolve_tau_play(tau_play):.3f}, "
+                    f"evals={self.evals_per_shard}, produced={produced})",
                     flush=True,
                 )
             else:

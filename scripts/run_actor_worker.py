@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-pending-shards", type=int, default=8)
     ap.add_argument("--max-shards", type=int, default=0)
     ap.add_argument("--poll-sec", type=float, default=5.0)
-    ap.add_argument("--tau-play", type=float, default=0.35)
+    ap.add_argument("--tau-play", type=float, default=-1.0, help="Self-play temperature (<0 tracks Learner meta tau_play).")
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
     ap.add_argument("--external-restart-prob", type=float, default=-1.0)

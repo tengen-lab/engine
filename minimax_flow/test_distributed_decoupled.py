@@ -462,6 +462,111 @@ class DistributedDecoupledTests(unittest.TestCase):
             self.assertGreater(int(res["train_rows"]), 0)
             self.assertTrue(math.isfinite(float(res["history"][-1]["train_loss"])))
 
+    def test_08_bf16_chunked_actor_model_and_tau_play_tracking(self) -> None:
+        import gzip
+        import shutil
+        from minimax_flow.idea30_kit import compute_file_sha256
+
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(store_intra=True, n_parallel_sp=4)
+        dev = torch.device("cpu")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spool_dir = root / "spool_bf16"
+            spool = ActorSpool(spool_dir)
+            m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
+
+            meta = publish_actor_model(
+                spool_dir,
+                model=m,
+                round_idx=128,
+                cum_evals=4096811,
+                game_name=g.name,
+                arm_name="ot4_bf16",
+                cfg=cfg,
+                tau_play=0.285,
+                save_dtype=torch.bfloat16,
+            )
+            self.assertEqual(meta["save_dtype"], "bfloat16")
+            self.assertAlmostEqual(float(meta["tau_play"]), 0.285, places=6)
+            sd_disk = torch.load(spool.model_pt_path, map_location="cpu", weights_only=True)
+            first_float_key = next(k for k, v in sd_disk.items() if v.is_floating_point())
+            self.assertEqual(sd_disk[first_float_key].dtype, torch.bfloat16)
+
+            worker = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="bf16_actor", evals_per_shard=48, max_pending_shards=4, seed=61,
+            )
+            shard1 = worker.run_one_shard(tau_play=-1.0)
+            self.assertIsNotNone(shard1)
+            self.assertEqual(worker.loaded_round, 128)
+            self.assertAlmostEqual(float(worker.loaded_tau_play or 0.0), 0.285, places=6)
+            with np.load(shard1, allow_pickle=False) as z1:
+                m1 = json.loads(bytes(z1["meta_json"].tobytes()).decode("utf-8"))
+                self.assertAlmostEqual(float(m1["tau_play"]), 0.285, places=6)
+
+            # Simulate chunked gzip model update (two parts) + changed weights + new tau_play
+            with torch.no_grad():
+                for p in m.parameters():
+                    if p.is_floating_point():
+                        p.add_(0.05)
+            src_tmp = root / "src_chunked"
+            meta2 = publish_actor_model(
+                src_tmp,
+                model=m,
+                round_idx=131,
+                cum_evals=4192811,
+                game_name=g.name,
+                arm_name="ot4_bf16",
+                cfg=cfg,
+                tau_play=0.242,
+                save_dtype=torch.bfloat16,
+            )
+            pt_bytes = (ActorSpool(src_tmp).model_pt_path).read_bytes()
+            self.assertEqual(compute_file_sha256(ActorSpool(src_tmp).model_pt_path), meta2["sha256"])
+            gz_bytes = gzip.compress(pt_bytes, compresslevel=1)
+            split_idx = max(1, len(gz_bytes) // 2)
+            parts_name = "parts_test_chunked"
+            parts_dir = spool.models_dir / parts_name
+            parts_dir.mkdir(parents=True, exist_ok=True)
+            (parts_dir / "part_000.bin").write_bytes(gz_bytes[:split_idx])
+            (parts_dir / "part_001.bin").write_bytes(gz_bytes[split_idx:])
+            meta2_chunked = {**meta2, "parts_dir": parts_name, "parts_count": 2, "compression": "gzip"}
+            save_json_atomic(spool.model_json_path, meta2_chunked)
+
+            raw_mod = getattr(worker.model, "_orig_mod", worker.model)
+            ptr_before = next(raw_mod.parameters()).data_ptr()
+            self.assertTrue(worker.maybe_reload_model())
+            self.assertEqual(worker.loaded_round, 131)
+            self.assertEqual(worker.loaded_sha256, meta2["sha256"])
+            self.assertAlmostEqual(float(worker.loaded_tau_play or 0.0), 0.242, places=6)
+            self.assertEqual(next(raw_mod.parameters()).data_ptr(), ptr_before)
+            self.assertFalse(parts_dir.exists(), "Assembled parts directory should be cleaned up")
+
+            shard2 = worker.run_one_shard(tau_play=-1.0)
+            self.assertIsNotNone(shard2)
+            with np.load(shard2, allow_pickle=False) as z2:
+                m2 = json.loads(bytes(z2["meta_json"].tobytes()).decode("utf-8"))
+                self.assertAlmostEqual(float(m2["tau_play"]), 0.242, places=6)
+
+            # Verify colab_actor_bridge sync_once caching and min_model_round_step gating
+            from scripts.colab_actor_bridge import LocalEndpoint, sync_once
+
+            learner_ep = LocalEndpoint(src_tmp)
+            actor_spool = LocalEndpoint(root / "actor_ep")
+            cache_dir = root / "bridge_cache"
+            st1 = sync_once(learner_ep, [("l4_a", actor_spool)], cache_dir=cache_dir, min_model_round_step=3)
+            self.assertEqual(st1["errors"], [])
+            self.assertEqual(st1["models_pushed"], 1)
+            self.assertTrue((cache_dir / f"model_{meta2['sha256'][:16]}.pt").is_file())
+            publish_actor_model(
+                src_tmp, model=m, round_idx=132, cum_evals=4224811,
+                game_name=g.name, arm_name="ot4_bf16", cfg=cfg, tau_play=0.23,
+            )
+            st2 = sync_once(learner_ep, [("l4_a", actor_spool)], cache_dir=cache_dir, min_model_round_step=3)
+            self.assertEqual(st2["models_pushed"], 0, "Should skip push when round delta < min_model_round_step")
+            shutil.rmtree(src_tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
