@@ -10,3 +10,4 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pyo3 = "0.23"
 rayon = "1.10"
+tengen-games = { path = "../crates/tengen-games" }

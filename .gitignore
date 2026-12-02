@@ -4,6 +4,7 @@ __pycache__/
 *.so
 *.dylib
 *.dll
+*.rlib
 *.pt
 *.pth
 *.npz
@@ -11,6 +12,7 @@ __pycache__/
 *.log
 .venv/
 .uv-cache/
+/target/
 rust_core/target/
 work_*/
 spool_*/

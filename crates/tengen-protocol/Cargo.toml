@@ -1,0 +1,9 @@
+[package]
+name = "tengen-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Shared HTTP/JSON control-plane protocol types between tengen-worker and tengen-hub"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

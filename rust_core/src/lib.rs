@@ -1,24 +1,19 @@
-pub mod fe_search;
-pub mod go9;
-pub mod gomoku15;
-pub mod gomoku_opening;
-pub mod gumbel_search;
-pub mod othello8;
-pub mod pb_search;
-pub mod xiangqi;
+pub use tengen_games::{
+    fe_search, go9, gomoku15, gomoku_opening, gumbel_search, othello8, pb_search, xiangqi,
+};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
-use crate::fe_search::{GameKind, GameState, RustFEForest};
-use crate::go9::Go9State;
-use crate::gomoku15::Gomoku15State;
-use crate::gumbel_search::RustGumbelForest;
-use crate::othello8::Othello8State;
-use crate::pb_search::RustPBForest;
-use crate::xiangqi::XiangqiState;
+use tengen_games::fe_search::{GameKind, GameState, RustFEForest};
+use tengen_games::go9::Go9State;
+use tengen_games::gomoku15::Gomoku15State;
+use tengen_games::gumbel_search::RustGumbelForest;
+use tengen_games::othello8::Othello8State;
+use tengen_games::pb_search::RustPBForest;
+use tengen_games::xiangqi::XiangqiState;
 
 struct EnvSlot {
     state: GameState,

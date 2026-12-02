@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/tengen-games",
+  "crates/tengen-protocol",
+  "crates/tengen-worker",
+  "rust_core",
+]
+
+[profile.release]
+lto = "thin"
+strip = true

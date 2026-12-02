@@ -1,0 +1,292 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRole {
+    Actor,
+    Evaluator,
+    Learner,
+}
+
+impl WorkerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerRole::Actor => "actor",
+            WorkerRole::Evaluator => "evaluator",
+            WorkerRole::Learner => "learner",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "actor" => Ok(WorkerRole::Actor),
+            "evaluator" | "eval" => Ok(WorkerRole::Evaluator),
+            "learner" | "train" => Ok(WorkerRole::Learner),
+            other => Err(format!("Unsupported role '{other}'; valid: actor, evaluator, learner")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeCapabilities {
+    pub os: String,
+    pub arch: String,
+    pub gpu_name: Option<String>,
+    pub gpu_vram_mb: Option<u64>,
+    pub cpu_cores: usize,
+    pub python_available: bool,
+    pub supported_games: Vec<String>,
+    pub worker_version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterNodeRequest {
+    pub node_name: String,
+    pub machine_fingerprint: String,
+    pub roles: Vec<WorkerRole>,
+    pub capabilities: NodeCapabilities,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterNodeResponse {
+    pub node_id: String,
+    pub owner_user_id: String,
+    pub owner_name: String,
+    pub approval_status: String,
+    pub can_learn: bool,
+    pub allowed_roles: Vec<WorkerRole>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub title: String,
+    pub game: String,
+    pub arm: String,
+    pub seed: i64,
+    pub status: String,
+    pub current_round: i64,
+    pub target_rounds: i64,
+    pub evals_per_round: i64,
+    pub evals_per_shard: i64,
+    pub shards_per_round: i64,
+    pub milestone_interval: i64,
+    pub max_model_lag_rounds: i64,
+    pub max_pending_shards: i64,
+    pub total_evals: i64,
+    pub total_games: i64,
+    pub total_rows: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArtifactDownload {
+    pub url: String,
+    pub sha256: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub filename: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShardInput {
+    pub shard_id: String,
+    pub url: String,
+    pub sha256: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub model_round: i64,
+    pub actor_id: String,
+    pub evals_spent: i64,
+    pub games_count: i64,
+    pub rows_count: i64,
+    pub signature_json: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskPayload {
+    SelfPlayBatch {
+        run: RunSummary,
+        model_round: i64,
+        target_evals: i64,
+        model_download: ArtifactDownload,
+        shard_upload_url: String,
+        shard_object_key: String,
+        config_overrides: Value,
+    },
+    EvalMilestone {
+        run: RunSummary,
+        milestone: i64,
+        checkpoint_download: ArtifactDownload,
+        meta_download: Option<ArtifactDownload>,
+        report_upload_url: String,
+        report_object_key: String,
+        config_overrides: Value,
+    },
+    LearnRound {
+        run: RunSummary,
+        from_round: i64,
+        target_round: i64,
+        shards: Vec<ShardInput>,
+        resume_download: Option<ArtifactDownload>,
+        actor_model_upload_url: String,
+        actor_model_object_key: String,
+        resume_upload_url: String,
+        resume_object_key: String,
+        milestone_ckpt_upload_url: Option<String>,
+        milestone_ckpt_object_key: Option<String>,
+        meta_upload_url: Option<String>,
+        meta_object_key: Option<String>,
+        config_overrides: Value,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskLease {
+    pub lease_id: String,
+    pub run_id: String,
+    pub expires_at: String,
+    pub heartbeat_interval_sec: u64,
+    pub payload: TaskPayload,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskLeaseRequest {
+    pub node_id: String,
+    pub roles: Vec<WorkerRole>,
+    pub games: Vec<String>,
+    pub run_id: Option<String>,
+    pub driver: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskLeaseResponse {
+    pub lease: Option<TaskLease>,
+    pub retry_after_sec: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskHeartbeatRequest {
+    pub node_id: String,
+    pub evals_done: u64,
+    pub games_done: u64,
+    pub sps: f64,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskHeartbeatResponse {
+    pub ok: bool,
+    pub cancel: bool,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadedArtifact {
+    pub object_key: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SampleGameRecord {
+    pub game_id: String,
+    pub opponent: String,
+    pub rule: String,
+    pub result: String,
+    pub tengen_color: String,
+    pub moves: Vec<u16>,
+    pub moves_uci: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompletionReport {
+    SelfPlayDone {
+        model_round: i64,
+        evals_spent: i64,
+        games_count: i64,
+        rows_count: i64,
+        wall_sec: f64,
+        signature_json: String,
+        shard: UploadedArtifact,
+    },
+    EvalDone {
+        milestone: i64,
+        elo_estimate: Option<f64>,
+        win_rate: f64,
+        games_played: i64,
+        wall_sec: f64,
+        summary_json: Value,
+        sample_games: Vec<SampleGameRecord>,
+        report: UploadedArtifact,
+    },
+    LearnDone {
+        from_round: i64,
+        new_round: i64,
+        evals_added: i64,
+        games_added: i64,
+        rows_added: i64,
+        flops_added: f64,
+        loss_total: f64,
+        loss_policy: f64,
+        loss_value: f64,
+        wall_sec: f64,
+        ingested_shard_ids: Vec<String>,
+        rejected_shard_ids: Vec<String>,
+        actor_model: UploadedArtifact,
+        resume_ckpt: UploadedArtifact,
+        milestone_ckpt: Option<UploadedArtifact>,
+        meta_json: Option<UploadedArtifact>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskCompleteRequest {
+    pub node_id: String,
+    pub report: CompletionReport,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskCompleteResponse {
+    pub ok: bool,
+    pub quarantined_shards: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskFailRequest {
+    pub node_id: String,
+    pub error: String,
+    pub retryable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_protocol_roundtrip_snake_case() {
+        let req = TaskCompleteRequest {
+            node_id: "node_1".to_string(),
+            report: CompletionReport::SelfPlayDone {
+                model_round: 3,
+                evals_spent: 4096,
+                games_count: 12,
+                rows_count: 240,
+                wall_sec: 1.5,
+                signature_json: "{\"game\":\"go9\"}".to_string(),
+                shard: UploadedArtifact {
+                    object_key: "runs/r1/shards/s1.npz".to_string(),
+                    sha256: "abc123".to_string(),
+                    size_bytes: 1024,
+                },
+            },
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["report"]["kind"], json!("self_play_done"));
+        assert_eq!(v["report"]["model_round"], json!(3));
+        let dec: TaskCompleteRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(dec.node_id, "node_1");
+    }
+}
