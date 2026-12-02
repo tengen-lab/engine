@@ -24,14 +24,19 @@ import uuid
 
 import numpy as np
 
-REPO = Path(__file__).resolve().parents[1]
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
-
-from minimax_flow.idea30_kit import save_json_atomic
-
 CHUNK_THRESHOLD_BYTES = 18 * 1024 * 1024
 PART_BYTES = 18 * 1024 * 1024
+
+
+def _save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _sha256_file(path: Path) -> str:
@@ -626,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
                 **totals,
                 "last_cycle": res,
             }
-            save_json_atomic(args.status_file, payload)
+            _save_json_atomic(args.status_file, payload)
 
     if args.once:
         res = sync_once(
