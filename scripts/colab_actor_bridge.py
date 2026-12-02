@@ -505,6 +505,7 @@ def sync_once(
     *,
     cache_dir: Path | None = None,
     min_model_round_step: int = 1,
+    max_learner_pending_shards: int = 20,
 ) -> dict[str, Any]:
     """Perform one resilient sync cycle: push latest model Learner->Actors (with SHA cache) and pull shards."""
     stats: dict[str, Any] = {
@@ -512,6 +513,8 @@ def sync_once(
         "shards_moved": 0,
         "learner_round": None,
         "learner_sha": None,
+        "learner_pending_shards": None,
+        "shard_sync_paused": False,
         "errors": [],
     }
     stage_dir = Path(tempfile.mkdtemp(prefix=".actor_bridge_stage_"))
@@ -525,6 +528,17 @@ def sync_once(
         if l_meta is not None:
             stats["learner_round"] = int(l_meta.get("round", 0))
             stats["learner_sha"] = str(l_meta.get("sha256", ""))
+
+        learner_pending = 0
+        pending_cap = max(0, int(max_learner_pending_shards))
+        try:
+            learner_pending = len(learner.list_incoming_shards())
+            stats["learner_pending_shards"] = learner_pending
+            if pending_cap > 0 and learner_pending >= pending_cap:
+                stats["shard_sync_paused"] = True
+        except Exception as exc:
+            stats["errors"].append(f"learner_incoming: {exc}")
+            learner_pending = 0
 
         cached_pt: Path | None = None
         cached_js: Path | None = None
@@ -575,13 +589,22 @@ def sync_once(
                                 flush=True,
                             )
 
+                if pending_cap > 0 and (stats["learner_pending_shards"] is None or learner_pending >= pending_cap):
+                    stats["shard_sync_paused"] = True
+                    continue
+
                 for shard_name in actor.list_incoming_shards():
+                    if pending_cap > 0 and learner_pending >= pending_cap:
+                        stats["shard_sync_paused"] = True
+                        break
                     staged_shard = stage_dir / shard_name
                     actor.pull_shard_to_local(shard_name, staged_shard)
                     learner.push_shard_from_local(shard_name, staged_shard)
                     actor.remove_incoming_shard(shard_name)
                     staged_shard.unlink(missing_ok=True)
                     stats["shards_moved"] += 1
+                    learner_pending += 1
+                    stats["learner_pending_shards"] = learner_pending
                     print(f"[{_utc_now_iso()}][bridge] Synced shard {shard_name} from {label} -> learner", flush=True)
             except Exception as exc:
                 err_msg = f"{label}: {exc}"
@@ -600,6 +623,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--actor-colab", action="append", default=[], help="Remote Colab Actor as config:session:remote_spool (repeatable).")
     ap.add_argument("--interval", type=float, default=25.0)
     ap.add_argument("--min-model-round-step", type=int, default=1)
+    ap.add_argument(
+        "--max-learner-pending-shards",
+        type=int,
+        default=20,
+        help="Pause moving shards when Learner incoming/ reaches this count (0 disables).",
+    )
     ap.add_argument("--cache-dir", type=Path, default=None)
     ap.add_argument("--status-file", type=Path, default=None)
     ap.add_argument("--once", action="store_true")
@@ -628,6 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                 "updated_at": _utc_now_iso(),
                 "actors": [lbl for lbl, _ in actors],
                 "min_model_round_step": int(args.min_model_round_step),
+                "max_learner_pending_shards": int(args.max_learner_pending_shards),
                 **totals,
                 "last_cycle": res,
             }
@@ -639,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
             actors,
             cache_dir=args.cache_dir,
             min_model_round_step=int(args.min_model_round_step),
+            max_learner_pending_shards=int(args.max_learner_pending_shards),
         )
         _record_status(res)
         print(f"[bridge] --once summary: {res}", flush=True)
@@ -646,7 +677,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[bridge] Running continuous REST sync every {args.interval}s across {len(actors)} actor(s) "
-        f"(min_model_round_step={args.min_model_round_step})...",
+        f"(min_model_round_step={args.min_model_round_step}, "
+        f"max_learner_pending_shards={args.max_learner_pending_shards})...",
         flush=True,
     )
     while True:
@@ -657,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
             actors,
             cache_dir=args.cache_dir,
             min_model_round_step=int(args.min_model_round_step),
+            max_learner_pending_shards=int(args.max_learner_pending_shards),
         )
         _record_status(res)
         time.sleep(max(1.0, float(args.interval)))

@@ -567,6 +567,60 @@ class DistributedDecoupledTests(unittest.TestCase):
             self.assertEqual(st2["models_pushed"], 0, "Should skip push when round delta < min_model_round_step")
             shutil.rmtree(src_tmp, ignore_errors=True)
 
+    def test_09_bridge_max_learner_pending_shards(self) -> None:
+        from scripts.colab_actor_bridge import LocalEndpoint, sync_once
+
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(store_intra=False)
+        dev = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            learner_root = root / "learner_spool"
+            actor_root = root / "actor_spool"
+            learner_ep = LocalEndpoint(learner_root)
+            actor_ep = LocalEndpoint(actor_root)
+
+            m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
+            publish_actor_model(
+                learner_root, model=m, round_idx=10, cum_evals=1000, game_name=g.name, arm_name="cap_arm", cfg=cfg
+            )
+            # Pre-populate Learner incoming/ with 1 shard and Actor incoming/ with 2 valid shards.
+            (learner_root / "incoming" / "shard_r00009_existing.npz").write_bytes(b"existing")
+            worker = SelfPlayActorWorker(
+                g, cfg, spool_dir=actor_root, device=dev, actor_id="cap_actor", evals_per_shard=32, max_pending_shards=8, seed=71,
+            )
+            # Push model to actor first via cap=0? No, test model push happens even when cap is reached!
+            (learner_root / "incoming" / "shard_r00009_existing_2.npz").write_bytes(b"existing2")
+            st_init = sync_once(
+                learner_ep, [("l4_a", actor_ep)], min_model_round_step=1, max_learner_pending_shards=2,
+            )
+            self.assertEqual(st_init["models_pushed"], 1)
+            self.assertEqual(st_init["shards_moved"], 0)
+            self.assertTrue(st_init["shard_sync_paused"])
+
+            s1 = worker.run_one_shard()
+            s2 = worker.run_one_shard()
+            self.assertIsNotNone(s1)
+            self.assertIsNotNone(s2)
+
+            # Cap = 3 -> moves 1 shard, pauses on the 2nd; model already up-to-date.
+            st_cap3 = sync_once(
+                learner_ep, [("l4_a", actor_ep)], min_model_round_step=1, max_learner_pending_shards=3,
+            )
+            self.assertEqual(st_cap3["errors"], [])
+            self.assertEqual(st_cap3["shards_moved"], 1)
+            self.assertEqual(st_cap3["learner_pending_shards"], 3)
+            self.assertTrue(st_cap3["shard_sync_paused"])
+            self.assertEqual(len(learner_ep.list_incoming_shards()), 3)
+            self.assertEqual(len(actor_ep.list_incoming_shards()), 1)
+
+            # Another sync still stays paused until Learner consumes shards.
+            st_still_paused = sync_once(
+                learner_ep, [("l4_a", actor_ep)], min_model_round_step=1, max_learner_pending_shards=3,
+            )
+            self.assertEqual(st_still_paused["shards_moved"], 0)
+            self.assertTrue(st_still_paused["shard_sync_paused"])
+
 
 if __name__ == "__main__":
     unittest.main()
