@@ -66,6 +66,50 @@ XQ_SPECS: dict[str, dict] = {
         "default_rounds": 256,
         "default_milestones": (1024000, 2048000, 4096000, 8192000),
     },
+    "XQ_b4c384": {
+        "arch": "u_dw_ray",
+        "d_model": 384,
+        "n_heads": 6,
+        "depth": 12,
+        "n_outer_override": 4,
+        "d_outer_override": 384,
+        "d_inner_override": 192,
+        "n_heads_override": 6,
+        "ffn_hidden_override": 512,
+        "pos_mode": "edge_dist",
+        "edge_dist_k": 9,
+        "loop_mid_iters": 1,
+        "loop_train_iters": (),
+        "cond_mode": "sc_ada",
+        "cond_start_layer": 1,
+        "cond_norm": False,
+        "lr": 5.0e-4,
+        "lr_warmup_rounds": 16,
+        "default_rounds": 512,
+        "default_milestones": (1024000, 2048000, 4096000, 8192000, 16384000),
+    },
+    "XQ_b6c512": {
+        "arch": "u_dw_ray",
+        "d_model": 512,
+        "n_heads": 8,
+        "depth": 18,
+        "n_outer_override": 6,
+        "d_outer_override": 512,
+        "d_inner_override": 256,
+        "n_heads_override": 8,
+        "ffn_hidden_override": 768,
+        "pos_mode": "edge_dist",
+        "edge_dist_k": 9,
+        "loop_mid_iters": 1,
+        "loop_train_iters": (),
+        "cond_mode": "sc_ada",
+        "cond_start_layer": 1,
+        "cond_norm": False,
+        "lr": 4.0e-4,
+        "lr_warmup_rounds": 24,
+        "default_rounds": 512,
+        "default_milestones": (1024000, 2048000, 4096000, 8192000, 16384000),
+    },
 }
 
 
@@ -118,6 +162,8 @@ def build_xq_cfg(
     compile_train_mode: str = "default",
     use_grad_checkpoint: bool = True,
     n_parallel_sp: int = 256,
+    root_buf_cap: int = 500000,
+    tau_schedule_evals: int = 0,
     swa_scale: int = 64,
     swa_start_round: int = 24,
 ) -> PBBVWConfig:
@@ -167,7 +213,7 @@ def build_xq_cfg(
         td_batch_size=256,
         td_batch_trajs=12,
         n_parallel_sp=int(n_parallel_sp),
-        root_buf_cap=500000,
+        root_buf_cap=int(root_buf_cap),
         use_d4=True,
         allow_fp16=True,
         use_proof_bounds=True,
@@ -178,7 +224,7 @@ def build_xq_cfg(
         c_visit=50.0,
         c_scale=1.0,
         pass_token_mode="legacy",
-        tau_schedule_evals=0,
+        tau_schedule_evals=int(tau_schedule_evals),
         fast_search_add_gumbel=False,
         fast_move_temp_early=0.5,
         fast_move_temp_end=0.15,
@@ -286,6 +332,8 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         compile_train_mode=compile_train_mode,
         use_grad_checkpoint=use_grad_ckpt,
         n_parallel_sp=int(args.n_parallel_sp),
+        root_buf_cap=int(args.root_buf_cap),
+        tau_schedule_evals=int(args.tau_schedule_evals),
     )
 
     game = GAMES["xiangqi"]
@@ -368,6 +416,8 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "evals_per_round": int(args.evals_per_round),
             "train_steps": int(args.train_steps),
             "n_parallel_sp": int(cfg.n_parallel_sp),
+            "root_buf_cap": int(cfg.root_buf_cap),
+            "tau_schedule_evals": int(cfg.tau_schedule_evals),
             "milestones": list(milestones),
             "param_count": (
                 int(param_count)
@@ -827,6 +877,8 @@ def main() -> int:
     ap.add_argument("--out-file", default="")
     ap.add_argument("--actor-spool-dir", type=Path, default=None)
     ap.add_argument("--max-model-lag", type=int, default=8)
+    ap.add_argument("--root-buf-cap", type=int, default=500000)
+    ap.add_argument("--tau-schedule-evals", type=int, default=0)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
 
