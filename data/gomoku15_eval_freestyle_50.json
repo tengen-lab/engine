@@ -1,0 +1,608 @@
+{
+  "game": "gomoku15_multirule",
+  "rule": 0,
+  "rule_name": "freestyle",
+  "count": 50,
+  "openings": [
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        162,
+        146,
+        98,
+        129
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        55,
+        69,
+        7,
+        36
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        53,
+        34,
+        1,
+        37
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        38,
+        70,
+        5,
+        35
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        13,
+        73,
+        9,
+        27
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        130,
+        145,
+        163,
+        114
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        130,
+        143,
+        81,
+        145
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        50,
+        109,
+        2,
+        82
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        109,
+        111,
+        61,
+        95
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        37,
+        38,
+        4,
+        71
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        209,
+        160,
+        112,
+        208
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        99,
+        52,
+        4,
+        115
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        93,
+        92,
+        45,
+        126
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        67,
+        63,
+        15,
+        96
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        152,
+        124,
+        76,
+        77
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        201,
+        182,
+        135,
+        173
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        96,
+        69,
+        36,
+        85
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        131,
+        174,
+        83,
+        158
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        78,
+        140,
+        97,
+        138
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        159,
+        86,
+        38,
+        129
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        204,
+        171,
+        123,
+        201
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        51,
+        97,
+        3,
+        130
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        94,
+        80,
+        32,
+        126
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        162,
+        160,
+        112,
+        174
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        69,
+        99,
+        21,
+        53
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        140,
+        141,
+        92,
+        155
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        71,
+        116,
+        23,
+        115
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        40,
+        22,
+        4,
+        54
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        129,
+        84,
+        36,
+        112
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        93,
+        92,
+        32,
+        110
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        137,
+        124,
+        76,
+        171
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        68,
+        40,
+        7,
+        53
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        97,
+        95,
+        47,
+        78
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        175,
+        131,
+        83,
+        101
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        98,
+        116,
+        50,
+        114
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        223,
+        161,
+        113,
+        203
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        41,
+        116,
+        38,
+        86
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        91,
+        107,
+        123,
+        94
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        98,
+        171,
+        173,
+        156
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        108,
+        124,
+        60,
+        80
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        50,
+        22,
+        2,
+        66
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        97,
+        62,
+        15,
+        95
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        54,
+        67,
+        35,
+        84
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        189,
+        188,
+        187,
+        157
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        128,
+        36,
+        3,
+        95
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        53,
+        56,
+        5,
+        99
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        99,
+        50,
+        110,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        156,
+        124,
+        76,
+        152
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        141,
+        115,
+        67,
+        70
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 0,
+      "rule_name": "freestyle",
+      "moves": [
+        185,
+        106,
+        60,
+        125
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    }
+  ]
+}

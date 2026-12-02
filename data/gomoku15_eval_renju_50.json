@@ -1,0 +1,608 @@
+{
+  "game": "gomoku15_multirule",
+  "rule": 2,
+  "rule_name": "renju",
+  "count": 50,
+  "openings": [
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        149,
+        103,
+        145,
+        130
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        154,
+        169,
+        185,
+        156
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        187,
+        144,
+        96,
+        186
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        154,
+        170,
+        106,
+        173
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        169,
+        82,
+        34,
+        154
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        66,
+        24,
+        6,
+        84
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        207,
+        191,
+        143,
+        159
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        68,
+        33,
+        0,
+        95
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        55,
+        67,
+        7,
+        110
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        187,
+        155,
+        107,
+        174
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        125,
+        63,
+        94,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        138,
+        125,
+        156,
+        154
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        146,
+        145,
+        97,
+        132
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        147,
+        114,
+        132,
+        129
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        161,
+        146,
+        98,
+        158
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        84,
+        56,
+        8,
+        52
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        35,
+        36,
+        2,
+        4
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        32,
+        47,
+        65,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        68,
+        52,
+        71,
+        82
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        52,
+        67,
+        100,
+        85
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        146,
+        85,
+        37,
+        161
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        57,
+        147,
+        9,
+        159
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        107,
+        121,
+        91,
+        124
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        200,
+        171,
+        123,
+        189
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        104,
+        146,
+        40,
+        173
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        126,
+        173,
+        78,
+        143
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        72,
+        83,
+        23,
+        125
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        160,
+        98,
+        50,
+        161
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        19,
+        5,
+        1,
+        54
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        70,
+        25,
+        7,
+        67
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        78,
+        97,
+        30,
+        123
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        82,
+        79,
+        114,
+        66
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        133,
+        145,
+        85,
+        113
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        92,
+        76,
+        112,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        169,
+        199,
+        121,
+        153
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        127,
+        129,
+        79,
+        144
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        54,
+        86,
+        6,
+        96
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        130,
+        175,
+        82,
+        176
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        96,
+        94,
+        46,
+        143
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        154,
+        169,
+        106,
+        156
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        154,
+        125,
+        112,
+        139
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        132,
+        145,
+        84,
+        147
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        161,
+        130,
+        82,
+        172
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        158,
+        157,
+        113,
+        141
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        98,
+        50,
+        2,
+        110
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        147,
+        100,
+        132,
+        146
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        128,
+        68,
+        20,
+        143
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        79,
+        97,
+        68,
+        80
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        134,
+        133,
+        70,
+        160
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 2,
+      "rule_name": "renju",
+      "moves": [
+        142,
+        84,
+        36,
+        80
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    }
+  ]
+}

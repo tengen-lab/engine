@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+*.dll
+*.pt
+*.pth
+*.npz
+*.jsonl
+*.log
+.venv/
+.uv-cache/
+rust_core/target/
+work_*/
+spool_*/
+.DS_Store

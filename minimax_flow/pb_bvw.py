@@ -1,0 +1,4383 @@
+"""PB-BVW (Proof-Bounded Bidirectional Value-Wave & Full-Tree Refutation Distillation + MM-CES)
+powered by native compiled Rust `pgrm_core.PBSearchForest`.
+"""
+from __future__ import annotations
+
+from collections import deque
+import contextlib
+import copy
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import tempfile
+import threading
+import time
+from time import perf_counter
+
+from filelock import FileLock
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from minimax_flow.conservation import Trajectory, TransitionReplayBuffer, batch_iid_td1_loss
+from minimax_flow.games import Game
+from minimax_flow.model import BoardTransformer, RMSNorm, hl_gauss_loss, wdl_value_loss
+from minimax_flow.muon import build_hybrid_muon_adamw, collect_auto_gate_logit_param_ids
+from minimax_flow.rust_bridge import HAS_RUST, _serialize_forest_roots, _serialize_roots
+from minimax_flow.symmetry import maybe_d4_symmetry
+
+try:
+    import pgrm_core  # type: ignore
+except ImportError:
+    pgrm_core = None
+
+
+_LOOP_ARCHS: tuple[str, ...] = ("u_loop", "u_split_loop", "u_dw_ray_loop", "u_dw_los_loop")
+_LOOP_INTRA_DISPATCH_VERSION: int = 2
+
+
+def select_amp_dtype(device: torch.device, *, allow_fp16: bool = True) -> tuple[torch.dtype | None, bool]:
+    """Select optimal hardware AMP precision: (BF16, no scaler) on SM>=8.0; (FP16, GradScaler) on Turing SM==7."""
+    if device.type == "cuda":
+        major, _ = torch.cuda.get_device_capability(device)
+        if major >= 8 and torch.cuda.is_bf16_supported():
+            return torch.bfloat16, False
+        if major == 7 and allow_fp16:
+            return torch.float16, True
+    return None, False
+
+
+def _assert_dag_allowed(game: Game, use_dag: bool) -> None:
+    gname = getattr(game, "name", "")
+    if bool(use_dag) and gname in ("go9", "xiangqi"):
+        raise ValueError(f"use_dag=True is disabled for {gname}: Rust DAG key lacks full repetition/chase history")
+
+
+def estimate_fwd_flops_per_state(model: BoardTransformer, game: Game, *, n_iters: int | None = None) -> float:
+    """Measure exact single-state forward FLOPs via FlopCounterMode (analytical fallback if unavailable)."""
+    try:
+        from torch.utils.flop_counter import FlopCounterMode
+
+        first_p = next(model.parameters(), None)
+        dev = first_p.device if first_p is not None else torch.device("cpu")
+        was_training = model.training
+        model.eval()
+        tok = torch.zeros((1, game.n_cells), dtype=torch.long, device=dev)
+        msk = torch.ones((1, game.n_actions), dtype=torch.bool, device=dev)
+        try:
+            ctx = (
+                torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.MATH])
+                if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "sdpa_kernel")
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), ctx:
+                with FlopCounterMode(display=False) as fcm:
+                    if n_iters is not None:
+                        model(tok, msk, tau=1.0, n_iters=int(n_iters))
+                    else:
+                        model(tok, msk, tau=1.0)
+                total = int(fcm.get_total_flops())
+            if total > 0:
+                return float(total)
+        finally:
+            model.train(was_training)
+    except Exception:
+        pass
+
+    seq_len = float(game.n_cells + 1)
+    d = float(model.d_model)
+    depth = float(model.depth)
+    non_emb_params = sum(
+        p.numel() for n, p in model.named_parameters()
+        if "token_emb" not in n and "rel_bias" not in n
+    )
+    is_loop = (
+        getattr(model, "arch", "") in _LOOP_ARCHS
+        and hasattr(model, "outer_blocks")
+        and len(model.outer_blocks) >= 3
+    )
+    if is_loop:
+        eff_r = max(1, int(getattr(model, "loop_mid_iters", 1) if n_iters is None else n_iters))
+        p_b0 = sum(p.numel() for n, p in model.outer_blocks[0].named_parameters() if "rel_bias" not in n)
+        p_b1 = sum(p.numel() for n, p in model.outer_blocks[1].named_parameters() if "rel_bias" not in n)
+        p_b2 = sum(p.numel() for n, p in model.outer_blocks[2].named_parameters() if "rel_bias" not in n)
+        trunk_params = p_b0 + eff_r * p_b1 + p_b2
+        raw_trunk = sum(p.numel() for n, p in model.outer_blocks.named_parameters() if "rel_bias" not in n)
+        head_params = max(1, non_emb_params - raw_trunk)
+        eff_depth = float(2 + eff_r) * (depth / max(1.0, float(getattr(model, "n_outer", 3))))
+    elif getattr(model, "weight_tied", False) and hasattr(model, "shared_block"):
+        shared_p = sum(p.numel() for n, p in model.shared_block.named_parameters() if "rel_bias" not in n)
+        trunk_params = int(depth) * shared_p
+        head_params = max(1, non_emb_params - shared_p)
+        eff_depth = depth
+    else:
+        trunk_params = sum(
+            p.numel() for n, p in model.named_parameters()
+            if (n.startswith("blocks.") or n.startswith("shared_block.") or n.startswith("outer_blocks.")) and "rel_bias" not in n
+        )
+        head_params = max(1, non_emb_params - trunk_params)
+        eff_depth = depth
+    return float(2.0 * trunk_params * seq_len + 2.0 * head_params + 4.0 * eff_depth * d * seq_len * seq_len)
+
+
+@dataclass
+class PBBVWConfig:
+    arch: str = "transformer"
+    d_model: int = 128
+    n_heads: int = 4
+    depth: int = 6
+    lr: float = 1.0e-3
+    weight_decay: float = 1.0e-4
+    n_evals_full: int = 16
+    p_full_search: float = 0.25
+    leaves_per_step: int = 4
+    reanalyze_frac: float = 0.25
+    tau_model: float = 0.05
+    tau_exp: float = 0.25
+    tau_play_start: float = 0.55
+    tau_play_end: float = 0.12
+    tau_mmd: float = 0.10
+    mmd_alpha: float = 0.05
+    eta_mmd: float = 0.25
+    beta_work: float = 0.25
+    sigma_floor: float = 0.03
+    field_weight: float = 0.05
+    huber_delta: float = 0.5
+    node_batch_size: int = 256
+    td_batch_size: int = 256
+    td_batch_trajs: int = 12
+    n_parallel_sp: int = 48
+    node_buf_maxlen: int = 160000
+    trans_buf_maxlen: int = 200000
+    traj_buf_maxlen: int = 16000
+    use_d4: bool = True
+    allow_fp16: bool = True
+    use_proof_bounds: bool = False
+    value_bins: int = 0
+    train_fast_value_field: bool = False
+    max_considered_actions: int = 16
+    use_dag: bool = False
+    use_ews_flow: bool = False
+    ews_weight: float = 0.05
+    rgsc_prob: float = 0.0
+    c_visit: float = 50.0
+    c_scale: float = 1.0
+    root_buf_cap: int = 0
+    pass_token_mode: str = "legacy"
+    value_loss_weight: float = 1.0
+    ownership_mode: str = "stones"
+    enable_aux_heads: bool = False
+    score_bins: int = 21
+    score_loss_weight: float = 0.0
+    st_value_weight: float = 0.0
+    st_value_horizon: float = 8.0
+    opp_policy_weight: float = 0.0
+    policy_surprise_weight: float = 0.0
+    cond_mode: str = "none"
+    cond_start_layer: int = 0
+    cond_norm: bool = False
+    n_experts: int = 4
+    lora_rank: int = 8
+    n_buckets: int = 8
+    optimizer: str = "adamw"
+    muon_lr: float = 0.002
+    muon_wd: float = 0.01
+    intra_tree_policy: bool = False
+    intra_tree_min_visits: int = 1
+    intra_scale_mode: str = "root"
+    field_reduction: str = "mean"
+    field_balance_mode: str = "fixed"
+    field_grad_target: float = 0.25
+    field_balance_every: int = 16
+    field_balance_ema: float = 0.90
+    two_fold_replay: bool = False
+    tau_schedule_evals: int = 0
+    lr_schedule: str = "constant"
+    lr_min_ratio: float = 0.1
+    lr_warmup_rounds: int = 0
+    swa_scale: int = 0
+    swa_every: int = 1
+    swa_start_round: int = 16
+    pos_mode: str = "edge_dist"
+    edge_dist_k: int = 5
+    loop_mid_iters: int = 1
+    loop_train_iters: tuple[int, ...] = ()
+    loop_train_schedule: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    adaptive_loop_root_iters: int | None = None
+    adaptive_loop_leaf_iters: int | None = None
+    d_inner_override: int | None = None
+    n_outer_override: int | None = None
+    ffn_hidden_override: int | None = None
+    use_grad_checkpoint: bool = False
+    lr_total_rounds: int = 0
+    stem_mode: str = "none"
+    compile_eval: bool = False
+    compile_eval_mode: str = "default"
+    gate_lr_mult: float = 10.0
+    gate_weight_decay: float = 0.0
+    gate_min_floor: float = 0.0
+    compile_train: bool = False
+    compile_train_mode: str = "default"
+    promote_voluntary_end_fast: bool = False
+    n_evals_fast: int = 1
+    fast_search_add_gumbel: bool = False
+    fast_move_temp_early: float = 0.0
+    fast_move_temp_end: float = 0.0
+    fast_move_temp_halflife: float = 0.0
+    p_full_mode: str = "uniform"
+    unc_p_min: float = 0.05
+    unc_p_max: float = 0.85
+    unc_beta: float = 1.5
+    unc_w_entropy: float = 1.0
+    unc_w_v_var: float = 1.0
+    unc_w_td_jump: float = 1.5
+    value_target_mode: str = "mix50"
+    value_td_lambda: float = 0.8
+
+
+class NodeReplayBuffer:
+    """Compact fixed-capacity prioritized replay buffer for harvested PB search nodes."""
+
+    def __init__(self, maxlen: int, n_cells: int, n_actions: int) -> None:
+        self.maxlen = int(maxlen)
+        self.tokens = np.empty((maxlen, n_cells), dtype=np.uint8)
+        self.masks = np.empty((maxlen, n_actions), dtype=bool)
+        self.v_tgt = np.empty((maxlen,), dtype=np.float32)
+        self.pi_tgt = np.empty((maxlen, n_actions), dtype=np.float32)
+        self.surprise = np.empty((maxlen,), dtype=np.float32)
+        self.work_tgt = np.empty((maxlen,), dtype=np.float32)
+        self.priority = np.empty((maxlen,), dtype=np.float32)
+        self.size = 0
+        self.cursor = 0
+
+    def add_harvested(
+        self,
+        k: int,
+        tok_bytes: bytes,
+        msk_bytes: bytes,
+        v_bytes: bytes,
+        pi_bytes: bytes,
+        surp_bytes: bytes,
+        wrk_bytes: bytes,
+        prio_bytes: bytes,
+        _is_root_bytes: bytes | None = None,
+    ) -> None:
+        if k <= 0:
+            return
+        n_cells = self.tokens.shape[1]
+        n_acts = self.masks.shape[1]
+        tok = np.frombuffer(tok_bytes, dtype=np.uint8).reshape(k, n_cells)
+        msk = np.frombuffer(msk_bytes, dtype=np.uint8).reshape(k, n_acts).astype(bool)
+        vt = np.frombuffer(v_bytes, dtype=np.float32)
+        pit = np.frombuffer(pi_bytes, dtype=np.float32).reshape(k, n_acts)
+        sp = np.frombuffer(surp_bytes, dtype=np.float32)
+        wt = np.frombuffer(wrk_bytes, dtype=np.float32)
+        pr = np.frombuffer(prio_bytes, dtype=np.float32)
+
+        if k >= self.maxlen:
+            sl = slice(k - self.maxlen, k)
+            self.tokens[:] = tok[sl]
+            self.masks[:] = msk[sl]
+            self.v_tgt[:] = vt[sl]
+            self.pi_tgt[:] = pit[sl]
+            self.surprise[:] = sp[sl]
+            self.work_tgt[:] = wt[sl]
+            self.priority[:] = pr[sl]
+            self.size = self.maxlen
+            self.cursor = 0
+            return
+
+        first = min(k, self.maxlen - self.cursor)
+        end1 = self.cursor + first
+        self.tokens[self.cursor:end1] = tok[:first]
+        self.masks[self.cursor:end1] = msk[:first]
+        self.v_tgt[self.cursor:end1] = vt[:first]
+        self.pi_tgt[self.cursor:end1] = pit[:first]
+        self.surprise[self.cursor:end1] = sp[:first]
+        self.work_tgt[self.cursor:end1] = wt[:first]
+        self.priority[self.cursor:end1] = pr[:first]
+
+        rem = k - first
+        if rem > 0:
+            self.tokens[:rem] = tok[first:]
+            self.masks[:rem] = msk[first:]
+            self.v_tgt[:rem] = vt[first:]
+            self.pi_tgt[:rem] = pit[first:]
+            self.surprise[:rem] = sp[first:]
+            self.work_tgt[:rem] = wt[first:]
+            self.priority[:rem] = pr[first:]
+        self.cursor = (self.cursor + k) % self.maxlen
+        self.size = min(self.maxlen, self.size + k)
+
+    def sample(self, batch_size: int, rng: np.random.Generator, d4=None) -> dict[str, np.ndarray]:
+        n = min(batch_size, self.size)
+        # Tempered prioritization: 70% priority-weighted + 30% uniform diversity
+        p_raw = np.maximum(self.priority[:self.size].astype(np.float64), 1e-8)
+        p_sum = float(np.sum(p_raw))
+        p_prob = (p_raw / p_sum) if p_sum > 0.0 else None
+        n_prio = int(round(0.70 * n)) if p_prob is not None else 0
+        n_unif = n - n_prio
+        idx_p = rng.choice(self.size, size=n_prio, p=p_prob) if n_prio > 0 else np.empty(0, dtype=np.int64)
+        idx_u = rng.integers(0, self.size, size=n_unif) if n_unif > 0 else np.empty(0, dtype=np.int64)
+        idxs = np.concatenate([idx_p, idx_u]) if n_unif > 0 else idx_p
+        tok = self.tokens[idxs].astype(np.int64)
+        msk = self.masks[idxs]
+        pit = self.pi_tgt[idxs]
+        if d4 is not None:
+            tr = d4.transform_batch(rng, tokens=tok, masks=msk, pi=pit)
+            tok = tr["tokens"]
+            msk = tr["masks"]
+            pit = tr["pi"]
+        return {
+            "tokens": tok,
+            "masks": msk,
+            "v_tgt": self.v_tgt[idxs],
+            "pi_tgt": pit,
+            "surprise": self.surprise[idxs],
+            "work_tgt": self.work_tgt[idxs],
+        }
+
+
+def _safe_unit_dir(x: torch.Tensor) -> torch.Tensor:
+    """Return FP32 L2 unit vector with zero denominator epsilon; zeros when norm == 0."""
+    xf = x.detach().float()
+    norm = torch.linalg.vector_norm(xf)
+    nonzero = norm > 0.0
+    safe_norm = torch.where(nonzero, norm, norm.new_ones(()))
+    return torch.where(nonzero, xf / safe_norm, torch.zeros_like(xf))
+
+
+def _unilateral_proj_upper_bound(
+    p_cells: torch.Tensor,
+    f_cells: torch.Tensor,
+    r_full: torch.Tensor,
+    rho: float | torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-eps unilateral projection of cell aux grad onto main cell grad scaled to <= rho * ||r_full||_2."""
+    r_norm = torch.linalg.vector_norm(r_full.detach().float())
+    s = _safe_unit_dir(p_cells)
+    u = _safe_unit_dir(f_cells)
+    cos_pf = (s * u).sum()
+    proj = u - torch.clamp(cos_pf, max=0.0) * s
+    rho_t = rho if isinstance(rho, torch.Tensor) else r_norm.new_tensor(float(rho), dtype=torch.float32)
+    e_cells = (rho_t * r_norm) * proj
+    e_norm = torch.linalg.vector_norm(e_cells)
+    nonzero_r = r_norm > 0.0
+    safe_r = torch.where(nonzero_r, r_norm, r_norm.new_ones(()))
+    ratio = torch.where(nonzero_r, e_norm / safe_r, r_norm.new_zeros(()))
+    return e_cells, cos_pf, ratio
+
+
+@torch.no_grad()
+def _compute_field_cells_grad(
+    field_logits: torch.Tensor,
+    fld_targets: torch.Tensor,
+    field_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Analytical FP32 gradient d(mean_CE)/d(H_cells) from linear field_head residual."""
+    b, c, n_cls = field_logits.shape
+    probs = torch.softmax(field_logits.detach().float(), dim=-1)
+    target_oh = F.one_hot(fld_targets.long(), num_classes=n_cls).float()
+    dlogits = (probs - target_oh) / float(max(1, b * c))
+    w = field_weight.detach().float()
+    return torch.matmul(dlogits, w)
+
+
+def _private_field_forward_and_grad(
+    h_cells: torch.Tensor,
+    fld_targets: torch.Tensor,
+    field_head: torch.nn.Linear,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run private detached field_head CE and analytical d(mean_CE)/d(H_cells) in strict FP32 outside autocast."""
+    h_cells_det = h_cells.detach().float()
+    with torch.amp.autocast(device_type=h_cells_det.device.type, enabled=False):
+        fh_w = field_head.weight.float()
+        fh_b = field_head.bias.float() if field_head.bias is not None else None
+        fld_logits_priv = F.linear(h_cells_det, fh_w, fh_b)
+        ce_f_priv = F.cross_entropy(
+            fld_logits_priv.reshape(-1, 3), fld_targets.reshape(-1), reduction="none",
+        ).reshape(h_cells_det.shape[0], -1)
+        fld_loss_priv = ce_f_priv.mean()
+        f_cells = _compute_field_cells_grad(fld_logits_priv, fld_targets, fh_w)
+    return fld_loss_priv, f_cells
+
+
+def _make_interface_grad_hook(
+    *,
+    f_cells: torch.Tensor,
+    h_z_det: torch.Tensor | None,
+    fold_split: int,
+    folds_disjoint: bool,
+    balance_mode: str,
+    fixed_rho: float,
+    metrics_out: dict[str, float],
+    sub_half: np.ndarray | torch.Tensor | None = None,
+    ema_state: dict[str, float] | None = None,
+    ema_beta: float = 0.90,
+    persistent_ok: bool = False,
+    pending_ema_out: dict[str, float] | None = None,
+    prev_fold_dirs: dict[str, torch.Tensor] | None = None,
+    pending_fold_dirs_out: dict[str, torch.Tensor] | None = None,
+):
+    """Build backward hook on H performing symmetric 2-fold RMSNorm gain cosine gating, cross-batch null calibration, and unilateral cell projection."""
+    def _iface_hook(r_grad: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            r_fp32 = r_grad.detach().float()
+            r_norm_val = float(torch.linalg.vector_norm(r_fp32).item())
+            if not math.isfinite(r_norm_val):
+                metrics_out["finite"] = 0.0
+                metrics_out["cross_cos_valid"] = 0.0
+                metrics_out["rho_null_valid"] = 0.0
+                metrics_out["rho_null_halfdiff_valid"] = 0.0
+                return r_grad
+            bsz_h = r_fp32.shape[0]
+            cross_cos_val = 0.0
+            cross_cos_valid = False
+            null_cos_val = 0.0
+            rho_null_val = 0.0
+            rho_null_valid = False
+            null_cos_hd_val = 0.0
+            rho_null_hd_val = 0.0
+            rho_null_hd_valid = False
+
+            if folds_disjoint and h_z_det is not None and 0 < fold_split < bsz_h:
+                g1 = (h_z_det[:fold_split] * r_fp32[:fold_split]).sum(dim=(0, 1))
+                g2 = (h_z_det[fold_split:] * r_fp32[fold_split:]).sum(dim=(0, 1))
+                a1 = (h_z_det[:fold_split, 1:, :] * f_cells[:fold_split]).sum(dim=(0, 1))
+                a2 = (h_z_det[fold_split:, 1:, :] * f_cells[fold_split:]).sum(dim=(0, 1))
+                u_g1 = _safe_unit_dir(g1)
+                u_g2 = _safe_unit_dir(g2)
+                u_a1 = _safe_unit_dir(a1)
+                u_a2 = _safe_unit_dir(a2)
+                c12 = (u_g1 * u_a2).sum()
+                c21 = (u_g2 * u_a1).sum()
+                cross_cos_cand = float((0.5 * (c12 + c21)).item())
+                if math.isfinite(cross_cos_cand):
+                    cross_cos_val = cross_cos_cand
+                    cross_cos_valid = True
+                    if pending_fold_dirs_out is not None:
+                        pending_fold_dirs_out["u_a1"] = u_a1.detach().clone()
+                        pending_fold_dirs_out["u_a2"] = u_a2.detach().clone()
+                    if prev_fold_dirs is not None and "u_a1" in prev_fold_dirs and "u_a2" in prev_fold_dirs:
+                        pa1 = prev_fold_dirs["u_a1"].to(device=u_g1.device, dtype=torch.float32)
+                        pa2 = prev_fold_dirs["u_a2"].to(device=u_g1.device, dtype=torch.float32)
+                        cb12 = (u_g1 * pa2).sum()
+                        cb21 = (u_g2 * pa1).sum()
+                        cb_cand = float((0.5 * (cb12 + cb21)).item())
+                        if math.isfinite(cb_cand):
+                            null_cos_val = cb_cand
+                            rho_null_val = max(0.0, cb_cand)
+                            rho_null_valid = True
+
+                if sub_half is not None:
+                    sh_t = (
+                        sub_half.to(device=r_fp32.device, dtype=torch.bool)
+                        if isinstance(sub_half, torch.Tensor)
+                        else torch.as_tensor(sub_half, device=r_fp32.device, dtype=torch.bool)
+                    )
+                    m1a = sh_t[:fold_split]
+                    m1b = ~m1a
+                    m2a = sh_t[fold_split:]
+                    m2b = ~m2a
+                    if (
+                        bool(m1a.any().item())
+                        and bool(m1b.any().item())
+                        and bool(m2a.any().item())
+                        and bool(m2b.any().item())
+                    ):
+                        g_per = (h_z_det * r_fp32).sum(dim=1)
+                        a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
+                        dg1 = g_per[:fold_split][m1a].mean(dim=0) - g_per[:fold_split][m1b].mean(dim=0)
+                        dg2 = g_per[fold_split:][m2a].mean(dim=0) - g_per[fold_split:][m2b].mean(dim=0)
+                        da1 = a_per[:fold_split][m1a].mean(dim=0) - a_per[:fold_split][m1b].mean(dim=0)
+                        da2 = a_per[fold_split:][m2a].mean(dim=0) - a_per[fold_split:][m2b].mean(dim=0)
+                        nc12 = (_safe_unit_dir(dg1) * _safe_unit_dir(da2)).sum()
+                        nc21 = (_safe_unit_dir(dg2) * _safe_unit_dir(da1)).sum()
+                        nc_cand = float((0.5 * (nc12 + nc21)).item())
+                        if math.isfinite(nc_cand):
+                            null_cos_hd_val = nc_cand
+                            rho_null_hd_val = max(0.0, nc_cand)
+                            rho_null_hd_valid = True
+
+            if balance_mode == "rmsnorm_cos":
+                rho_val = max(0.0, cross_cos_val) if cross_cos_valid else 0.0
+            elif balance_mode == "rmsnorm_cos_ema":
+                beta = min(0.999, max(0.0, float(ema_beta)))
+                prev_cos = float((ema_state or {}).get("cos", 0.0))
+                if cross_cos_valid:
+                    next_cos = beta * prev_cos + (1.0 - beta) * cross_cos_val
+                    cross_cos_val = next_cos
+                    rho_val = max(0.0, next_cos)
+                    if pending_ema_out is not None:
+                        pending_ema_out["cos"] = next_cos
+                elif ema_state is not None and "cos" in ema_state:
+                    cross_cos_val = prev_cos
+                    rho_val = max(0.0, prev_cos)
+                else:
+                    cross_cos_val = 0.0
+                    rho_val = 0.0
+
+                prev_null = float((ema_state or {}).get("null_cos", 0.0))
+                if rho_null_valid:
+                    next_null = beta * prev_null + (1.0 - beta) * null_cos_val
+                    null_cos_val = next_null
+                    rho_null_val = max(0.0, next_null)
+                    if pending_ema_out is not None:
+                        pending_ema_out["null_cos"] = next_null
+                elif ema_state is not None and "null_cos" in ema_state:
+                    null_cos_val = prev_null
+                    rho_null_val = max(0.0, prev_null)
+
+                prev_null_hd = float((ema_state or {}).get("null_cos_hd", 0.0))
+                if rho_null_hd_valid:
+                    next_null_hd = beta * prev_null_hd + (1.0 - beta) * null_cos_hd_val
+                    null_cos_hd_val = next_null_hd
+                    rho_null_hd_val = max(0.0, next_null_hd)
+                    if pending_ema_out is not None:
+                        pending_ema_out["null_cos_hd"] = next_null_hd
+                elif ema_state is not None and "null_cos_hd" in ema_state:
+                    null_cos_hd_val = prev_null_hd
+                    rho_null_hd_val = max(0.0, prev_null_hd)
+            else:
+                rho_val = max(0.0, float(fixed_rho))
+
+            e_cells, cos_pf_t, ratio_t = _unilateral_proj_upper_bound(
+                r_fp32[:, 1:, :], f_cells, r_fp32, rho_val,
+            )
+            cos_pf_val = float(cos_pf_t.item())
+            ratio_val = float(ratio_t.item())
+            if not (
+                math.isfinite(rho_val)
+                and math.isfinite(cos_pf_val)
+                and math.isfinite(ratio_val)
+                and bool(torch.isfinite(e_cells).all().item())
+            ):
+                metrics_out["finite"] = 0.0
+                metrics_out["cross_cos_valid"] = 0.0
+                metrics_out["rho_null_valid"] = 0.0
+                metrics_out["rho_null_halfdiff_valid"] = 0.0
+                return r_grad
+            metrics_out["finite"] = 1.0
+            metrics_out["cross_cos_valid"] = 1.0 if cross_cos_valid else 0.0
+            metrics_out["rho"] = float(rho_val)
+            metrics_out["cross_cos"] = float(cross_cos_val)
+            metrics_out["rho_null"] = float(rho_null_val)
+            metrics_out["null_cos"] = float(null_cos_val)
+            metrics_out["rho_null_valid"] = 1.0 if rho_null_valid else 0.0
+            metrics_out["rho_null_halfdiff"] = float(rho_null_hd_val)
+            metrics_out["null_cos_halfdiff"] = float(null_cos_hd_val)
+            metrics_out["rho_null_halfdiff_valid"] = 1.0 if rho_null_hd_valid else 0.0
+            metrics_out["cos_pf"] = float(cos_pf_val)
+            metrics_out["ratio"] = float(ratio_val)
+            out_grad = r_grad.clone()
+            out_grad[:, 1:, :] = out_grad[:, 1:, :] + e_cells.to(r_grad.dtype)
+            return out_grad
+
+    return _iface_hook
+
+
+def _forward_model(
+    model: BoardTransformer,
+    tok: torch.Tensor,
+    msk: torch.Tensor,
+    *,
+    tau: float,
+    amp_dtype: torch.dtype | None,
+    return_interface: bool = False,
+    n_iters: int | None = None,
+) -> dict[str, torch.Tensor]:
+    kw: dict = {"tau": tau}
+    if return_interface:
+        kw["return_interface"] = True
+    if n_iters is not None:
+        kw["n_iters"] = int(n_iters)
+    if amp_dtype is not None and tok.device.type == "cuda":
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+            return model(tok, msk, **kw)
+    return model(tok, msk, **kw)
+
+
+def rescale_policy_outputs_for_tau(
+    out: dict[str, torch.Tensor],
+    legal_mask: torch.Tensor,
+    tau: float,
+) -> dict[str, torch.Tensor]:
+    """Recompute temperature-dependent policy outputs from compiled `tau=1.0` `u` logits."""
+    tau_f = float(tau)
+    if tau_f == 1.0:
+        return out
+    u_masked = out["u"]
+    lse = tau_f * torch.logsumexp(u_masked / tau_f, dim=-1)
+    adv = (u_masked - lse.unsqueeze(-1)).masked_fill(~legal_mask, -1e9)
+    q_vals = (out["v"].unsqueeze(-1) + adv).masked_fill(~legal_mask, -1e9)
+    log_pi = (adv / tau_f).masked_fill(~legal_mask, -1e9)
+    pi = torch.softmax(u_masked / tau_f, dim=-1)
+    return {**out, "A": adv, "Q": q_vals, "log_pi": log_pi, "pi": pi}
+
+
+def _bump_dynamo_recompile_limit(min_limit: int = 128) -> None:
+    """Raise `torch._dynamo.config.recompile_limit` & `accumulated_recompile_limit` when compiling eval buckets."""
+    try:
+        dyn = getattr(torch, "_dynamo", None)
+        cfg_d = getattr(dyn, "config", None) if dyn is not None else None
+        if cfg_d is not None:
+            if hasattr(cfg_d, "recompile_limit") and int(cfg_d.recompile_limit) < int(min_limit):
+                cfg_d.recompile_limit = int(min_limit)
+            if hasattr(cfg_d, "accumulated_recompile_limit") and int(cfg_d.accumulated_recompile_limit) < max(512, int(min_limit) * 4):
+                cfg_d.accumulated_recompile_limit = max(512, int(min_limit) * 4)
+    except Exception:
+        pass
+
+
+def _build_adamw_optimizer(
+    model: torch.nn.Module,
+    *,
+    lr: float,
+    weight_decay: float,
+    gate_lr_mult: float = 10.0,
+    gate_weight_decay: float = 0.0,
+) -> torch.optim.AdamW:
+    """Build AdamW optimizer giving `_AutoGateV2Param` logits a configurable-WD/LR param group."""
+    if float(gate_weight_decay) < 0.0:
+        raise ValueError(f"gate_weight_decay must be >= 0.0, got {gate_weight_decay!r}")
+    gate_ids = collect_auto_gate_logit_param_ids(model)
+    if not gate_ids:
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        return torch.optim.AdamW(trainable, lr=float(lr), weight_decay=float(weight_decay))
+    normal_params: list[torch.nn.Parameter] = []
+    gate_params: list[torch.nn.Parameter] = []
+    seen: set[int] = set()
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        pid = id(p)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if pid in gate_ids:
+            gate_params.append(p)
+        else:
+            normal_params.append(p)
+    groups: list[dict] = []
+    if normal_params:
+        groups.append({
+            "params": normal_params,
+            "lr": float(lr),
+            "weight_decay": float(weight_decay),
+            "group_name": "adamw",
+        })
+    if gate_params:
+        groups.append({
+            "params": gate_params,
+            "lr": float(lr) * float(gate_lr_mult),
+            "weight_decay": float(gate_weight_decay),
+            "group_name": "auto_gate_logits",
+        })
+    return torch.optim.AdamW(groups, lr=float(lr), weight_decay=float(weight_decay))
+
+
+class CompiledEvalWrapper:
+    """Compiled self-play inference wrapper sharing live parameter tensors of `raw_model`."""
+
+    _BUCKETS = (1, 4, 16, 32, 64, 128, 256, 512, 1024)
+
+    def __init__(self, raw_model: BoardTransformer, *, mode: str = "default") -> None:
+        if mode not in ("default", "reduce-overhead", "max-autotune"):
+            raise ValueError(f"Unsupported compile_eval_mode={mode!r}")
+        _bump_dynamo_recompile_limit(128)
+        self._raw = raw_model
+        self.mode = str(mode)
+        self._use_buckets = self.mode in ("reduce-overhead", "max-autotune")
+        self._compiled_map: dict[int | None, object] = {}
+        self.bucket_calls: dict[tuple[int | None, int], int] = {}
+        self.eager_fallback_calls: int = 0
+        self._compiled = self._get_compiled(None)
+
+    def telemetry_summary(self) -> dict:
+        return {
+            "mode": self.mode,
+            "compiled_depths": [k for k in self._compiled_map.keys()],
+            "bucket_calls": {f"{d}:{b}": int(c) for (d, b), c in self.bucket_calls.items()},
+            "eager_fallback_calls": int(self.eager_fallback_calls),
+        }
+
+    def _get_compiled(self, n_iters: int | None):
+        key = None if n_iters is None else int(n_iters)
+        cached = self._compiled_map.get(key)
+        if cached is not None:
+            return cached
+
+        def _eval_fwd(tok: torch.Tensor, msk: torch.Tensor) -> dict[str, torch.Tensor]:
+            if key is None:
+                return self._raw(tok, msk, tau=1.0)
+            return self._raw(tok, msk, tau=1.0, n_iters=key)
+
+        compiled = torch.compile(
+            _eval_fwd,
+            mode=self.mode,
+            dynamic=(self.mode == "default"),
+        )
+        self._compiled_map[key] = compiled
+        return compiled
+
+    @property
+    def training(self) -> bool:
+        return bool(self._raw.training)
+
+    def eval(self) -> CompiledEvalWrapper:
+        self._raw.eval()
+        return self
+
+    def train(self, mode: bool = True) -> CompiledEvalWrapper:
+        self._raw.train(mode)
+        return self
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+    def __call__(
+        self,
+        tok: torch.Tensor,
+        msk: torch.Tensor,
+        *,
+        tau: float = 0.05,
+        return_interface: bool = False,
+        n_iters: int | None = None,
+        return_aux: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        if return_interface or return_aux or self._raw.training or int(tok.shape[0]) == 0:
+            self.eager_fallback_calls += 1
+            kw: dict = {"tau": tau}
+            if return_interface:
+                kw["return_interface"] = True
+            if return_aux:
+                kw["return_aux"] = True
+            if n_iters is not None:
+                kw["n_iters"] = int(n_iters)
+            return self._raw(tok, msk, **kw)
+
+        bsz = int(tok.shape[0])
+        tau_f = float(tau)
+        key_d = None if n_iters is None else int(n_iters)
+        comp_fn = self._get_compiled(n_iters)
+        if self._use_buckets:
+            b_pad = next((b for b in self._BUCKETS if b >= bsz), None)
+            if b_pad is None:
+                self.eager_fallback_calls += 1
+                kw_f: dict = {"tau": tau_f}
+                if n_iters is not None:
+                    kw_f["n_iters"] = int(n_iters)
+                return self._raw(tok, msk, **kw_f)
+            if b_pad > bsz:
+                pad_n = b_pad - bsz
+                tok_in = torch.cat([tok, tok[:1].expand(pad_n, -1)], dim=0)
+                msk_in = torch.cat([msk, msk[:1].expand(pad_n, -1)], dim=0)
+            else:
+                tok_in, msk_in = tok, msk
+            self.bucket_calls[(key_d, int(b_pad))] = self.bucket_calls.get((key_d, int(b_pad)), 0) + 1
+            if hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                torch.compiler.cudagraph_mark_step_begin()
+            out_raw = comp_fn(tok_in, msk_in)
+            out = {
+                k: (
+                    v[:bsz].clone()
+                    if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == b_pad
+                    else v
+                )
+                for k, v in out_raw.items()
+            }
+        else:
+            self.bucket_calls[(key_d, int(bsz))] = self.bucket_calls.get((key_d, int(bsz)), 0) + 1
+            out = comp_fn(tok, msk)
+        return rescale_policy_outputs_for_tau(out, msk, tau_f)
+
+
+@torch.no_grad()
+def pb_search_batch(
+    game: Game,
+    roots: list,
+    model: BoardTransformer,
+    device: torch.device,
+    *,
+    n_evals_per_root: int = 16,
+    leaves_per_step: int = 4,
+    tau_model: float = 0.05,
+    tau_exp: float = 0.25,
+    tau_out: float = 0.05,
+    sigma_floor: float = 0.03,
+    beta_work: float = 0.25,
+    tau_mmd: float = 0.10,
+    mmd_alpha: float = 0.05,
+    eta_mmd: float = 0.25,
+    harvest: bool = True,
+    amp_dtype: torch.dtype | None = None,
+) -> tuple[list[int], list[np.ndarray], list[float], list[int], tuple | None, int]:
+    """Run Rust `PBSearchForest` over a batch of non-terminal root states."""
+    if not HAS_RUST or pgrm_core is None:
+        raise RuntimeError("PBSearchForest requires compiled pgrm_core Rust extension")
+    if not roots:
+        return [], [], [], [], None, 0
+    if amp_dtype is None:
+        amp_dtype, _ = select_amp_dtype(device)
+
+    was_training = model.training
+    model.eval()
+    try:
+        n_trees = len(roots)
+        n_cells = game.n_cells
+        n_acts = game.n_actions
+        max_moves = int(getattr(game, "max_moves", n_cells))
+        komi = float(getattr(game, "komi", 7.0))
+
+        tok_t = torch.from_numpy(np.stack([game.encode_tokens(s) for s in roots], axis=0)).to(device)
+        msk_t = torch.from_numpy(np.stack([game.legal_mask(s) for s in roots], axis=0)).to(device)
+        out = _forward_model(model, tok_t, msk_t, tau=tau_model, amp_dtype=amp_dtype)
+
+        q_key = "Q_hard" if "Q_hard" in out else "Q"
+        q_b = np.ascontiguousarray(out[q_key].float().cpu().numpy(), dtype=np.float32).tobytes()
+        v_b = np.ascontiguousarray(out["v"].float().cpu().numpy(), dtype=np.float32).tobytes()
+        s_b = np.ascontiguousarray(out["sigma"].float().cpu().numpy(), dtype=np.float32).tobytes()
+        if "log_work" in out:
+            w_arr = out["log_work"].float().cpu().numpy()
+        else:
+            w_arr = np.full(n_trees, 0.5, dtype=np.float32)
+        w_b = np.ascontiguousarray(w_arr, dtype=np.float32).tobytes()
+
+        go9_roots, g15_boards, o8_pairs, xq_roots = _serialize_forest_roots(game, roots)
+        forest = pgrm_core.PBSearchForest(
+            game.name, go9_roots, g15_boards, o8_pairs,
+            q_b, v_b, s_b, w_b,
+            max_moves=max_moves, komi=komi,
+            n_evals_per_root=n_evals_per_root, leaves_per_step=leaves_per_step,
+            tau_model=tau_model, tau_exp=tau_exp, sigma_floor=sigma_floor, beta_work=beta_work,
+            xiangqi_states=xq_roots,
+        )
+
+        while True:
+            nxt = forest.next_pending_batch()
+            if nxt is None:
+                break
+            n_p, p_tok_b, p_msk_b = nxt
+            p_tok = torch.from_numpy(np.frombuffer(p_tok_b, dtype=np.uint8).reshape(n_p, n_cells).astype(np.int64)).to(device)
+            p_msk = torch.from_numpy(np.frombuffer(p_msk_b, dtype=np.uint8).reshape(n_p, n_acts).astype(bool)).to(device)
+            p_out = _forward_model(model, p_tok, p_msk, tau=tau_model, amp_dtype=amp_dtype)
+            pq_b = np.ascontiguousarray(p_out[q_key].float().cpu().numpy(), dtype=np.float32).tobytes()
+            pv_b = np.ascontiguousarray(p_out["v"].float().cpu().numpy(), dtype=np.float32).tobytes()
+            ps_b = np.ascontiguousarray(p_out["sigma"].float().cpu().numpy(), dtype=np.float32).tobytes()
+            if "log_work" in p_out:
+                pw_arr = p_out["log_work"].float().cpu().numpy()
+            else:
+                pw_arr = np.full(n_p, 0.5, dtype=np.float32)
+            pw_b = np.ascontiguousarray(pw_arr, dtype=np.float32).tobytes()
+            forest.apply_evals(pq_b, pv_b, ps_b, pw_b)
+
+        best_acts, pi_bytes, fs, proven, total_evals = forest.finish(tau_out=tau_out)
+        pi_arr = np.frombuffer(pi_bytes, dtype=np.float64).reshape(n_trees, n_acts).copy()
+        harvested = forest.harvest_training_targets(tau_mmd=tau_mmd, mmd_alpha=mmd_alpha, eta_mmd=eta_mmd) if harvest else None
+        return list(best_acts), [pi_arr[i] for i in range(n_trees)], list(fs), list(proven), harvested, int(total_evals)
+    finally:
+        model.train(was_training)
+
+
+class PBSearchAgent:
+    """Drop-in arena agent using exact Score-Bounded Rust `PBSearchForest`."""
+
+    def __init__(
+        self,
+        game: Game,
+        model: BoardTransformer,
+        device: torch.device,
+        *,
+        budget_evals: int = 16,
+        leaves_per_step: int = 4,
+        tau: float = 0.025,
+        beta_work: float = 0.25,
+    ) -> None:
+        self.game = game
+        self.model = model
+        self.device = device
+        self.budget_evals = int(budget_evals)
+        self.leaves_per_step = int(leaves_per_step)
+        self.tau = float(tau)
+        self.beta_work = float(beta_work)
+        self.amp_dtype, _ = select_amp_dtype(device)
+        self._cache: dict = {}
+
+    @torch.no_grad()
+    def select_action(self, state) -> int:
+        cached = self._cache.get(state)
+        if cached is not None:
+            return cached
+        acts = self.game.legal_actions(state)
+        if len(acts) == 1:
+            act = int(acts[0])
+            self._cache[state] = act
+            return act
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            if self.budget_evals <= 1:
+                tok = torch.from_numpy(self.game.encode_tokens(state)).unsqueeze(0).to(self.device)
+                msk = torch.from_numpy(self.game.legal_mask(state)).unsqueeze(0).to(self.device)
+                out = _forward_model(self.model, tok, msk, tau=self.tau, amp_dtype=self.amp_dtype)
+                q_key = "Q_hard" if "Q_hard" in out else "Q"
+                act = int(out[q_key].argmax(dim=-1).item())
+            else:
+                best_acts, _, _, _, _, _ = pb_search_batch(
+                    self.game, [state], self.model, self.device,
+                    n_evals_per_root=self.budget_evals, leaves_per_step=self.leaves_per_step,
+                    tau_model=self.tau, tau_out=self.tau, beta_work=self.beta_work,
+                    harvest=False, amp_dtype=self.amp_dtype,
+                )
+                act = int(best_acts[0])
+        finally:
+            self.model.train(was_training)
+        self._cache[state] = act
+        return act
+
+
+def _sample_prob(probs: np.ndarray, temp: float, rng: np.random.Generator) -> int:
+    legal = np.flatnonzero(probs > 0)
+    if len(legal) == 0:
+        raise ValueError("no positive legal action probabilities")
+    if len(legal) == 1 or temp <= 1e-4:
+        return int(legal[np.argmax(probs[legal])])
+    p = np.power(probs[legal], 1.0 / temp)
+    p = p / np.sum(p)
+    return int(rng.choice(legal, p=p))
+
+
+def _sample_backward_wave_roots(
+    game: Game,
+    traj_buf: deque[Trajectory],
+    n_roots: int,
+    wave_frac: float,
+    rng: np.random.Generator,
+) -> list:
+    """Sample non-terminal states from recent trajectories biased toward the backward wave horizon."""
+    roots = []
+    if len(traj_buf) == 0:
+        return roots
+    # Pick ~4 states per sampled trajectory so replay overhead is tiny
+    n_trajs_needed = max(1, (n_roots + 3) // 4)
+    lo_pool = max(0, len(traj_buf) - 2000)
+    for _ in range(n_trajs_needed):
+        if len(roots) >= n_roots:
+            break
+        idx = int(rng.integers(lo_pool, len(traj_buf)))
+        tr = traj_buf[idx]
+        length = len(tr.actions)
+        if length <= 1:
+            continue
+        win_len = max(1, int(math.ceil(wave_frac * length)))
+        t_min = max(0, length - win_len)
+        take = min(4, length - t_min, n_roots - len(roots))
+        ts = sorted(set(rng.integers(t_min, length, size=take).tolist()))
+        max_t = ts[-1]
+        s = game.initial_state()
+        for t in range(max_t + 1):
+            if t in ts and game.terminal_value(s) is None:
+                roots.append(s)
+            s = game.step(s, int(tr.actions[t]))
+    return roots[:n_roots]
+
+
+def _compute_lr_multiplier(
+    round_idx: int,
+    total_rounds: int,
+    *,
+    schedule: str = "constant",
+    min_ratio: float = 0.1,
+    warmup_rounds: int = 0,
+) -> float:
+    """Compute per-round LR multiplier for constant or linear-warmup + cosine decay."""
+    if schedule not in ("constant", "cosine"):
+        raise ValueError(f"Unsupported lr_schedule: {schedule!r}")
+    mr = float(min_ratio)
+    if not math.isfinite(mr) or mr < 0.0 or mr > 1.0:
+        raise ValueError(f"lr_min_ratio must be finite in [0.0, 1.0], got {min_ratio!r}")
+    wu = int(warmup_rounds)
+    if wu < 0:
+        raise ValueError(f"lr_warmup_rounds must be >= 0, got {warmup_rounds!r}")
+    if schedule == "constant" or int(total_rounds) <= 1:
+        return 1.0
+    tot = int(total_rounds)
+    r = max(0, min(int(round_idx), tot - 1))
+    eff_warmup = min(wu, tot - 1)
+    if eff_warmup > 0 and r < eff_warmup:
+        return float(r + 1) / float(eff_warmup + 1)
+    decay_total = max(1, (tot - 1) - eff_warmup)
+    prog = min(1.0, max(0.0, float(r - eff_warmup) / float(decay_total)))
+    return float(mr + 0.5 * (1.0 - mr) * (1.0 + math.cos(math.pi * prog)))
+
+
+def experiment_lock(save_dir: Path, prefix: str) -> FileLock:
+    family = re.sub(r"(?:_(?:e[0-9]+|swa|resume))+$", "", prefix)
+    return FileLock(save_dir / f".{family}.lock.tmp", timeout=0)
+
+
+def _check_artifact_names(save_dir: Path, prefix: str) -> None:
+    parent = re.sub(r"_(?:e[0-9]+(?:_swa)?|swa|resume)$", "", prefix)
+    if parent != prefix:
+        parent_exists = any((save_dir / f"{parent}{suffix}").exists()
+                            for suffix in (".pt", "_meta.json", "_resume.pt", ".arm"))
+        owner_known = any((save_dir / f"{prefix}{suffix}").exists()
+                          for suffix in (".arm", "_meta.json", "_resume.pt"))
+        if parent_exists or ((save_dir / f"{prefix}.pt").exists() and not owner_known):
+            raise ValueError(f"Artifact name conflict between {prefix!r} and {parent!r}; use a separate output directory")
+    sibling = re.compile(rf"{re.escape(prefix)}_(?:e[0-9]+(?:_swa)?|swa|resume)(?:_meta[.]json|_resume[.]pt|[.]arm)")
+    for path in save_dir.glob(f"{prefix}_*"):
+        if sibling.fullmatch(path.name):
+            raise ValueError(f"Artifact name conflict with existing experiment {path.name}; use a separate output directory")
+
+
+def begin_artifact_update(save_dir: Path, prefix: str) -> None:
+    _check_artifact_names(save_dir, prefix)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    # A tag like _e1200 also names a snapshot. Its ownership must survive an
+    # interruption between writing the weights and publishing completion metadata.
+    if re.search(r"_(?:e[0-9]+|swa|resume)$", prefix):
+        (save_dir / f"{prefix}.arm").touch()
+    (save_dir / f"{prefix}_meta.json").unlink(missing_ok=True)
+
+
+def _atomic_torch_save(path: Path, obj) -> None:
+    """Atomically write a PyTorch artifact via a unique same-dir .pt.tmp staging file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".pt.tmp",
+    )
+    os.close(fd)
+    try:
+        torch.save(obj, tmp_name)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _save_state_dict(path: Path, state_dict: dict) -> None:
+    """Atomically write a PyTorch state_dict via a unique .pt.tmp staging file."""
+    _atomic_torch_save(path, state_dict)
+
+
+def _save_ckpt(path: Path, model: BoardTransformer) -> None:
+    _save_state_dict(path, model.state_dict())
+
+
+def _build_swa_state_dict(model: BoardTransformer, swa_params: list[torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Build CPU state_dict with FP32 SWA weights while preserving non-parameter buffers."""
+    sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    named_params = list(model.named_parameters())
+    if len(named_params) != len(swa_params):
+        raise ValueError(f"SWA parameter count mismatch: model has {len(named_params)}, got {len(swa_params)}")
+    for (name, _), sp in zip(named_params, swa_params):
+        sd[name] = sp.detach().cpu().clone()
+    return sd
+
+
+def _save_resume_ckpt(path: Path, payload: dict) -> None:
+    """Atomically write full resumable training state via a unique .pt.tmp staging file."""
+    _atomic_torch_save(path, payload)
+
+
+def train_pbbvw(
+    game: Game,
+    cfg: PBBVWConfig,
+    *,
+    seed: int,
+    rounds: int,
+    evals_per_round: int,
+    train_steps_per_round: int,
+    device: torch.device,
+    save_dir: Path | None = None,
+    arm_name: str = "pb_bvw",
+    milestone_evals: tuple[int, ...] = (),
+    eval_every: int = 4,
+) -> dict:
+    """Train PB-BVW (Rust Score-Bounded Minimax + Full-Tree Distillation + Backward-Wave Reanalyze + L1 Field)."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
+    amp_dtype, use_scaler = select_amp_dtype(device, allow_fp16=cfg.allow_fp16)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    d4 = maybe_d4_symmetry(game) if cfg.use_d4 else None
+
+    bt_kwargs: dict = dict(
+        d_model=cfg.d_model, n_heads=cfg.n_heads, depth=cfg.depth,
+        enable_work_head=True, arch=cfg.arch,
+        cond_mode=cfg.cond_mode, n_experts=cfg.n_experts, lora_rank=cfg.lora_rank, n_buckets=cfg.n_buckets,
+        rule_cond_modes=int(getattr(game, "rule_cond_modes", 0)),
+    )
+    if str(cfg.arch).startswith(("u_", "h_")):
+        bt_kwargs["pos_mode"] = cfg.pos_mode
+        bt_kwargs["edge_dist_k"] = int(cfg.edge_dist_k)
+        bt_kwargs["loop_mid_iters"] = cfg.loop_mid_iters
+    model = BoardTransformer(game, **bt_kwargs).to(device)
+    target_model = copy.deepcopy(model).to(device)
+    target_model.eval()
+    target_model.requires_grad_(False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+
+    node_buf = NodeReplayBuffer(cfg.node_buf_maxlen, game.n_cells, game.n_actions)
+    trans_buf = TransitionReplayBuffer(cfg.trans_buf_maxlen, game.n_cells, game.n_actions)
+    traj_buf: deque[Trajectory] = deque(maxlen=cfg.traj_buf_maxlen)
+
+    sp_slots = [
+        {"state": game.initial_state(), "tokens": [], "masks": [], "actions": []}
+        for _ in range(cfg.n_parallel_sp)
+    ]
+
+    fwd_flops = estimate_fwd_flops_per_state(model, game, n_iters=cfg.loop_mid_iters if cfg.arch in _LOOP_ARCHS else None)
+    cum_evals = 0
+    online_train_rows = 0
+    target_fwd_rows = 0
+    wall_start = perf_counter()
+    history: list[dict] = []
+    saved_milestones: set[int] = set()
+    latest_loss = 0.0
+    latest_proven_frac = 0.0
+
+    if save_dir is not None:
+        begin_artifact_update(save_dir, f"{game.name}_{arm_name}")
+
+    for r in range(rounds):
+        frac = r / max(1, rounds - 1)
+        tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
+        wave_frac = min(1.0, 0.18 + 0.82 * (r / max(1, int(0.60 * rounds))))
+
+        # 1. Allocate exact round budget between mixed self-play and backward-wave Reanalyze
+        re_budget = int(round(evals_per_round * cfg.reanalyze_frac)) if len(traj_buf) >= 8 else 0
+        sp_budget = evals_per_round - re_budget
+
+        round_evals = 0
+        proven_roots = 0
+        total_full_roots = 0
+
+        # 2. Mixed Playout-Cap Self-Play (all full-search internal nodes harvested into node_buf)
+        model.eval()
+        while round_evals < sp_budget:
+            rem = sp_budget - round_evals
+            batch_slots = sp_slots[:min(len(sp_slots), rem)]
+            cur_states = [sl["state"] for sl in batch_slots]
+            full_flags = rng.random(len(batch_slots)) < (cfg.p_full_search if rem >= cfg.n_evals_full else 0.0)
+            full_idxs = [i for i, fl in enumerate(full_flags) if fl]
+            fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
+
+            chosen_acts = [0] * len(batch_slots)
+            tok_map: dict[int, np.ndarray] = {}
+            msk_map: dict[int, np.ndarray] = {}
+
+            if full_idxs and (round_evals + len(full_idxs) * cfg.n_evals_full <= sp_budget + cfg.n_evals_full * 2):
+                f_states = [cur_states[i] for i in full_idxs]
+                _, f_pis, _, f_proven, harvested, ev_used = pb_search_batch(
+                    game, f_states, model, device,
+                    n_evals_per_root=cfg.n_evals_full, leaves_per_step=cfg.leaves_per_step,
+                    tau_model=cfg.tau_model, tau_exp=cfg.tau_exp, tau_out=tau_play,
+                    sigma_floor=cfg.sigma_floor, beta_work=cfg.beta_work,
+                    tau_mmd=cfg.tau_mmd, mmd_alpha=cfg.mmd_alpha, eta_mmd=cfg.eta_mmd,
+                    harvest=True, amp_dtype=amp_dtype,
+                )
+                round_evals += ev_used
+                proven_roots += sum(int(x) for x in f_proven)
+                total_full_roots += len(f_proven)
+                if harvested is not None and harvested[0] > 0:
+                    node_buf.add_harvested(*harvested)
+                for row_k, i in enumerate(full_idxs):
+                    # Sample once (tau_out=tau_play already scaled f_pis; avoid double temperature)
+                    chosen_acts[i] = _sample_prob(f_pis[row_k], 1.0, rng)
+                    tok_map[i] = game.encode_tokens(cur_states[i])
+                    msk_map[i] = game.legal_mask(cur_states[i])
+            else:
+                fast_idxs = list(range(len(batch_slots)))
+
+            if fast_idxs:
+                f_toks = np.stack([game.encode_tokens(cur_states[i]) for i in fast_idxs], axis=0)
+                f_msks = np.stack([game.legal_mask(cur_states[i]) for i in fast_idxs], axis=0)
+                with torch.no_grad():
+                    out_fast = _forward_model(
+                        model, torch.from_numpy(f_toks).to(device), torch.from_numpy(f_msks).to(device),
+                        tau=tau_play, amp_dtype=amp_dtype,
+                    )
+                    probs_t = out_fast["pi"].float().masked_fill(~torch.from_numpy(f_msks).to(device), 0.0)
+                    row_s = probs_t.sum(dim=-1, keepdim=True)
+                    bad = row_s <= 0.0
+                    if bool(bad.any().item()):
+                        m_f = torch.from_numpy(f_msks).to(device).float()
+                        probs_t = torch.where(bad, m_f / m_f.sum(dim=-1, keepdim=True).clamp(min=1.0), probs_t)
+                    sampled = torch.multinomial(probs_t, 1).squeeze(1).cpu().tolist()
+                round_evals += len(fast_idxs)
+                for row_k, i in enumerate(fast_idxs):
+                    chosen_acts[i] = int(sampled[row_k])
+                    tok_map[i] = f_toks[row_k]
+                    msk_map[i] = f_msks[row_k]
+
+            for i, sl in enumerate(batch_slots):
+                act = chosen_acts[i]
+                sl["tokens"].append(tok_map[i])
+                sl["masks"].append(msk_map[i])
+                sl["actions"].append(act)
+                nxt = game.step(cur_states[i], act)
+                term = game.terminal_value(nxt)
+                if term is not None:
+                    term_tok = game.terminal_field_tokens(nxt)
+                    tr = Trajectory(
+                        tokens=np.stack(sl["tokens"], axis=0),
+                        legal_masks=np.stack(sl["masks"], axis=0),
+                        actions=np.array(sl["actions"], dtype=np.int64),
+                        terminal_val=float(term),
+                        terminal_tokens_even=term_tok,
+                        terminal_tokens_odd=game.flip_tokens(term_tok),
+                    )
+                    traj_buf.append(tr)
+                    trans_buf.add_trajectory(tr)
+                    sp_slots[i] = {"state": game.initial_state(), "tokens": [], "masks": [], "actions": []}
+                else:
+                    sl["state"] = nxt
+
+        # 3. Chunked Backward-Wave Reanalyze Pass (bounded VRAM & 100% counted into cum_nn_evals)
+        re_evals = 0
+        if re_budget >= cfg.n_evals_full and len(traj_buf) >= 8:
+            n_re_roots = max(4, re_budget // cfg.n_evals_full)
+            re_roots = _sample_backward_wave_roots(game, traj_buf, n_re_roots, wave_frac, rng)
+            chunk_sz = 128
+            for c_start in range(0, len(re_roots), chunk_sz):
+                chunk = re_roots[c_start:c_start + chunk_sz]
+                _, _, _, re_proven, re_harvested, ch_evals = pb_search_batch(
+                    game, chunk, model, device,
+                    n_evals_per_root=cfg.n_evals_full, leaves_per_step=cfg.leaves_per_step,
+                    tau_model=cfg.tau_model, tau_exp=cfg.tau_exp, tau_out=cfg.tau_mmd,
+                    sigma_floor=cfg.sigma_floor, beta_work=cfg.beta_work,
+                    tau_mmd=cfg.tau_mmd, mmd_alpha=cfg.mmd_alpha, eta_mmd=cfg.eta_mmd,
+                    harvest=True, amp_dtype=amp_dtype,
+                )
+                re_evals += ch_evals
+                proven_roots += sum(int(x) for x in re_proven)
+                total_full_roots += len(re_proven)
+                if re_harvested is not None and re_harvested[0] > 0:
+                    node_buf.add_harvested(*re_harvested)
+
+        cum_evals += round_evals + re_evals
+        if total_full_roots > 0:
+            latest_proven_frac = float(proven_roots / total_full_roots)
+
+        # 4. Joint Gradient Updates (Priority Harvested PB Nodes + Cross-Game IID TD1 & L1 Field with D4)
+        model.train()
+        losses = []
+        for _ in range(train_steps_per_round):
+            if node_buf.size < 16 and trans_buf.size < 16:
+                continue
+            optimizer.zero_grad(set_to_none=True)
+            total_loss = torch.zeros((), device=device)
+
+            if node_buf.size >= 16:
+                nb = node_buf.sample(cfg.node_batch_size, rng, d4=d4)
+                tok_n = torch.from_numpy(nb["tokens"]).to(device)
+                msk_n = torch.from_numpy(nb["masks"]).to(device)
+                v_tgt = torch.from_numpy(nb["v_tgt"]).to(device)
+                pi_tgt = torch.from_numpy(nb["pi_tgt"]).to(device)
+                surp_tgt = torch.from_numpy(nb["surprise"]).to(device)
+                wrk_tgt = torch.from_numpy(nb["work_tgt"]).to(device)
+
+                out_n = _forward_model(model, tok_n, msk_n, tau=cfg.tau_model, amp_dtype=amp_dtype)
+                v_loss = F.huber_loss(out_n["v"], v_tgt, delta=cfg.huber_delta)
+                pi_loss = -(pi_tgt * out_n["log_pi"].masked_fill(~msk_n, 0.0)).sum(dim=-1).mean()
+                sig_loss = F.smooth_l1_loss(out_n["sigma"], surp_tgt.clamp(max=2.0), beta=0.1)
+                node_loss = v_loss + 0.35 * pi_loss + 0.15 * sig_loss
+                if "log_work" in out_n:
+                    lw_pred = out_n["log_work"]
+                    proven_w = wrk_tgt >= 0.0
+                    censored_w = wrk_tgt < 0.0
+                    wrk_terms = []
+                    if bool(proven_w.any().item()):
+                        wrk_terms.append(F.smooth_l1_loss(lw_pred[proven_w], wrk_tgt[proven_w], beta=0.2))
+                    if bool(censored_w.any().item()):
+                        lb = -wrk_tgt[censored_w]
+                        shortfall = F.relu(lb - lw_pred[censored_w])
+                        wrk_terms.append(F.smooth_l1_loss(shortfall, torch.zeros_like(shortfall), beta=0.2))
+                    if wrk_terms:
+                        node_loss = node_loss + 0.10 * (sum(wrk_terms) / len(wrk_terms))
+                total_loss = total_loss + node_loss
+                online_train_rows += int(tok_n.shape[0])
+
+            if trans_buf.size >= 16:
+                tb = trans_buf.sample(cfg.td_batch_size, rng, d4=d4)
+                if amp_dtype is not None and device.type == "cuda":
+                    with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                        td_res = batch_iid_td1_loss(
+                            model, target_model, tb, cfg.tau_model, device,
+                            huber_delta=cfg.huber_delta, field_weight=cfg.field_weight, q_key="Q_hard",
+                        )
+                else:
+                    td_res = batch_iid_td1_loss(
+                        model, target_model, tb, cfg.tau_model, device,
+                        huber_delta=cfg.huber_delta, field_weight=cfg.field_weight, q_key="Q_hard",
+                    )
+                total_loss = total_loss + 0.50 * td_res["loss"]
+                online_train_rows += int(tb["tokens"].shape[0])
+                target_fwd_rows += int(td_res.get("target_fwd_rows", 0))
+
+            if not total_loss.requires_grad:
+                continue
+            scaler.scale(total_loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            with torch.no_grad():
+                for p_t, p_s in zip(target_model.parameters(), model.parameters()):
+                    p_t.lerp_(p_s, 0.05)
+            losses.append(float(total_loss.item()))
+
+        if losses:
+            latest_loss = float(np.mean(losses))
+
+        # Checkpoints at milestones
+        if save_dir is not None:
+            for ms in milestone_evals:
+                if ms not in saved_milestones and cum_evals >= ms:
+                    _save_ckpt(save_dir / f"{game.name}_{arm_name}_e{ms}.pt", model)
+                    saved_milestones.add(ms)
+
+        if (r + 1) % eval_every == 0 or r == rounds - 1:
+            elapsed = perf_counter() - wall_start
+            petaflops = (fwd_flops * (cum_evals + target_fwd_rows) + 3.0 * fwd_flops * online_train_rows) / 1e15
+            entry = {
+                "round": r + 1,
+                "cum_nn_evals": int(cum_evals),
+                "train_rows": int(online_train_rows),
+                "online_train_rows": int(online_train_rows),
+                "target_fwd_rows": int(target_fwd_rows),
+                "total_petaflops": float(petaflops),
+                "estimated_petaflops": float(petaflops),
+                "wall_seconds": float(elapsed),
+                "wave_frac": float(wave_frac),
+                "proven_frac": float(latest_proven_frac),
+                "node_buf_size": int(node_buf.size),
+                "n_trajs": int(len(traj_buf)),
+                "train_loss": float(latest_loss),
+            }
+            history.append(entry)
+            print(
+                f"  [{game.name}|pb_bvw|s{seed}] r={r+1}/{rounds} evals={cum_evals} "
+                f"rows={online_train_rows} PF={petaflops:.4f} wave={wave_frac:.2f} proven={latest_proven_frac:.2f} "
+                f"nodes={node_buf.size} trajs={len(traj_buf)} loss={latest_loss:.4f} t={elapsed:.1f}s",
+                flush=True,
+            )
+
+    est_pf = float((fwd_flops * (cum_evals + target_fwd_rows) + 3.0 * fwd_flops * online_train_rows) / 1e15)
+    if save_dir is not None:
+        _save_ckpt(save_dir / f"{game.name}_{arm_name}.pt", model)
+    return {
+        "arm": arm_name,
+        "seed": seed,
+        "param_count": sum(p.numel() for p in model.parameters()),
+        "cum_nn_evals": cum_evals,
+        "train_rows": online_train_rows,
+        "online_train_rows": online_train_rows,
+        "target_fwd_rows": target_fwd_rows,
+        "total_petaflops": est_pf,
+        "estimated_petaflops": est_pf,
+        "wall_seconds": float(perf_counter() - wall_start),
+        "history": history,
+        "model": model,
+    }
+
+
+@torch.no_grad()
+def gumbel_search_batch(
+    game: Game,
+    roots: list,
+    model: BoardTransformer,
+    device: torch.device,
+    *,
+    n_evals_per_root: int = 16,
+    max_considered_actions: int = 16,
+    tau_model: float = 1.0,
+    c_visit: float = 50.0,
+    c_scale: float = 1.0,
+    add_gumbel: bool = True,
+    use_proof_bounds: bool = False,
+    use_dag: bool = False,
+    return_stats: bool = False,
+    seed: int = 17,
+    amp_dtype: torch.dtype | None = None,
+    out_kl_surprise: list[float] | None = None,
+    out_intra: dict | None = None,
+    intra_min_visits: int = 1,
+    intra_scale_mode: str = "root",
+    intra_seed: int | None = None,
+    out_stats: dict | None = None,
+    out_draw_probs: list[float] | None = None,
+    precomputed_root_out: dict[str, torch.Tensor] | None = None,
+):
+    """Run native Rust `GumbelSearchForest` (Gumbel AlphaZero Sequential Halving + Completed Q + optional DAG/EWS)."""
+    _assert_dag_allowed(game, use_dag)
+    if getattr(game, "name", "") not in ("go9", "gomoku15", "gomoku15_multirule", "othello8", "xiangqi"):
+        from small_exact.py_gumbel import python_gumbel_search_batch
+
+        return python_gumbel_search_batch(
+            game,
+            roots,
+            model,
+            device,
+            forward_fn=_forward_model,
+            n_evals_per_root=n_evals_per_root,
+            max_considered_actions=max_considered_actions,
+            tau_model=tau_model,
+            c_visit=c_visit,
+            c_scale=c_scale,
+            add_gumbel=add_gumbel,
+            use_proof_bounds=use_proof_bounds,
+            use_dag=use_dag,
+            return_stats=return_stats,
+            seed=seed,
+            amp_dtype=amp_dtype,
+            out_kl_surprise=out_kl_surprise,
+            out_intra=out_intra,
+            intra_min_visits=intra_min_visits,
+            intra_scale_mode=intra_scale_mode,
+            intra_seed=intra_seed,
+            out_stats=out_stats,
+            out_draw_probs=out_draw_probs,
+            precomputed_root_out=precomputed_root_out,
+        )
+    if not HAS_RUST or pgrm_core is None:
+        raise RuntimeError("GumbelSearchForest requires compiled pgrm_core Rust extension")
+    if not roots:
+        return ([], [], [], [], [], 0, 0) if return_stats else ([], [], [], 0)
+    if amp_dtype is None:
+        amp_dtype, _ = select_amp_dtype(device)
+
+    was_training = model.training
+    model.eval()
+    try:
+        n_trees = len(roots)
+        n_cells = game.n_cells
+        n_acts = game.n_actions
+        max_moves = int(getattr(game, "max_moves", n_cells))
+        komi = float(getattr(game, "komi", 7.0))
+
+        root_n_iters = getattr(model, "adaptive_loop_root_iters", None)
+        leaf_n_iters = getattr(model, "adaptive_loop_leaf_iters", None)
+        if precomputed_root_out is not None:
+            out = precomputed_root_out
+        else:
+            tok_t = torch.from_numpy(np.stack([game.encode_tokens(s) for s in roots], axis=0)).to(device)
+            msk_t = torch.from_numpy(np.stack([game.legal_mask(s) for s in roots], axis=0)).to(device)
+            out = _forward_model(model, tok_t, msk_t, tau=tau_model, amp_dtype=amp_dtype, n_iters=root_n_iters)
+        root_nn_rows = int(n_trees)
+        leaf_nn_rows = 0
+        nn_rows = int(n_trees)
+
+        prior_log_pi_np = out["log_pi"].float().cpu().numpy()
+        v_root_cpu = out["v"].float().cpu()
+        if out_draw_probs is not None:
+            if "v_logits" in out and int(out["v_logits"].shape[-1]) >= 2:
+                out_draw_probs.extend(torch.softmax(out["v_logits"].float(), dim=-1)[:, 1].cpu().tolist())
+            else:
+                out_draw_probs.extend([0.0] * n_trees)
+        logits_b = np.ascontiguousarray(prior_log_pi_np, dtype=np.float32).tobytes()
+        v_b = np.ascontiguousarray(v_root_cpu.numpy(), dtype=np.float32).tobytes()
+
+        go9_roots, g15_boards, o8_pairs, xq_roots = _serialize_forest_roots(game, roots)
+        forest = pgrm_core.GumbelSearchForest(
+            game.name, go9_roots, g15_boards, o8_pairs,
+            logits_b, v_b,
+            max_moves=max_moves, komi=komi,
+            n_evals_per_root=n_evals_per_root,
+            max_considered_actions=max_considered_actions,
+            c_visit=c_visit, c_scale=c_scale,
+            add_gumbel=add_gumbel,
+            use_proof_bounds=use_proof_bounds,
+            seed=int(seed),
+            use_dag=use_dag,
+            xiangqi_states=xq_roots,
+        )
+
+        while True:
+            nxt = forest.next_pending_batch()
+            if nxt is None:
+                break
+            n_p, p_tok_b, p_msk_b = nxt
+            leaf_nn_rows += int(n_p)
+            nn_rows += int(n_p)
+            p_tok = torch.from_numpy(np.frombuffer(p_tok_b, dtype=np.uint8).reshape(n_p, n_cells).astype(np.int64)).to(device)
+            p_msk = torch.from_numpy(np.frombuffer(p_msk_b, dtype=np.uint8).reshape(n_p, n_acts).astype(bool)).to(device)
+            p_out = _forward_model(model, p_tok, p_msk, tau=tau_model, amp_dtype=amp_dtype, n_iters=leaf_n_iters)
+            pl_b = np.ascontiguousarray(p_out["log_pi"].float().cpu().numpy(), dtype=np.float32).tobytes()
+            pv_b = np.ascontiguousarray(p_out["v"].float().cpu().numpy(), dtype=np.float32).tobytes()
+            forest.apply_evals(pl_b, pv_b)
+
+        def _record_kl(pi_mat: np.ndarray) -> None:
+            if out_kl_surprise is None:
+                return
+            p = np.clip(pi_mat, 0.0, 1.0)
+            pos = p > 1e-8
+            safe_p = np.where(pos, p, 1.0)
+            safe_lp = np.where(np.isfinite(prior_log_pi_np), prior_log_pi_np, -30.0)
+            kl = np.sum(np.where(pos, p * (np.log(safe_p) - safe_lp), 0.0), axis=-1)
+            kl = np.clip(np.where(np.isfinite(kl), kl, 0.0), 0.0, 5.0)
+            out_kl_surprise.extend(float(x) for x in kl)
+
+        if return_stats:
+            if out_intra is not None:
+                itok_b, imsk_b, ipi_b, iw_b, ivis, ielig = forest.extract_intra_tree_samples(
+                    min_visits=max(1, int(intra_min_visits)),
+                    seed=int(intra_seed) if intra_seed is not None else (int(seed) ^ 0x9E3779B9),
+                    scale_mode=str(intra_scale_mode),
+                )
+                out_intra["tokens"] = np.frombuffer(itok_b, dtype=np.uint8).reshape(n_trees, n_cells).copy()
+                out_intra["masks"] = np.frombuffer(imsk_b, dtype=np.uint8).reshape(n_trees, n_acts).astype(bool, copy=True)
+                out_intra["pis"] = np.frombuffer(ipi_b, dtype=np.float32).reshape(n_trees, n_acts).copy()
+                out_intra["weights"] = np.frombuffer(iw_b, dtype=np.float32).reshape(n_trees).copy()
+                out_intra["visits"] = np.asarray(ivis, dtype=np.int32)
+                out_intra["eligible"] = np.asarray(ielig, dtype=np.int32)
+            best_acts, pi_bytes, vm_bytes, lw_bytes, total_evals, dag_hits = forest.finish_with_stats()
+            if out_stats is not None:
+                out_stats["nn_rows"] = int(out_stats.get("nn_rows", 0)) + int(nn_rows)
+                out_stats["root_nn_rows"] = int(out_stats.get("root_nn_rows", 0)) + int(root_nn_rows)
+                out_stats["leaf_nn_rows"] = int(out_stats.get("leaf_nn_rows", 0)) + int(leaf_nn_rows)
+                out_stats["total_evals"] = int(out_stats.get("total_evals", 0)) + int(total_evals)
+            pi_arr = np.frombuffer(pi_bytes, dtype=np.float32).reshape(n_trees, n_acts).astype(np.float64, copy=True)
+            _record_kl(pi_arr)
+            v_mix = np.frombuffer(vm_bytes, dtype=np.float32).astype(np.float64, copy=False).tolist()
+            log_works = np.frombuffer(lw_bytes, dtype=np.float32).astype(np.float64, copy=False).tolist()
+            v_raw = [float(x) for x in v_root_cpu.tolist()]
+            return list(best_acts), [pi_arr[i] for i in range(n_trees)], v_mix, v_raw, log_works, int(total_evals), int(dag_hits)
+
+        best_acts, pi_bytes, v_mix, total_evals = forest.finish()
+        if out_stats is not None:
+            out_stats["nn_rows"] = int(out_stats.get("nn_rows", 0)) + int(nn_rows)
+            out_stats["root_nn_rows"] = int(out_stats.get("root_nn_rows", 0)) + int(root_nn_rows)
+            out_stats["leaf_nn_rows"] = int(out_stats.get("leaf_nn_rows", 0)) + int(leaf_nn_rows)
+            out_stats["total_evals"] = int(out_stats.get("total_evals", 0)) + int(total_evals)
+        pi_arr = np.frombuffer(pi_bytes, dtype=np.float64).reshape(n_trees, n_acts).copy()
+        _record_kl(pi_arr)
+        return list(best_acts), [pi_arr[i] for i in range(n_trees)], list(v_mix), int(total_evals)
+    finally:
+        model.train(was_training)
+
+
+class GumbelSearchAgent:
+    """Drop-in arena agent using deterministic Gumbel AlphaZero Sequential Halving in Rust."""
+
+    def __init__(
+        self,
+        game: Game,
+        model: BoardTransformer,
+        device: torch.device,
+        *,
+        budget_evals: int = 16,
+        max_considered_actions: int = 16,
+        tau: float = 1.0,
+        c_visit: float = 50.0,
+        c_scale: float = 1.0,
+        use_proof_bounds: bool = False,
+        use_dag: bool = False,
+    ) -> None:
+        self.game = game
+        self.model = model
+        self.device = device
+        self.budget_evals = int(budget_evals)
+        self.max_considered_actions = int(max_considered_actions)
+        self.tau = float(tau)
+        self.c_visit = float(c_visit)
+        self.c_scale = float(c_scale)
+        self.use_proof_bounds = bool(use_proof_bounds)
+        _assert_dag_allowed(game, use_dag)
+        self.use_dag = bool(use_dag)
+        self.amp_dtype, _ = select_amp_dtype(device)
+        self._cache: dict = {}
+        self.stats_wall_s: float = 0.0
+        self.stats_nn_rows: int = 0
+        self.stats_decisions: int = 0
+        self.stats_searched_decisions: int = 0
+        self.stats_cache_hits: int = 0
+        self.stats_forced_moves: int = 0
+        self.stats_total_call_wall_s: float = 0.0
+
+    def reset_stats(self) -> None:
+        self.stats_wall_s = 0.0
+        self.stats_nn_rows = 0
+        self.stats_decisions = 0
+        self.stats_searched_decisions = 0
+        self.stats_cache_hits = 0
+        self.stats_forced_moves = 0
+        self.stats_total_call_wall_s = 0.0
+
+    @torch.no_grad()
+    def select_action(self, state) -> int:
+        t_call0 = perf_counter()
+        self.stats_decisions += 1
+        try:
+            cached = self._cache.get(state)
+            if cached is not None:
+                self.stats_cache_hits += 1
+                return cached
+            acts = self.game.legal_actions(state)
+            if len(acts) == 1:
+                act = int(acts[0])
+                self._cache[state] = act
+                self.stats_forced_moves += 1
+                return act
+            self.stats_searched_decisions += 1
+            was_training = self.model.training
+            self.model.eval()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            t0 = perf_counter()
+            nn_rows_call = 0
+            try:
+                if self.budget_evals <= 1:
+                    tok = torch.from_numpy(self.game.encode_tokens(state)).unsqueeze(0).to(self.device)
+                    msk = torch.from_numpy(self.game.legal_mask(state)).unsqueeze(0).to(self.device)
+                    r_it = getattr(self.model, "adaptive_loop_root_iters", None)
+                    out = _forward_model(self.model, tok, msk, tau=self.tau, amp_dtype=self.amp_dtype, n_iters=r_it)
+                    act = int(out["log_pi"].argmax(dim=-1).item())
+                    if self.use_proof_bounds and hasattr(self.game, "immediate_win") and self.game.immediate_win(state) is not None:
+                        lp = out["log_pi"].squeeze(0).float().cpu().numpy()
+                        wins = [int(a) for a in acts if (self.game.terminal_value(self.game.step(state, int(a))) or 0.0) < -0.5]
+                        if wins:
+                            act = max(wins, key=lambda a: float(lp[a]))
+                    nn_rows_call = 1
+                else:
+                    out_s: dict = {}
+                    best_acts, _, _, _ = gumbel_search_batch(
+                        self.game, [state], self.model, self.device,
+                        n_evals_per_root=self.budget_evals,
+                        max_considered_actions=self.max_considered_actions,
+                        tau_model=self.tau,
+                        c_visit=self.c_visit, c_scale=self.c_scale,
+                        add_gumbel=False,
+                        use_proof_bounds=self.use_proof_bounds, use_dag=self.use_dag,
+                        amp_dtype=self.amp_dtype,
+                        out_stats=out_s,
+                    )
+                    act = int(best_acts[0])
+                    nn_rows_call = int(out_s.get("nn_rows", 0))
+            finally:
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                self.stats_wall_s += float(perf_counter() - t0)
+                self.stats_nn_rows += nn_rows_call
+                self.model.train(was_training)
+            self._cache[state] = act
+            return act
+        finally:
+            self.stats_total_call_wall_s += float(perf_counter() - t_call0)
+
+    @torch.no_grad()
+    def select_actions_batch(self, states: list, *, max_batch: int = 128) -> list[int]:
+        """Select deterministic actions for a batch of non-terminal states.
+
+        Note: `max_batch=1` matches `select_action` bit-for-bit; `max_batch > 1`
+        batches neural forward passes for throughput and is deterministic at a
+        fixed `max_batch`, differing from `batch=1` only when IEEE-754 GEMM
+        reduction rounding flips near-tied policy logits or composite search scores.
+        """
+        if not states:
+            return []
+        t_call0 = perf_counter()
+        self.stats_decisions += len(states)
+        try:
+            results: list[int | None] = [None] * len(states)
+            uncached_order: list = []
+            uncached_seen: set = set()
+            for i, state in enumerate(states):
+                cached = self._cache.get(state)
+                if cached is not None:
+                    results[i] = cached
+                    self.stats_cache_hits += 1
+                    continue
+                if state in uncached_seen:
+                    self.stats_cache_hits += 1
+                    continue
+                acts = self.game.legal_actions(state)
+                if len(acts) == 1:
+                    act = int(acts[0])
+                    self._cache[state] = act
+                    results[i] = act
+                    self.stats_forced_moves += 1
+                    continue
+                uncached_seen.add(state)
+                uncached_order.append(state)
+
+            if uncached_order:
+                self.stats_searched_decisions += len(uncached_order)
+                step = max(1, int(max_batch))
+                was_training = self.model.training
+                self.model.eval()
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                t0 = perf_counter()
+                nn_rows_call = 0
+                try:
+                    for start in range(0, len(uncached_order), step):
+                        chunk = uncached_order[start : start + step]
+                        if self.budget_evals <= 1:
+                            tok = torch.from_numpy(np.stack([self.game.encode_tokens(s) for s in chunk], axis=0)).to(self.device)
+                            msk = torch.from_numpy(np.stack([self.game.legal_mask(s) for s in chunk], axis=0)).to(self.device)
+                            r_it = getattr(self.model, "adaptive_loop_root_iters", None)
+                            out = _forward_model(self.model, tok, msk, tau=self.tau, amp_dtype=self.amp_dtype, n_iters=r_it)
+                            best_acts = out["log_pi"].argmax(dim=-1).tolist()
+                            if self.use_proof_bounds and hasattr(self.game, "immediate_win"):
+                                lp_mat = out["log_pi"].float().cpu().numpy()
+                                for row_i, st_i in enumerate(chunk):
+                                    if self.game.immediate_win(st_i) is not None:
+                                        legal_i = self.game.legal_actions(st_i)
+                                        wins_i = [int(a) for a in legal_i if (self.game.terminal_value(self.game.step(st_i, int(a))) or 0.0) < -0.5]
+                                        if wins_i:
+                                            best_acts[row_i] = max(wins_i, key=lambda a: float(lp_mat[row_i, a]))
+                            nn_rows_call += len(chunk)
+                        else:
+                            out_s: dict = {}
+                            best_acts, _, _, _ = gumbel_search_batch(
+                                self.game,
+                                chunk,
+                                self.model,
+                                self.device,
+                                n_evals_per_root=self.budget_evals,
+                                max_considered_actions=self.max_considered_actions,
+                                tau_model=self.tau,
+                                c_visit=self.c_visit,
+                                c_scale=self.c_scale,
+                                add_gumbel=False,
+                                use_proof_bounds=self.use_proof_bounds,
+                                use_dag=self.use_dag,
+                                amp_dtype=self.amp_dtype,
+                                out_stats=out_s,
+                            )
+                            nn_rows_call += int(out_s.get("nn_rows", 0))
+                        for st, act in zip(chunk, best_acts):
+                            self._cache[st] = int(act)
+                finally:
+                    if self.device.type == "cuda":
+                        torch.cuda.synchronize(self.device)
+                    self.stats_wall_s += float(perf_counter() - t0)
+                    self.stats_nn_rows += nn_rows_call
+                    self.model.train(was_training)
+
+            return [self._cache[s] if r is None else r for s, r in zip(states, results)]
+        finally:
+            self.stats_total_call_wall_s += float(perf_counter() - t_call0)
+
+
+class RegretStatePool:
+    """Bounded priority pool of high-regret non-terminal midgame states for RGSC restarts (no extra hunter net)."""
+
+    def __init__(self, max_size: int = 4096) -> None:
+        self.max_size = int(max_size)
+        self._entries: list[tuple[object, int, float]] = []
+        self._cursor = 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def add(self, state, ply: int, regret: float) -> None:
+        r = float(regret)
+        if not math.isfinite(r) or r <= 0.0:
+            return
+        if len(self._entries) < self.max_size:
+            self._entries.append((state, int(ply), r))
+            return
+        # O(1) rotating window-of-8 min replacement keeps high-regret positions bounded without scan overhead
+        win = min(8, self.max_size)
+        base = self._cursor % self.max_size
+        min_idx = min(((base + j) % self.max_size for j in range(win)), key=lambda idx: self._entries[idx][2])
+        self._cursor = (base + win) % self.max_size
+        if r > self._entries[min_idx][2]:
+            self._entries[min_idx] = (state, int(ply), r)
+
+    def sample(self, rng: np.random.Generator) -> tuple[object, int]:
+        weights = np.array([max(1e-6, e[2]) for e in self._entries], dtype=np.float64)
+        probs = weights / weights.sum()
+        idx = int(rng.choice(len(self._entries), p=probs))
+        st, ply, w = self._entries[idx]
+        self._entries[idx] = (st, ply, w * 0.5)
+        return st, ply
+
+    def state_dict(self) -> dict:
+        return {
+            "max_size": int(self.max_size),
+            "entries": list(self._entries),
+            "cursor": int(self._cursor),
+        }
+
+    def load_state_dict(self, sd: dict) -> None:
+        self._entries = list(sd.get("entries", []))[:self.max_size]
+        self._cursor = int(sd.get("cursor", 0)) % max(1, self.max_size)
+
+
+class RootReplayBuffer:
+    """Fixed-capacity replay buffer for KataGo/Gumbel-AZ root, fast value/field, UOS aux & EWS work targets."""
+
+    def __init__(self, maxlen: int, n_cells: int, n_actions: int, *, store_opp_pi: bool = False, store_intra: bool = False) -> None:
+        self.maxlen = int(maxlen)
+        self.tokens = np.empty((maxlen, n_cells), dtype=np.uint8)
+        self.masks = np.empty((maxlen, n_actions), dtype=bool)
+        self.pi_tgt = np.empty((maxlen, n_actions), dtype=np.float32)
+        self.v_tgt = np.empty((maxlen,), dtype=np.float32)
+        self.field_tgt = np.empty((maxlen, n_cells), dtype=np.uint8)
+        self.has_pi = np.ones((maxlen,), dtype=bool)
+        self.log_work_tgt = np.zeros((maxlen,), dtype=np.float32)
+        self.draw_prob = np.zeros((maxlen,), dtype=np.float32)
+        self.score_tgt = np.zeros((maxlen,), dtype=np.float32)
+        self.st_v_tgt = np.zeros((maxlen,), dtype=np.float32)
+        self.surprise_w = np.ones((maxlen,), dtype=np.float32)
+        self.traj_id = np.zeros((maxlen,), dtype=np.int64)
+        self.has_opp_pi = np.zeros((maxlen,), dtype=bool)
+        self.opp_pi_tgt = np.zeros((maxlen, n_actions), dtype=np.float32) if store_opp_pi else None
+        self.store_intra = bool(store_intra)
+        self.intra_tokens = np.zeros((maxlen, n_cells), dtype=np.uint8) if store_intra else None
+        self.intra_masks = np.zeros((maxlen, n_actions), dtype=bool) if store_intra else None
+        self.intra_pi_tgt = np.zeros((maxlen, n_actions), dtype=np.float32) if store_intra else None
+        self.intra_w = np.zeros((maxlen,), dtype=np.float32) if store_intra else None
+        self.size = 0
+        self.cursor = 0
+
+    def add_batch(
+        self,
+        tokens: np.ndarray,
+        masks: np.ndarray,
+        pis: np.ndarray,
+        vs: np.ndarray,
+        fields: np.ndarray,
+        has_pi: np.ndarray | None = None,
+        log_works: np.ndarray | None = None,
+        draw_probs: np.ndarray | None = None,
+        scores: np.ndarray | None = None,
+        st_vs: np.ndarray | None = None,
+        opp_pis: np.ndarray | None = None,
+        has_opp_pi: np.ndarray | None = None,
+        surprise_ws: np.ndarray | None = None,
+        intra_tokens: np.ndarray | None = None,
+        intra_masks: np.ndarray | None = None,
+        intra_pis: np.ndarray | None = None,
+        intra_ws: np.ndarray | None = None,
+        traj_id: int | np.ndarray = 0,
+    ) -> None:
+        k = int(tokens.shape[0])
+        if k <= 0:
+            return
+        hp = np.ones((k,), dtype=bool) if has_pi is None else has_pi.astype(bool, copy=False)
+        lw = np.zeros((k,), dtype=np.float32) if log_works is None else log_works.astype(np.float32, copy=False)
+        dp = np.zeros((k,), dtype=np.float32) if draw_probs is None else draw_probs.astype(np.float32, copy=False)
+        sc = np.zeros((k,), dtype=np.float32) if scores is None else scores.astype(np.float32, copy=False)
+        sv = np.zeros((k,), dtype=np.float32) if st_vs is None else st_vs.astype(np.float32, copy=False)
+        hop = np.zeros((k,), dtype=bool) if has_opp_pi is None else has_opp_pi.astype(bool, copy=False)
+        sw = np.ones((k,), dtype=np.float32) if surprise_ws is None else surprise_ws.astype(np.float32, copy=False)
+        iws = np.zeros((k,), dtype=np.float32) if intra_ws is None else intra_ws.astype(np.float32, copy=False)
+        tid = np.full((k,), int(traj_id), dtype=np.int64) if np.ndim(traj_id) == 0 else np.asarray(traj_id, dtype=np.int64)
+
+        def _assign(dst_slice: slice, src_slice: slice) -> None:
+            self.tokens[dst_slice] = tokens[src_slice]
+            self.masks[dst_slice] = masks[src_slice]
+            self.pi_tgt[dst_slice] = pis[src_slice]
+            self.v_tgt[dst_slice] = vs[src_slice]
+            self.field_tgt[dst_slice] = fields[src_slice]
+            self.has_pi[dst_slice] = hp[src_slice]
+            self.log_work_tgt[dst_slice] = lw[src_slice]
+            self.draw_prob[dst_slice] = dp[src_slice]
+            self.score_tgt[dst_slice] = sc[src_slice]
+            self.st_v_tgt[dst_slice] = sv[src_slice]
+            self.has_opp_pi[dst_slice] = hop[src_slice]
+            self.surprise_w[dst_slice] = sw[src_slice]
+            self.traj_id[dst_slice] = tid[src_slice]
+            if self.opp_pi_tgt is not None:
+                if opp_pis is not None:
+                    self.opp_pi_tgt[dst_slice] = opp_pis[src_slice]
+                else:
+                    self.opp_pi_tgt[dst_slice] = 0.0
+            if self.intra_tokens is not None and self.intra_masks is not None and self.intra_pi_tgt is not None and self.intra_w is not None:
+                self.intra_w[dst_slice] = iws[src_slice]
+                if intra_tokens is not None and intra_masks is not None and intra_pis is not None:
+                    self.intra_tokens[dst_slice] = intra_tokens[src_slice]
+                    self.intra_masks[dst_slice] = intra_masks[src_slice]
+                    self.intra_pi_tgt[dst_slice] = intra_pis[src_slice]
+                else:
+                    self.intra_tokens[dst_slice] = 0
+                    self.intra_masks[dst_slice] = False
+                    self.intra_pi_tgt[dst_slice] = 0.0
+
+        if k >= self.maxlen:
+            _assign(slice(None), slice(k - self.maxlen, k))
+            self.size = self.maxlen
+            self.cursor = 0
+            return
+        first = min(k, self.maxlen - self.cursor)
+        _assign(slice(self.cursor, self.cursor + first), slice(0, first))
+        rem = k - first
+        if rem > 0:
+            _assign(slice(0, rem), slice(first, k))
+        self.cursor = (self.cursor + k) % self.maxlen
+        self.size = min(self.maxlen, self.size + k)
+
+    def _draw_from_indices(
+        self,
+        rng: np.random.Generator,
+        k_draw: int,
+        surprise_frac: float,
+        pool: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if k_draw <= 0 or self.size <= 0:
+            return np.empty(0, dtype=np.int64)
+        n_pool = self.size if pool is None else len(pool)
+        if n_pool <= 0:
+            return np.empty(0, dtype=np.int64)
+        if surprise_frac > 0.0:
+            frac = min(1.0, max(0.0, float(surprise_frac)))
+            n_surp = int(round(frac * k_draw))
+            n_unif = k_draw - n_surp
+            w_src = self.surprise_w[:self.size] if pool is None else self.surprise_w[pool]
+            w = np.clip(w_src.astype(np.float64), 0.05, 5.0)
+            w_sum = float(np.sum(w))
+            if n_surp > 0 and w_sum > 0.0:
+                rel_s = rng.choice(n_pool, size=n_surp, p=(w / w_sum))
+                idx_s = rel_s if pool is None else pool[rel_s]
+            else:
+                idx_s = np.empty(0, dtype=np.int64)
+            if n_unif > 0:
+                rel_u = rng.integers(0, n_pool, size=n_unif, dtype=np.int64)
+                idx_u = rel_u if pool is None else pool[rel_u]
+            else:
+                idx_u = np.empty(0, dtype=np.int64)
+            return np.concatenate([idx_s, idx_u]) if (len(idx_s) > 0 and len(idx_u) > 0) else (idx_s if len(idx_s) > 0 else idx_u)
+        rel = rng.integers(0, n_pool, size=k_draw, dtype=np.int64)
+        return rel if pool is None else pool[rel]
+
+    @staticmethod
+    def _split_tids_random(tids: np.ndarray, rng: np.random.Generator) -> np.ndarray | None:
+        if len(tids) < 2:
+            return None
+        key0 = int(rng.integers(1, 2**62, dtype=np.int64)) * 2 + 1
+        key1 = int(rng.integers(0, 2**63, dtype=np.int64))
+        with np.errstate(over="ignore"):
+            x = (tids.astype(np.uint64) * np.uint64(key0)) ^ np.uint64(key1)
+            x ^= x >> np.uint64(30)
+            x *= np.uint64(0xBF58476D1CE4E5B9)
+            x ^= x >> np.uint64(27)
+            x *= np.uint64(0x94D049BB133111EB)
+            x ^= x >> np.uint64(31)
+            in_a = (x & np.uint64(1)) == np.uint64(0)
+        if bool(in_a.any()) and bool((~in_a).any()):
+            return in_a
+        uniq_b = np.unique(tids)
+        if len(uniq_b) >= 2:
+            perm_u = rng.permutation(uniq_b)
+            half_u = max(1, len(perm_u) // 2)
+            return np.isin(tids, perm_u[:half_u])
+        return None
+
+    def sample(
+        self,
+        batch_size: int,
+        rng: np.random.Generator,
+        d4=None,
+        surprise_frac: float = 0.0,
+        two_fold_disjoint: bool = False,
+        persistent_fold_parity: bool = False,
+    ) -> dict[str, np.ndarray | int | bool]:
+        n = min(batch_size, self.size)
+        idxs = self._draw_from_indices(rng, n, surprise_frac)
+        fold_split = n // 2
+        folds_disjoint = False
+        persistent_ok = False
+        sub_half = np.zeros(n, dtype=bool)
+        if two_fold_disjoint and n >= 2 and self.size >= 2:
+            # Partition drawn batch by traj_id without altering marginal sampling probabilities or surprise mix
+            tids_b = self.traj_id[idxs]
+            in_f1 = None
+            if persistent_fold_parity:
+                cand = (tids_b & np.int64(1)) == 0
+                if bool(cand.any()) and bool((~cand).any()):
+                    in_f1 = cand
+                    persistent_ok = True
+            if in_f1 is None:
+                in_f1 = self._split_tids_random(tids_b, rng)
+            if in_f1 is not None:
+                idxs = np.concatenate([idxs[in_f1], idxs[~in_f1]])
+                fold_split = int(in_f1.sum())
+                folds_disjoint = True
+                tids_re = self.traj_id[idxs]
+                if persistent_fold_parity:
+                    s1 = (tids_re[:fold_split] & np.int64(2)) == 0
+                    s2 = (tids_re[fold_split:] & np.int64(2)) == 0
+                    if bool(s1.any()) and bool((~s1).any()) and bool(s2.any()) and bool((~s2).any()):
+                        sub_half[:fold_split] = s1
+                        sub_half[fold_split:] = s2
+                else:
+                    s1 = self._split_tids_random(tids_re[:fold_split], rng)
+                    s2 = self._split_tids_random(tids_re[fold_split:], rng)
+                    if s1 is not None and s2 is not None:
+                        sub_half[:fold_split] = s1
+                        sub_half[fold_split:] = s2
+            else:
+                fold_split = 0
+        tok = self.tokens[idxs].astype(np.int64)
+        msk = self.masks[idxs]
+        pit = self.pi_tgt[idxs]
+        fld = self.field_tgt[idxs].astype(np.int64)
+        opit = self.opp_pi_tgt[idxs] if self.opp_pi_tgt is not None else None
+        if d4 is not None:
+            tr = d4.transform_batch(rng, tokens=tok, masks=msk, pi=pit, opp_pi=opit, field=fld)
+            tok = tr["tokens"]
+            msk = tr["masks"]
+            pit = tr["pi"]
+            fld = tr["field"]
+            if opit is not None:
+                opit = tr["opp_pi"]
+        out_b: dict[str, np.ndarray | int | bool] = {
+            "tokens": tok,
+            "masks": msk,
+            "pi_tgt": pit,
+            "v_tgt": self.v_tgt[idxs],
+            "field_tgt": fld,
+            "has_pi": self.has_pi[idxs],
+            "log_work_tgt": self.log_work_tgt[idxs],
+            "draw_prob": self.draw_prob[idxs],
+            "score_tgt": self.score_tgt[idxs],
+            "st_v_tgt": self.st_v_tgt[idxs],
+            "has_opp_pi": self.has_opp_pi[idxs],
+            "traj_ids": self.traj_id[idxs],
+            "fold_split": int(fold_split),
+            "folds_disjoint": bool(folds_disjoint),
+            "persistent_ok": bool(persistent_ok),
+            "sub_half": sub_half,
+        }
+        if opit is not None:
+            out_b["opp_pi_tgt"] = opit
+        if self.intra_tokens is not None and self.intra_masks is not None and self.intra_pi_tgt is not None and self.intra_w is not None:
+            itok = self.intra_tokens[idxs].astype(np.int64)
+            imsk = self.intra_masks[idxs]
+            ipit = self.intra_pi_tgt[idxs]
+            if d4 is not None:
+                tr_i = d4.transform_batch(rng, tokens=itok, masks=imsk, pi=ipit)
+                itok = tr_i["tokens"]
+                imsk = tr_i["masks"]
+                ipit = tr_i["pi"]
+            out_b["intra_tokens"] = itok
+            out_b["intra_masks"] = imsk
+            out_b["intra_pi_tgt"] = ipit
+            out_b["intra_w"] = self.intra_w[idxs]
+        return out_b
+
+    def state_dict(self) -> dict:
+        """Serialize active replay buffer slices for atomic training resume."""
+        n = int(self.size)
+        sd: dict = {
+            "size": n,
+            "cursor": int(self.cursor),
+            "maxlen": int(self.maxlen),
+        }
+        for name in (
+            "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
+            "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
+            "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
+        ):
+            arr = getattr(self, name, None)
+            if arr is not None:
+                sd[name] = arr[:n].copy()
+        return sd
+
+    def load_state_dict(self, sd: dict) -> None:
+        """Restore serialized replay buffer arrays into pre-allocated storage."""
+        saved_maxlen = int(sd.get("maxlen", self.maxlen))
+        if saved_maxlen != self.maxlen:
+            raise ValueError(
+                f"RootReplayBuffer maxlen mismatch on resume: checkpoint={saved_maxlen} vs configured={self.maxlen}"
+            )
+        n_raw = int(sd.get("size", 0))
+        if n_raw < 0 or n_raw > self.maxlen:
+            raise ValueError(
+                f"RootReplayBuffer size out of bounds on resume: size={n_raw} vs maxlen={self.maxlen}"
+            )
+        n = n_raw
+        self.size = n
+        self.cursor = int(sd.get("cursor", n)) % max(1, self.maxlen)
+        if n <= 0:
+            return
+        for name in (
+            "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
+            "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
+            "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
+        ):
+            dst = getattr(self, name, None)
+            src = sd.get(name)
+            if dst is not None and src is not None:
+                dst[:n] = src[:n]
+
+
+def _trunk_grad_norm_scoped(loss_t: torch.Tensor, params: list[torch.Tensor], *, retain_graph: bool) -> float:
+    if not loss_t.requires_grad:
+        return 0.0
+    grads = torch.autograd.grad(loss_t, params, retain_graph=retain_graph, allow_unused=True)
+    sq = 0.0
+    for g in grads:
+        if g is not None:
+            v = g.detach().float()
+            sq += float((v * v).sum().item())
+    return float(sq ** 0.5)
+
+
+def compute_root_losses(
+    out_b: dict[str, torch.Tensor],
+    batch: dict,
+    cfg: PBBVWConfig,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+    """Compute value loss, masked policy CE, and weighted main root loss from one forward pass."""
+    msk_b = torch.from_numpy(batch["masks"]).to(device)
+    pi_b = torch.from_numpy(batch["pi_tgt"]).to(device)
+    v_b = torch.from_numpy(batch["v_tgt"]).to(device)
+    has_pi_b = torch.from_numpy(batch["has_pi"]).to(device)
+    if cfg.value_bins == 3 and "v_logits" in out_b:
+        v_loss = wdl_value_loss(out_b["v_logits"], v_b, draw_prob=torch.from_numpy(batch["draw_prob"]).to(device))
+    elif cfg.value_bins > 0 and "v_logits" in out_b:
+        v_loss = hl_gauss_loss(out_b["v_logits"], v_b)
+    else:
+        v_loss = F.huber_loss(out_b["v"], v_b, delta=cfg.huber_delta)
+    has_any_pi = bool(has_pi_b.any().item())
+    if has_any_pi:
+        ce_pi = -(pi_b * out_b["log_pi"].masked_fill(~msk_b, 0.0)).sum(dim=-1)
+        pi_loss = ce_pi[has_pi_b].mean()
+    else:
+        pi_loss = v_loss.new_zeros(())
+    main_loss = cfg.value_loss_weight * v_loss + pi_loss
+    return main_loss, v_loss, pi_loss, has_any_pi
+
+
+class InterfaceGradTracker:
+    """Tracks `st_rcos` orthogonal projection telemetry, cross-batch `rho_null`, and EMA state."""
+
+    def __init__(self, d_model: int) -> None:
+        self.steps = 0
+        self.cross_cos_steps = 0
+        self.rho_null_steps = 0
+        self.rho_null_hd_steps = 0
+        self.skipped_steps = 0
+        self.rho_sum = 0.0
+        self.rho_matched_sum = 0.0
+        self.cross_cos_sum = 0.0
+        self.rho_null_sum = 0.0
+        self.rho_null_hd_sum = 0.0
+        self.cos_pf_sum = 0.0
+        self.ratio_sum = 0.0
+        self.priv_ce_sum = 0.0
+        self.ema_state: dict[str, float] = {}
+        self.prev_fold_dirs: dict[str, torch.Tensor] = {}
+        self.rho_null_iso = float(1.0 / (math.sqrt(2.0 * float(d_model)) * math.sqrt(2.0 * math.pi)))
+
+    def record_step(
+        self,
+        hook_metrics: dict[str, float],
+        priv_ce: float | None,
+        pending_ema: dict[str, float],
+        pending_fold_dirs: dict[str, torch.Tensor],
+        step_ok: bool,
+    ) -> None:
+        if priv_ce is None:
+            return
+        if not (step_ok and hook_metrics.get("finite", 0.0) > 0.5 and math.isfinite(priv_ce)):
+            self.skipped_steps += 1
+            return
+        if pending_ema:
+            self.ema_state.update(pending_ema)
+        if pending_fold_dirs:
+            self.prev_fold_dirs.update(pending_fold_dirs)
+        self.steps += 1
+        rho_step = float(hook_metrics.get("rho", 0.0))
+        self.rho_sum += rho_step
+        self.cos_pf_sum += float(hook_metrics.get("cos_pf", 0.0))
+        self.ratio_sum += float(hook_metrics.get("ratio", 0.0))
+        self.priv_ce_sum += priv_ce
+        if hook_metrics.get("cross_cos_valid", 0.0) > 0.5:
+            self.cross_cos_steps += 1
+            self.cross_cos_sum += float(hook_metrics.get("cross_cos", 0.0))
+        if hook_metrics.get("rho_null_valid", 0.0) > 0.5:
+            self.rho_null_steps += 1
+            self.rho_null_sum += float(hook_metrics.get("rho_null", 0.0))
+            self.rho_matched_sum += rho_step
+        if hook_metrics.get("rho_null_halfdiff_valid", 0.0) > 0.5:
+            self.rho_null_hd_steps += 1
+            self.rho_null_hd_sum += float(hook_metrics.get("rho_null_halfdiff", 0.0))
+
+    def summary(self) -> dict[str, float | int]:
+        return {
+            "iface_steps": int(self.steps),
+            "iface_cross_cos_steps": int(self.cross_cos_steps),
+            "iface_rho_null_steps": int(self.rho_null_steps),
+            "iface_rho_null_hd_steps": int(self.rho_null_hd_steps),
+            "iface_skipped_steps": int(self.skipped_steps),
+            "iface_rho_mean": (self.rho_sum / self.steps) if self.steps > 0 else 0.0,
+            "iface_cross_cos_mean": (self.cross_cos_sum / self.cross_cos_steps) if self.cross_cos_steps > 0 else 0.0,
+            "iface_rho_null_mean": (self.rho_null_sum / self.rho_null_steps) if self.rho_null_steps > 0 else 0.0,
+            "iface_rho_null_halfdiff_mean": (self.rho_null_hd_sum / self.rho_null_hd_steps) if self.rho_null_hd_steps > 0 else 0.0,
+            "iface_rho_excess_mean": float((self.rho_matched_sum - self.rho_null_sum) / self.rho_null_steps) if self.rho_null_steps > 0 else 0.0,
+            "iface_rho_null_iso": float(self.rho_null_iso),
+            "iface_cos_pf_mean": (self.cos_pf_sum / self.steps) if self.steps > 0 else 0.0,
+            "iface_ratio_mean": (self.ratio_sum / self.steps) if self.steps > 0 else 0.0,
+            "field_priv_ce_mean": (self.priv_ce_sum / self.steps) if self.steps > 0 else 0.0,
+        }
+
+    def state_dict(self) -> dict:
+        return {
+            "iface_steps": int(self.steps),
+            "iface_cross_cos_steps": int(self.cross_cos_steps),
+            "iface_rho_null_steps": int(self.rho_null_steps),
+            "iface_rho_null_hd_steps": int(self.rho_null_hd_steps),
+            "iface_skipped_steps": int(self.skipped_steps),
+            "iface_rho_sum": float(self.rho_sum),
+            "iface_rho_matched_sum": float(self.rho_matched_sum),
+            "iface_cross_cos_sum": float(self.cross_cos_sum),
+            "iface_rho_null_sum": float(self.rho_null_sum),
+            "iface_rho_null_hd_sum": float(self.rho_null_hd_sum),
+            "iface_cos_pf_sum": float(self.cos_pf_sum),
+            "iface_ratio_sum": float(self.ratio_sum),
+            "field_priv_ce_sum": float(self.priv_ce_sum),
+            "iface_ema_state": {str(k): float(v) for k, v in self.ema_state.items()} if self.ema_state else None,
+            "prev_fold_dirs": {str(k): v.detach().cpu() for k, v in self.prev_fold_dirs.items()} if self.prev_fold_dirs else None,
+        }
+
+    def load_state_dict(self, ck: dict, device: torch.device) -> None:
+        self.steps = int(ck.get("iface_steps", 0))
+        self.cross_cos_steps = int(ck.get("iface_cross_cos_steps", self.steps))
+        self.rho_null_steps = int(ck.get("iface_rho_null_steps", 0))
+        self.rho_null_hd_steps = int(ck.get("iface_rho_null_hd_steps", 0))
+        self.skipped_steps = int(ck.get("iface_skipped_steps", 0))
+        self.rho_sum = float(ck.get("iface_rho_sum", 0.0))
+        self.rho_matched_sum = float(ck.get("iface_rho_matched_sum", self.rho_sum))
+        self.cross_cos_sum = float(ck.get("iface_cross_cos_sum", 0.0))
+        self.rho_null_sum = float(ck.get("iface_rho_null_sum", 0.0))
+        self.rho_null_hd_sum = float(ck.get("iface_rho_null_hd_sum", 0.0))
+        self.cos_pf_sum = float(ck.get("iface_cos_pf_sum", 0.0))
+        self.ratio_sum = float(ck.get("iface_ratio_sum", 0.0))
+        self.priv_ce_sum = float(ck.get("field_priv_ce_sum", 0.0))
+        if isinstance(ck.get("iface_ema_state"), dict):
+            self.ema_state = {str(k): float(v) for k, v in ck["iface_ema_state"].items()}
+        if isinstance(ck.get("prev_fold_dirs"), dict):
+            self.prev_fold_dirs = {
+                str(k): t.to(device=device, dtype=torch.float32).clone()
+                for k, t in ck["prev_fold_dirs"].items()
+            }
+
+
+class FlopLedger:
+    """Depth-exact FLOP accounting across variable-depth loop training and search evaluation."""
+
+    def __init__(self, fwd_flops: float, fwd_flops_by_iters: dict[int, float]) -> None:
+        self.fwd_flops = float(fwd_flops)
+        self.fwd_flops_by_iters = dict(fwd_flops_by_iters)
+        self.cum_eval_flops_total = 0.0
+        self.train_fwd_flops_total = 0.0
+
+    @classmethod
+    def for_model(cls, model: BoardTransformer, game: Game, cfg: PBBVWConfig) -> FlopLedger:
+        by_it: dict[int, float] = {}
+        is_loop = cfg.arch in _LOOP_ARCHS
+        if is_loop:
+            sched_depths = [max(1, int(x)) for _, ds in cfg.loop_train_schedule for x in ds]
+            extra_depths = [
+                max(1, int(d))
+                for d in (cfg.adaptive_loop_root_iters, cfg.adaptive_loop_leaf_iters)
+                if d is not None
+            ]
+            depths = sorted({
+                max(1, int(cfg.loop_mid_iters)),
+                *(max(1, int(x)) for x in cfg.loop_train_iters),
+                *sched_depths,
+                *extra_depths,
+            })
+            for d_it in depths:
+                by_it[d_it] = estimate_fwd_flops_per_state(model, game, n_iters=d_it)
+        fwd = by_it.get(
+            int(cfg.loop_mid_iters),
+            estimate_fwd_flops_per_state(model, game, n_iters=cfg.loop_mid_iters if is_loop else None),
+        )
+        return cls(fwd, by_it)
+
+    def record_evals(self, n_evals: int, n_iters: int | None = None) -> None:
+        per_state = self.fwd_flops_by_iters.get(int(n_iters), self.fwd_flops) if n_iters is not None else self.fwd_flops
+        self.cum_eval_flops_total += float(n_evals) * float(per_state)
+
+    def record_train_rows(self, n_rows: int, step_n_iters: int | None) -> None:
+        per_state = self.fwd_flops_by_iters.get(int(step_n_iters), self.fwd_flops) if step_n_iters is not None else self.fwd_flops
+        self.train_fwd_flops_total += float(n_rows) * float(per_state)
+
+    def total_petaflops(self) -> float:
+        return float((self.cum_eval_flops_total + 3.0 * self.train_fwd_flops_total) / 1e15)
+
+    def state_dict(self) -> dict[str, float]:
+        return {
+            "cum_eval_flops_total": float(self.cum_eval_flops_total),
+            "train_fwd_flops_total": float(self.train_fwd_flops_total),
+        }
+
+    def load_state_dict(self, ck: dict, *, fallback_evals: int, fallback_train_rows: int) -> None:
+        self.cum_eval_flops_total = float(ck["cum_eval_flops_total"]) if "cum_eval_flops_total" in ck else float(fallback_evals) * self.fwd_flops
+        self.train_fwd_flops_total = float(ck["train_fwd_flops_total"]) if "train_fwd_flops_total" in ck else float(fallback_train_rows) * self.fwd_flops
+
+
+class _GumbelStepRunner:
+    """Executes one split-backward root+intra step and isolated gradient-ratio diagnostics."""
+
+    def __init__(
+        self,
+        *,
+        model: BoardTransformer,
+        optimizer: torch.optim.Optimizer,
+        scaler: torch.amp.GradScaler,
+        cfg: PBBVWConfig,
+        device: torch.device,
+        amp_dtype: torch.dtype | None,
+        use_scaler: bool,
+        is_iface_mode: bool,
+        use_field: bool,
+        trunk_params: list[torch.Tensor],
+        non_field_params: list[torch.Tensor],
+        field_head_params: list[torch.Tensor],
+        iface_tracker: InterfaceGradTracker,
+        flop_ledger: FlopLedger,
+    ) -> None:
+        self.model = model
+        self.optimizer = optimizer
+        self.scaler = scaler
+        self.cfg = cfg
+        self.device = device
+        self.amp_dtype = amp_dtype
+        self.use_scaler = use_scaler
+        self.is_iface_mode = is_iface_mode
+        self.use_field = use_field
+        self.trunk_params = trunk_params
+        self.non_field_params = non_field_params
+        self.field_head_params = field_head_params
+        self.iface_tracker = iface_tracker
+        self.flop_ledger = flop_ledger
+        self.field_eff_weight: float | None = None if cfg.field_balance_mode == "grad_norm" else float(cfg.field_weight)
+        self.field_balance_step = 0
+        self.train_steps_by_iters: dict[int, int] = {}
+        self.attempted_steps_by_iters: dict[int, int] = {}
+        self.skipped_nonfinite_steps: int = 0
+        self.train_root_rows: int = 0
+        self.train_intra_rows: int = 0
+
+    def _backward_root(
+        self,
+        b: dict,
+        step_n_iters: int | None,
+        tau_m: float,
+        hook_metrics: dict[str, float],
+        pending_ema: dict[str, float],
+        pending_fold_dirs: dict[str, torch.Tensor],
+    ) -> tuple[int, float, float | None]:
+        tok_b = torch.from_numpy(b["tokens"]).to(self.device)
+        msk_b = torch.from_numpy(b["masks"]).to(self.device)
+        fld_b = torch.from_numpy(b["field_tgt"]).to(self.device)
+        has_pi_b = torch.from_numpy(b["has_pi"]).to(self.device)
+        lw_b = torch.from_numpy(b["log_work_tgt"]).to(self.device)
+        root_bsz = int(tok_b.shape[0])
+
+        out_b = _forward_model(
+            self.model, tok_b, msk_b, tau=tau_m, amp_dtype=self.amp_dtype,
+            return_interface=self.is_iface_mode, n_iters=step_n_iters,
+        )
+        main_loss, _, _, has_any_pi = compute_root_losses(out_b, b, self.cfg, self.device)
+        loss = main_loss
+        fld_loss_priv: torch.Tensor | None = None
+        hook_handle = None
+        if self.use_field:
+            if self.is_iface_mode:
+                fld_loss_priv, f_cells = _private_field_forward_and_grad(
+                    out_b["h"][:, 1:, :], fld_b, self.model.field_head,
+                )
+                hook_handle = out_b["h"].register_hook(
+                    _make_interface_grad_hook(
+                        f_cells=f_cells,
+                        h_z_det=out_b["h_z"].detach().float() if "h_z" in out_b else None,
+                        fold_split=int(b.get("fold_split", 0)),
+                        folds_disjoint=bool(b.get("folds_disjoint", False)),
+                        balance_mode=self.cfg.field_balance_mode,
+                        fixed_rho=float(self.cfg.field_grad_target),
+                        metrics_out=hook_metrics,
+                        sub_half=b.get("sub_half"),
+                        ema_state=self.iface_tracker.ema_state,
+                        ema_beta=float(self.cfg.field_balance_ema),
+                        persistent_ok=bool(b.get("persistent_ok", False)),
+                        pending_ema_out=pending_ema,
+                        prev_fold_dirs=self.iface_tracker.prev_fold_dirs,
+                        pending_fold_dirs_out=pending_fold_dirs,
+                    )
+                )
+            else:
+                ce_f = F.cross_entropy(out_b["field_logits"].reshape(-1, 3), fld_b.reshape(-1), reduction="none").reshape(root_bsz, -1)
+                if self.cfg.field_balance_mode == "grad_norm":
+                    fld_loss = ce_f.mean()
+                    if self.field_eff_weight is None or (self.field_balance_step % max(1, int(self.cfg.field_balance_every)) == 0):
+                        g_main = _trunk_grad_norm_scoped(main_loss, self.trunk_params, retain_graph=True)
+                        g_fld = _trunk_grad_norm_scoped(fld_loss, self.trunk_params, retain_graph=True)
+                        if math.isfinite(g_main) and math.isfinite(g_fld) and g_main > 1e-12 and g_fld > 1e-12:
+                            target_w = min(20.0, max(1e-4, float(self.cfg.field_grad_target) * (g_main / g_fld)))
+                            if self.field_eff_weight is None:
+                                self.field_eff_weight = target_w
+                            else:
+                                beta = min(0.99, max(0.0, float(self.cfg.field_balance_ema)))
+                                self.field_eff_weight = min(20.0, max(1e-4, math.exp(beta * math.log(self.field_eff_weight) + (1.0 - beta) * math.log(target_w))))
+                        elif self.field_eff_weight is None:
+                            self.field_eff_weight = max(1e-4, float(self.cfg.field_weight) if self.cfg.field_weight > 0.0 else 0.1)
+                    self.field_balance_step += 1
+                    loss = loss + float(self.field_eff_weight) * fld_loss
+                else:
+                    fld_loss = ce_f.sum(dim=-1).mean() if self.cfg.field_reduction == "sum" else ce_f.mean()
+                    loss = loss + self.cfg.field_weight * fld_loss
+
+        if self.cfg.use_ews_flow and self.cfg.ews_weight > 0.0 and "log_work" in out_b and has_any_pi:
+            loss = loss + self.cfg.ews_weight * F.huber_loss(out_b["log_work"][has_pi_b], lw_b[has_pi_b], delta=0.5)
+        if self.cfg.enable_aux_heads:
+            if self.cfg.score_loss_weight > 0.0 and "score_logits" in out_b:
+                sc_b = torch.from_numpy(b["score_tgt"]).to(self.device)
+                loss = loss + self.cfg.score_loss_weight * (hl_gauss_loss(out_b["score_logits"], sc_b) + 2.0 * F.huber_loss(out_b["score_mean"], sc_b, delta=0.25))
+            if self.cfg.st_value_weight > 0.0 and "st_v_logits" in out_b:
+                loss = loss + self.cfg.st_value_weight * wdl_value_loss(out_b["st_v_logits"], torch.from_numpy(b["st_v_tgt"]).to(self.device))
+            if self.cfg.opp_policy_weight > 0.0 and "opp_pi_logits" in out_b and "opp_pi_tgt" in b:
+                has_opp_b = torch.from_numpy(b["has_opp_pi"]).to(self.device)
+                if bool(has_opp_b.any().item()):
+                    opp_log_p = F.log_softmax(out_b["opp_pi_logits"], dim=-1)
+                    opp_pi_b = torch.from_numpy(b["opp_pi_tgt"]).to(self.device)
+                    loss = loss + self.cfg.opp_policy_weight * (-(opp_pi_b * opp_log_p).sum(dim=-1))[has_opp_b].mean()
+
+        root_loss_val = float(loss.item())
+        priv_ce_val = float(fld_loss_priv.detach().item()) if (self.is_iface_mode and fld_loss_priv is not None) else None
+        backward_loss = (loss + fld_loss_priv) if fld_loss_priv is not None else loss
+        try:
+            self.scaler.scale(backward_loss).backward()
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+        return root_bsz, root_loss_val, priv_ce_val
+
+    def _resolve_intra_n_iters(self, step_n_iters: int | None) -> int | None:
+        """Return actual generator loop depth for intra-tree non-root nodes."""
+        if self.cfg.arch not in _LOOP_ARCHS:
+            return None
+        if self.cfg.adaptive_loop_leaf_iters is not None:
+            return max(1, int(self.cfg.adaptive_loop_leaf_iters))
+        return step_n_iters
+
+    def _resolve_root_diag_n_iters(self) -> int | None:
+        if self.cfg.arch not in _LOOP_ARCHS:
+            return None
+        if self.cfg.adaptive_loop_root_iters is not None:
+            return max(1, int(self.cfg.adaptive_loop_root_iters))
+        return max(1, int(self.cfg.loop_mid_iters))
+
+    def _backward_intra(self, b: dict, intra_n_iters: int | None, tau_m: float, root_bsz: int) -> tuple[float, int]:
+        if not (self.cfg.intra_tree_policy and "intra_w" in b):
+            return 0.0, 0
+        iw_b = torch.from_numpy(b["intra_w"]).to(self.device)
+        valid_i = iw_b > 0.0
+        if not bool(valid_i.any().item()):
+            return 0.0, 0
+        itok_b = torch.from_numpy(b["intra_tokens"]).to(self.device)[valid_i]
+        imsk_b = torch.from_numpy(b["intra_masks"]).to(self.device)[valid_i]
+        ipi_b = torch.from_numpy(b["intra_pi_tgt"]).to(self.device)[valid_i]
+        out_i = _forward_model(self.model, itok_b, imsk_b, tau=tau_m, amp_dtype=self.amp_dtype, n_iters=intra_n_iters)
+        ce_i = -(ipi_b * out_i["log_pi"].masked_fill(~imsk_b, 0.0)).sum(dim=-1)
+        intra_loss = (iw_b[valid_i] * ce_i).sum() / float(root_bsz)
+        val = float(intra_loss.item())
+        rows = int(itok_b.shape[0])
+        self.scaler.scale(intra_loss).backward()
+        return val, rows
+
+    def train_step(
+        self,
+        b: dict,
+        rng: np.random.Generator,
+        tau_m: float,
+        *,
+        round_idx: int = 0,
+        loop_depth_rng: np.random.Generator | None = None,
+    ) -> tuple[float, int, bool]:
+        self.optimizer.zero_grad(set_to_none=True)
+        step_n_iters: int | None = None
+        if self.cfg.arch in _LOOP_ARCHS:
+            active_depths: tuple[int, ...] = self.cfg.loop_train_iters
+            if self.cfg.loop_train_schedule:
+                active_depths = self.cfg.loop_train_schedule[-1][1]
+                for end_r, ds in self.cfg.loop_train_schedule:
+                    if int(round_idx) < int(end_r):
+                        active_depths = ds
+                        break
+            if active_depths:
+                d_rng = loop_depth_rng if loop_depth_rng is not None else rng
+                step_n_iters = int(active_depths[int(d_rng.integers(0, len(active_depths)))])
+        intra_n_iters = self._resolve_intra_n_iters(step_n_iters)
+        eff_step_iter = (
+            int(step_n_iters)
+            if step_n_iters is not None
+            else (max(1, int(self.cfg.loop_mid_iters)) if self.cfg.arch in _LOOP_ARCHS else None)
+        )
+        if eff_step_iter is not None:
+            self.attempted_steps_by_iters[eff_step_iter] = self.attempted_steps_by_iters.get(eff_step_iter, 0) + 1
+        hook_metrics: dict[str, float] = {}
+        pending_ema: dict[str, float] = {}
+        pending_fold_dirs: dict[str, torch.Tensor] = {}
+
+        root_bsz, root_loss_val, priv_ce_val = self._backward_root(
+            b, step_n_iters, tau_m, hook_metrics, pending_ema, pending_fold_dirs,
+        )
+        intra_loss_val, intra_rows = self._backward_intra(b, intra_n_iters, tau_m, root_bsz)
+        self.train_root_rows += int(root_bsz)
+        self.train_intra_rows += int(intra_rows)
+        step_rows = root_bsz + intra_rows
+        self.flop_ledger.record_train_rows(root_bsz, step_n_iters)
+        if intra_rows > 0:
+            self.flop_ledger.record_train_rows(intra_rows, intra_n_iters)
+
+        self.scaler.unscale_(self.optimizer)
+        if self.is_iface_mode:
+            norm_nf = torch.nn.utils.clip_grad_norm_(self.non_field_params, 1.0)
+            norm_f = torch.nn.utils.clip_grad_norm_(self.field_head_params, 1.0)
+            grads_finite = bool(torch.isfinite(norm_nf).item() and torch.isfinite(norm_f).item())
+        else:
+            norm_all = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            grads_finite = bool(torch.isfinite(norm_all).item())
+        if self.use_scaler:
+            prev_scale = float(self.scaler.get_scale())
+            if grads_finite:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                step_ok = bool(prev_scale > 0.0 and float(self.scaler.get_scale()) >= prev_scale)
+                if not step_ok:
+                    self.optimizer.zero_grad(set_to_none=True)
+            else:
+                self.optimizer.zero_grad(set_to_none=True)
+                backoff = float(self.scaler.get_backoff_factor()) if hasattr(self.scaler, "get_backoff_factor") else 0.5
+                new_scale = max(1.0, prev_scale * backoff) if prev_scale > 0.0 else prev_scale
+                self.scaler.update(new_scale)
+                step_ok = False
+        else:
+            if grads_finite:
+                self.optimizer.step()
+                step_ok = True
+            else:
+                self.optimizer.zero_grad(set_to_none=True)
+                step_ok = False
+        if step_ok:
+            if eff_step_iter is not None:
+                self.train_steps_by_iters[eff_step_iter] = self.train_steps_by_iters.get(eff_step_iter, 0) + 1
+        else:
+            self.skipped_nonfinite_steps += 1
+        if self.is_iface_mode:
+            self.iface_tracker.record_step(hook_metrics, priv_ce_val, pending_ema, pending_fold_dirs, step_ok)
+        return root_loss_val + intra_loss_val, step_rows, step_ok
+
+    def eval_grad_ratios(
+        self,
+        buf: RootReplayBuffer,
+        diag_rng: np.random.Generator,
+        batch_size: int,
+        d4,
+        use_two_fold: bool,
+        tau_m: float,
+    ) -> tuple[float | None, float | None, float | None]:
+        """Measure trunk gradient ratios inside isolated root then intra sub-scopes."""
+        bp = buf.sample(min(batch_size, buf.size), diag_rng, d4=d4, surprise_frac=0.0, two_fold_disjoint=use_two_fold)
+
+        def _root_diag() -> tuple[int, float, float | None, float | None]:
+            ptok = torch.from_numpy(bp["tokens"]).to(self.device)
+            pmsk = torch.from_numpy(bp["masks"]).to(self.device)
+            root_diag_iters = self._resolve_root_diag_n_iters()
+            pout = _forward_model(self.model, ptok, pmsk, tau=tau_m, amp_dtype=self.amp_dtype, n_iters=root_diag_iters)
+            proot_loss, pv_loss, _, _ = compute_root_losses(pout, bp, self.cfg, self.device)
+            pv_scaled = self.cfg.value_loss_weight * pv_loss
+            root_bsz = int(ptok.shape[0])
+            gm_norm = _trunk_grad_norm_scoped(proot_loss, self.trunk_params, retain_graph=(self.use_field and not self.is_iface_mode))
+            out_fv, out_fm = None, None
+            if self.use_field and not self.is_iface_mode:
+                pfld = torch.from_numpy(bp["field_tgt"]).to(self.device)
+                pce_f = F.cross_entropy(pout["field_logits"].reshape(-1, 3), pfld.reshape(-1), reduction="none").reshape(root_bsz, -1)
+                active_fw = float(self.field_eff_weight or 0.0) if self.cfg.field_balance_mode == "grad_norm" else float(self.cfg.field_weight)
+                pf_raw = pce_f.mean() if (self.cfg.field_balance_mode == "grad_norm" or self.cfg.field_reduction != "sum") else pce_f.sum(dim=-1).mean()
+                gv_norm = _trunk_grad_norm_scoped(pv_scaled, self.trunk_params, retain_graph=True)
+                gf_norm = _trunk_grad_norm_scoped(active_fw * pf_raw, self.trunk_params, retain_graph=False)
+                out_fv = gf_norm / max(1e-12, gv_norm) if gv_norm > 0.0 else 0.0
+                out_fm = gf_norm / max(1e-12, gm_norm) if gm_norm > 0.0 else 0.0
+            return root_bsz, gm_norm, out_fv, out_fm
+
+        def _intra_diag(root_bsz: int, gm_norm: float) -> float | None:
+            if not (self.cfg.intra_tree_policy and "intra_w" in bp and gm_norm > 0.0):
+                return None
+            piw = torch.from_numpy(bp["intra_w"]).to(self.device)
+            pvalid = piw > 0.0
+            if not bool(pvalid.any().item()):
+                return None
+            pitok = torch.from_numpy(bp["intra_tokens"]).to(self.device)[pvalid]
+            pimsk = torch.from_numpy(bp["intra_masks"]).to(self.device)[pvalid]
+            pipi = torch.from_numpy(bp["intra_pi_tgt"]).to(self.device)[pvalid]
+            intra_diag_iters = self._resolve_intra_n_iters(self._resolve_root_diag_n_iters())
+            pout_i = _forward_model(self.model, pitok, pimsk, tau=tau_m, amp_dtype=self.amp_dtype, n_iters=intra_diag_iters)
+            pce_i = -(pipi * pout_i["log_pi"].masked_fill(~pimsk, 0.0)).sum(dim=-1)
+            gi_norm = _trunk_grad_norm_scoped((piw[pvalid] * pce_i).sum() / float(root_bsz), self.trunk_params, retain_graph=False)
+            return gi_norm / max(1e-12, gm_norm)
+
+        self.model.zero_grad(set_to_none=True)
+        root_bsz, gm_norm, out_fv, out_fm = _root_diag()
+        out_ir = _intra_diag(root_bsz, gm_norm)
+        self.model.zero_grad(set_to_none=True)
+        return out_fv, out_fm, out_ir
+
+
+def _validate_gumbel_resume(
+    ck: dict,
+    cfg: PBBVWConfig,
+    *,
+    rounds: int,
+    lr_horizon: int,
+    evals_per_round: int,
+    train_steps_per_round: int,
+    base_lrs: list[float],
+    swa_enabled: bool,
+    opt_group_names: list[str] | None = None,
+    opt_group_param_counts: list[int] | None = None,
+) -> None:
+    """Validate strict checkpoint compatibility before restoring state."""
+    ck_round = int(ck.get("round", 0))
+    if ck_round > int(rounds):
+        raise ValueError(f"Resume checkpoint already at round={ck_round} > requested rounds={rounds}")
+    for key, requested in (("train_steps", train_steps_per_round), ("evals_per_round", evals_per_round)):
+        if key in ck and int(ck[key]) != requested:
+            raise ValueError(f"Resume {key} mismatch: checkpoint={ck[key]} vs requested={requested}")
+    ck_has_intra = bool(ck["intra_tree_policy"]) if "intra_tree_policy" in ck else (
+        isinstance(ck.get("buf"), dict) and ck["buf"].get("intra_tokens") is not None
+    )
+    if ck_has_intra != bool(cfg.intra_tree_policy):
+        raise ValueError(f"Resume intra_tree_policy mismatch: checkpoint={ck_has_intra} vs configured={bool(cfg.intra_tree_policy)}")
+    if ck_has_intra:
+        if "intra_scale_mode" in ck and str(ck["intra_scale_mode"]) != str(cfg.intra_scale_mode):
+            raise ValueError(f"Resume intra_scale_mode mismatch: checkpoint={ck['intra_scale_mode']!r} vs configured={cfg.intra_scale_mode!r}")
+        if int(ck.get("intra_tree_min_visits", 1)) != int(cfg.intra_tree_min_visits):
+            raise ValueError(f"Resume intra_tree_min_visits mismatch: checkpoint={ck.get('intra_tree_min_visits', 1)!r} vs configured={cfg.intra_tree_min_visits}")
+    if "train_steps" not in ck and ck_round > 0:
+        trained = int(ck["train_rows"]) > 0
+        if (trained and train_steps_per_round == 0) or (
+            not trained and train_steps_per_round > 0 and int(ck.get("buf", {}).get("size", 0)) >= 16
+        ):
+            raise ValueError("Legacy resume train_rows incompatible with requested train_steps")
+    ck_lr_schedule = str(ck.get("lr_schedule", "constant"))
+    if ck_lr_schedule != str(cfg.lr_schedule):
+        raise ValueError(f"Resume lr_schedule mismatch: checkpoint={ck_lr_schedule!r} vs configured={cfg.lr_schedule!r}")
+    if "opt_group_names" in ck and opt_group_names is not None:
+        if [str(x) for x in ck["opt_group_names"]] != [str(x) for x in opt_group_names]:
+            raise ValueError(
+                f"Resume opt_group_names mismatch: checkpoint={ck['opt_group_names']!r} vs configured={opt_group_names!r}"
+            )
+    if "opt_group_param_counts" in ck and opt_group_param_counts is not None:
+        if [int(x) for x in ck["opt_group_param_counts"]] != [int(x) for x in opt_group_param_counts]:
+            raise ValueError(
+                f"Resume opt_group_param_counts mismatch: checkpoint={ck['opt_group_param_counts']!r} "
+                f"vs configured={opt_group_param_counts!r}"
+            )
+    if "base_lrs" in ck:
+        ck_base_lrs = ck["base_lrs"]
+        if not isinstance(ck_base_lrs, (list, tuple)) or len(ck_base_lrs) != len(base_lrs):
+            raise ValueError(f"Resume base_lrs param-group count mismatch: checkpoint vs configured={len(base_lrs)}")
+        for idx_pg, (lr_ck, lr_cfg) in enumerate(zip(ck_base_lrs, base_lrs)):
+            if not math.isclose(float(lr_ck), float(lr_cfg), rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(f"Resume base_lrs[{idx_pg}] mismatch: checkpoint={float(lr_ck)!r} vs configured={float(lr_cfg)!r}")
+    else:
+        if str(cfg.lr_schedule) != "constant":
+            raise ValueError(f"Legacy resume checkpoint lacks 'base_lrs' and cannot resume with lr_schedule={cfg.lr_schedule!r}")
+        opt_pgs = (ck.get("optimizer") or {}).get("param_groups") if isinstance(ck.get("optimizer"), dict) else None
+        if not isinstance(opt_pgs, list) or len(opt_pgs) != len(base_lrs):
+            raise ValueError(f"Legacy resume optimizer param_groups count mismatch vs configured={len(base_lrs)}")
+        for idx_pg, (pg_ck, lr_cfg) in enumerate(zip(opt_pgs, base_lrs)):
+            if not isinstance(pg_ck, dict) or "lr" not in pg_ck:
+                raise ValueError(f"Legacy resume optimizer param_groups[{idx_pg}] missing 'lr'")
+            if not math.isclose(float(pg_ck["lr"]), float(lr_cfg), rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(f"Legacy resume optimizer param_groups[{idx_pg}]['lr'] mismatch")
+    if cfg.lr_schedule == "cosine":
+        if "planned_rounds" in ck and int(ck["planned_rounds"]) != int(lr_horizon):
+            raise ValueError(f"Resume planned_rounds mismatch for cosine LR: checkpoint={ck['planned_rounds']} vs requested={lr_horizon}")
+        if "lr_min_ratio" in ck and not math.isclose(float(ck["lr_min_ratio"]), float(cfg.lr_min_ratio), rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(f"Resume lr_min_ratio mismatch: checkpoint={ck['lr_min_ratio']!r} vs configured={cfg.lr_min_ratio!r}")
+        if "lr_warmup_rounds" in ck and int(ck["lr_warmup_rounds"]) != int(cfg.lr_warmup_rounds):
+            raise ValueError(f"Resume lr_warmup_rounds mismatch: checkpoint={ck['lr_warmup_rounds']} vs configured={cfg.lr_warmup_rounds}")
+    if "gate_min_floor" in ck and not math.isclose(float(ck["gate_min_floor"]), float(cfg.gate_min_floor), rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(f"Resume gate_min_floor mismatch: checkpoint={ck['gate_min_floor']!r} vs configured={cfg.gate_min_floor!r}")
+    if "gate_weight_decay" in ck and not math.isclose(float(ck["gate_weight_decay"]), float(cfg.gate_weight_decay), rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(f"Resume gate_weight_decay mismatch: checkpoint={ck['gate_weight_decay']!r} vs configured={cfg.gate_weight_decay!r}")
+    if int(ck.get("swa_scale", 0)) != int(cfg.swa_scale):
+        raise ValueError(f"Resume swa_scale mismatch: checkpoint={ck.get('swa_scale', 0)} vs configured={cfg.swa_scale}")
+    if bool(ck.get("promote_voluntary_end_fast", False)) != bool(cfg.promote_voluntary_end_fast):
+        raise ValueError(
+            f"Resume promote_voluntary_end_fast mismatch: checkpoint={bool(ck.get('promote_voluntary_end_fast', False))} "
+            f"vs configured={bool(cfg.promote_voluntary_end_fast)}"
+        )
+    if int(ck.get("n_evals_fast", 1)) != int(cfg.n_evals_fast):
+        raise ValueError(
+            f"Resume n_evals_fast mismatch: checkpoint={int(ck.get('n_evals_fast', 1))} vs configured={int(cfg.n_evals_fast)}"
+        )
+    if str(ck.get("value_target_mode", "mix50")) != str(cfg.value_target_mode):
+        raise ValueError(
+            f"Resume value_target_mode mismatch: checkpoint={str(ck.get('value_target_mode', 'mix50'))!r} "
+            f"vs configured={str(cfg.value_target_mode)!r}"
+        )
+    if bool(ck.get("fast_search_add_gumbel", False)) != bool(cfg.fast_search_add_gumbel):
+        raise ValueError(
+            f"Resume fast_search_add_gumbel mismatch: checkpoint={bool(ck.get('fast_search_add_gumbel', False))} "
+            f"vs configured={bool(cfg.fast_search_add_gumbel)}"
+        )
+    for _ft_k in ("fast_move_temp_early", "fast_move_temp_end", "fast_move_temp_halflife"):
+        if not math.isclose(float(ck.get(_ft_k, 0.0)), float(getattr(cfg, _ft_k)), rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f"Resume {_ft_k} mismatch: checkpoint={ck.get(_ft_k, 0.0)!r} vs configured={getattr(cfg, _ft_k)!r}"
+            )
+    if str(ck.get("p_full_mode", "uniform")) != str(cfg.p_full_mode):
+        raise ValueError(
+            f"Resume p_full_mode mismatch: checkpoint={str(ck.get('p_full_mode', 'uniform'))!r} "
+            f"vs configured={str(cfg.p_full_mode)!r}"
+        )
+    if int(ck.get("intra_tree_min_visits", 1)) != int(cfg.intra_tree_min_visits):
+        raise ValueError(
+            f"Resume intra_tree_min_visits mismatch: checkpoint={ck.get('intra_tree_min_visits', 1)!r} "
+            f"vs configured={int(cfg.intra_tree_min_visits)}"
+        )
+    if int(ck.get("edge_dist_k", 5)) != int(cfg.edge_dist_k):
+        raise ValueError(
+            f"Resume edge_dist_k mismatch: checkpoint={int(ck.get('edge_dist_k', 5))} vs configured={int(cfg.edge_dist_k)}"
+        )
+    if "arch" in ck and str(ck["arch"]) != str(cfg.arch):
+        raise ValueError(f"Resume arch mismatch: checkpoint={ck['arch']!r} vs configured={cfg.arch!r}")
+    if cfg.arch in _LOOP_ARCHS:
+        if "adaptive_loop_root_iters" not in ck or "adaptive_loop_leaf_iters" not in ck:
+            raise ValueError("Legacy loop checkpoint missing explicit adaptive_loop_root_iters/leaf_iters cannot resume")
+        for req_loop_k in ("loop_mid_iters", "loop_train_iters", "loop_train_schedule"):
+            if req_loop_k not in ck:
+                raise ValueError(f"Loop resume checkpoint missing required key {req_loop_k!r}")
+        if int(ck["loop_mid_iters"]) != int(cfg.loop_mid_iters):
+            raise ValueError(
+                f"Resume loop_mid_iters mismatch: checkpoint={ck['loop_mid_iters']!r} vs configured={cfg.loop_mid_iters!r}"
+            )
+        ck_lti = [int(x) for x in ck["loop_train_iters"]]
+        cfg_lti = [int(x) for x in cfg.loop_train_iters]
+        if ck_lti != cfg_lti:
+            raise ValueError(f"Resume loop_train_iters mismatch: checkpoint={ck_lti!r} vs configured={cfg_lti!r}")
+        ck_lts = [[int(er), [int(d) for d in ds]] for er, ds in ck["loop_train_schedule"]]
+        cfg_lts = [[int(er), [int(d) for d in ds]] for er, ds in cfg.loop_train_schedule]
+        if ck_lts != cfg_lts:
+            raise ValueError(f"Resume loop_train_schedule mismatch: checkpoint={ck_lts!r} vs configured={cfg_lts!r}")
+        req_root = int(cfg.adaptive_loop_root_iters) if cfg.adaptive_loop_root_iters is not None else None
+        req_leaf = int(cfg.adaptive_loop_leaf_iters) if cfg.adaptive_loop_leaf_iters is not None else None
+        if ck["adaptive_loop_root_iters"] != req_root:
+            raise ValueError(
+                f"Resume adaptive_loop_root_iters mismatch: checkpoint={ck['adaptive_loop_root_iters']!r} vs configured={req_root!r}"
+            )
+        if ck["adaptive_loop_leaf_iters"] != req_leaf:
+            raise ValueError(
+                f"Resume adaptive_loop_leaf_iters mismatch: checkpoint={ck['adaptive_loop_leaf_iters']!r} vs configured={req_leaf!r}"
+            )
+        if cfg.intra_tree_policy and int(ck.get("loop_intra_dispatch_version", 1)) != _LOOP_INTRA_DISPATCH_VERSION:
+            raise ValueError(
+                f"Resume loop_intra_dispatch_version mismatch: checkpoint={ck.get('loop_intra_dispatch_version', 1)!r} "
+                f"vs required={_LOOP_INTRA_DISPATCH_VERSION}"
+            )
+    else:
+        if "adaptive_loop_root_iters" in ck and ck["adaptive_loop_root_iters"] != cfg.adaptive_loop_root_iters:
+            raise ValueError(
+                f"Resume adaptive_loop_root_iters mismatch: checkpoint={ck['adaptive_loop_root_iters']!r} "
+                f"vs configured={cfg.adaptive_loop_root_iters!r}"
+            )
+        if "adaptive_loop_leaf_iters" in ck and ck["adaptive_loop_leaf_iters"] != cfg.adaptive_loop_leaf_iters:
+            raise ValueError(
+                f"Resume adaptive_loop_leaf_iters mismatch: checkpoint={ck['adaptive_loop_leaf_iters']!r} "
+                f"vs configured={cfg.adaptive_loop_leaf_iters!r}"
+            )
+    _unc_defaults = {
+        "unc_p_min": 0.05,
+        "unc_p_max": 0.85,
+        "unc_beta": 1.5,
+        "unc_w_entropy": 1.0,
+        "unc_w_v_var": 1.0,
+        "unc_w_td_jump": 1.5,
+    }
+    for _uk, _udef in _unc_defaults.items():
+        if _uk in ck or str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2"):
+            ck_v = float(ck.get(_uk, _udef))
+            cfg_v = float(getattr(cfg, _uk))
+            if not math.isclose(ck_v, cfg_v, rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(f"Resume {_uk} mismatch: checkpoint={ck_v!r} vs configured={cfg_v!r}")
+    if "value_td_lambda" in ck and not math.isclose(float(ck["value_td_lambda"]), float(cfg.value_td_lambda), rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(
+            f"Resume value_td_lambda mismatch: checkpoint={ck['value_td_lambda']!r} vs configured={cfg.value_td_lambda!r}"
+        )
+    if not math.isclose(float(ck.get("tau_play_start", 0.55)), float(cfg.tau_play_start), rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(
+            f"Resume tau_play_start mismatch: checkpoint={ck.get('tau_play_start', 0.55)!r} vs configured={cfg.tau_play_start!r}"
+        )
+    if not math.isclose(float(ck.get("tau_play_end", 0.12)), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(
+            f"Resume tau_play_end mismatch: checkpoint={ck.get('tau_play_end', 0.12)!r} vs configured={cfg.tau_play_end!r}"
+        )
+    if swa_enabled:
+        if "swa_every" in ck and int(ck["swa_every"]) != int(cfg.swa_every):
+            raise ValueError(f"Resume swa_every mismatch: checkpoint={ck['swa_every']} vs configured={cfg.swa_every}")
+        if "swa_start_round" in ck and int(ck["swa_start_round"]) != int(cfg.swa_start_round):
+            raise ValueError(f"Resume swa_start_round mismatch: checkpoint={ck['swa_start_round']} vs configured={cfg.swa_start_round}")
+
+
+def _compute_consistent_traj_draws(
+    is_draw_term: float,
+    is_full: list[bool],
+    draw_raw: list[float],
+    *,
+    mode: str,
+    td_lambda: float = 0.8,
+) -> np.ndarray:
+    """Compute consistent trajectory draw-probability targets matching `_compute_consistent_traj_values`."""
+    length = len(is_full)
+    out = np.empty((length,), dtype=np.float32)
+    if mode == "vmix":
+        for t in range(length):
+            out[t] = float(max(0.0, min(1.0, draw_raw[t])))
+        return out
+    lam = max(0.0, min(1.0, float(td_lambda)))
+    g_after = float(is_draw_term)
+    for t in range(length - 1, -1, -1):
+        boot_d = float(max(0.0, min(1.0, 2.0 * float(draw_raw[t]))))
+        if mode == "truncate_fast_boot":
+            out[t] = 0.5 * g_after if is_full[t] else boot_d
+            g_after = g_after if is_full[t] else boot_d
+        elif mode == "td_lambda_full":
+            out[t] = 0.5 * g_after if is_full[t] else boot_d
+            g_after = ((1.0 - lam) * boot_d + lam * g_after) if is_full[t] else boot_d
+        else:
+            raise ValueError(f"Unsupported value_target_mode: {mode!r}")
+    return np.clip(out, 0.0, 1.0)
+
+
+def _compute_consistent_traj_values(
+    term: float,
+    is_full: list[bool],
+    vmix: list[float],
+    vraw: list[float],
+    *,
+    mode: str,
+    td_lambda: float = 0.8,
+) -> np.ndarray:
+    """Compute per-step trajectory value targets from player-to-move perspective."""
+    length = len(is_full)
+    out = np.empty((length,), dtype=np.float32)
+    if mode == "vmix":
+        for t in range(length):
+            out[t] = float(vmix[t]) if is_full[t] else float(vraw[t])
+        return out
+    lam = max(0.0, min(1.0, float(td_lambda)))
+    g_after = float(term)
+    for t in range(length - 1, -1, -1):
+        ret_t = -g_after
+        if mode == "truncate_fast_boot":
+            out[t] = (0.5 * ret_t + 0.5 * float(vmix[t])) if is_full[t] else float(vraw[t])
+            g_after = ret_t if is_full[t] else float(vraw[t])
+        elif mode == "td_lambda_full":
+            out[t] = ret_t if is_full[t] else float(vraw[t])
+            g_after = ((1.0 - lam) * float(vmix[t]) + lam * ret_t) if is_full[t] else float(vraw[t])
+        else:
+            raise ValueError(f"Unsupported value_target_mode: {mode!r}")
+    return np.clip(out, -1.0, 1.0)
+
+
+def compute_fast_move_temp(
+    ply: int,
+    *,
+    temp_early: float,
+    temp_end: float,
+    halflife: float,
+    board_rows: int,
+    board_cols: int,
+) -> float:
+    """KataGo-style ply-decayed fast-step move temperature (`Search::interpolateEarly`)."""
+    hl = float(halflife) if float(halflife) > 0.0 else math.sqrt(float(board_rows * board_cols))
+    return float(temp_end) + (float(temp_early) - float(temp_end)) * (
+        0.5 ** (float(ply) / max(1e-6, hl))
+    )
+
+
+def compute_uncertainty_full_probs(
+    log_pi: np.ndarray,
+    legal_masks: np.ndarray,
+    v_mean: np.ndarray,
+    v_var: np.ndarray,
+    prev_v_raw: np.ndarray,
+    has_prev_v: np.ndarray,
+    *,
+    p_target: float,
+    p_min: float = 0.05,
+    p_max: float = 0.85,
+    beta: float = 1.5,
+    w_entropy: float = 1.0,
+    w_v_var: float = 1.0,
+    w_td_jump: float = 1.5,
+    mode: str = "uncertainty",
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Allocate per-state full-search probabilities by rule-free uncertainty while preserving batch expectation."""
+    n_slots = int(legal_masks.shape[0])
+    out_p = np.zeros((n_slots,), dtype=np.float64)
+    stats_zero = {
+        "sp_unc_p_mean": 0.0,
+        "sp_unc_entropy_mean": 0.0,
+        "sp_unc_v_var_mean": 0.0,
+        "sp_unc_td_jump_mean": 0.0,
+    }
+    if n_slots == 0:
+        return out_p, stats_zero
+
+    legal = np.asarray(legal_masks, dtype=bool)
+    n_legal = legal.sum(axis=-1)
+    multi = n_legal >= 2
+    m_cnt = int(multi.sum())
+    if m_cnt == 0 or float(p_target) <= 0.0:
+        return out_p, stats_zero
+
+    lp = np.asarray(log_pi, dtype=np.float64)
+    lp_m = np.where(legal, np.where(np.isfinite(lp), lp, -60.0), -1e9)
+    row_max = np.max(lp_m, axis=-1, keepdims=True)
+    exp_p = np.where(legal, np.exp(np.clip(lp_m - row_max, -60.0, 0.0)), 0.0)
+    sum_p = np.maximum(exp_p.sum(axis=-1, keepdims=True), 1e-12)
+    pi_probs = np.where(legal, exp_p / sum_p, 0.0)
+
+    ent = -np.sum(np.where(legal, pi_probs * np.log(np.maximum(pi_probs, 1e-12)), 0.0), axis=-1)
+    denom = np.where(multi, np.log(np.maximum(n_legal.astype(np.float64), 2.0)), 1.0)
+    h_norm = np.where(multi, np.clip(ent / denom, 0.0, 1.0), 0.0)
+
+    var_c = np.clip(np.asarray(v_var, dtype=np.float64), 0.0, 1.0)
+    vm_c = np.asarray(v_mean, dtype=np.float64)
+    pv_c = np.asarray(prev_v_raw, dtype=np.float64)
+    hpv = np.asarray(has_prev_v, dtype=bool)
+    td_jump = np.where(hpv, np.clip(0.5 * np.abs(vm_c + pv_c), 0.0, 1.0), 0.0)
+
+    if str(mode) == "uncertainty_v2":
+        top2 = np.partition(lp_m, -2, axis=-1)[:, -2:]
+        margin_top2 = np.clip(top2[:, 1] - top2[:, 0], 0.0, 30.0)
+        ambig_top2 = np.where(multi, np.exp(-margin_top2), 0.0)
+        u_all = float(w_entropy) * ambig_top2 + 0.5 * float(w_v_var) * var_c + 2.0 * float(w_td_jump) * td_jump
+    else:
+        u_all = float(w_entropy) * h_norm + float(w_v_var) * var_c + float(w_td_jump) * td_jump
+    u_m = u_all[multi]
+    mu = float(np.mean(u_m))
+    sd = max(float(np.std(u_m)), 1e-6)
+    z_m = (u_m - mu) / sd
+
+    lo_p = max(0.0, min(1.0, float(p_min)))
+    hi_p = max(lo_p, min(1.0, float(p_max)))
+    target_sum = float(np.clip(float(n_slots) * float(p_target), m_cnt * lo_p, m_cnt * hi_p))
+    if hi_p - lo_p <= 1e-12:
+        p_m = np.full((m_cnt,), lo_p, dtype=np.float64)
+    else:
+        lo_b, hi_b = -16.0, 16.0
+        scaled_z = float(beta) * z_m
+        for _ in range(24):
+            mid = 0.5 * (lo_b + hi_b)
+            sig = 1.0 / (1.0 + np.exp(-np.clip(scaled_z + mid, -60.0, 60.0)))
+            cand = np.clip(lo_p + (hi_p - lo_p) * sig, lo_p, hi_p)
+            if float(cand.sum()) < target_sum:
+                lo_b = mid
+            else:
+                hi_b = mid
+        mid = 0.5 * (lo_b + hi_b)
+        sig = 1.0 / (1.0 + np.exp(-np.clip(scaled_z + mid, -60.0, 60.0)))
+        p_m = np.clip(lo_p + (hi_p - lo_p) * sig, lo_p, hi_p)
+
+    out_p[multi] = p_m
+    stats = {
+        "sp_unc_p_mean": float(out_p.mean()),
+        "sp_unc_entropy_mean": float(h_norm[multi].mean()),
+        "sp_unc_v_var_mean": float(var_c[multi].mean()),
+        "sp_unc_td_jump_mean": float(td_jump[multi].mean()),
+    }
+    return out_p, stats
+
+
+def _compute_outcome_var_from_out(out_all: dict[str, torch.Tensor], v_all_np: np.ndarray) -> np.ndarray:
+    """Compute bounded scalar outcome variance from WDL/value logits (fallback 1 - v^2)."""
+    if "v_logits" in out_all:
+        vl = out_all["v_logits"].float()
+        n_bins = int(vl.shape[-1])
+        if n_bins == 3:
+            p = torch.softmax(vl, dim=-1).cpu().numpy()
+            return np.clip((p[:, 0] + p[:, 2]) - np.square(p[:, 2] - p[:, 0]), 0.0, 1.0)
+        if n_bins >= 2:
+            p = torch.softmax(vl, dim=-1).cpu().numpy()
+            c = np.linspace(-1.0, 1.0, n_bins, dtype=np.float64)[None, :]
+            e_m = np.sum(p * c, axis=-1)
+            return np.clip(np.sum(p * (c * c), axis=-1) - e_m * e_m, 0.0, 1.0)
+    return np.clip(1.0 - np.square(v_all_np.astype(np.float64)), 0.0, 1.0)
+
+
+def _sample_fast_moves_from_out(
+    out_fast: dict[str, torch.Tensor],
+    msk_dev: torch.Tensor,
+    slots: list[dict],
+    game: Game,
+    *,
+    use_fast_temp: bool,
+    temp_early: float,
+    temp_end: float,
+    temp_halflife: float,
+    track_draw_raw: bool,
+) -> tuple[list[int], list[float], list[float] | None]:
+    """Sample M=1 fast-step actions and extract raw value/draw predictions from cached network output."""
+    v_fast_list = out_fast["v"].float().cpu().tolist()
+    dr_fast_list = (
+        torch.softmax(out_fast["v_logits"].float(), dim=-1)[:, 1].cpu().tolist()
+        if (track_draw_raw and "v_logits" in out_fast)
+        else None
+    )
+    if use_fast_temp:
+        temps_np = np.array(
+            [
+                compute_fast_move_temp(
+                    int(sl["start_ply"]) + len(sl["tokens"]),
+                    temp_early=temp_early,
+                    temp_end=temp_end,
+                    halflife=temp_halflife,
+                    board_rows=game.rows,
+                    board_cols=game.cols,
+                )
+                for sl in slots
+            ],
+            dtype=np.float32,
+        )
+        temps_t = torch.from_numpy(temps_np).to(msk_dev.device).unsqueeze(1)
+        u_f = out_fast["u"].float()
+        scaled_u = (u_f / temps_t.clamp(min=1e-4)).masked_fill(~msk_dev, -float("inf"))
+        probs_t = torch.softmax(scaled_u, dim=-1).masked_fill(~msk_dev, 0.0)
+        greedy_mask = temps_t.squeeze(1) <= 1e-4
+        if bool(greedy_mask.any().item()):
+            g_acts = u_f.masked_fill(~msk_dev, -float("inf")).argmax(dim=-1)
+            g_oh = torch.zeros_like(probs_t)
+            g_oh.scatter_(1, g_acts.unsqueeze(1), 1.0)
+            g_oh = g_oh.masked_fill(~msk_dev, 0.0)
+            probs_t = torch.where(greedy_mask.unsqueeze(1), g_oh, probs_t)
+        row_s = probs_t.sum(dim=-1, keepdim=True)
+        bad = (row_s <= 0.0) | (~torch.isfinite(row_s))
+    else:
+        probs_t = out_fast["pi"].float().masked_fill(~msk_dev, 0.0)
+        row_s = probs_t.sum(dim=-1, keepdim=True)
+        bad = row_s <= 0.0
+    if bool(bad.any().item()):
+        m_f = msk_dev.float()
+        probs_t = torch.where(bad, m_f / m_f.sum(dim=-1, keepdim=True).clamp(min=1.0), probs_t)
+    sampled = torch.multinomial(probs_t, 1).squeeze(1).cpu().tolist()
+    return sampled, v_fast_list, dr_fast_list
+
+
+def train_gumbel_az(
+    game: Game,
+    cfg: PBBVWConfig,
+    *,
+    seed: int,
+    rounds: int,
+    evals_per_round: int,
+    train_steps_per_round: int,
+    device: torch.device,
+    save_dir: Path | None = None,
+    arm_name: str = "gumbel_az_l1",
+    milestone_evals: tuple[int, ...] = (),
+    eval_every: int = 4,
+    checkpoint_every: int = 0,
+    resume: bool = False,
+    stop_after_round: int = 0,
+    external_restart_states: list[tuple] | None = None,
+    external_restart_prob: float = 0.0,
+    round_callback=None,
+) -> dict:
+    """Modern Gumbel AlphaZero / PB-Gumbel-DAG baseline: Sequential Halving + [L,U] pruning + DAG + EWS-Flow + RGSC + HL-Gauss."""
+    _assert_dag_allowed(game, cfg.use_dag)
+    if int(stop_after_round) < 0:
+        raise ValueError(f"stop_after_round must be >= 0, got {stop_after_round!r}")
+    end_round = min(int(rounds), int(stop_after_round)) if int(stop_after_round) > 0 else int(rounds)
+    if cfg.field_balance_mode not in ("fixed", "grad_norm", "interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema"):
+        raise ValueError(f"Unsupported field_balance_mode: {cfg.field_balance_mode!r}")
+    if cfg.intra_scale_mode not in ("root", "prop"):
+        raise ValueError(f"Unsupported intra_scale_mode: {cfg.intra_scale_mode!r}")
+    if cfg.value_target_mode not in ("mix50", "truncate_fast_boot", "td_lambda_full", "vmix"):
+        raise ValueError(f"Unsupported value_target_mode: {cfg.value_target_mode!r}")
+    if str(cfg.p_full_mode) not in ("uniform", "uncertainty", "uncertainty_v2"):
+        raise ValueError(f"Unsupported p_full_mode: {cfg.p_full_mode!r}")
+    if int(cfg.n_evals_fast) < 1:
+        raise ValueError(f"n_evals_fast must be >= 1, got {cfg.n_evals_fast!r}")
+    if cfg.adaptive_loop_root_iters is not None and int(cfg.adaptive_loop_root_iters) < 1:
+        raise ValueError(f"adaptive_loop_root_iters must be >= 1, got {cfg.adaptive_loop_root_iters!r}")
+    if cfg.adaptive_loop_leaf_iters is not None and int(cfg.adaptive_loop_leaf_iters) < 1:
+        raise ValueError(f"adaptive_loop_leaf_iters must be >= 1, got {cfg.adaptive_loop_leaf_iters!r}")
+    if str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2") and int(cfg.n_evals_fast) != 1:
+        raise ValueError(f"p_full_mode='uncertainty' requires n_evals_fast == 1, got {cfg.n_evals_fast!r}")
+    lr_horizon = int(cfg.lr_total_rounds) if int(cfg.lr_total_rounds) > 0 else int(rounds)
+    if lr_horizon < int(rounds):
+        raise ValueError(f"lr_total_rounds={lr_horizon} must be >= rounds={rounds}")
+    _compute_lr_multiplier(
+        0,
+        max(1, lr_horizon),
+        schedule=cfg.lr_schedule,
+        min_ratio=cfg.lr_min_ratio,
+        warmup_rounds=cfg.lr_warmup_rounds,
+    )
+    if int(cfg.swa_every) < 1:
+        raise ValueError(f"swa_every must be >= 1, got {cfg.swa_every!r}")
+    if int(cfg.swa_start_round) < 0:
+        raise ValueError(f"swa_start_round must be >= 0, got {cfg.swa_start_round!r}")
+    if int(cfg.root_buf_cap) < 0 or (0 < int(cfg.root_buf_cap) < 16):
+        raise ValueError(f"root_buf_cap must be 0 (auto) or >= 16, got {cfg.root_buf_cap!r}")
+    if not (0.0 <= float(cfg.gate_min_floor) < (1.0 / 3.0)):
+        raise ValueError(f"gate_min_floor must be in [0.0, 1/3), got {cfg.gate_min_floor!r}")
+    if float(cfg.gate_weight_decay) < 0.0:
+        raise ValueError(f"gate_weight_decay must be >= 0.0, got {cfg.gate_weight_decay!r}")
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
+    diag_rng = np.random.default_rng(seed + 100003)
+    loop_depth_rng = np.random.default_rng(seed + 314159)
+    amp_dtype, use_scaler = select_amp_dtype(device, allow_fp16=cfg.allow_fp16)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    d4 = maybe_d4_symmetry(game) if cfg.use_d4 else None
+    tau_m = 1.0
+
+    az_bt_kwargs: dict = dict(
+        d_model=cfg.d_model, n_heads=cfg.n_heads, depth=cfg.depth,
+        enable_work_head=cfg.use_ews_flow, detach_work_head=not cfg.use_ews_flow,
+        arch=cfg.arch, value_bins=cfg.value_bins, pass_token_mode=cfg.pass_token_mode,
+        enable_aux_heads=cfg.enable_aux_heads, score_bins=cfg.score_bins,
+        cond_mode=cfg.cond_mode, cond_start_layer=cfg.cond_start_layer,
+        cond_norm=cfg.cond_norm,
+        n_experts=cfg.n_experts, lora_rank=cfg.lora_rank, n_buckets=cfg.n_buckets,
+        use_grad_checkpoint=bool(cfg.use_grad_checkpoint),
+        rule_cond_modes=int(getattr(game, "rule_cond_modes", 0)),
+    )
+    if str(cfg.arch).startswith(("u_", "h_")):
+        az_bt_kwargs["pos_mode"] = cfg.pos_mode
+        az_bt_kwargs["edge_dist_k"] = int(cfg.edge_dist_k)
+        az_bt_kwargs["loop_mid_iters"] = cfg.loop_mid_iters
+        az_bt_kwargs["d_outer_override"] = int(cfg.d_model)
+        az_bt_kwargs["n_heads_override"] = int(cfg.n_heads)
+        az_bt_kwargs["stem_mode"] = str(cfg.stem_mode)
+        az_bt_kwargs["gate_min_floor"] = float(cfg.gate_min_floor)
+        if cfg.d_inner_override is not None:
+            az_bt_kwargs["d_inner_override"] = int(cfg.d_inner_override)
+        if cfg.n_outer_override is not None:
+            az_bt_kwargs["n_outer_override"] = int(cfg.n_outer_override)
+        if cfg.ffn_hidden_override is not None:
+            az_bt_kwargs["ffn_hidden_override"] = int(cfg.ffn_hidden_override)
+    model = BoardTransformer(game, **az_bt_kwargs).to(device)
+    if cfg.adaptive_loop_root_iters is not None:
+        model.adaptive_loop_root_iters = int(cfg.adaptive_loop_root_iters)
+    if cfg.adaptive_loop_leaf_iters is not None:
+        model.adaptive_loop_leaf_iters = int(cfg.adaptive_loop_leaf_iters)
+    compile_train_active = False
+    if cfg.compile_train and device.type == "cuda" and hasattr(torch, "compile"):
+        _bump_dynamo_recompile_limit(128)
+        ft_cfg = getattr(getattr(torch, "_functorch", None), "config", None)
+        if ft_cfg is not None and hasattr(ft_cfg, "backward_pass_autocast"):
+            ft_cfg.backward_pass_autocast = "off"
+        compile_train_active = bool(model.enable_train_outer_compile(mode=cfg.compile_train_mode))
+    eval_model = (
+        CompiledEvalWrapper(model, mode=cfg.compile_eval_mode)
+        if (cfg.compile_eval and device.type == "cuda" and hasattr(torch, "compile"))
+        else model
+    )
+    compile_eval_active = isinstance(eval_model, CompiledEvalWrapper)
+    is_iface_mode = cfg.field_balance_mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema")
+    if cfg.field_balance_mode in ("rmsnorm_cos", "rmsnorm_cos_ema") and not isinstance(getattr(model, "final_norm", None), RMSNorm):
+        raise ValueError(
+            f"field_balance_mode={cfg.field_balance_mode!r} requires final_norm to be RMSNorm (got {type(getattr(model, 'final_norm', None)).__name__} under arch={cfg.arch!r})"
+        )
+    if is_iface_mode and (
+        (cfg.use_ews_flow and cfg.ews_weight > 0.0)
+        or (cfg.enable_aux_heads and (cfg.score_loss_weight > 0.0 or cfg.st_value_weight > 0.0 or cfg.opp_policy_weight > 0.0))
+    ):
+        raise ValueError("Interface modes ('interface_fixed', 'rmsnorm_cos', 'rmsnorm_cos_ema') require clean root main_loss without EWS/aux head root terms")
+    blocks_attr = getattr(model, "blocks", None) or getattr(model, "outer_blocks", None)
+    trunk_params = [
+        p
+        for p in (
+            blocks_attr[-1].parameters()
+            if blocks_attr is not None and len(blocks_attr) > 0
+            else model.parameters()
+        )
+        if p.requires_grad
+    ]
+    field_head_ids = {id(p) for p in model.field_head.parameters()}
+    non_field_params = [p for p in model.parameters() if p.requires_grad and id(p) not in field_head_ids]
+    field_head_params = [p for p in model.field_head.parameters() if p.requires_grad]
+    if cfg.optimizer == "muon":
+        optimizer = build_hybrid_muon_adamw(
+            model, muon_lr=cfg.muon_lr, adamw_lr=cfg.lr,
+            weight_decay=cfg.weight_decay, muon_weight_decay=cfg.muon_wd,
+            gate_lr_mult=cfg.gate_lr_mult,
+            gate_weight_decay=cfg.gate_weight_decay,
+        )
+    elif cfg.optimizer == "adamw":
+        optimizer = _build_adamw_optimizer(
+            model,
+            lr=cfg.lr,
+            weight_decay=cfg.weight_decay,
+            gate_lr_mult=cfg.gate_lr_mult,
+            gate_weight_decay=cfg.gate_weight_decay,
+        )
+    else:
+        raise ValueError(f"Unsupported optimizer: {cfg.optimizer!r}")
+    base_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
+    opt_group_names = [str(pg.get("group_name", f"g{i}")) for i, pg in enumerate(optimizer.param_groups)]
+    opt_group_param_counts = [len(pg["params"]) for pg in optimizer.param_groups]
+    swa_enabled = int(cfg.swa_scale) > 0
+    swa_scale = int(cfg.swa_scale)
+    swa_every = int(cfg.swa_every)
+    swa_start = max(1, int(cfg.swa_start_round))
+    swa_count = 0
+    swa_params: list[torch.Tensor] | None = None
+
+    # Match total gradient rows per step cleanly (node_batch_size + td_batch_size)
+    gumbel_batch_size = int(cfg.node_batch_size + cfg.td_batch_size)
+    buf_cap = int(cfg.root_buf_cap) if cfg.root_buf_cap > 0 else max(
+        cfg.node_buf_maxlen * 3 if cfg.train_fast_value_field else cfg.node_buf_maxlen,
+        200000,
+    )
+    store_opp = bool(cfg.enable_aux_heads and cfg.opp_policy_weight > 0.0)
+    store_intra = bool(cfg.intra_tree_policy)
+    buf = RootReplayBuffer(buf_cap, game.n_cells, game.n_actions, store_opp_pi=store_opp, store_intra=store_intra)
+    rgsc_pool = RegretStatePool(4096) if cfg.rgsc_prob > 0.0 else None
+
+    def _new_slot(st, start_ply: int) -> dict:
+        return {
+            "state": st, "start_ply": start_ply, "states": [],
+            "tokens": [], "masks": [], "pis": [], "vmix": [], "vraw": [],
+            "draw_raw": [], "log_work": [], "kl": [], "is_full": [],
+            "intra_tokens": [], "intra_masks": [], "intra_pis": [], "intra_w": [],
+        }
+
+    flop_ledger = FlopLedger.for_model(model, game, cfg)
+    iface_tracker = InterfaceGradTracker(model.d_model)
+    use_field = is_iface_mode or (cfg.field_balance_mode == "grad_norm") or (cfg.field_weight > 0.0)
+    use_two_fold = bool(cfg.two_fold_replay or cfg.field_balance_mode in ("rmsnorm_cos", "rmsnorm_cos_ema", "interface_fixed"))
+    runner = _GumbelStepRunner(
+        model=model,
+        optimizer=optimizer,
+        scaler=scaler,
+        cfg=cfg,
+        device=device,
+        amp_dtype=amp_dtype,
+        use_scaler=use_scaler,
+        is_iface_mode=is_iface_mode,
+        use_field=use_field,
+        trunk_params=trunk_params,
+        non_field_params=non_field_params,
+        field_head_params=field_head_params,
+        iface_tracker=iface_tracker,
+        flop_ledger=flop_ledger,
+    )
+    start_round = 0
+    wall_offset = 0.0
+    cum_evals = 0
+    train_rows = 0
+    n_trajs = 0
+    traj_counter = 0
+    total_dag_hits = 0
+    rgsc_restarts = 0
+    ext_restarts = 0
+
+    def _spawn_restart_slot(*, allow_rgsc: bool) -> dict:
+        nonlocal ext_restarts, rgsc_restarts
+        if external_restart_states and float(external_restart_prob) > 0.0 and float(rng.random()) < float(external_restart_prob):
+            es_state, es_ply = external_restart_states[int(rng.integers(0, len(external_restart_states)))]
+            ext_restarts += 1
+            return _new_slot(es_state, int(es_ply))
+        if allow_rgsc and rgsc_pool is not None and len(rgsc_pool) >= 32 and float(rng.random()) < cfg.rgsc_prob:
+            rs_state, rs_ply = rgsc_pool.sample(rng)
+            rgsc_restarts += 1
+            return _new_slot(rs_state, rs_ply)
+        return _new_slot(game.initial_state(), 0)
+
+    sp_slots = [_spawn_restart_slot(allow_rgsc=False) for _ in range(cfg.n_parallel_sp)]
+    wall_start = perf_counter()
+    history: list[dict] = []
+    saved_milestones: set[int] = set()
+    saved_swa_milestones: set[int] = set()
+    milestone_records: dict[str, dict] = {}
+    latest_loss = 0.0
+    intra_trees_seen = 0
+    intra_valid_trees = 0
+    intra_n1_trees = 0
+    intra_w_sum = 0.0
+    intra_elig_sum = 0
+    grad_ratio_field_to_v = 0.0
+    grad_ratio_field_to_main = 0.0
+    grad_ratio_intra_to_root = 0.0
+    eff_tau_schedule_evals = int(cfg.tau_schedule_evals)
+    prev_tau_play: float | None = None
+
+    resume_fp = (save_dir / f"{game.name}_{arm_name}_resume.pt") if save_dir is not None else None
+    resumed = bool(resume and resume_fp is not None and resume_fp.exists())
+    ms_file_pat = re.compile(
+        rf"^{re.escape(game.name)}_{re.escape(arm_name)}_e([0-9]+)(_swa)?\.pt$"
+    )
+    if resumed and resume_fp is not None:
+        ck = torch.load(resume_fp, map_location=device, weights_only=False)
+        _validate_gumbel_resume(
+            ck,
+            cfg,
+            rounds=rounds,
+            lr_horizon=lr_horizon,
+            evals_per_round=evals_per_round,
+            train_steps_per_round=train_steps_per_round,
+            base_lrs=base_lrs,
+            swa_enabled=swa_enabled,
+            opt_group_names=opt_group_names,
+            opt_group_param_counts=opt_group_param_counts,
+        )
+        ck_round = int(ck.get("round", 0))
+        if "buf" in ck:
+            buf.load_state_dict(ck["buf"])
+        model.load_state_dict(ck["model"])
+        optimizer.load_state_dict(ck["optimizer"])
+        if "scaler" in ck and use_scaler and isinstance(ck["scaler"], dict) and len(ck["scaler"]) > 0:
+            scaler.load_state_dict(ck["scaler"])
+        if rgsc_pool is not None and "rgsc_pool" in ck:
+            rgsc_pool.load_state_dict(ck["rgsc_pool"])
+        if "sp_slots" in ck:
+            sp_slots = ck["sp_slots"]
+            for sl in sp_slots:
+                sl.setdefault("draw_raw", [0.0] * len(sl.get("vraw", ())))
+        start_round = ck_round
+        wall_offset = float(ck.get("wall_seconds", 0.0))
+        cum_evals = int(ck.get("cum_evals", 0))
+        train_rows = int(ck.get("train_rows", 0))
+        flop_ledger.load_state_dict(ck, fallback_evals=cum_evals, fallback_train_rows=train_rows)
+        iface_tracker.load_state_dict(ck, device)
+        n_trajs = int(ck.get("n_trajs", 0))
+        traj_counter = int(ck.get("traj_counter", n_trajs))
+        total_dag_hits = int(ck.get("total_dag_hits", 0))
+        rgsc_restarts = int(ck.get("rgsc_restarts", 0))
+        ext_restarts = int(ck.get("ext_restarts", 0))
+        history = list(ck.get("history", []))
+        saved_milestones = set(int(x) for x in ck.get("saved_milestones", []))
+        if milestone_evals:
+            missed_ms = sorted(
+                int(ms)
+                for ms in milestone_evals
+                if int(ms) > 0
+                and int(ms) <= cum_evals
+                and (
+                    int(ms) not in saved_milestones
+                    or (save_dir is not None and not (save_dir / f"{game.name}_{arm_name}_e{int(ms)}.pt").exists())
+                )
+            )
+            if missed_ms:
+                raise ValueError(
+                    f"Cannot retroactively request or recover missing milestone(s) {missed_ms} on resume at cum_evals={cum_evals}"
+                )
+        latest_loss = float(ck.get("latest_loss", 0.0))
+        intra_trees_seen = int(ck.get("intra_trees_seen", 0))
+        intra_valid_trees = int(ck.get("intra_valid_trees", 0))
+        intra_n1_trees = int(ck.get("intra_n1_trees", 0))
+        intra_w_sum = float(ck.get("intra_w_sum", 0.0))
+        intra_elig_sum = int(ck.get("intra_elig_sum", 0))
+        grad_ratio_field_to_v = float(ck.get("grad_ratio_field_to_v", 0.0))
+        grad_ratio_field_to_main = float(ck.get("grad_ratio_field_to_main", 0.0))
+        grad_ratio_intra_to_root = float(ck.get("grad_ratio_intra_to_root", 0.0))
+        if cfg.field_balance_mode == "grad_norm" and ck.get("field_eff_weight") is not None:
+            runner.field_eff_weight = float(ck["field_eff_weight"])
+        runner.field_balance_step = int(ck.get("field_balance_step", 0))
+        if "base_lrs" in ck and isinstance(ck["base_lrs"], (list, tuple)) and len(ck["base_lrs"]) == len(optimizer.param_groups):
+            base_lrs = [float(x) for x in ck["base_lrs"]]
+        if eff_tau_schedule_evals <= 0 and int(ck.get("tau_schedule_evals", 0)) > 0:
+            eff_tau_schedule_evals = int(ck["tau_schedule_evals"])
+        if ck.get("last_tau_play") is not None:
+            prev_tau_play = float(ck["last_tau_play"])
+        swa_count = int(ck.get("swa_count", 0))
+        if swa_enabled and ck.get("swa_params") is not None:
+            swa_params = [t.to(device=device, dtype=torch.float32).clone() for t in ck["swa_params"]]
+        if ck.get("train_steps_by_iters"):
+            runner.train_steps_by_iters = {int(k): int(v) for k, v in ck["train_steps_by_iters"].items()}
+        if ck.get("attempted_steps_by_iters"):
+            runner.attempted_steps_by_iters = {int(k): int(v) for k, v in ck["attempted_steps_by_iters"].items()}
+        runner.skipped_nonfinite_steps = int(ck.get("skipped_nonfinite_steps", 0))
+        runner.train_root_rows = int(ck.get("train_root_rows", 0))
+        runner.train_intra_rows = int(ck.get("train_intra_rows", 0))
+        if isinstance(ck.get("milestone_records"), dict):
+            milestone_records = {str(k): dict(v) for k, v in ck["milestone_records"].items()}
+        if "saved_swa_milestones" in ck:
+            saved_swa_milestones = set(ck["saved_swa_milestones"])
+        elif swa_params is not None:
+            for ms in saved_milestones:
+                if not (save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt").exists():
+                    continue
+                before = [h for h in history if h["cum_nn_evals"] < ms]
+                after = next((h for h in history if h["cum_nn_evals"] >= ms), None)
+                if after and after.get("swa_count") == 0:
+                    continue
+                last = before[-1] if before else {"round": 0, "swa_count": 0}
+                if last.get("swa_count", 0) > 0 or (
+                    after and after.get("swa_count", 0) > 0 and after["round"] == last["round"] + 1
+                ):
+                    saved_swa_milestones.add(ms)
+                else:
+                    raise ValueError(f"Legacy checkpoint cannot establish SWA provenance at milestone {ms}")
+        if "torch_rng_state" in ck:
+            torch.set_rng_state(ck["torch_rng_state"].cpu())
+            if device.type == "cuda" and "cuda_rng_state" in ck:
+                try:
+                    torch.cuda.set_rng_state(ck["cuda_rng_state"].cpu(), device)
+                except RuntimeError as exc:
+                    print(f"[resume] cuda_rng_state incompatible across devices ({exc}); seeding deterministically", flush=True)
+                    torch.cuda.manual_seed(seed + start_round * 9973)
+            if "np_global_rng_state" in ck:
+                np.random.set_state(ck["np_global_rng_state"])
+            if "gen_rng_state" in ck:
+                rng.bit_generator.state = ck["gen_rng_state"]
+            if "diag_rng_state" in ck:
+                diag_rng.bit_generator.state = ck["diag_rng_state"]
+            if "loop_depth_rng_state" in ck:
+                loop_depth_rng.bit_generator.state = ck["loop_depth_rng_state"]
+        else:
+            torch.manual_seed(seed + start_round * 9973)
+            np.random.seed(seed + start_round * 9973)
+            rng = np.random.default_rng(seed + start_round * 9973)
+        print(
+            f"[resume] {game.name}|{arm_name} from round={start_round}/{rounds} "
+            f"evals={cum_evals} rows={train_rows} buf={buf.size}",
+            flush=True,
+        )
+
+    if save_dir is not None:
+        prefix = f"{game.name}_{arm_name}"
+        begin_artifact_update(save_dir, prefix)
+        if not resumed:
+            (save_dir / f"{prefix}.pt").unlink(missing_ok=True)
+            resume_fp.unlink(missing_ok=True)
+        if swa_params is None:
+            (save_dir / f"{prefix}_swa.pt").unlink(missing_ok=True)
+        for path in save_dir.iterdir():
+            match = ms_file_pat.fullmatch(path.name)
+            if match and path.is_file():
+                valid = saved_swa_milestones if match.group(2) else saved_milestones
+                if int(match.group(1)) not in valid:
+                    path.unlink()
+
+    def _trunk_grad_norm(loss_t: torch.Tensor, params: list[torch.Tensor], *, retain_graph: bool) -> float:
+        if not loss_t.requires_grad:
+            return 0.0
+        grads = torch.autograd.grad(loss_t, params, retain_graph=retain_graph, allow_unused=True)
+        sq = 0.0
+        for g in grads:
+            if g is not None:
+                v = g.detach().float()
+                sq += float((v * v).sum().item())
+        return float(sq ** 0.5)
+
+    cur_lr = float(optimizer.param_groups[0]["lr"])
+    cur_tau_play = float(prev_tau_play) if prev_tau_play is not None else float(cfg.tau_play_start)
+    hb_path_str = os.environ.get("TENGEN_ROUNDS_JSONL", "").strip()
+    hb_path = Path(hb_path_str) if hb_path_str else None
+    _stop_requested = False
+    _is_main_thread = threading.current_thread() is threading.main_thread()
+    _prev_sigterm = None
+    if _is_main_thread:
+        def _on_sigterm(_signum, _frame) -> None:
+            nonlocal _stop_requested
+            _stop_requested = True
+
+        _prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
+    def _save_round_resume(r_done: int) -> None:
+        if save_dir is None:
+            return
+        ck_obj = {
+            "round": r_done,
+            "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict(),
+            "buf": buf.state_dict(),
+            "sp_slots": sp_slots,
+            "cum_evals": int(cum_evals),
+            "train_rows": int(train_rows),
+            **flop_ledger.state_dict(),
+            "intra_tree_policy": bool(cfg.intra_tree_policy),
+            "intra_scale_mode": str(cfg.intra_scale_mode),
+            "intra_tree_min_visits": int(cfg.intra_tree_min_visits),
+            "n_trajs": int(n_trajs),
+            "traj_counter": int(traj_counter),
+            "total_dag_hits": int(total_dag_hits),
+            "rgsc_restarts": int(rgsc_restarts),
+            "ext_restarts": int(ext_restarts),
+            "history": history,
+            "saved_milestones": sorted(saved_milestones),
+            "saved_swa_milestones": sorted(saved_swa_milestones),
+            "train_steps": int(train_steps_per_round),
+            "evals_per_round": int(evals_per_round),
+            "latest_loss": float(latest_loss),
+            "intra_trees_seen": int(intra_trees_seen),
+            "intra_valid_trees": int(intra_valid_trees),
+            "intra_n1_trees": int(intra_n1_trees),
+            "intra_w_sum": float(intra_w_sum),
+            "intra_elig_sum": int(intra_elig_sum),
+            "field_eff_weight": float(runner.field_eff_weight or 0.0),
+            "field_balance_step": int(runner.field_balance_step),
+            "grad_ratio_field_to_v": float(grad_ratio_field_to_v),
+            "grad_ratio_field_to_main": float(grad_ratio_field_to_main),
+            "grad_ratio_intra_to_root": float(grad_ratio_intra_to_root),
+            **iface_tracker.state_dict(),
+            "planned_rounds": int(lr_horizon),
+            "base_lrs": list(base_lrs),
+            "opt_group_names": list(opt_group_names),
+            "opt_group_param_counts": list(opt_group_param_counts),
+            "tau_schedule_evals": int(eff_tau_schedule_evals),
+            "last_tau_play": float(cur_tau_play),
+            "lr_schedule": str(cfg.lr_schedule),
+            "lr_min_ratio": float(cfg.lr_min_ratio),
+            "lr_warmup_rounds": int(cfg.lr_warmup_rounds),
+            "gate_lr_mult": float(cfg.gate_lr_mult),
+            "gate_weight_decay": float(cfg.gate_weight_decay),
+            "gate_min_floor": float(cfg.gate_min_floor),
+            "swa_scale": int(cfg.swa_scale),
+            "swa_every": int(cfg.swa_every),
+            "swa_start_round": int(cfg.swa_start_round),
+            "swa_count": int(swa_count),
+            "swa_params": [t.detach().cpu() for t in swa_params] if swa_params is not None else None,
+            "torch_rng_state": torch.get_rng_state().cpu(),
+            "np_global_rng_state": np.random.get_state(),
+            "gen_rng_state": rng.bit_generator.state,
+            "diag_rng_state": diag_rng.bit_generator.state,
+            "loop_depth_rng_state": loop_depth_rng.bit_generator.state,
+        }
+        if device.type == "cuda":
+            ck_obj["cuda_rng_state"] = torch.cuda.get_rng_state(device).cpu()
+        if rgsc_pool is not None:
+            ck_obj["rgsc_pool"] = rgsc_pool.state_dict()
+        if cfg.promote_voluntary_end_fast:
+            ck_obj["promote_voluntary_end_fast"] = True
+        if int(cfg.n_evals_fast) != 1:
+            ck_obj["n_evals_fast"] = int(cfg.n_evals_fast)
+        if cfg.fast_search_add_gumbel:
+            ck_obj["fast_search_add_gumbel"] = True
+        if float(cfg.fast_move_temp_early) != 0.0:
+            ck_obj["fast_move_temp_early"] = float(cfg.fast_move_temp_early)
+        if float(cfg.fast_move_temp_end) != 0.0:
+            ck_obj["fast_move_temp_end"] = float(cfg.fast_move_temp_end)
+        if float(cfg.fast_move_temp_halflife) != 0.0:
+            ck_obj["fast_move_temp_halflife"] = float(cfg.fast_move_temp_halflife)
+        if str(cfg.p_full_mode) != "uniform":
+            ck_obj["p_full_mode"] = str(cfg.p_full_mode)
+        if str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2"):
+            ck_obj["unc_p_min"] = float(cfg.unc_p_min)
+            ck_obj["unc_p_max"] = float(cfg.unc_p_max)
+            ck_obj["unc_beta"] = float(cfg.unc_beta)
+            ck_obj["unc_w_entropy"] = float(cfg.unc_w_entropy)
+            ck_obj["unc_w_v_var"] = float(cfg.unc_w_v_var)
+            ck_obj["unc_w_td_jump"] = float(cfg.unc_w_td_jump)
+        if str(cfg.value_target_mode) != "mix50":
+            ck_obj["value_target_mode"] = str(cfg.value_target_mode)
+            ck_obj["value_td_lambda"] = float(cfg.value_td_lambda)
+        if not math.isclose(float(cfg.tau_play_start), 0.55, rel_tol=1e-9, abs_tol=1e-12):
+            ck_obj["tau_play_start"] = float(cfg.tau_play_start)
+        if not math.isclose(float(cfg.tau_play_end), 0.12, rel_tol=1e-9, abs_tol=1e-12):
+            ck_obj["tau_play_end"] = float(cfg.tau_play_end)
+        ck_obj["arch"] = str(cfg.arch)
+        ck_obj["edge_dist_k"] = int(cfg.edge_dist_k)
+        ck_obj["loop_mid_iters"] = int(cfg.loop_mid_iters)
+        ck_obj["loop_train_iters"] = [int(x) for x in cfg.loop_train_iters]
+        ck_obj["loop_train_schedule"] = [[int(er), [int(d) for d in ds]] for er, ds in cfg.loop_train_schedule]
+        ck_obj["milestone_records"] = dict(milestone_records)
+        ck_obj["adaptive_loop_root_iters"] = int(cfg.adaptive_loop_root_iters) if cfg.adaptive_loop_root_iters is not None else None
+        ck_obj["adaptive_loop_leaf_iters"] = int(cfg.adaptive_loop_leaf_iters) if cfg.adaptive_loop_leaf_iters is not None else None
+        if cfg.arch in _LOOP_ARCHS and cfg.intra_tree_policy:
+            ck_obj["loop_intra_dispatch_version"] = int(_LOOP_INTRA_DISPATCH_VERSION)
+        if runner.train_steps_by_iters:
+            ck_obj["train_steps_by_iters"] = {str(k): int(v) for k, v in runner.train_steps_by_iters.items()}
+        if runner.attempted_steps_by_iters:
+            ck_obj["attempted_steps_by_iters"] = {str(k): int(v) for k, v in runner.attempted_steps_by_iters.items()}
+        if runner.skipped_nonfinite_steps > 0:
+            ck_obj["skipped_nonfinite_steps"] = int(runner.skipped_nonfinite_steps)
+        ck_obj["train_root_rows"] = int(runner.train_root_rows)
+        ck_obj["train_intra_rows"] = int(runner.train_intra_rows)
+        _save_resume_ckpt(save_dir / f"{game.name}_{arm_name}_resume.pt", ck_obj)
+
+    for r in range(start_round, end_round):
+        lr_mult = _compute_lr_multiplier(
+            r,
+            lr_horizon,
+            schedule=cfg.lr_schedule,
+            min_ratio=cfg.lr_min_ratio,
+            warmup_rounds=cfg.lr_warmup_rounds,
+        )
+        for pg, blr in zip(optimizer.param_groups, base_lrs):
+            pg["lr"] = blr * lr_mult
+        cur_lr = float(optimizer.param_groups[0]["lr"])
+        frac = min(1.0, float(cum_evals) / float(eff_tau_schedule_evals)) if eff_tau_schedule_evals > 0 else (r / max(1, rounds - 1))
+        tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
+        if cfg.tau_play_end <= cfg.tau_play_start and (resumed or r > start_round):
+            tau_play = min(cur_tau_play, float(tau_play))
+        cur_tau_play = float(tau_play)
+        round_evals = 0
+        round_root_evals = 0
+        round_leaf_evals = 0
+        round_sp_trajs = 0
+        round_sp_vol_term = 0
+        round_sp_lt60 = 0
+        round_sp_end_pieces: list[int] = []
+        round_sp_lengths: list[int] = []
+        round_sp_steps = 0
+        round_sp_fast_steps = 0
+        round_sp_vol_promos = 0
+        round_sp_vol_promo_pass_kept = 0
+        round_sp_vol_promo_evals = 0
+        round_sp_vol_promo_sec = 0.0
+        round_unc_slots = 0.0
+        round_unc_p_sum = 0.0
+        round_unc_h_sum = 0.0
+        round_unc_var_sum = 0.0
+        round_unc_td_sum = 0.0
+        use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
+        use_fast_temp = float(cfg.fast_move_temp_early) > 0.0 or float(cfg.fast_move_temp_end) > 0.0
+        track_draw_raw = str(cfg.value_target_mode) != "mix50" and int(cfg.value_bins) == 3
+        t_sp_loop0 = perf_counter()
+
+        model.eval()
+        while round_evals < evals_per_round:
+            rem = evals_per_round - round_evals
+            slot_cap = rem if int(cfg.n_evals_fast) <= 1 else max(1, (rem + int(cfg.n_evals_fast) - 1) // int(cfg.n_evals_fast))
+            batch_slots = sp_slots[:min(len(sp_slots), slot_cap)]
+            cur_states = [sl["state"] for sl in batch_slots]
+            round_sp_steps += len(batch_slots)
+
+            chosen_acts = [0] * len(batch_slots)
+            tok_map: dict[int, np.ndarray] = {}
+            msk_map: dict[int, np.ndarray] = {}
+            pi_map: dict[int, np.ndarray] = {}
+            vm_map: dict[int, float] = {}
+            vr_map: dict[int, float] = {}
+            dr_map: dict[int, float] = {}
+            lw_map: dict[int, float] = {}
+            kl_map: dict[int, float] = {}
+            is_full_map: dict[int, bool] = {}
+            itok_map: dict[int, np.ndarray] = {}
+            imsk_map: dict[int, np.ndarray] = {}
+            ipi_map: dict[int, np.ndarray] = {}
+            iw_map: dict[int, float] = {}
+            zero_itok = np.zeros((game.n_cells,), dtype=np.uint8)
+            zero_imsk = np.zeros((game.n_actions,), dtype=bool)
+            zero_ipi = np.zeros((game.n_actions,), dtype=np.float32)
+
+            def _run_full_and_populate(
+                target_idxs: list[int],
+                *,
+                reuse_tok_mask: bool = False,
+                precomputed_root_out: dict[str, torch.Tensor] | None = None,
+            ) -> tuple[int, list[int]]:
+                nonlocal round_evals, round_root_evals, round_leaf_evals, total_dag_hits
+                nonlocal intra_trees_seen, intra_valid_trees, intra_n1_trees, intra_w_sum, intra_elig_sum
+                t_states = [cur_states[i] for i in target_idxs]
+                t_kls: list[float] = []
+                t_draws: list[float] | None = [] if track_draw_raw else None
+                t_intra: dict[str, np.ndarray] = {}
+                t_best, t_pis, t_vmix, t_vraw, t_lw, ev_used, d_hits = gumbel_search_batch(
+                    game, t_states, eval_model, device,
+                    n_evals_per_root=cfg.n_evals_full,
+                    max_considered_actions=cfg.max_considered_actions,
+                    tau_model=tau_m,
+                    c_visit=cfg.c_visit, c_scale=cfg.c_scale,
+                    add_gumbel=True,
+                    use_proof_bounds=cfg.use_proof_bounds,
+                    use_dag=cfg.use_dag,
+                    return_stats=True,
+                    seed=int(rng.integers(1, 2**31 - 1)),
+                    amp_dtype=amp_dtype,
+                    out_kl_surprise=t_kls,
+                    out_intra=t_intra if store_intra else None,
+                    intra_min_visits=cfg.intra_tree_min_visits,
+                    intra_scale_mode=cfg.intra_scale_mode,
+                    intra_seed=int(rng.integers(1, 2**31 - 1)) if store_intra else None,
+                    out_draw_probs=t_draws,
+                    precomputed_root_out=precomputed_root_out,
+                )
+                round_evals += ev_used
+                r_ev = min(int(ev_used), len(target_idxs))
+                round_root_evals += r_ev
+                round_leaf_evals += int(ev_used) - r_ev
+                total_dag_hits += d_hits
+                if store_intra and t_intra:
+                    ws_f = t_intra["weights"]
+                    vis_f = t_intra["visits"]
+                    el_f = t_intra["eligible"]
+                    intra_trees_seen += int(ws_f.shape[0])
+                    intra_valid_trees += int((ws_f > 0.0).sum())
+                    intra_n1_trees += int(((ws_f > 0.0) & (vis_f == 1)).sum())
+                    intra_w_sum += float(ws_f.sum())
+                    intra_elig_sum += int(el_f.sum())
+                for row_k, i in enumerate(target_idxs):
+                    chosen_acts[i] = int(t_best[row_k])
+                    if not reuse_tok_mask:
+                        tok_map[i] = game.encode_tokens(cur_states[i])
+                        msk_map[i] = game.legal_mask(cur_states[i])
+                    pi_map[i] = t_pis[row_k].astype(np.float32)
+                    vm_map[i] = float(t_vmix[row_k])
+                    vr_map[i] = float(t_vraw[row_k])
+                    dr_map[i] = float(t_draws[row_k]) if (t_draws is not None and row_k < len(t_draws)) else 0.0
+                    lw_map[i] = float(t_lw[row_k])
+                    kl_map[i] = float(t_kls[row_k]) if row_k < len(t_kls) else 0.0
+                    is_full_map[i] = True
+                    if store_intra and t_intra and float(t_intra["weights"][row_k]) > 0.0:
+                        itok_map[i] = t_intra["tokens"][row_k]
+                        imsk_map[i] = t_intra["masks"][row_k]
+                        ipi_map[i] = t_intra["pis"][row_k]
+                        iw_map[i] = float(t_intra["weights"][row_k])
+                    else:
+                        itok_map[i] = zero_itok
+                        imsk_map[i] = zero_imsk
+                        ipi_map[i] = zero_ipi
+                        iw_map[i] = 0.0
+                return int(ev_used), [int(x) for x in t_best]
+
+            if use_unc:
+                all_toks = np.stack([game.encode_tokens(s) for s in cur_states], axis=0)
+                all_msks = np.stack([game.legal_mask(s) for s in cur_states], axis=0)
+                tok_all_dev = torch.from_numpy(all_toks).to(device)
+                msk_all_dev = torch.from_numpy(all_msks).to(device)
+                root_it = getattr(eval_model, "adaptive_loop_root_iters", None)
+                with torch.no_grad():
+                    out_all = _forward_model(eval_model, tok_all_dev, msk_all_dev, tau=tau_m, amp_dtype=amp_dtype, n_iters=root_it)
+                if rem >= cfg.n_evals_full:
+                    v_all_np = out_all["v"].float().cpu().numpy()
+                    v_var_np = _compute_outcome_var_from_out(out_all, v_all_np)
+                    prev_v_np = np.array([float(sl["vraw"][-1]) if sl["vraw"] else 0.0 for sl in batch_slots], dtype=np.float64)
+                    has_prev_np = np.array([bool(sl["vraw"]) for sl in batch_slots], dtype=bool)
+                    p_vec, unc_st = compute_uncertainty_full_probs(
+                        out_all["log_pi"].float().cpu().numpy(),
+                        all_msks,
+                        v_all_np,
+                        v_var_np,
+                        prev_v_np,
+                        has_prev_np,
+                        p_target=float(cfg.p_full_search),
+                        p_min=float(cfg.unc_p_min),
+                        p_max=float(cfg.unc_p_max),
+                        beta=float(cfg.unc_beta),
+                        w_entropy=float(cfg.unc_w_entropy),
+                        w_v_var=float(cfg.unc_w_v_var),
+                        w_td_jump=float(cfg.unc_w_td_jump),
+                        mode=str(cfg.p_full_mode),
+                    )
+                    w_u = float(len(batch_slots))
+                    round_unc_slots += w_u
+                    round_unc_p_sum += w_u * unc_st["sp_unc_p_mean"]
+                    round_unc_h_sum += w_u * unc_st["sp_unc_entropy_mean"]
+                    round_unc_var_sum += w_u * unc_st["sp_unc_v_var_mean"]
+                    round_unc_td_sum += w_u * unc_st["sp_unc_td_jump_mean"]
+                    full_flags = rng.random(len(batch_slots)) < p_vec
+                else:
+                    full_flags = np.zeros((len(batch_slots),), dtype=bool)
+                full_idxs = [i for i, fl in enumerate(full_flags) if fl]
+                fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
+                if full_idxs and (round_evals + len(fast_idxs) + len(full_idxs) * cfg.n_evals_full <= evals_per_round + cfg.n_evals_full * 2):
+                    for i in full_idxs:
+                        tok_map[i] = all_toks[i]
+                        msk_map[i] = all_msks[i]
+                    full_t = torch.tensor(full_idxs, dtype=torch.long, device=device)
+                    sub_full_out = {
+                        k: v.index_select(0, full_t)
+                        for k, v in out_all.items()
+                        if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
+                    }
+                    _run_full_and_populate(full_idxs, reuse_tok_mask=True, precomputed_root_out=sub_full_out)
+                else:
+                    fast_idxs = list(range(len(batch_slots)))
+            else:
+                full_flags = rng.random(len(batch_slots)) < (cfg.p_full_search if rem >= cfg.n_evals_full else 0.0)
+                full_idxs = [i for i, fl in enumerate(full_flags) if fl]
+                fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
+                if full_idxs and (round_evals + len(full_idxs) * cfg.n_evals_full <= evals_per_round + cfg.n_evals_full * 2):
+                    _run_full_and_populate(full_idxs, reuse_tok_mask=False)
+                else:
+                    fast_idxs = list(range(len(batch_slots)))
+
+            if fast_idxs:
+                round_sp_fast_steps += len(fast_idxs)
+                if int(cfg.n_evals_fast) > 1:
+                    kf_draws: list[float] | None = [] if track_draw_raw else None
+                    kf_best, kf_pis, _, kf_vraw, _, kf_ev_used, kf_dh = gumbel_search_batch(
+                        game,
+                        [cur_states[i] for i in fast_idxs],
+                        eval_model,
+                        device,
+                        n_evals_per_root=int(cfg.n_evals_fast),
+                        max_considered_actions=cfg.max_considered_actions,
+                        tau_model=1.0,
+                        c_visit=cfg.c_visit,
+                        c_scale=cfg.c_scale,
+                        add_gumbel=bool(cfg.fast_search_add_gumbel),
+                        use_proof_bounds=cfg.use_proof_bounds,
+                        use_dag=cfg.use_dag,
+                        return_stats=True,
+                        seed=int(rng.integers(1, 2**31 - 1)),
+                        amp_dtype=amp_dtype,
+                        out_draw_probs=kf_draws,
+                    )
+                    round_evals += kf_ev_used
+                    r_kf = min(int(kf_ev_used), len(fast_idxs))
+                    round_root_evals += r_kf
+                    round_leaf_evals += int(kf_ev_used) - r_kf
+                    total_dag_hits += kf_dh
+                    for row_k, i in enumerate(fast_idxs):
+                        msk_i = game.legal_mask(cur_states[i])
+                        if use_fast_temp:
+                            ply_i = int(batch_slots[i]["start_ply"]) + len(batch_slots[i]["tokens"])
+                            temp_i = compute_fast_move_temp(
+                                ply_i,
+                                temp_early=cfg.fast_move_temp_early,
+                                temp_end=cfg.fast_move_temp_end,
+                                halflife=cfg.fast_move_temp_halflife,
+                                board_rows=game.rows,
+                                board_cols=game.cols,
+                            )
+                            pi_arr = np.asarray(kf_pis[row_k], dtype=np.float64)
+                            valid_acts = np.flatnonzero(msk_i & (pi_arr > 0.0) & np.isfinite(pi_arr))
+                            if len(valid_acts) > 1 and temp_i > 1e-4:
+                                scaled_logits = np.log(pi_arr[valid_acts]) / temp_i
+                                scaled_logits -= float(np.max(scaled_logits))
+                                weights = np.exp(scaled_logits)
+                                w_sum = float(weights.sum())
+                                if w_sum > 0.0 and math.isfinite(w_sum):
+                                    act_i = int(rng.choice(valid_acts, p=(weights / w_sum)))
+                                else:
+                                    act_i = int(kf_best[row_k])
+                            else:
+                                act_i = int(kf_best[row_k])
+                        else:
+                            act_i = int(kf_best[row_k])
+                        chosen_acts[i] = act_i
+                        tok_map[i] = game.encode_tokens(cur_states[i])
+                        msk_map[i] = msk_i
+                        pi_map[i] = np.empty(0, dtype=np.float32)
+                        vm_map[i] = 0.0
+                        vr_map[i] = float(kf_vraw[row_k])
+                        dr_map[i] = float(kf_draws[row_k]) if (kf_draws is not None and row_k < len(kf_draws)) else 0.0
+                        lw_map[i] = 0.0
+                        kl_map[i] = 0.0
+                        is_full_map[i] = False
+                        itok_map[i] = zero_itok
+                        imsk_map[i] = zero_imsk
+                        ipi_map[i] = zero_ipi
+                        iw_map[i] = 0.0
+                else:
+                    if use_unc:
+                        fast_t = torch.tensor(fast_idxs, dtype=torch.long, device=device)
+                        sub_fast_out = {
+                            k: v.index_select(0, fast_t)
+                            for k, v in out_all.items()
+                            if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
+                        }
+                        msk_dev = msk_all_dev.index_select(0, fast_t)
+                        if not use_fast_temp:
+                            sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, tau_play)
+                        f_toks = all_toks[fast_idxs]
+                        f_msks = all_msks[fast_idxs]
+                    else:
+                        f_toks = np.stack([game.encode_tokens(cur_states[i]) for i in fast_idxs], axis=0)
+                        f_msks = np.stack([game.legal_mask(cur_states[i]) for i in fast_idxs], axis=0)
+                        tok_dev = torch.from_numpy(f_toks).to(device)
+                        msk_dev = torch.from_numpy(f_msks).to(device)
+                        root_it_fast = getattr(eval_model, "adaptive_loop_root_iters", None)
+                        with torch.no_grad():
+                            sub_fast_out = _forward_model(
+                                eval_model,
+                                tok_dev,
+                                msk_dev,
+                                tau=(1.0 if use_fast_temp else tau_play),
+                                amp_dtype=amp_dtype,
+                                n_iters=root_it_fast,
+                            )
+                    sampled, v_fast_list, dr_fast_list = _sample_fast_moves_from_out(
+                        sub_fast_out,
+                        msk_dev,
+                        [batch_slots[i] for i in fast_idxs],
+                        game,
+                        use_fast_temp=use_fast_temp,
+                        temp_early=cfg.fast_move_temp_early,
+                        temp_end=cfg.fast_move_temp_end,
+                        temp_halflife=cfg.fast_move_temp_halflife,
+                        track_draw_raw=track_draw_raw,
+                    )
+                    round_evals += len(fast_idxs)
+                    round_root_evals += len(fast_idxs)
+                    for row_k, i in enumerate(fast_idxs):
+                        chosen_acts[i] = int(sampled[row_k])
+                        tok_map[i] = f_toks[row_k]
+                        msk_map[i] = f_msks[row_k]
+                        pi_map[i] = np.empty(0, dtype=np.float32)
+                        vm_map[i] = 0.0
+                        vr_map[i] = float(v_fast_list[row_k])
+                        dr_map[i] = float(dr_fast_list[row_k]) if dr_fast_list is not None else 0.0
+                        lw_map[i] = 0.0
+                        kl_map[i] = 0.0
+                        is_full_map[i] = False
+                        itok_map[i] = zero_itok
+                        imsk_map[i] = zero_imsk
+                        ipi_map[i] = zero_ipi
+                        iw_map[i] = 0.0
+                    if cfg.promote_voluntary_end_fast:
+                        promo_idxs = [
+                            i
+                            for row_k, i in enumerate(fast_idxs)
+                            if game.is_voluntary_end_step(cur_states[i], int(sampled[row_k]), f_msks[row_k])
+                        ]
+                        if promo_idxs:
+                            t_promo0 = perf_counter()
+                            p_ev_used, p_best = _run_full_and_populate(promo_idxs, reuse_tok_mask=True)
+                            round_sp_vol_promos += len(promo_idxs)
+                            round_sp_vol_promo_evals += int(p_ev_used)
+                            for act_p, i in zip(p_best, promo_idxs):
+                                if game.is_voluntary_end_step(cur_states[i], int(act_p), msk_map[i]):
+                                    round_sp_vol_promo_pass_kept += 1
+                            round_sp_vol_promo_sec += float(perf_counter() - t_promo0)
+
+            for i, sl in enumerate(batch_slots):
+                act = chosen_acts[i]
+                if rgsc_pool is not None:
+                    sl["states"].append(cur_states[i])
+                sl["tokens"].append(tok_map[i])
+                sl["masks"].append(msk_map[i])
+                sl["pis"].append(pi_map[i])
+                sl["vmix"].append(vm_map[i])
+                sl["vraw"].append(vr_map[i])
+                sl["draw_raw"].append(dr_map.get(i, 0.0))
+                sl["log_work"].append(lw_map[i])
+                sl["kl"].append(kl_map[i])
+                sl["is_full"].append(is_full_map[i])
+                if store_intra:
+                    sl["intra_tokens"].append(itok_map[i])
+                    sl["intra_masks"].append(imsk_map[i])
+                    sl["intra_pis"].append(ipi_map[i])
+                    sl["intra_w"].append(iw_map[i])
+                nxt = game.step(cur_states[i], act)
+                term = game.terminal_value(nxt)
+                if term is not None:
+                    n_trajs += 1
+                    length = len(sl["tokens"])
+                    abs_len_sp = int(sl["start_ply"]) + length
+                    round_sp_trajs += 1
+                    round_sp_lengths.append(abs_len_sp)
+                    if game.is_voluntary_termination(cur_states[i], act, nxt):
+                        round_sp_vol_term += 1
+                    if abs_len_sp < 60:
+                        round_sp_lt60 += 1
+                    round_sp_end_pieces.append(int(game.piece_count(nxt)))
+                    t_even = (
+                        game.terminal_ownership_tokens(nxt).astype(np.uint8)
+                        if cfg.ownership_mode == "area"
+                        else game.terminal_field_tokens(nxt).astype(np.uint8)
+                    )
+                    t_odd = game.flip_tokens(t_even).astype(np.uint8)
+                    if rgsc_pool is not None and length >= 4:
+                        for t in range(length):
+                            abs_ply = int(sl["start_ply"]) + t
+                            if abs_ply >= 4 and t < length - 2:
+                                z_t = float(term) if ((length - t) % 2 == 0) else -float(term)
+                                vr_t = float(sl["vraw"][t])
+                                reg = abs(z_t - vr_t) + (0.5 * abs(float(sl["vmix"][t]) - vr_t) if sl["is_full"][t] else 0.0)
+                                if reg >= 0.35:
+                                    rgsc_pool.add(sl["states"][t], abs_ply, reg)
+                    is_draw_term = 1.0 if abs(float(term)) <= 0.5 else 0.0
+                    term_margin = float(game.terminal_score_margin(nxt))
+                    scores_all = np.array(
+                        [term_margin if ((length - t) % 2 == 0) else -term_margin for t in range(length)],
+                        dtype=np.float32,
+                    )
+                    gamma = max(0.0, min(0.99, 1.0 - 1.0 / max(1.0, float(cfg.st_value_horizon))))
+                    st_vs_all = np.empty((length,), dtype=np.float32)
+                    running_st = float(term)
+                    for t in range(length - 1, -1, -1):
+                        v_step_t = float(sl["vmix"][t]) if sl["is_full"][t] else float(sl["vraw"][t])
+                        running_st = (1.0 - gamma) * v_step_t + gamma * (-running_st)
+                        st_vs_all[t] = float(max(-1.0, min(1.0, running_st)))
+                    has_opp_all = np.array(
+                        [bool(t + 1 < length and sl["is_full"][t + 1]) for t in range(length)],
+                        dtype=bool,
+                    )
+                    opp_pis_all = np.zeros((length, game.n_actions), dtype=np.float32) if store_opp else None
+                    if opp_pis_all is not None:
+                        for t in range(length - 1):
+                            if sl["is_full"][t + 1]:
+                                opp_pis_all[t] = sl["pis"][t + 1]
+                    surp_all = np.clip(np.array(sl["kl"], dtype=np.float32), 0.05, 5.0)
+                    traj_counter += 1
+                    if cfg.train_fast_value_field:
+                        rem_par = [(length - t) % 2 for t in range(length)]
+                        vs = np.array([
+                            (0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t])
+                            if sl["is_full"][t] else (float(term) if rp == 0 else -float(term))
+                            for t, rp in enumerate(rem_par)
+                        ], dtype=np.float32)
+                        pis_all = np.zeros((length, game.n_actions), dtype=np.float32)
+                        hps = np.array(sl["is_full"], dtype=bool)
+                        for t in range(length):
+                            if sl["is_full"][t]:
+                                pis_all[t] = sl["pis"][t]
+                        flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
+                        lws = np.array(sl["log_work"], dtype=np.float32)
+                        dps = np.array([0.5 * is_draw_term if sl["is_full"][t] else is_draw_term for t in range(length)], dtype=np.float32)
+                        buf.add_batch(
+                            np.stack(sl["tokens"], axis=0).astype(np.uint8),
+                            np.stack(sl["masks"], axis=0).astype(bool),
+                            pis_all, vs, flds, has_pi=hps, log_works=lws, draw_probs=dps,
+                            scores=scores_all, st_vs=st_vs_all, opp_pis=opp_pis_all,
+                            has_opp_pi=has_opp_all, surprise_ws=surp_all,
+                            intra_tokens=np.stack(sl["intra_tokens"], axis=0).astype(np.uint8) if store_intra else None,
+                            intra_masks=np.stack(sl["intra_masks"], axis=0).astype(bool) if store_intra else None,
+                            intra_pis=np.stack(sl["intra_pis"], axis=0).astype(np.float32) if store_intra else None,
+                            intra_ws=np.array(sl["intra_w"], dtype=np.float32) if store_intra else None,
+                            traj_id=traj_counter,
+                        )
+                    else:
+                        keep_idx = [idx for idx, fl in enumerate(sl["is_full"]) if fl]
+                        if keep_idx:
+                            rem_par = [(length - t) % 2 for t in keep_idx]
+                            if str(cfg.value_target_mode) == "mix50":
+                                vs = np.array([
+                                    0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t]
+                                    for t, rp in zip(keep_idx, rem_par)
+                                ], dtype=np.float32)
+                                dps = np.full((len(keep_idx),), 0.5 * is_draw_term, dtype=np.float32)
+                            else:
+                                vs_all = _compute_consistent_traj_values(
+                                    float(term),
+                                    sl["is_full"],
+                                    sl["vmix"],
+                                    sl["vraw"],
+                                    mode=str(cfg.value_target_mode),
+                                    td_lambda=float(cfg.value_td_lambda),
+                                )
+                                vs = vs_all[keep_idx]
+                                dps_all = _compute_consistent_traj_draws(
+                                    is_draw_term,
+                                    sl["is_full"],
+                                    sl["draw_raw"],
+                                    mode=str(cfg.value_target_mode),
+                                    td_lambda=float(cfg.value_td_lambda),
+                                )
+                                dps = dps_all[keep_idx]
+                            flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
+                            lws = np.array([sl["log_work"][t] for t in keep_idx], dtype=np.float32)
+                            buf.add_batch(
+                                np.stack([sl["tokens"][t] for t in keep_idx], axis=0).astype(np.uint8),
+                                np.stack([sl["masks"][t] for t in keep_idx], axis=0).astype(bool),
+                                np.stack([sl["pis"][t] for t in keep_idx], axis=0).astype(np.float32),
+                                vs,
+                                flds,
+                                log_works=lws,
+                                draw_probs=dps,
+                                scores=scores_all[keep_idx],
+                                st_vs=st_vs_all[keep_idx],
+                                opp_pis=opp_pis_all[keep_idx] if opp_pis_all is not None else None,
+                                has_opp_pi=has_opp_all[keep_idx],
+                                surprise_ws=surp_all[keep_idx],
+                                intra_tokens=np.stack([sl["intra_tokens"][t] for t in keep_idx], axis=0).astype(np.uint8) if store_intra else None,
+                                intra_masks=np.stack([sl["intra_masks"][t] for t in keep_idx], axis=0).astype(bool) if store_intra else None,
+                                intra_pis=np.stack([sl["intra_pis"][t] for t in keep_idx], axis=0).astype(np.float32) if store_intra else None,
+                                intra_ws=np.array([sl["intra_w"][t] for t in keep_idx], dtype=np.float32) if store_intra else None,
+                                traj_id=traj_counter,
+                            )
+                    sp_slots[i] = _spawn_restart_slot(allow_rgsc=True)
+                else:
+                    sl["state"] = nxt
+
+        cum_evals += round_evals
+        round_sp_loop_sec = float(perf_counter() - t_sp_loop0)
+        if cfg.arch in _LOOP_ARCHS and (cfg.adaptive_loop_root_iters is not None or cfg.adaptive_loop_leaf_iters is not None):
+            r_it_sp = int(cfg.adaptive_loop_root_iters) if cfg.adaptive_loop_root_iters is not None else int(cfg.loop_mid_iters)
+            l_it_sp = int(cfg.adaptive_loop_leaf_iters) if cfg.adaptive_loop_leaf_iters is not None else int(cfg.loop_mid_iters)
+            flop_ledger.record_evals(round_root_evals, r_it_sp)
+            flop_ledger.record_evals(round_leaf_evals, l_it_sp)
+        else:
+            flop_ledger.record_evals(round_evals)
+        model.train()
+        losses = []
+        round_steps_applied = 0
+        if buf.size >= 16:
+            for _ in range(train_steps_per_round):
+                b = buf.sample(
+                    gumbel_batch_size,
+                    rng,
+                    d4=d4,
+                    surprise_frac=cfg.policy_surprise_weight,
+                    two_fold_disjoint=use_two_fold,
+                    persistent_fold_parity=False,
+                )
+                loss_val, step_rows, step_ok = runner.train_step(
+                    b, rng, tau_m, round_idx=r, loop_depth_rng=loop_depth_rng,
+                )
+                train_rows += step_rows
+                if step_ok:
+                    round_steps_applied += 1
+                losses.append(loss_val)
+
+        if losses:
+            latest_loss = float(np.mean(losses))
+
+        round_num = r + 1
+        if (
+            swa_enabled
+            and round_steps_applied > 0
+            and round_num >= swa_start
+            and ((round_num - swa_start) % swa_every == 0)
+        ):
+            with torch.no_grad():
+                swa_count += 1
+                alpha = 1.0 / float(min(swa_count, swa_scale))
+                if swa_params is None:
+                    swa_params = [p.detach().float().clone() for p in model.parameters()]
+                else:
+                    for sp, p in zip(swa_params, model.parameters()):
+                        sp.lerp_(p.detach().float(), alpha)
+
+        if save_dir is not None and milestone_evals:
+            for ms in milestone_evals:
+                if ms not in saved_milestones and cum_evals >= ms:
+                    saved_milestones.add(ms)
+                    _save_ckpt(save_dir / f"{game.name}_{arm_name}_e{ms}.pt", model)
+                    ms_swa_fp = save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt"
+                    if swa_params is not None:
+                        _save_state_dict(ms_swa_fp, _build_swa_state_dict(model, swa_params))
+                        saved_swa_milestones.add(ms)
+                    else:
+                        ms_swa_fp.unlink(missing_ok=True)
+                    milestone_records[str(int(ms))] = {
+                        "milestone": int(ms),
+                        "round": int(r + 1),
+                        "cum_nn_evals": int(cum_evals),
+                        "swa_count": int(swa_count),
+                        "swa_saved": bool(swa_params is not None),
+                    }
+
+        early_thresh = max(4, int(round(0.375 * int(getattr(game, "max_moves", 0))))) if int(getattr(game, "max_moves", 0)) > 0 else 60
+        sp_round_stats = {
+            "sp_trajs": int(round_sp_trajs),
+            "sp_double_pass_frac": float(round_sp_vol_term / round_sp_trajs) if round_sp_trajs > 0 else 0.0,
+            "sp_end_stones_median": float(np.median(round_sp_end_pieces)) if round_sp_end_pieces else 0.0,
+            "sp_short_lt60_frac": float(round_sp_lt60 / round_sp_trajs) if round_sp_trajs > 0 else 0.0,
+            "sp_len_mean": float(np.mean(round_sp_lengths)) if round_sp_lengths else 0.0,
+            "sp_len_p10": float(np.percentile(round_sp_lengths, 10)) if round_sp_lengths else 0.0,
+            "sp_len_p50": float(np.percentile(round_sp_lengths, 50)) if round_sp_lengths else 0.0,
+            "sp_len_p90": float(np.percentile(round_sp_lengths, 90)) if round_sp_lengths else 0.0,
+            "sp_early_end_frac": float(sum(1 for ln in round_sp_lengths if ln < early_thresh) / len(round_sp_lengths)) if round_sp_lengths else 0.0,
+        }
+        if cfg.arch in _LOOP_ARCHS:
+            sp_round_stats.update({
+                "sp_root_evals": int(round_root_evals),
+                "sp_leaf_evals": int(round_leaf_evals),
+            })
+        if cfg.promote_voluntary_end_fast or int(cfg.n_evals_fast) > 1 or use_unc:
+            sp_round_stats.update({
+                "sp_steps": int(round_sp_steps),
+                "sp_fast_steps": int(round_sp_fast_steps),
+                "sp_loop_sec": float(round_sp_loop_sec),
+            })
+        if use_unc and round_unc_slots > 0.0:
+            sp_round_stats.update({
+                "sp_unc_p_mean": float(round_unc_p_sum / round_unc_slots),
+                "sp_unc_entropy_mean": float(round_unc_h_sum / round_unc_slots),
+                "sp_unc_v_var_mean": float(round_unc_var_sum / round_unc_slots),
+                "sp_unc_td_jump_mean": float(round_unc_td_sum / round_unc_slots),
+            })
+        if cfg.promote_voluntary_end_fast:
+            sp_round_stats.update({
+                "sp_vol_promos": int(round_sp_vol_promos),
+                "sp_vol_promo_rate": float(round_sp_vol_promos / round_sp_fast_steps) if round_sp_fast_steps > 0 else 0.0,
+                "sp_vol_promo_pass_kept": int(round_sp_vol_promo_pass_kept),
+                "sp_vol_promo_pass_kept_frac": (
+                    float(round_sp_vol_promo_pass_kept / round_sp_vol_promos) if round_sp_vol_promos > 0 else 0.0
+                ),
+                "sp_vol_promo_evals": int(round_sp_vol_promo_evals),
+                "sp_vol_promo_sec": float(round_sp_vol_promo_sec),
+                "sp_promo_ms_per_step": float(1000.0 * round_sp_vol_promo_sec / round_sp_steps) if round_sp_steps > 0 else 0.0,
+                "sp_promo_ms_per_fast_step": (
+                    float(1000.0 * round_sp_vol_promo_sec / round_sp_fast_steps) if round_sp_fast_steps > 0 else 0.0
+                ),
+                "sp_promo_ms_per_promo": (
+                    float(1000.0 * round_sp_vol_promo_sec / round_sp_vol_promos) if round_sp_vol_promos > 0 else 0.0
+                ),
+            })
+
+        round_entry: dict | None = None
+        if (r + 1) % eval_every == 0:
+            if buf.size >= 16 and ((use_field and not is_iface_mode) or cfg.intra_tree_policy):
+                gf_v, gf_m, gi_r = runner.eval_grad_ratios(
+                    buf, diag_rng, gumbel_batch_size, d4, use_two_fold, tau_m,
+                )
+                if gf_v is not None:
+                    grad_ratio_field_to_v = gf_v
+                if gf_m is not None:
+                    grad_ratio_field_to_main = gf_m
+                if gi_r is not None:
+                    grad_ratio_intra_to_root = gi_r
+
+            elapsed = wall_offset + (perf_counter() - wall_start)
+            petaflops = flop_ledger.total_petaflops()
+            wnorm = float(sum(float((p.detach().float() ** 2).sum().item()) for p in model.parameters()) ** 0.5)
+            intra_w_mean = (intra_w_sum / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0
+            intra_valid_frac = (intra_valid_trees / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0
+            intra_n1_frac = (intra_n1_trees / max(1, intra_valid_trees)) if intra_valid_trees > 0 else 0.0
+            intra_elig_mean = (intra_elig_sum / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0
+            entry = {
+                "round": r + 1,
+                "cum_nn_evals": int(cum_evals),
+                "train_rows": int(train_rows),
+                "total_petaflops": float(petaflops),
+                "wall_seconds": float(elapsed),
+                "root_buf_size": int(buf.size),
+                "n_trajs": int(n_trajs),
+                "dag_hits": int(total_dag_hits),
+                "rgsc_restarts": int(rgsc_restarts),
+                "ews_nonzero_grad_frac": 1.0 if cfg.use_ews_flow else 0.0,
+                "train_loss": float(latest_loss),
+                "wnorm": float(wnorm),
+                "lr": float(cur_lr),
+                "swa_count": int(swa_count),
+                "intra_w_mean": float(intra_w_mean),
+                "intra_valid_frac": float(intra_valid_frac),
+                "intra_n1_frac": float(intra_n1_frac),
+                "intra_eligible_mean": float(intra_elig_mean),
+                "field_eff_weight": float(runner.field_eff_weight or 0.0),
+                "grad_ratio_field_to_v": None if is_iface_mode else float(grad_ratio_field_to_v),
+                "grad_ratio_field_to_main": None if is_iface_mode else float(grad_ratio_field_to_main),
+                "grad_ratio_intra_to_root": float(grad_ratio_intra_to_root),
+                **sp_round_stats,
+                **iface_tracker.summary(),
+            }
+            history.append(entry)
+            round_entry = entry
+            swa_tag = f" swa={swa_count}" if swa_enabled else ""
+            gate_lrs = [float(pg["lr"]) for pg in optimizer.param_groups if pg.get("group_name") == "auto_gate_logits"]
+            gate_lr_tag = f" lr_g={gate_lrs[0]:.2e}" if gate_lrs else ""
+            print(
+                f"  [{game.name}|{arm_name}|s{seed}] r={r+1}/{rounds} evals={cum_evals} "
+                f"rows={train_rows} PF={petaflops:.4f} roots={buf.size} trajs={n_trajs} "
+                f"dag={total_dag_hits} rgsc={rgsc_restarts} loss={latest_loss:.4f} wnorm={wnorm:.1f} lr={cur_lr:.2e}{gate_lr_tag}{swa_tag} t={elapsed:.1f}s",
+                flush=True,
+            )
+
+        if round_callback is not None:
+            cb_entry = round_entry if round_entry is not None else {"round": int(r + 1), "cum_nn_evals": int(cum_evals)}
+            round_callback(int(r + 1), model, swa_params, buf, cb_entry)
+
+        saved_now = False
+        if save_dir is not None and checkpoint_every > 0 and ((r + 1) % checkpoint_every == 0 or r == end_round - 1):
+            _save_round_resume(r + 1)
+            saved_now = True
+
+        if hb_path is not None or save_dir is not None:
+            round_record = {
+                "round": r + 1,
+                "cum_nn_evals": int(cum_evals),
+                "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
+                "epoch": time.time(),
+                **sp_round_stats,
+            }
+            round_line = json.dumps(round_record) + "\n"
+            if hb_path is not None:
+                hb_path.parent.mkdir(parents=True, exist_ok=True)
+                with hb_path.open("a", encoding="utf-8") as hb_fh:
+                    hb_fh.write(round_line)
+                    hb_fh.flush()
+            if save_dir is not None:
+                sp_rounds_fp = save_dir / f"{game.name}_{arm_name}_sp_rounds.jsonl"
+                with sp_rounds_fp.open("a", encoding="utf-8") as sp_fh:
+                    sp_fh.write(round_line)
+                    sp_fh.flush()
+
+        if _stop_requested:
+            if save_dir is not None and not saved_now:
+                _save_round_resume(r + 1)
+            print(
+                f"  [{game.name}|{arm_name}|s{seed}] SIGTERM graceful checkpoint at r={r+1}/{rounds} evals={cum_evals}",
+                flush=True,
+            )
+            if _is_main_thread and _prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, _prev_sigterm)
+            raise SystemExit(75)
+
+    if _is_main_thread and _prev_sigterm is not None:
+        signal.signal(signal.SIGTERM, _prev_sigterm)
+
+    if save_dir is not None:
+        _save_ckpt(save_dir / f"{game.name}_{arm_name}.pt", model)
+        final_swa_fp = save_dir / f"{game.name}_{arm_name}_swa.pt"
+        if swa_params is not None:
+            _save_state_dict(final_swa_fp, _build_swa_state_dict(model, swa_params))
+        else:
+            final_swa_fp.unlink(missing_ok=True)
+    return {
+        "arm": arm_name,
+        "seed": seed,
+        "completed_rounds": int(max(start_round, int(end_round))),
+        "last_tau_play": float(cur_tau_play),
+        "param_count": sum(p.numel() for p in model.parameters()),
+        "cum_nn_evals": cum_evals,
+        "train_rows": train_rows,
+        "online_train_rows": train_rows,
+        "train_root_rows": int(runner.train_root_rows),
+        "train_intra_rows": int(runner.train_intra_rows),
+        "target_fwd_rows": 0,
+        "milestone_records": dict(milestone_records),
+        "loop_intra_dispatch_version": (int(_LOOP_INTRA_DISPATCH_VERSION) if (cfg.arch in _LOOP_ARCHS and cfg.intra_tree_policy) else None),
+        "attempted_steps_by_iters": {str(k): int(v) for k, v in sorted(runner.attempted_steps_by_iters.items())} if runner.attempted_steps_by_iters else None,
+        "skipped_nonfinite_steps": int(runner.skipped_nonfinite_steps),
+        "train_steps_by_iters": {str(k): int(v) for k, v in sorted(runner.train_steps_by_iters.items())} if runner.train_steps_by_iters else None,
+        "train_intra_n_iters": runner._resolve_intra_n_iters(None) if (cfg.arch in _LOOP_ARCHS and cfg.adaptive_loop_leaf_iters is not None) else None,
+        "eval_root_n_iters": getattr(model, "adaptive_loop_root_iters", None),
+        "eval_leaf_n_iters": getattr(model, "adaptive_loop_leaf_iters", None),
+        "fwd_flops_by_iters": {str(k): float(v) for k, v in flop_ledger.fwd_flops_by_iters.items()} if flop_ledger.fwd_flops_by_iters else None,
+        "compile_train_active": bool(compile_train_active),
+        "compile_eval_active": bool(compile_eval_active),
+        "eval_wrapper_telemetry": (eval_model.telemetry_summary() if isinstance(eval_model, CompiledEvalWrapper) else None),
+        **flop_ledger.state_dict(),
+        "total_dag_hits": int(total_dag_hits),
+        "rgsc_restarts": int(rgsc_restarts),
+        "ext_restarts": int(ext_restarts),
+        "ews_nonzero_grad_frac": 1.0 if cfg.use_ews_flow else 0.0,
+        "intra_w_mean": float((intra_w_sum / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0),
+        "intra_valid_frac": float((intra_valid_trees / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0),
+        "intra_n1_frac": float((intra_n1_trees / max(1, intra_valid_trees)) if intra_valid_trees > 0 else 0.0),
+        "intra_eligible_mean": float((intra_elig_sum / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0),
+        "field_eff_weight": float(runner.field_eff_weight or 0.0),
+        "grad_ratio_field_to_v": None if is_iface_mode else float(grad_ratio_field_to_v),
+        "grad_ratio_field_to_main": None if is_iface_mode else float(grad_ratio_field_to_main),
+        "grad_ratio_intra_to_root": float(grad_ratio_intra_to_root),
+        **iface_tracker.summary(),
+        "base_lrs": list(base_lrs),
+        "final_lr": float(optimizer.param_groups[0]["lr"]),
+        "lr_schedule": str(cfg.lr_schedule),
+        "lr_min_ratio": float(cfg.lr_min_ratio),
+        "lr_warmup_rounds": int(cfg.lr_warmup_rounds),
+        "gate_lr_mult": float(cfg.gate_lr_mult),
+        "gate_weight_decay": float(cfg.gate_weight_decay),
+        "gate_min_floor": float(cfg.gate_min_floor),
+        "edge_dist_k": int(cfg.edge_dist_k),
+        "swa_scale": int(cfg.swa_scale),
+        "swa_every": int(cfg.swa_every),
+        "swa_start_round": int(cfg.swa_start_round),
+        "swa_count": int(swa_count),
+        "total_petaflops": flop_ledger.total_petaflops(),
+        "estimated_petaflops": flop_ledger.total_petaflops(),
+        "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
+        "history": history,
+        "model": model,
+    }

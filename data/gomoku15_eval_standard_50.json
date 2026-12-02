@@ -1,0 +1,608 @@
+{
+  "game": "gomoku15_multirule",
+  "rule": 1,
+  "rule_name": "standard",
+  "count": 50,
+  "openings": [
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        126,
+        95,
+        47,
+        157
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        87,
+        38,
+        5,
+        69
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        131,
+        141,
+        81,
+        173
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        130,
+        68,
+        20,
+        131
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        158,
+        126,
+        78,
+        140
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        73,
+        114,
+        25,
+        98
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        199,
+        184,
+        136,
+        140
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        142,
+        94,
+        78,
+        109
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        127,
+        64,
+        16,
+        111
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        152,
+        154,
+        105,
+        106
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        160,
+        158,
+        101,
+        157
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        192,
+        160,
+        114,
+        143
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        173,
+        143,
+        95,
+        146
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        201,
+        198,
+        150,
+        168
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        223,
+        205,
+        157,
+        161
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        84,
+        56,
+        8,
+        101
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        143,
+        130,
+        95,
+        159
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        66,
+        97,
+        18,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        18,
+        4,
+        0,
+        35
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        67,
+        39,
+        6,
+        86
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        84,
+        54,
+        6,
+        38
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        121,
+        135,
+        75,
+        124
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        179,
+        177,
+        191,
+        159
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        108,
+        110,
+        60,
+        143
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        161,
+        130,
+        82,
+        142
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        138,
+        154,
+        90,
+        155
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        202,
+        157,
+        109,
+        124
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        86,
+        53,
+        5,
+        113
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        173,
+        146,
+        98,
+        117
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        119,
+        133,
+        55,
+        175
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        111,
+        35,
+        2,
+        77
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        155,
+        185,
+        182,
+        154
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        145,
+        82,
+        34,
+        144
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        6,
+        52,
+        48,
+        65
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        34,
+        37,
+        1,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        136,
+        120,
+        105,
+        124
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        54,
+        127,
+        6,
+        70
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        136,
+        75,
+        15,
+        154
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        111,
+        63,
+        15,
+        110
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        143,
+        131,
+        83,
+        116
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        154,
+        123,
+        75,
+        127
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        141,
+        128,
+        80,
+        157
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        97,
+        79,
+        31,
+        122
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        186,
+        130,
+        82,
+        83
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        96,
+        93,
+        45,
+        67
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        3,
+        17,
+        6,
+        64
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        107,
+        51,
+        3,
+        111
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        112,
+        56,
+        8,
+        58
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        158,
+        138,
+        90,
+        112
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    },
+    {
+      "rule": 1,
+      "rule_name": "standard",
+      "moves": [
+        79,
+        51,
+        3,
+        125
+      ],
+      "plies": 4,
+      "source": "rapfi_opengen"
+    }
+  ]
+}
