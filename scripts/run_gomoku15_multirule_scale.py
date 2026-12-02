@@ -274,26 +274,19 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         flush=True,
     )
 
-    with experiment_lock(save_dir, f"gomoku15_multirule_{save_tag}"):
-        res = train_gumbel_az(
-            game,
-            cfg,
-            seed=int(args.seed),
-            rounds=rounds,
-            evals_per_round=int(args.evals_per_round),
-            train_steps_per_round=int(args.train_steps),
-            device=device,
-            save_dir=save_dir,
-            arm_name=save_tag,
-            milestone_evals=milestones,
-            eval_every=int(args.eval_every),
-            checkpoint_every=int(args.checkpoint_every),
-            resume=True,
-            stop_after_round=stop_after_round,
-            external_restart_states=train_restarts,
-            external_restart_prob=float(args.external_restart_prob),
-        )
-        meta = {
+    def _build_meta(
+        *,
+        completed_rounds: int,
+        cum_evals: int,
+        train_rows: int,
+        swa_count: int,
+        ext_restarts: int,
+        total_petaflops: float,
+        wall_seconds: float,
+        milestone_records: dict,
+        history: list,
+    ) -> dict:
+        return {
             "game": "gomoku15_multirule",
             "rule_cond_modes": 4,
             "arm": save_tag,
@@ -331,21 +324,71 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "swa_scale": int(cfg.swa_scale),
             "swa_every": int(cfg.swa_every),
             "swa_start_round": int(cfg.swa_start_round),
-            "swa_count": int(res.get("swa_count", 0)),
-            "completed_rounds": int(res.get("completed_rounds", target_rounds)),
-            "param_count": int(res.get("param_count", 0)),
-            "cum_nn_evals": int(res.get("cum_nn_evals", 0)),
-            "train_rows": int(res.get("train_rows", 0)),
-            "ext_restarts": int(res.get("ext_restarts", 0)),
-            "total_petaflops": float(res.get("total_petaflops", 0.0)),
-            "wall_seconds": float(res.get("wall_seconds", 0.0)),
-            "milestone_records": res.get("milestone_records", {}),
-            "history": res.get("history", []),
+            "swa_count": int(swa_count),
+            "completed_rounds": int(completed_rounds),
+            "param_count": sum(p.numel() for p in build_idea30_model(game, spec, pass_token_mode="legacy", value_bins=3).parameters()),
+            "cum_nn_evals": int(cum_evals),
+            "train_rows": int(train_rows),
+            "ext_restarts": int(ext_restarts),
+            "total_petaflops": float(total_petaflops),
+            "wall_seconds": float(wall_seconds),
+            "milestone_records": dict(milestone_records),
+            "history": list(history),
             "device": str(device),
             "device_name": dev_name,
             "amp_dtype": amp_name,
             "seed": int(args.seed),
         }
+
+    def _on_round_callback(r_done: int, _model, _swa_params, _buf, cb_entry: dict) -> None:
+        if cb_entry.get("new_milestone"):
+            meta_live = _build_meta(
+                completed_rounds=int(r_done),
+                cum_evals=int(cb_entry.get("cum_nn_evals", 0)),
+                train_rows=int(cb_entry.get("train_rows", 0)),
+                swa_count=int(cb_entry.get("swa_count", 0)),
+                ext_restarts=int(cb_entry.get("ext_restarts", 0)),
+                total_petaflops=float(cb_entry.get("total_petaflops", 0.0)),
+                wall_seconds=float(cb_entry.get("wall_seconds", 0.0)),
+                milestone_records=cb_entry.get("milestone_records") or {},
+                history=cb_entry.get("history") or [],
+            )
+            save_json_atomic(meta_fp, meta_live)
+
+    with experiment_lock(save_dir, f"gomoku15_multirule_{save_tag}"):
+        res = train_gumbel_az(
+            game,
+            cfg,
+            seed=int(args.seed),
+            rounds=rounds,
+            evals_per_round=int(args.evals_per_round),
+            train_steps_per_round=int(args.train_steps),
+            device=device,
+            save_dir=save_dir,
+            arm_name=save_tag,
+            milestone_evals=milestones,
+            eval_every=int(args.eval_every),
+            checkpoint_every=int(args.checkpoint_every),
+            resume=True,
+            stop_after_round=stop_after_round,
+            external_restart_states=train_restarts,
+            external_restart_prob=float(args.external_restart_prob),
+            round_callback=_on_round_callback,
+            actor_spool_dir=args.actor_spool_dir,
+            max_model_lag_rounds=int(args.max_model_lag),
+        )
+        meta = _build_meta(
+            completed_rounds=int(res.get("completed_rounds", target_rounds)),
+            cum_evals=int(res.get("cum_nn_evals", 0)),
+            train_rows=int(res.get("train_rows", 0)),
+            swa_count=int(res.get("swa_count", 0)),
+            ext_restarts=int(res.get("ext_restarts", 0)),
+            total_petaflops=float(res.get("total_petaflops", 0.0)),
+            wall_seconds=float(res.get("wall_seconds", 0.0)),
+            milestone_records=res.get("milestone_records", {}),
+            history=res.get("history", []),
+        )
+        meta["param_count"] = int(res.get("param_count", meta["param_count"]))
         save_json_atomic(meta_fp, meta)
     return 0
 
@@ -472,6 +515,15 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
                 p_sw = save_dir / f"gomoku15_multirule_{save_tag}_e{mv}_swa.pt"
                 if p_sw.is_file():
                     current_player_shas[f"e{mv}_swa"] = compute_file_sha256(p_sw)
+        swa_ms_pat = re.compile(rf"^gomoku15_multirule_{re.escape(save_tag)}_e([0-9]+)_swa\.pt$")
+        for p in save_dir.iterdir():
+            if not p.is_file():
+                continue
+            m = swa_ms_pat.match(p.name)
+            if m:
+                mv = int(m.group(1))
+                if is_recorded_milestone(meta, mv) and resolve_milestone_swa_count(meta, mv) > 0:
+                    current_player_shas.setdefault(f"e{mv}_swa", compute_file_sha256(p))
 
         if eval_lbl == "raw":
             cand_raw_m, sha_raw_cand = m_eval, sha_eval
@@ -508,9 +560,9 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
             cand_swa_m.state_dict() if cand_swa_m is not None else None,
             reserved_names=reserved_names,
         )
-        current_player_shas[str(id_info["cand_raw_name"])] = sha_raw_cand
+        current_player_shas.setdefault(str(id_info["cand_raw_name"]), sha_raw_cand)
         if sha_swa_cand is not None and id_info.get("cand_swa_name"):
-            current_player_shas[str(id_info["cand_swa_name"])] = sha_swa_cand
+            current_player_shas.setdefault(str(id_info["cand_swa_name"]), sha_swa_cand)
 
         existing_ids: set[str] = set()
         if old_lad is not None:
@@ -526,6 +578,7 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
                     allowed_player_fn=lambda p: is_allowed_meta_player(meta, p),
                     current_player_shas=current_player_shas,
                     is_archived_row=is_arch,
+                    prev_active_suite_id=old_lad.get("suite_id"),
                 )
             }
         eff_ms = int(id_info["eff_ms"])
@@ -705,6 +758,7 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
     payload = {
         "exp": "gomoku15_multirule_eval",
         "arm": args.arm,
+        "milestone": int(ms),
         "eff_milestone": int(eff_ms),
         "weights": eval_lbl,
         "h2h_summary": h2h_summary,
@@ -751,6 +805,8 @@ def main() -> int:
     ap.add_argument("--rapfi-weights", choices=["auto", "raw", "swa"], default="raw")
     ap.add_argument("--skip-rapfi", action="store_true")
     ap.add_argument("--out-file", default="")
+    ap.add_argument("--actor-spool-dir", type=Path, default=None)
+    ap.add_argument("--max-model-lag", type=int, default=8)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
 

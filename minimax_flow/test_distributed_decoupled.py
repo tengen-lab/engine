@@ -1,0 +1,467 @@
+"""Unit and integration tests for decoupled Actor-Learner-Evaluator training and evaluation."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+import torch
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from minimax_flow.distributed import (
+    ActorSpool,
+    EvaluatorDaemon,
+    SelfPlayActorWorker,
+    ingest_shards_for_round,
+    publish_actor_model,
+    write_selfplay_shard,
+)
+from minimax_flow.games import GAMES
+from minimax_flow.go9 import Go9Game
+from minimax_flow.idea30_kit import build_idea30_model, save_json_atomic
+from minimax_flow.rust_bridge import HAS_RUST
+from minimax_flow.pb_bvw import (
+    FlopLedger,
+    PBBVWConfig,
+    RootReplayBuffer,
+    _build_gumbel_model_and_eval,
+    collect_gumbel_selfplay_batch,
+    train_gumbel_az,
+)
+
+
+def _mini_cfg(*, store_intra: bool = True, n_parallel_sp: int = 4) -> PBBVWConfig:
+    return PBBVWConfig(
+        arch="transformer",
+        d_model=32,
+        n_heads=4,
+        depth=2,
+        node_batch_size=8,
+        td_batch_size=8,
+        n_parallel_sp=int(n_parallel_sp),
+        n_evals_full=8,
+        n_evals_fast=1,
+        p_full_search=0.5,
+        intra_tree_policy=bool(store_intra),
+        intra_tree_min_visits=2,
+        compile_eval=False,
+        compile_train=False,
+        use_grad_checkpoint=False,
+        root_buf_cap=4096,
+    )
+
+
+class DistributedDecoupledTests(unittest.TestCase):
+    def test_01_actor_learner_end_to_end_zero_local_sp_and_disjoint_trajs(self) -> None:
+        g = GAMES["othello4"]
+        cfg = _mini_cfg()
+        dev = torch.device("cpu")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            save_dir = root / "save"
+            spool_dir = root / "spool"
+
+            # Phase 1: Learner runs round 0 locally and publishes round=1 weights to spool
+            res_r1 = train_gumbel_az(
+                g,
+                cfg,
+                seed=17,
+                rounds=3,
+                evals_per_round=640,
+                train_steps_per_round=2,
+                device=dev,
+                save_dir=save_dir,
+                arm_name="ot4_test",
+                eval_every=1,
+                checkpoint_every=1,
+                resume=False,
+                stop_after_round=1,
+                actor_spool_dir=spool_dir,
+                max_model_lag_rounds=4,
+            )
+            r1_evals = int(res_r1["cum_nn_evals"])
+            r1_flops = float(res_r1["cum_eval_flops_total"])
+            self.assertGreaterEqual(r1_evals, 128)
+
+            spool = ActorSpool(spool_dir)
+            meta1 = json.loads(spool.model_json_path.read_text(encoding="utf-8"))
+            self.assertEqual(int(meta1["round"]), 1)
+
+            # Two independent Actors hot-load round=1 weights and each generate 1 shard (~320 evals, completing several games)
+            actor_a = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_a", evals_per_shard=320, max_pending_shards=8, seed=101,
+            )
+            actor_b = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_b", evals_per_shard=320, max_pending_shards=8, seed=202,
+            )
+            model_obj_id = id(actor_a.model)
+            eval_model_obj_id = id(actor_a.eval_model)
+            raw_mod = getattr(actor_a.model, "_orig_mod", actor_a.model)
+            first_param_ptr = next(raw_mod.parameters()).data_ptr()
+
+            shard_a = actor_a.run_one_shard(tau_play=0.35)
+            shard_b = actor_b.run_one_shard(tau_play=0.35)
+            self.assertIsNotNone(shard_a)
+            self.assertIsNotNone(shard_b)
+            self.assertEqual(actor_a.loaded_round, 1)
+            self.assertEqual(actor_b.loaded_round, 1)
+
+            # Compute expected shard evals & FLOPs cleanly before ingestion
+            with np.load(shard_a, allow_pickle=False) as za, np.load(shard_b, allow_pickle=False) as zb:
+                ma = json.loads(bytes(za["meta_json"].tobytes()).decode("utf-8"))
+                mb = json.loads(bytes(zb["meta_json"].tobytes()).decode("utf-8"))
+                expected_ingested_evals = int(ma["evals"]) + int(mb["evals"])
+                rows_a = int(za["tokens"].shape[0])
+                rows_b = int(zb["tokens"].shape[0])
+                self.assertGreater(rows_a, 0)
+                self.assertGreater(rows_b, 0)
+
+            captured_bufs: list[RootReplayBuffer] = []
+
+            def _cap_cb(_r: int, _m, _swa, b: RootReplayBuffer, _entry: dict) -> None:
+                captured_bufs.append(b)
+
+            # Phase 2: Resume Learner for round 2 with evals_per_round == 640; must consume BOTH shards and run 0 local SP
+            with mock.patch("minimax_flow.pb_bvw.collect_gumbel_selfplay_batch", wraps=collect_gumbel_selfplay_batch) as sp_spy:
+                res_r2 = train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=17,
+                    rounds=3,
+                    evals_per_round=640,
+                    train_steps_per_round=2,
+                    device=dev,
+                    save_dir=save_dir,
+                    arm_name="ot4_test",
+                    eval_every=1,
+                    checkpoint_every=1,
+                    resume=True,
+                    stop_after_round=2,
+                    round_callback=_cap_cb,
+                    actor_spool_dir=spool_dir,
+                    max_model_lag_rounds=4,
+                )
+                self.assertEqual(sp_spy.call_count, 0, "Learner ran local self-play despite full Actor shards!")
+
+            sp_lines = (save_dir / "othello4_ot4_test_sp_rounds.jsonl").read_text(encoding="utf-8").splitlines()
+            r2_rec = json.loads(sp_lines[-1])
+            self.assertEqual(int(r2_rec["round"]), 2)
+            self.assertEqual(int(r2_rec["ingested_shards"]), 2)
+            self.assertEqual(int(r2_rec["ingested_evals"]), expected_ingested_evals)
+            self.assertEqual(int(r2_rec["local_sp_evals"]), 0)
+            self.assertEqual(int(res_r2["cum_nn_evals"]), r1_evals + expected_ingested_evals)
+
+            # Verify FLOPs accounted identically to single-process FlopLedger
+            ledger = FlopLedger.for_model(res_r2["model"], g, cfg)
+            expected_r2_flops = r1_flops + float(expected_ingested_evals) * ledger.fwd_flops
+            self.assertAlmostEqual(float(res_r2["cum_eval_flops_total"]), expected_r2_flops, places=1)
+
+            # Verify globally disjoint trajectory IDs added to RootReplayBuffer
+            buf_r2 = captured_bufs[-1]
+            # The last (rows_a + rows_b) entries inserted (or checking ring tail before wrap) correspond to the 2 shards
+            tail_end = buf_r2.size
+            tail_start = tail_end - (rows_a + rows_b)
+            tids_first = set(int(x) for x in buf_r2.traj_id[tail_start : tail_start + rows_a])
+            tids_second = set(int(x) for x in buf_r2.traj_id[tail_start + rows_a : tail_end])
+            # Either ordering (newest-first ties broken by filename: actor_a before actor_b) -> first=rows_a, second=rows_b
+            self.assertTrue(tids_first)
+            self.assertTrue(tids_second)
+            self.assertTrue(tids_first.isdisjoint(tids_second), f"Colliding traj_ids across actors: {tids_first & tids_second}")
+
+            # Verify round=2 model was published & Actor hot-reloads strictly in-place (`assign=False`)
+            meta2 = json.loads(spool.model_json_path.read_text(encoding="utf-8"))
+            self.assertEqual(int(meta2["round"]), 2)
+            self.assertNotEqual(meta2["sha256"], meta1["sha256"])
+            reloaded = actor_a.maybe_reload_model()
+            self.assertTrue(reloaded)
+            self.assertEqual(actor_a.loaded_round, 2)
+            self.assertEqual(id(actor_a.model), model_obj_id)
+            self.assertEqual(id(actor_a.eval_model), eval_model_obj_id)
+            raw_after = getattr(actor_a.model, "_orig_mod", actor_a.model)
+            after_ptr = next(raw_after.parameters()).data_ptr()
+            self.assertEqual(after_ptr, first_param_ptr, "Hot reload re-allocated parameter storage instead of in-place load!")
+
+    def test_02_quarantine_stale_spec_mismatch_and_corrupt_shards(self) -> None:
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(store_intra=False)
+        buf = RootReplayBuffer(1024, g.n_cells, g.n_actions, store_opp_pi=False, store_intra=False)
+
+        with tempfile.TemporaryDirectory() as td:
+            spool = ActorSpool(Path(td) / "spool")
+            sample_arrays = {
+                "tokens": np.zeros((3, g.n_cells), dtype=np.uint8),
+                "masks": np.ones((3, g.n_actions), dtype=bool),
+                "pis": np.full((3, g.n_actions), 1.0 / g.n_actions, dtype=np.float32),
+                "vs": np.zeros((3,), dtype=np.float32),
+                "fields": np.zeros((3, g.n_cells), dtype=np.uint8),
+                "log_works": np.zeros((3,), dtype=np.float32),
+                "draw_probs": np.zeros((3,), dtype=np.float32),
+                "scores": np.zeros((3,), dtype=np.float32),
+                "st_vs": np.zeros((3,), dtype=np.float32),
+                "has_opp_pi": np.zeros((3,), dtype=bool),
+                "surprise_ws": np.ones((3,), dtype=np.float32),
+                "traj_ids": np.array([1, 1, 2], dtype=np.int64),
+            }
+
+            base_meta = {
+                "actor_id": "test_actor",
+                "game_name": g.name,
+                "arch": cfg.arch,
+                "d_model": cfg.d_model,
+                "depth": cfg.depth,
+                "evals": 32,
+                "root_evals": 16,
+                "leaf_evals": 16,
+                "n_trajs_added": 2,
+            }
+            stale_fp = write_selfplay_shard(spool.root, meta={**base_meta, "seq": 1, "model_round": 0}, arrays=sample_arrays)
+            mismatch_fp = write_selfplay_shard(spool.root, meta={**base_meta, "seq": 2, "model_round": 4, "arch": "wrong_arch"}, arrays=sample_arrays)
+            fresh_fp = write_selfplay_shard(spool.root, meta={**base_meta, "seq": 3, "model_round": 4}, arrays=sample_arrays)
+            corrupt_fp = spool.incoming_dir / "shard_r00004_corrupt.npz"
+            corrupt_fp.write_bytes(b"NOT_A_VALID_ZIP")
+
+            ing = ingest_shards_for_round(
+                spool.root,
+                buf=buf,
+                game_name=g.name,
+                cfg=cfg,
+                current_round=5,
+                target_evals=64,
+                max_model_lag_rounds=2,
+                traj_counter_start=10,
+            )
+            self.assertEqual(ing["shards_consumed"], 1)
+            self.assertEqual(ing["ingested_evals"], 32)
+            self.assertEqual(buf.size, 3)
+            self.assertFalse(fresh_fp.exists())
+            self.assertEqual([p for p in spool.incoming_dir.glob("*.npz")], [])
+
+            for bad in (stale_fp.name, mismatch_fp.name, corrupt_fp.name):
+                self.assertTrue((spool.rejected_dir / bad).is_file(), f"Missing quarantined shard {bad}")
+
+            rej_lines = [json.loads(ln) for ln in spool.rejected_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            reasons = {rec["file"]: rec["reason"] for rec in rej_lines}
+            self.assertEqual(reasons[stale_fp.name], "stale_model_lag")
+            self.assertEqual(reasons[mismatch_fp.name], "spec_mismatch")
+            self.assertEqual(reasons[corrupt_fp.name], "corrupt_shard")
+
+    def test_03_preemption_graceful_fallback_partial_shard(self) -> None:
+        g = GAMES["othello4"]
+        cfg = _mini_cfg()
+        dev = torch.device("cpu")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            save_dir = root / "save"
+            spool_dir = root / "spool"
+
+            m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
+            publish_actor_model(spool_dir, model=m, round_idx=0, cum_evals=0, game_name=g.name, arm_name="ot4_preempt", cfg=cfg)
+
+            actor = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="preempted_actor", evals_per_shard=64, max_pending_shards=4, seed=31,
+            )
+            shard_fp = actor.run_one_shard()
+            self.assertIsNotNone(shard_fp)
+            with np.load(shard_fp, allow_pickle=False) as z:
+                shard_evals = int(json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))["evals"])
+
+            with mock.patch("minimax_flow.pb_bvw.collect_gumbel_selfplay_batch", wraps=collect_gumbel_selfplay_batch) as sp_spy:
+                res = train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=17,
+                    rounds=1,
+                    evals_per_round=shard_evals + 64,
+                    train_steps_per_round=2,
+                    device=dev,
+                    save_dir=save_dir,
+                    arm_name="ot4_preempt",
+                    eval_every=1,
+                    checkpoint_every=1,
+                    resume=False,
+                    actor_spool_dir=spool_dir,
+                    max_model_lag_rounds=4,
+                )
+                self.assertEqual(sp_spy.call_count, 1, "Expected Learner local fallback top-up call!")
+
+            sp_rec = json.loads((save_dir / "othello4_ot4_preempt_sp_rounds.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(int(sp_rec["ingested_shards"]), 1)
+            self.assertEqual(int(sp_rec["ingested_evals"]), shard_evals)
+            self.assertGreaterEqual(int(sp_rec["local_sp_evals"]), 64)
+            self.assertEqual(int(res["cum_nn_evals"]), shard_evals + int(sp_rec["local_sp_evals"]))
+
+    def test_04_actor_backpressure_enforced(self) -> None:
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(store_intra=False)
+        dev = torch.device("cpu")
+
+        with tempfile.TemporaryDirectory() as td:
+            spool_dir = Path(td) / "spool"
+            spool = ActorSpool(spool_dir)
+            m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
+            publish_actor_model(spool_dir, model=m, round_idx=0, cum_evals=0, game_name=g.name, arm_name="bp_arm", cfg=cfg)
+
+            worker = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="bp_actor", evals_per_shard=48, max_pending_shards=2, seed=41,
+            )
+            dummy_a = spool.incoming_dir / "shard_r00000_dummy_a.npz"
+            dummy_b = spool.incoming_dir / "shard_r00000_dummy_b.npz"
+            dummy_a.write_bytes(b"placeholder")
+            dummy_b.write_bytes(b"placeholder")
+
+            self.assertIsNone(worker.run_one_shard())
+            self.assertEqual(worker.pending_shard_count(), 2)
+
+            dummy_a.unlink()
+            out_fp = worker.run_one_shard()
+            self.assertIsNotNone(out_fp)
+            self.assertTrue(out_fp.is_file())
+            self.assertEqual(worker.pending_shard_count(), 2)
+
+    def test_05_evaluator_daemon_sidecar_and_idempotency(self) -> None:
+        from scripts.run_gomoku15_multirule_scale import SPECS as GM_SPECS, save_tag_for
+
+        with tempfile.TemporaryDirectory() as td:
+            save_dir = Path(td)
+            arm = "GM15_b3c320"
+            seed = 17
+            save_tag = save_tag_for(arm, seed=seed)
+            prefix = f"gomoku15_multirule_{save_tag}"
+            spec = GM_SPECS[arm]
+            game = GAMES["gomoku15_multirule"]
+            m = build_idea30_model(game, spec, pass_token_mode="legacy", value_bins=3).eval()
+
+            daemon = EvaluatorDaemon(
+                save_dir=save_dir,
+                game_kind="gomoku15_multirule",
+                arm=arm,
+                seed=seed,
+                extra_args=["--skip-rapfi", "--our-eval-m", "4", "--ladder-eval-m", "4"],
+                device="cpu",
+            )
+            # Not ready yet before milestone checkpoint + meta + sp_rounds
+            self.assertEqual(daemon.find_pending_milestones(), [])
+
+            ms = 64
+            torch.save(m.state_dict(), save_dir / f"{prefix}_e{ms}.pt")
+            meta = {
+                "game": "gomoku15_multirule",
+                "rule_cond_modes": 4,
+                "arm": save_tag,
+                "arm_short": arm,
+                "arch": str(spec["arch"]),
+                "d_model": int(spec["d_model"]),
+                "n_heads": int(spec["n_heads"]),
+                "depth": int(spec["depth"]),
+                "pos_mode": str(spec["pos_mode"]),
+                "edge_dist_k": int(spec["edge_dist_k"]),
+                "pass_token_mode": "legacy",
+                "value_bins": 3,
+                "loop_mid_iters": int(spec["loop_mid_iters"]),
+                "loop_train_iters": list(spec["loop_train_iters"]),
+                "n_outer_override": int(spec["n_outer_override"]),
+                "d_outer_override": int(spec["d_outer_override"]),
+                "d_inner_override": int(spec["d_inner_override"]),
+                "n_heads_override": int(spec["n_heads_override"]),
+                "ffn_hidden_override": int(spec["ffn_hidden_override"]),
+                "cond_mode": str(spec["cond_mode"]),
+                "cond_start_layer": int(spec["cond_start_layer"]),
+                "cond_norm": bool(spec["cond_norm"]),
+                "swa_count": 0,
+                "cum_nn_evals": ms,
+                "completed_rounds": 1,
+                "milestone_records": {
+                    str(ms): {"milestone": ms, "round": 1, "cum_nn_evals": ms, "swa_count": 0, "swa_saved": False},
+                },
+            }
+            save_json_atomic(save_dir / f"{prefix}_meta.json", meta)
+            # Deliberately incomplete sp_rounds -> must still wait
+            (save_dir / f"{prefix}_sp_rounds.jsonl").write_text(json.dumps({"round": 1, "cum_nn_evals": 32}) + "\n", encoding="utf-8")
+            self.assertEqual(daemon.find_pending_milestones(), [])
+
+            # Complete sp_rounds up to milestone -> EvaluatorDaemon runs once and skips cleanly on repeat
+            with (save_dir / f"{prefix}_sp_rounds.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": 2, "cum_nn_evals": ms}) + "\n")
+
+            self.assertEqual(daemon.find_pending_milestones(), [ms])
+            evaluated_first = daemon.run_pending_evaluations()
+            self.assertEqual(evaluated_first, [ms])
+
+            report_fp = save_dir / f"eval_{save_tag}_m{ms}.json"
+            self.assertTrue(report_fp.is_file())
+            rep = json.loads(report_fp.read_text(encoding="utf-8"))
+            self.assertEqual(rep["exp"], "gomoku15_multirule_eval")
+            self.assertEqual(len(rep["opening_probes"]), 2)
+
+            # Second invocation must be an idempotent no-op
+            evaluated_second = daemon.run_pending_evaluations()
+            self.assertEqual(evaluated_second, [])
+
+    def test_06_cli_entrypoints_help(self) -> None:
+        scripts = (
+            "scripts/run_gomoku15_multirule_scale.py",
+            "scripts/run_xiangqi_scale.py",
+            "scripts/run_actor_worker.py",
+            "scripts/run_evaluator_daemon.py",
+            "scripts/colab_actor_bridge.py",
+        )
+        for rel in scripts:
+            proc = subprocess.run([sys.executable, str(REPO / rel), "--help"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, f"{rel} --help failed: {proc.stderr}")
+
+    def test_07_rust_native_go9_actor_learner_roundtrip(self) -> None:
+        if not HAS_RUST:
+            self.skipTest("pgrm_core Rust extension unavailable")
+        g = Go9Game(max_moves=6)
+        cfg = _mini_cfg(store_intra=True, n_parallel_sp=4)
+        dev = torch.device("cpu")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spool_dir = root / "spool_go9"
+            save_dir = root / "save_go9"
+            m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
+            publish_actor_model(spool_dir, model=m, round_idx=0, cum_evals=0, game_name=g.name, arm_name="go9_rust", cfg=cfg)
+
+            worker = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="rust_go9_actor", evals_per_shard=384, max_pending_shards=4, seed=53,
+            )
+            shard_fp = worker.run_one_shard()
+            self.assertIsNotNone(shard_fp)
+
+            with mock.patch("minimax_flow.pb_bvw.collect_gumbel_selfplay_batch", wraps=collect_gumbel_selfplay_batch) as sp_spy:
+                res = train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=17,
+                    rounds=1,
+                    evals_per_round=384,
+                    train_steps_per_round=2,
+                    device=dev,
+                    save_dir=save_dir,
+                    arm_name="go9_rust",
+                    eval_every=1,
+                    checkpoint_every=1,
+                    resume=False,
+                    actor_spool_dir=spool_dir,
+                    max_model_lag_rounds=4,
+                )
+                self.assertEqual(sp_spy.call_count, 0)
+            self.assertGreaterEqual(int(res["cum_nn_evals"]), 384)
+            self.assertGreater(int(res["train_rows"]), 0)
+            self.assertTrue(math.isfinite(float(res["history"][-1]["train_loss"])))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1250,6 +1250,7 @@ def is_reusable_suite_match(
     allowed_player_fn: Callable[[str], bool] | None,
     current_player_shas: dict[str, str] | None,
     is_archived_row: bool,
+    prev_active_suite_id: str | None = None,
 ) -> bool:
     """Verify suite, eligibility, and checkpoint SHA-256 compatibility before reusing a stored match."""
     if not isinstance(row, dict) or row.get("suite_id") != suite_id:
@@ -1269,7 +1270,11 @@ def is_reusable_suite_match(
         return False
     if cur_b is not None and rec_b is not None and str(cur_b) != str(rec_b):
         return False
-    if is_archived_row and row.get("archived_reason") in ("unrecorded_player", "weight_sha_mismatch"):
+    require_both_shas = is_archived_row and (
+        row.get("archived_reason") in ("unrecorded_player", "weight_sha_mismatch")
+        or (not row.get("archived_reason") and prev_active_suite_id is not None and prev_active_suite_id == suite_id)
+    )
+    if require_both_shas:
         if not (rec_a and rec_b and cur_a is not None and cur_b is not None and str(cur_a) == str(rec_a) and str(cur_b) == str(rec_b)):
             return False
     return True
@@ -1314,11 +1319,15 @@ def _recover_legacy_suite_anchors_from_reports(ladder_fp: Path, suite_id: str) -
         return None, {}
     cands: list[tuple[int, str, str, dict[str, str]]] = []
     for fp in sorted(save_dir.glob(f"eval_{save_tag}_*.json")):
+        if fp.name == f"eval_{save_tag}_m0.json":
+            continue
         try:
             doc = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:
             continue
         if not isinstance(doc, dict):
+            continue
+        if doc.get("milestone") is not None and int(doc["milestone"]) == 0:
             continue
         ckpts = doc.get("ckpts")
         if isinstance(ckpts, dict) and isinstance(ckpts.get("cand_raw"), dict):
@@ -1415,6 +1424,7 @@ def update_milestone_ladder_file(
                         allowed_player_fn=allowed_player_fn,
                         current_player_shas=current_player_shas,
                         is_archived_row=True,
+                        prev_active_suite_id=old_data.get("suite_id"),
                     ):
                         pa_r = str(r.get("player_a", ""))
                         pb_r = str(r.get("player_b", ""))
@@ -1484,7 +1494,10 @@ def update_milestone_ladder_file(
                     ):
                         sha_ok = False
                         rec["archived_reason"] = "weight_sha_mismatch"
-                    elif was_archived and rec.get("archived_reason") in ("unrecorded_player", "weight_sha_mismatch"):
+                    elif was_archived and (
+                        rec.get("archived_reason") in ("unrecorded_player", "weight_sha_mismatch")
+                        or (not rec.get("archived_reason") and suite_id is not None and old_data.get("suite_id") == suite_id)
+                    ):
                         if rec_a and rec_b and cur_a is not None and cur_b is not None and str(cur_a) == str(rec_a) and str(cur_b) == str(rec_b):
                             sha_ok = True
                             rec.pop("archived_reason", None)

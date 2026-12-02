@@ -300,26 +300,22 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         flush=True,
     )
 
-    with experiment_lock(save_dir, f"xiangqi_{save_tag}"):
-        res = train_gumbel_az(
-            game,
-            cfg,
-            seed=int(args.seed),
-            rounds=rounds,
-            evals_per_round=int(args.evals_per_round),
-            train_steps_per_round=int(args.train_steps),
-            device=device,
-            save_dir=save_dir,
-            arm_name=save_tag,
-            milestone_evals=milestones,
-            eval_every=int(args.eval_every),
-            checkpoint_every=int(args.checkpoint_every),
-            resume=True,
-            stop_after_round=stop_after_round,
-            external_restart_states=train_openings,
-            external_restart_prob=float(args.external_restart_prob),
-        )
-        meta = {
+    def _build_meta(
+        *,
+        completed_rounds: int,
+        last_tau_play: float,
+        cum_evals: int,
+        train_rows: int,
+        swa_count: int,
+        ext_restarts: int,
+        total_petaflops: float,
+        wall_seconds: float,
+        milestone_records: dict | None,
+        history: list | None,
+        compile_eval_active: bool,
+        param_count: int | None = None,
+    ) -> dict:
+        return {
             "game": "xiangqi",
             "arm": save_tag,
             "arm_short": args.arm,
@@ -356,32 +352,91 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "external_restart_file": str(args.train_openings_file),
             "external_restart_count": len(train_openings),
             "external_restart_prob": float(args.external_restart_prob),
-            "compile_eval": bool(res.get("compile_eval_active", False)),
+            "compile_eval": bool(compile_eval_active),
             "compile_eval_mode": str(compile_eval_mode),
             "swa_scale": int(cfg.swa_scale),
             "swa_every": int(cfg.swa_every),
             "swa_start_round": int(cfg.swa_start_round),
-            "swa_count": int(res.get("swa_count", 0)),
-            "base_lrs": res.get("base_lrs"),
+            "swa_count": int(swa_count),
+            "base_lrs": res.get("base_lrs") if param_count is not None else None,
             "seed": int(args.seed),
             "device": str(device),
             "device_name": dev_name,
             "amp_dtype": amp_name,
-            "completed_rounds": int(res.get("completed_rounds", target_rounds)),
-            "last_tau_play": float(res.get("last_tau_play", 0.0)),
+            "completed_rounds": int(completed_rounds),
+            "last_tau_play": float(last_tau_play),
             "evals_per_round": int(args.evals_per_round),
             "train_steps": int(args.train_steps),
             "n_parallel_sp": int(cfg.n_parallel_sp),
             "milestones": list(milestones),
-            "param_count": int(res["param_count"]),
-            "cum_nn_evals": int(res["cum_nn_evals"]),
-            "train_rows": int(res["train_rows"]),
-            "milestone_records": res.get("milestone_records"),
-            "ext_restarts": int(res.get("ext_restarts", 0)),
-            "total_petaflops": float(res["total_petaflops"]),
-            "wall_seconds": float(res["wall_seconds"]),
-            "history": res.get("history"),
+            "param_count": (
+                int(param_count)
+                if param_count is not None
+                else sum(p.numel() for p in build_idea30_model(game, spec, pass_token_mode="legacy", value_bins=3).parameters())
+            ),
+            "cum_nn_evals": int(cum_evals),
+            "train_rows": int(train_rows),
+            "milestone_records": dict(milestone_records or {}),
+            "ext_restarts": int(ext_restarts),
+            "total_petaflops": float(total_petaflops),
+            "wall_seconds": float(wall_seconds),
+            "history": list(history or ()),
         }
+
+    def _on_round_callback(r_done: int, _model, _swa_params, _buf, cb_entry: dict) -> None:
+        if cb_entry.get("new_milestone"):
+            meta_live = _build_meta(
+                completed_rounds=int(r_done),
+                last_tau_play=0.0,
+                cum_evals=int(cb_entry.get("cum_nn_evals", 0)),
+                train_rows=int(cb_entry.get("train_rows", 0)),
+                swa_count=int(cb_entry.get("swa_count", 0)),
+                ext_restarts=int(cb_entry.get("ext_restarts", 0)),
+                total_petaflops=float(cb_entry.get("total_petaflops", 0.0)),
+                wall_seconds=float(cb_entry.get("wall_seconds", 0.0)),
+                milestone_records=cb_entry.get("milestone_records") or {},
+                history=cb_entry.get("history") or [],
+                compile_eval_active=bool(compile_eval),
+                param_count=None,
+            )
+            save_json_atomic(meta_fp, meta_live)
+
+    with experiment_lock(save_dir, f"xiangqi_{save_tag}"):
+        res = train_gumbel_az(
+            game,
+            cfg,
+            seed=int(args.seed),
+            rounds=rounds,
+            evals_per_round=int(args.evals_per_round),
+            train_steps_per_round=int(args.train_steps),
+            device=device,
+            save_dir=save_dir,
+            arm_name=save_tag,
+            milestone_evals=milestones,
+            eval_every=int(args.eval_every),
+            checkpoint_every=int(args.checkpoint_every),
+            resume=True,
+            stop_after_round=stop_after_round,
+            external_restart_states=train_openings,
+            external_restart_prob=float(args.external_restart_prob),
+            round_callback=_on_round_callback,
+            actor_spool_dir=args.actor_spool_dir,
+            max_model_lag_rounds=int(args.max_model_lag),
+        )
+        meta = _build_meta(
+            completed_rounds=int(res.get("completed_rounds", target_rounds)),
+            last_tau_play=float(res.get("last_tau_play", 0.0)),
+            cum_evals=int(res["cum_nn_evals"]),
+            train_rows=int(res["train_rows"]),
+            swa_count=int(res.get("swa_count", 0)),
+            ext_restarts=int(res.get("ext_restarts", 0)),
+            total_petaflops=float(res["total_petaflops"]),
+            wall_seconds=float(res["wall_seconds"]),
+            milestone_records=res.get("milestone_records"),
+            history=res.get("history"),
+            compile_eval_active=bool(res.get("compile_eval_active", False)),
+            param_count=int(res["param_count"]),
+        )
         save_json_atomic(meta_fp, meta)
         print(
             f"[xq_scale:train] DONE {args.arm} r={meta['completed_rounds']}/{rounds} "
@@ -476,6 +531,15 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
             p_sw = save_dir / f"xiangqi_{save_tag}_e{mv}_swa.pt"
             if p_sw.is_file():
                 current_player_shas[f"e{mv}_swa"] = compute_file_sha256(p_sw)
+    swa_ms_pat = re.compile(rf"^xiangqi_{re.escape(save_tag)}_e([0-9]+)_swa\.pt$")
+    for p in save_dir.iterdir():
+        if not p.is_file():
+            continue
+        m = swa_ms_pat.match(p.name)
+        if m:
+            mv = int(m.group(1))
+            if is_recorded_milestone(meta_cand, mv) and resolve_milestone_swa_count(meta_cand, mv) > 0:
+                current_player_shas.setdefault(f"e{mv}_swa", compute_file_sha256(p))
 
     old_lad: dict | None = None
     reserved_names: set[str] = set()
@@ -500,9 +564,9 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
         m_swa.state_dict() if m_swa is not None else None,
         reserved_names=reserved_names,
     )
-    current_player_shas[str(id_info["cand_raw_name"])] = sha_raw
+    current_player_shas.setdefault(str(id_info["cand_raw_name"]), sha_raw)
     if m_swa is not None and id_info.get("cand_swa_name"):
-        current_player_shas[str(id_info["cand_swa_name"])] = sha_swa
+        current_player_shas.setdefault(str(id_info["cand_swa_name"]), sha_swa)
 
     existing_match_ids: set[str] = set()
     if old_lad is not None:
@@ -518,6 +582,7 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
                 allowed_player_fn=lambda p: is_allowed_meta_player(meta_cand, p),
                 current_player_shas=current_player_shas,
                 is_archived_row=is_arch,
+                prev_active_suite_id=old_lad.get("suite_id"),
             )
         }
     eff_ms = int(id_info["eff_ms"])
@@ -760,6 +825,8 @@ def main() -> int:
     ap.add_argument("--pikafish-weights", choices=["auto", "raw", "swa"], default="raw")
     ap.add_argument("--skip-pikafish", action="store_true")
     ap.add_argument("--out-file", default="")
+    ap.add_argument("--actor-spool-dir", type=Path, default=None)
+    ap.add_argument("--max-model-lag", type=int, default=8)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
 

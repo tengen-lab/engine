@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from time import perf_counter
+from typing import Any, Callable
 
 from filelock import FileLock
 import numpy as np
@@ -3080,6 +3081,657 @@ def _sample_fast_moves_from_out(
     return sampled, v_fast_list, dr_fast_list
 
 
+def _build_gumbel_model_and_eval(
+    game: Game,
+    cfg: PBBVWConfig,
+    device: torch.device,
+) -> tuple[BoardTransformer, torch.nn.Module, bool]:
+    """Instantiate a Gumbel-AZ BoardTransformer plus optional outer/eval torch.compile wrappers."""
+    az_bt_kwargs: dict = dict(
+        d_model=cfg.d_model, n_heads=cfg.n_heads, depth=cfg.depth,
+        enable_work_head=cfg.use_ews_flow, detach_work_head=not cfg.use_ews_flow,
+        arch=cfg.arch, value_bins=cfg.value_bins, pass_token_mode=cfg.pass_token_mode,
+        enable_aux_heads=cfg.enable_aux_heads, score_bins=cfg.score_bins,
+        cond_mode=cfg.cond_mode, cond_start_layer=cfg.cond_start_layer,
+        cond_norm=cfg.cond_norm,
+        n_experts=cfg.n_experts, lora_rank=cfg.lora_rank, n_buckets=cfg.n_buckets,
+        use_grad_checkpoint=bool(cfg.use_grad_checkpoint),
+        rule_cond_modes=int(getattr(game, "rule_cond_modes", 0)),
+    )
+    if str(cfg.arch).startswith(("u_", "h_")):
+        az_bt_kwargs["pos_mode"] = cfg.pos_mode
+        az_bt_kwargs["edge_dist_k"] = int(cfg.edge_dist_k)
+        az_bt_kwargs["loop_mid_iters"] = cfg.loop_mid_iters
+        az_bt_kwargs["d_outer_override"] = int(cfg.d_model)
+        az_bt_kwargs["n_heads_override"] = int(cfg.n_heads)
+        az_bt_kwargs["stem_mode"] = str(cfg.stem_mode)
+        az_bt_kwargs["gate_min_floor"] = float(cfg.gate_min_floor)
+        if cfg.d_inner_override is not None:
+            az_bt_kwargs["d_inner_override"] = int(cfg.d_inner_override)
+        if cfg.n_outer_override is not None:
+            az_bt_kwargs["n_outer_override"] = int(cfg.n_outer_override)
+        if cfg.ffn_hidden_override is not None:
+            az_bt_kwargs["ffn_hidden_override"] = int(cfg.ffn_hidden_override)
+    model = BoardTransformer(game, **az_bt_kwargs).to(device)
+    if cfg.adaptive_loop_root_iters is not None:
+        model.adaptive_loop_root_iters = int(cfg.adaptive_loop_root_iters)
+    if cfg.adaptive_loop_leaf_iters is not None:
+        model.adaptive_loop_leaf_iters = int(cfg.adaptive_loop_leaf_iters)
+    compile_train_active = False
+    if cfg.compile_train and device.type == "cuda" and hasattr(torch, "compile"):
+        _bump_dynamo_recompile_limit(128)
+        ft_cfg = getattr(getattr(torch, "_functorch", None), "config", None)
+        if ft_cfg is not None and hasattr(ft_cfg, "backward_pass_autocast"):
+            ft_cfg.backward_pass_autocast = "off"
+        compile_train_active = bool(model.enable_train_outer_compile(mode=cfg.compile_train_mode))
+    eval_model = (
+        CompiledEvalWrapper(model, mode=cfg.compile_eval_mode)
+        if (cfg.compile_eval and device.type == "cuda" and hasattr(torch, "compile"))
+        else model
+    )
+    return model, eval_model, compile_train_active
+
+
+def _new_sp_slot(st: Any, start_ply: int) -> dict:
+    """Allocate a fresh self-play game slot starting from `st` at `start_ply`."""
+    return {
+        "state": st, "start_ply": int(start_ply), "states": [],
+        "tokens": [], "masks": [], "pis": [], "vmix": [], "vraw": [],
+        "draw_raw": [], "log_work": [], "kl": [], "is_full": [],
+        "intra_tokens": [], "intra_masks": [], "intra_pis": [], "intra_w": [],
+    }
+
+
+def _spawn_gumbel_sp_slot(
+    game: Game,
+    *,
+    external_restart_states: list[tuple] | None = None,
+    external_restart_prob: float = 0.0,
+    rgsc_pool: RegretStatePool | None = None,
+    rgsc_prob: float = 0.0,
+    allow_rgsc: bool = False,
+    rng: np.random.Generator,
+) -> tuple[dict, bool, bool]:
+    """Sample either an external restart, an RGSC regret restart, or initial game state."""
+    if external_restart_states and float(external_restart_prob) > 0.0 and float(rng.random()) < float(external_restart_prob):
+        es_state, es_ply = external_restart_states[int(rng.integers(0, len(external_restart_states)))]
+        return _new_sp_slot(es_state, int(es_ply)), True, False
+    if allow_rgsc and rgsc_pool is not None and len(rgsc_pool) >= 32 and float(rng.random()) < float(rgsc_prob):
+        rs_state, rs_ply = rgsc_pool.sample(rng)
+        return _new_sp_slot(rs_state, rs_ply), False, True
+    return _new_sp_slot(game.initial_state(), 0), False, False
+
+
+def collect_gumbel_selfplay_batch(
+    game: Game,
+    cfg: PBBVWConfig,
+    eval_model: torch.nn.Module,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    sp_slots: list[dict],
+    *,
+    target_evals: int,
+    tau_play: float,
+    tau_m: float,
+    rng: np.random.Generator,
+    emit_trajectory: Callable[[dict[str, Any]], None],
+    external_restart_states: list[tuple] | None = None,
+    external_restart_prob: float = 0.0,
+    rgsc_pool: RegretStatePool | None = None,
+) -> dict[str, Any]:
+    """Run Gumbel-AZ + Playout Cap Randomization self-play up to `target_evals` and emit completed games."""
+    sp_evals = 0
+    sp_root_evals = 0
+    sp_leaf_evals = 0
+    sp_trajs = 0
+    sp_vol_term = 0
+    sp_lt60 = 0
+    sp_end_pieces: list[int] = []
+    sp_lengths: list[int] = []
+    sp_steps = 0
+    sp_fast_steps = 0
+    sp_vol_promos = 0
+    sp_vol_promo_pass_kept = 0
+    sp_vol_promo_evals = 0
+    sp_vol_promo_sec = 0.0
+    unc_slots = 0.0
+    unc_p_sum = 0.0
+    unc_h_sum = 0.0
+    unc_var_sum = 0.0
+    unc_td_sum = 0.0
+    dag_hits = 0
+    rgsc_restarts = 0
+    ext_restarts = 0
+    intra_trees_seen = 0
+    intra_valid_trees = 0
+    intra_n1_trees = 0
+    intra_w_sum = 0.0
+    intra_elig_sum = 0
+
+    budget = int(target_evals)
+    if budget <= 0:
+        return {
+            "evals": 0, "root_evals": 0, "leaf_evals": 0,
+            "sp_trajs": 0, "sp_vol_term": 0, "sp_lt60": 0,
+            "sp_end_pieces": sp_end_pieces, "sp_lengths": sp_lengths,
+            "sp_steps": 0, "sp_fast_steps": 0,
+            "sp_vol_promos": 0, "sp_vol_promo_pass_kept": 0, "sp_vol_promo_evals": 0, "sp_vol_promo_sec": 0.0,
+            "unc_slots": 0.0, "unc_p_sum": 0.0, "unc_h_sum": 0.0, "unc_var_sum": 0.0, "unc_td_sum": 0.0,
+            "dag_hits": 0, "rgsc_restarts": 0, "ext_restarts": 0,
+            "intra_trees_seen": 0, "intra_valid_trees": 0, "intra_n1_trees": 0, "intra_w_sum": 0.0, "intra_elig_sum": 0,
+        }
+
+    store_opp = bool(cfg.enable_aux_heads and cfg.opp_policy_weight > 0.0)
+    store_intra = bool(cfg.intra_tree_policy)
+    use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
+    use_fast_temp = float(cfg.fast_move_temp_early) > 0.0 or float(cfg.fast_move_temp_end) > 0.0
+    track_draw_raw = str(cfg.value_target_mode) != "mix50" and int(cfg.value_bins) == 3
+
+    while sp_evals < budget:
+        rem = budget - sp_evals
+        slot_cap = rem if int(cfg.n_evals_fast) <= 1 else max(1, (rem + int(cfg.n_evals_fast) - 1) // int(cfg.n_evals_fast))
+        batch_slots = sp_slots[:min(len(sp_slots), slot_cap)]
+        cur_states = [sl["state"] for sl in batch_slots]
+        sp_steps += len(batch_slots)
+
+        chosen_acts = [0] * len(batch_slots)
+        tok_map: dict[int, np.ndarray] = {}
+        msk_map: dict[int, np.ndarray] = {}
+        pi_map: dict[int, np.ndarray] = {}
+        vm_map: dict[int, float] = {}
+        vr_map: dict[int, float] = {}
+        dr_map: dict[int, float] = {}
+        lw_map: dict[int, float] = {}
+        kl_map: dict[int, float] = {}
+        is_full_map: dict[int, bool] = {}
+        itok_map: dict[int, np.ndarray] = {}
+        imsk_map: dict[int, np.ndarray] = {}
+        ipi_map: dict[int, np.ndarray] = {}
+        iw_map: dict[int, float] = {}
+        zero_itok = np.zeros((game.n_cells,), dtype=np.uint8)
+        zero_imsk = np.zeros((game.n_actions,), dtype=bool)
+        zero_ipi = np.zeros((game.n_actions,), dtype=np.float32)
+
+        def _run_full_and_populate(
+            target_idxs: list[int],
+            *,
+            reuse_tok_mask: bool = False,
+            precomputed_root_out: dict[str, torch.Tensor] | None = None,
+        ) -> tuple[int, list[int]]:
+            nonlocal sp_evals, sp_root_evals, sp_leaf_evals, dag_hits
+            nonlocal intra_trees_seen, intra_valid_trees, intra_n1_trees, intra_w_sum, intra_elig_sum
+            t_states = [cur_states[i] for i in target_idxs]
+            t_kls: list[float] = []
+            t_draws: list[float] | None = [] if track_draw_raw else None
+            t_intra: dict[str, np.ndarray] = {}
+            t_best, t_pis, t_vmix, t_vraw, t_lw, ev_used, d_hits = gumbel_search_batch(
+                game, t_states, eval_model, device,
+                n_evals_per_root=cfg.n_evals_full,
+                max_considered_actions=cfg.max_considered_actions,
+                tau_model=tau_m,
+                c_visit=cfg.c_visit, c_scale=cfg.c_scale,
+                add_gumbel=True,
+                use_proof_bounds=cfg.use_proof_bounds,
+                use_dag=cfg.use_dag,
+                return_stats=True,
+                seed=int(rng.integers(1, 2**31 - 1)),
+                amp_dtype=amp_dtype,
+                out_kl_surprise=t_kls,
+                out_intra=t_intra if store_intra else None,
+                intra_min_visits=cfg.intra_tree_min_visits,
+                intra_scale_mode=cfg.intra_scale_mode,
+                intra_seed=int(rng.integers(1, 2**31 - 1)) if store_intra else None,
+                out_draw_probs=t_draws,
+                precomputed_root_out=precomputed_root_out,
+            )
+            sp_evals += ev_used
+            r_ev = min(int(ev_used), len(target_idxs))
+            sp_root_evals += r_ev
+            sp_leaf_evals += int(ev_used) - r_ev
+            dag_hits += d_hits
+            if store_intra and t_intra:
+                ws_f = t_intra["weights"]
+                vis_f = t_intra["visits"]
+                el_f = t_intra["eligible"]
+                intra_trees_seen += int(ws_f.shape[0])
+                intra_valid_trees += int((ws_f > 0.0).sum())
+                intra_n1_trees += int(((ws_f > 0.0) & (vis_f == 1)).sum())
+                intra_w_sum += float(ws_f.sum())
+                intra_elig_sum += int(el_f.sum())
+            for row_k, i in enumerate(target_idxs):
+                chosen_acts[i] = int(t_best[row_k])
+                if not reuse_tok_mask:
+                    tok_map[i] = game.encode_tokens(cur_states[i])
+                    msk_map[i] = game.legal_mask(cur_states[i])
+                pi_map[i] = t_pis[row_k].astype(np.float32)
+                vm_map[i] = float(t_vmix[row_k])
+                vr_map[i] = float(t_vraw[row_k])
+                dr_map[i] = float(t_draws[row_k]) if (t_draws is not None and row_k < len(t_draws)) else 0.0
+                lw_map[i] = float(t_lw[row_k])
+                kl_map[i] = float(t_kls[row_k]) if row_k < len(t_kls) else 0.0
+                is_full_map[i] = True
+                if store_intra and t_intra and float(t_intra["weights"][row_k]) > 0.0:
+                    itok_map[i] = t_intra["tokens"][row_k]
+                    imsk_map[i] = t_intra["masks"][row_k]
+                    ipi_map[i] = t_intra["pis"][row_k]
+                    iw_map[i] = float(t_intra["weights"][row_k])
+                else:
+                    itok_map[i] = zero_itok
+                    imsk_map[i] = zero_imsk
+                    ipi_map[i] = zero_ipi
+                    iw_map[i] = 0.0
+            return int(ev_used), [int(x) for x in t_best]
+
+        if use_unc:
+            all_toks = np.stack([game.encode_tokens(s) for s in cur_states], axis=0)
+            all_msks = np.stack([game.legal_mask(s) for s in cur_states], axis=0)
+            tok_all_dev = torch.from_numpy(all_toks).to(device)
+            msk_all_dev = torch.from_numpy(all_msks).to(device)
+            root_it = getattr(eval_model, "adaptive_loop_root_iters", None)
+            with torch.no_grad():
+                out_all = _forward_model(eval_model, tok_all_dev, msk_all_dev, tau=tau_m, amp_dtype=amp_dtype, n_iters=root_it)
+            if rem >= cfg.n_evals_full:
+                v_all_np = out_all["v"].float().cpu().numpy()
+                v_var_np = _compute_outcome_var_from_out(out_all, v_all_np)
+                prev_v_np = np.array([float(sl["vraw"][-1]) if sl["vraw"] else 0.0 for sl in batch_slots], dtype=np.float64)
+                has_prev_np = np.array([bool(sl["vraw"]) for sl in batch_slots], dtype=bool)
+                p_vec, unc_st = compute_uncertainty_full_probs(
+                    out_all["log_pi"].float().cpu().numpy(),
+                    all_msks,
+                    v_all_np,
+                    v_var_np,
+                    prev_v_np,
+                    has_prev_np,
+                    p_target=float(cfg.p_full_search),
+                    p_min=float(cfg.unc_p_min),
+                    p_max=float(cfg.unc_p_max),
+                    beta=float(cfg.unc_beta),
+                    w_entropy=float(cfg.unc_w_entropy),
+                    w_v_var=float(cfg.unc_w_v_var),
+                    w_td_jump=float(cfg.unc_w_td_jump),
+                    mode=str(cfg.p_full_mode),
+                )
+                w_u = float(len(batch_slots))
+                unc_slots += w_u
+                unc_p_sum += w_u * unc_st["sp_unc_p_mean"]
+                unc_h_sum += w_u * unc_st["sp_unc_entropy_mean"]
+                unc_var_sum += w_u * unc_st["sp_unc_v_var_mean"]
+                unc_td_sum += w_u * unc_st["sp_unc_td_jump_mean"]
+                full_flags = rng.random(len(batch_slots)) < p_vec
+            else:
+                full_flags = np.zeros((len(batch_slots),), dtype=bool)
+            full_idxs = [i for i, fl in enumerate(full_flags) if fl]
+            fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
+            if full_idxs and (sp_evals + len(fast_idxs) + len(full_idxs) * cfg.n_evals_full <= budget + cfg.n_evals_full * 2):
+                for i in full_idxs:
+                    tok_map[i] = all_toks[i]
+                    msk_map[i] = all_msks[i]
+                full_t = torch.tensor(full_idxs, dtype=torch.long, device=device)
+                sub_full_out = {
+                    k: v.index_select(0, full_t)
+                    for k, v in out_all.items()
+                    if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
+                }
+                _run_full_and_populate(full_idxs, reuse_tok_mask=True, precomputed_root_out=sub_full_out)
+            else:
+                fast_idxs = list(range(len(batch_slots)))
+        else:
+            full_flags = rng.random(len(batch_slots)) < (cfg.p_full_search if rem >= cfg.n_evals_full else 0.0)
+            full_idxs = [i for i, fl in enumerate(full_flags) if fl]
+            fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
+            if full_idxs and (sp_evals + len(full_idxs) * cfg.n_evals_full <= budget + cfg.n_evals_full * 2):
+                _run_full_and_populate(full_idxs, reuse_tok_mask=False)
+            else:
+                fast_idxs = list(range(len(batch_slots)))
+
+        if fast_idxs:
+            sp_fast_steps += len(fast_idxs)
+            if int(cfg.n_evals_fast) > 1:
+                kf_draws: list[float] | None = [] if track_draw_raw else None
+                kf_best, kf_pis, _, kf_vraw, _, kf_ev_used, kf_dh = gumbel_search_batch(
+                    game,
+                    [cur_states[i] for i in fast_idxs],
+                    eval_model,
+                    device,
+                    n_evals_per_root=int(cfg.n_evals_fast),
+                    max_considered_actions=cfg.max_considered_actions,
+                    tau_model=1.0,
+                    c_visit=cfg.c_visit,
+                    c_scale=cfg.c_scale,
+                    add_gumbel=bool(cfg.fast_search_add_gumbel),
+                    use_proof_bounds=cfg.use_proof_bounds,
+                    use_dag=cfg.use_dag,
+                    return_stats=True,
+                    seed=int(rng.integers(1, 2**31 - 1)),
+                    amp_dtype=amp_dtype,
+                    out_draw_probs=kf_draws,
+                )
+                sp_evals += kf_ev_used
+                r_kf = min(int(kf_ev_used), len(fast_idxs))
+                sp_root_evals += r_kf
+                sp_leaf_evals += int(kf_ev_used) - r_kf
+                dag_hits += kf_dh
+                for row_k, i in enumerate(fast_idxs):
+                    msk_i = game.legal_mask(cur_states[i])
+                    if use_fast_temp:
+                        ply_i = int(batch_slots[i]["start_ply"]) + len(batch_slots[i]["tokens"])
+                        temp_i = compute_fast_move_temp(
+                            ply_i,
+                            temp_early=cfg.fast_move_temp_early,
+                            temp_end=cfg.fast_move_temp_end,
+                            halflife=cfg.fast_move_temp_halflife,
+                            board_rows=game.rows,
+                            board_cols=game.cols,
+                        )
+                        pi_arr = np.asarray(kf_pis[row_k], dtype=np.float64)
+                        valid_acts = np.flatnonzero(msk_i & (pi_arr > 0.0) & np.isfinite(pi_arr))
+                        if len(valid_acts) > 1 and temp_i > 1e-4:
+                            scaled_logits = np.log(pi_arr[valid_acts]) / temp_i
+                            scaled_logits -= float(np.max(scaled_logits))
+                            weights = np.exp(scaled_logits)
+                            w_sum = float(weights.sum())
+                            if w_sum > 0.0 and math.isfinite(w_sum):
+                                act_i = int(rng.choice(valid_acts, p=(weights / w_sum)))
+                            else:
+                                act_i = int(kf_best[row_k])
+                        else:
+                            act_i = int(kf_best[row_k])
+                    else:
+                        act_i = int(kf_best[row_k])
+                    chosen_acts[i] = act_i
+                    tok_map[i] = game.encode_tokens(cur_states[i])
+                    msk_map[i] = msk_i
+                    pi_map[i] = np.empty(0, dtype=np.float32)
+                    vm_map[i] = 0.0
+                    vr_map[i] = float(kf_vraw[row_k])
+                    dr_map[i] = float(kf_draws[row_k]) if (kf_draws is not None and row_k < len(kf_draws)) else 0.0
+                    lw_map[i] = 0.0
+                    kl_map[i] = 0.0
+                    is_full_map[i] = False
+                    itok_map[i] = zero_itok
+                    imsk_map[i] = zero_imsk
+                    ipi_map[i] = zero_ipi
+                    iw_map[i] = 0.0
+            else:
+                if use_unc:
+                    fast_t = torch.tensor(fast_idxs, dtype=torch.long, device=device)
+                    sub_fast_out = {
+                        k: v.index_select(0, fast_t)
+                        for k, v in out_all.items()
+                        if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
+                    }
+                    msk_dev = msk_all_dev.index_select(0, fast_t)
+                    if not use_fast_temp:
+                        sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, tau_play)
+                    f_toks = all_toks[fast_idxs]
+                    f_msks = all_msks[fast_idxs]
+                else:
+                    f_toks = np.stack([game.encode_tokens(cur_states[i]) for i in fast_idxs], axis=0)
+                    f_msks = np.stack([game.legal_mask(cur_states[i]) for i in fast_idxs], axis=0)
+                    tok_dev = torch.from_numpy(f_toks).to(device)
+                    msk_dev = torch.from_numpy(f_msks).to(device)
+                    root_it_fast = getattr(eval_model, "adaptive_loop_root_iters", None)
+                    with torch.no_grad():
+                        sub_fast_out = _forward_model(
+                            eval_model,
+                            tok_dev,
+                            msk_dev,
+                            tau=(1.0 if use_fast_temp else tau_play),
+                            amp_dtype=amp_dtype,
+                            n_iters=root_it_fast,
+                        )
+                sampled, v_fast_list, dr_fast_list = _sample_fast_moves_from_out(
+                    sub_fast_out,
+                    msk_dev,
+                    [batch_slots[i] for i in fast_idxs],
+                    game,
+                    use_fast_temp=use_fast_temp,
+                    temp_early=cfg.fast_move_temp_early,
+                    temp_end=cfg.fast_move_temp_end,
+                    temp_halflife=cfg.fast_move_temp_halflife,
+                    track_draw_raw=track_draw_raw,
+                )
+                sp_evals += len(fast_idxs)
+                sp_root_evals += len(fast_idxs)
+                for row_k, i in enumerate(fast_idxs):
+                    chosen_acts[i] = int(sampled[row_k])
+                    tok_map[i] = f_toks[row_k]
+                    msk_map[i] = f_msks[row_k]
+                    pi_map[i] = np.empty(0, dtype=np.float32)
+                    vm_map[i] = 0.0
+                    vr_map[i] = float(v_fast_list[row_k])
+                    dr_map[i] = float(dr_fast_list[row_k]) if dr_fast_list is not None else 0.0
+                    lw_map[i] = 0.0
+                    kl_map[i] = 0.0
+                    is_full_map[i] = False
+                    itok_map[i] = zero_itok
+                    imsk_map[i] = zero_imsk
+                    ipi_map[i] = zero_ipi
+                    iw_map[i] = 0.0
+                if cfg.promote_voluntary_end_fast:
+                    promo_idxs = [
+                        i
+                        for row_k, i in enumerate(fast_idxs)
+                        if game.is_voluntary_end_step(cur_states[i], int(sampled[row_k]), f_msks[row_k])
+                    ]
+                    if promo_idxs:
+                        t_promo0 = perf_counter()
+                        p_ev_used, p_best = _run_full_and_populate(promo_idxs, reuse_tok_mask=True)
+                        sp_vol_promos += len(promo_idxs)
+                        sp_vol_promo_evals += int(p_ev_used)
+                        for act_p, i in zip(p_best, promo_idxs):
+                            if game.is_voluntary_end_step(cur_states[i], int(act_p), msk_map[i]):
+                                sp_vol_promo_pass_kept += 1
+                        sp_vol_promo_sec += float(perf_counter() - t_promo0)
+
+        for i, sl in enumerate(batch_slots):
+            act = chosen_acts[i]
+            if rgsc_pool is not None:
+                sl["states"].append(cur_states[i])
+            sl["tokens"].append(tok_map[i])
+            sl["masks"].append(msk_map[i])
+            sl["pis"].append(pi_map[i])
+            sl["vmix"].append(vm_map[i])
+            sl["vraw"].append(vr_map[i])
+            sl["draw_raw"].append(dr_map.get(i, 0.0))
+            sl["log_work"].append(lw_map[i])
+            sl["kl"].append(kl_map[i])
+            sl["is_full"].append(is_full_map[i])
+            if store_intra:
+                sl["intra_tokens"].append(itok_map[i])
+                sl["intra_masks"].append(imsk_map[i])
+                sl["intra_pis"].append(ipi_map[i])
+                sl["intra_w"].append(iw_map[i])
+            nxt = game.step(cur_states[i], act)
+            term = game.terminal_value(nxt)
+            if term is not None:
+                length = len(sl["tokens"])
+                abs_len_sp = int(sl["start_ply"]) + length
+                vol_term = bool(game.is_voluntary_termination(cur_states[i], act, nxt))
+                end_pieces = int(game.piece_count(nxt))
+                sp_trajs += 1
+                sp_lengths.append(abs_len_sp)
+                if vol_term:
+                    sp_vol_term += 1
+                if abs_len_sp < 60:
+                    sp_lt60 += 1
+                sp_end_pieces.append(end_pieces)
+                t_even = (
+                    game.terminal_ownership_tokens(nxt).astype(np.uint8)
+                    if cfg.ownership_mode == "area"
+                    else game.terminal_field_tokens(nxt).astype(np.uint8)
+                )
+                t_odd = game.flip_tokens(t_even).astype(np.uint8)
+                if rgsc_pool is not None and length >= 4:
+                    for t in range(length):
+                        abs_ply = int(sl["start_ply"]) + t
+                        if abs_ply >= 4 and t < length - 2:
+                            z_t = float(term) if ((length - t) % 2 == 0) else -float(term)
+                            vr_t = float(sl["vraw"][t])
+                            reg = abs(z_t - vr_t) + (0.5 * abs(float(sl["vmix"][t]) - vr_t) if sl["is_full"][t] else 0.0)
+                            if reg >= 0.35:
+                                rgsc_pool.add(sl["states"][t], abs_ply, reg)
+                is_draw_term = 1.0 if abs(float(term)) <= 0.5 else 0.0
+                term_margin = float(game.terminal_score_margin(nxt))
+                scores_all = np.array(
+                    [term_margin if ((length - t) % 2 == 0) else -term_margin for t in range(length)],
+                    dtype=np.float32,
+                )
+                gamma = max(0.0, min(0.99, 1.0 - 1.0 / max(1.0, float(cfg.st_value_horizon))))
+                st_vs_all = np.empty((length,), dtype=np.float32)
+                running_st = float(term)
+                for t in range(length - 1, -1, -1):
+                    v_step_t = float(sl["vmix"][t]) if sl["is_full"][t] else float(sl["vraw"][t])
+                    running_st = (1.0 - gamma) * v_step_t + gamma * (-running_st)
+                    st_vs_all[t] = float(max(-1.0, min(1.0, running_st)))
+                has_opp_all = np.array(
+                    [bool(t + 1 < length and sl["is_full"][t + 1]) for t in range(length)],
+                    dtype=bool,
+                )
+                opp_pis_all = np.zeros((length, game.n_actions), dtype=np.float32) if store_opp else None
+                if opp_pis_all is not None:
+                    for t in range(length - 1):
+                        if sl["is_full"][t + 1]:
+                            opp_pis_all[t] = sl["pis"][t + 1]
+                surp_all = np.clip(np.array(sl["kl"], dtype=np.float32), 0.05, 5.0)
+                batch_dict: dict[str, Any] | None = None
+                if cfg.train_fast_value_field:
+                    rem_par = [(length - t) % 2 for t in range(length)]
+                    vs = np.array([
+                        (0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t])
+                        if sl["is_full"][t] else (float(term) if rp == 0 else -float(term))
+                        for t, rp in enumerate(rem_par)
+                    ], dtype=np.float32)
+                    pis_all = np.zeros((length, game.n_actions), dtype=np.float32)
+                    hps = np.array(sl["is_full"], dtype=bool)
+                    for t in range(length):
+                        if sl["is_full"][t]:
+                            pis_all[t] = sl["pis"][t]
+                    flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
+                    lws = np.array(sl["log_work"], dtype=np.float32)
+                    dps = np.array([0.5 * is_draw_term if sl["is_full"][t] else is_draw_term for t in range(length)], dtype=np.float32)
+                    batch_dict = {
+                        "tokens": np.stack(sl["tokens"], axis=0).astype(np.uint8),
+                        "masks": np.stack(sl["masks"], axis=0).astype(bool),
+                        "pis": pis_all,
+                        "vs": vs,
+                        "fields": flds,
+                        "has_pi": hps,
+                        "log_works": lws,
+                        "draw_probs": dps,
+                        "scores": scores_all,
+                        "st_vs": st_vs_all,
+                        "opp_pis": opp_pis_all,
+                        "has_opp_pi": has_opp_all,
+                        "surprise_ws": surp_all,
+                        "intra_tokens": np.stack(sl["intra_tokens"], axis=0).astype(np.uint8) if store_intra else None,
+                        "intra_masks": np.stack(sl["intra_masks"], axis=0).astype(bool) if store_intra else None,
+                        "intra_pis": np.stack(sl["intra_pis"], axis=0).astype(np.float32) if store_intra else None,
+                        "intra_ws": np.array(sl["intra_w"], dtype=np.float32) if store_intra else None,
+                    }
+                else:
+                    keep_idx = [idx for idx, fl in enumerate(sl["is_full"]) if fl]
+                    if keep_idx:
+                        rem_par = [(length - t) % 2 for t in keep_idx]
+                        if str(cfg.value_target_mode) == "mix50":
+                            vs = np.array([
+                                0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t]
+                                for t, rp in zip(keep_idx, rem_par)
+                            ], dtype=np.float32)
+                            dps = np.full((len(keep_idx),), 0.5 * is_draw_term, dtype=np.float32)
+                        else:
+                            vs_all = _compute_consistent_traj_values(
+                                float(term),
+                                sl["is_full"],
+                                sl["vmix"],
+                                sl["vraw"],
+                                mode=str(cfg.value_target_mode),
+                                td_lambda=float(cfg.value_td_lambda),
+                            )
+                            vs = vs_all[keep_idx]
+                            dps_all = _compute_consistent_traj_draws(
+                                is_draw_term,
+                                sl["is_full"],
+                                sl["draw_raw"],
+                                mode=str(cfg.value_target_mode),
+                                td_lambda=float(cfg.value_td_lambda),
+                            )
+                            dps = dps_all[keep_idx]
+                        flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
+                        lws = np.array([sl["log_work"][t] for t in keep_idx], dtype=np.float32)
+                        batch_dict = {
+                            "tokens": np.stack([sl["tokens"][t] for t in keep_idx], axis=0).astype(np.uint8),
+                            "masks": np.stack([sl["masks"][t] for t in keep_idx], axis=0).astype(bool),
+                            "pis": np.stack([sl["pis"][t] for t in keep_idx], axis=0).astype(np.float32),
+                            "vs": vs,
+                            "fields": flds,
+                            "has_pi": None,
+                            "log_works": lws,
+                            "draw_probs": dps,
+                            "scores": scores_all[keep_idx],
+                            "st_vs": st_vs_all[keep_idx],
+                            "opp_pis": opp_pis_all[keep_idx] if opp_pis_all is not None else None,
+                            "has_opp_pi": has_opp_all[keep_idx],
+                            "surprise_ws": surp_all[keep_idx],
+                            "intra_tokens": np.stack([sl["intra_tokens"][t] for t in keep_idx], axis=0).astype(np.uint8) if store_intra else None,
+                            "intra_masks": np.stack([sl["intra_masks"][t] for t in keep_idx], axis=0).astype(bool) if store_intra else None,
+                            "intra_pis": np.stack([sl["intra_pis"][t] for t in keep_idx], axis=0).astype(np.float32) if store_intra else None,
+                            "intra_ws": np.array([sl["intra_w"][t] for t in keep_idx], dtype=np.float32) if store_intra else None,
+                        }
+                emit_trajectory({
+                    "batch": batch_dict,
+                    "abs_len": abs_len_sp,
+                    "vol_term": vol_term,
+                    "end_pieces": end_pieces,
+                })
+                new_slot, used_ext, used_rgsc = _spawn_gumbel_sp_slot(
+                    game,
+                    external_restart_states=external_restart_states,
+                    external_restart_prob=external_restart_prob,
+                    rgsc_pool=rgsc_pool,
+                    rgsc_prob=cfg.rgsc_prob,
+                    allow_rgsc=True,
+                    rng=rng,
+                )
+                if used_ext:
+                    ext_restarts += 1
+                if used_rgsc:
+                    rgsc_restarts += 1
+                sp_slots[i] = new_slot
+            else:
+                sl["state"] = nxt
+
+    return {
+        "evals": int(sp_evals),
+        "root_evals": int(sp_root_evals),
+        "leaf_evals": int(sp_leaf_evals),
+        "sp_trajs": int(sp_trajs),
+        "sp_vol_term": int(sp_vol_term),
+        "sp_lt60": int(sp_lt60),
+        "sp_end_pieces": sp_end_pieces,
+        "sp_lengths": sp_lengths,
+        "sp_steps": int(sp_steps),
+        "sp_fast_steps": int(sp_fast_steps),
+        "sp_vol_promos": int(sp_vol_promos),
+        "sp_vol_promo_pass_kept": int(sp_vol_promo_pass_kept),
+        "sp_vol_promo_evals": int(sp_vol_promo_evals),
+        "sp_vol_promo_sec": float(sp_vol_promo_sec),
+        "unc_slots": float(unc_slots),
+        "unc_p_sum": float(unc_p_sum),
+        "unc_h_sum": float(unc_h_sum),
+        "unc_var_sum": float(unc_var_sum),
+        "unc_td_sum": float(unc_td_sum),
+        "dag_hits": int(dag_hits),
+        "rgsc_restarts": int(rgsc_restarts),
+        "ext_restarts": int(ext_restarts),
+        "intra_trees_seen": int(intra_trees_seen),
+        "intra_valid_trees": int(intra_valid_trees),
+        "intra_n1_trees": int(intra_n1_trees),
+        "intra_w_sum": float(intra_w_sum),
+        "intra_elig_sum": int(intra_elig_sum),
+    }
+
+
 def train_gumbel_az(
     game: Game,
     cfg: PBBVWConfig,
@@ -3099,11 +3751,15 @@ def train_gumbel_az(
     external_restart_states: list[tuple] | None = None,
     external_restart_prob: float = 0.0,
     round_callback=None,
+    actor_spool_dir: Path | None = None,
+    max_model_lag_rounds: int = 8,
 ) -> dict:
     """Modern Gumbel AlphaZero / PB-Gumbel-DAG baseline: Sequential Halving + [L,U] pruning + DAG + EWS-Flow + RGSC + HL-Gauss."""
     _assert_dag_allowed(game, cfg.use_dag)
     if int(stop_after_round) < 0:
         raise ValueError(f"stop_after_round must be >= 0, got {stop_after_round!r}")
+    if int(max_model_lag_rounds) < 0:
+        raise ValueError(f"max_model_lag_rounds must be >= 0, got {max_model_lag_rounds!r}")
     end_round = min(int(rounds), int(stop_after_round)) if int(stop_after_round) > 0 else int(rounds)
     if cfg.field_balance_mode not in ("fixed", "grad_norm", "interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema"):
         raise ValueError(f"Unsupported field_balance_mode: {cfg.field_balance_mode!r}")
@@ -3151,48 +3807,7 @@ def train_gumbel_az(
     d4 = maybe_d4_symmetry(game) if cfg.use_d4 else None
     tau_m = 1.0
 
-    az_bt_kwargs: dict = dict(
-        d_model=cfg.d_model, n_heads=cfg.n_heads, depth=cfg.depth,
-        enable_work_head=cfg.use_ews_flow, detach_work_head=not cfg.use_ews_flow,
-        arch=cfg.arch, value_bins=cfg.value_bins, pass_token_mode=cfg.pass_token_mode,
-        enable_aux_heads=cfg.enable_aux_heads, score_bins=cfg.score_bins,
-        cond_mode=cfg.cond_mode, cond_start_layer=cfg.cond_start_layer,
-        cond_norm=cfg.cond_norm,
-        n_experts=cfg.n_experts, lora_rank=cfg.lora_rank, n_buckets=cfg.n_buckets,
-        use_grad_checkpoint=bool(cfg.use_grad_checkpoint),
-        rule_cond_modes=int(getattr(game, "rule_cond_modes", 0)),
-    )
-    if str(cfg.arch).startswith(("u_", "h_")):
-        az_bt_kwargs["pos_mode"] = cfg.pos_mode
-        az_bt_kwargs["edge_dist_k"] = int(cfg.edge_dist_k)
-        az_bt_kwargs["loop_mid_iters"] = cfg.loop_mid_iters
-        az_bt_kwargs["d_outer_override"] = int(cfg.d_model)
-        az_bt_kwargs["n_heads_override"] = int(cfg.n_heads)
-        az_bt_kwargs["stem_mode"] = str(cfg.stem_mode)
-        az_bt_kwargs["gate_min_floor"] = float(cfg.gate_min_floor)
-        if cfg.d_inner_override is not None:
-            az_bt_kwargs["d_inner_override"] = int(cfg.d_inner_override)
-        if cfg.n_outer_override is not None:
-            az_bt_kwargs["n_outer_override"] = int(cfg.n_outer_override)
-        if cfg.ffn_hidden_override is not None:
-            az_bt_kwargs["ffn_hidden_override"] = int(cfg.ffn_hidden_override)
-    model = BoardTransformer(game, **az_bt_kwargs).to(device)
-    if cfg.adaptive_loop_root_iters is not None:
-        model.adaptive_loop_root_iters = int(cfg.adaptive_loop_root_iters)
-    if cfg.adaptive_loop_leaf_iters is not None:
-        model.adaptive_loop_leaf_iters = int(cfg.adaptive_loop_leaf_iters)
-    compile_train_active = False
-    if cfg.compile_train and device.type == "cuda" and hasattr(torch, "compile"):
-        _bump_dynamo_recompile_limit(128)
-        ft_cfg = getattr(getattr(torch, "_functorch", None), "config", None)
-        if ft_cfg is not None and hasattr(ft_cfg, "backward_pass_autocast"):
-            ft_cfg.backward_pass_autocast = "off"
-        compile_train_active = bool(model.enable_train_outer_compile(mode=cfg.compile_train_mode))
-    eval_model = (
-        CompiledEvalWrapper(model, mode=cfg.compile_eval_mode)
-        if (cfg.compile_eval and device.type == "cuda" and hasattr(torch, "compile"))
-        else model
-    )
+    model, eval_model, compile_train_active = _build_gumbel_model_and_eval(game, cfg, device)
     compile_eval_active = isinstance(eval_model, CompiledEvalWrapper)
     is_iface_mode = cfg.field_balance_mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema")
     if cfg.field_balance_mode in ("rmsnorm_cos", "rmsnorm_cos_ema") and not isinstance(getattr(model, "final_norm", None), RMSNorm):
@@ -3295,15 +3910,20 @@ def train_gumbel_az(
 
     def _spawn_restart_slot(*, allow_rgsc: bool) -> dict:
         nonlocal ext_restarts, rgsc_restarts
-        if external_restart_states and float(external_restart_prob) > 0.0 and float(rng.random()) < float(external_restart_prob):
-            es_state, es_ply = external_restart_states[int(rng.integers(0, len(external_restart_states)))]
+        sl, used_ext, used_rgsc = _spawn_gumbel_sp_slot(
+            game,
+            external_restart_states=external_restart_states,
+            external_restart_prob=external_restart_prob,
+            rgsc_pool=rgsc_pool,
+            rgsc_prob=cfg.rgsc_prob,
+            allow_rgsc=allow_rgsc,
+            rng=rng,
+        )
+        if used_ext:
             ext_restarts += 1
-            return _new_slot(es_state, int(es_ply))
-        if allow_rgsc and rgsc_pool is not None and len(rgsc_pool) >= 32 and float(rng.random()) < cfg.rgsc_prob:
-            rs_state, rs_ply = rgsc_pool.sample(rng)
+        if used_rgsc:
             rgsc_restarts += 1
-            return _new_slot(rs_state, rs_ply)
-        return _new_slot(game.initial_state(), 0)
+        return sl
 
     sp_slots = [_spawn_restart_slot(allow_rgsc=False) for _ in range(cfg.n_parallel_sp)]
     wall_start = perf_counter()
@@ -3611,6 +4231,29 @@ def train_gumbel_az(
         ck_obj["train_intra_rows"] = int(runner.train_intra_rows)
         _save_resume_ckpt(save_dir / f"{game.name}_{arm_name}_resume.pt", ck_obj)
 
+    spool_path = Path(actor_spool_dir) if actor_spool_dir is not None else None
+    if spool_path is not None:
+        from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model
+
+        if start_round < end_round:
+            publish_actor_model(
+                spool_path,
+                model=model,
+                round_idx=start_round,
+                cum_evals=cum_evals,
+                game_name=game.name,
+                arm_name=arm_name,
+                cfg=cfg,
+            )
+
+    def _emit_local_trajectory(traj_data: dict[str, Any]) -> None:
+        nonlocal n_trajs, traj_counter
+        n_trajs += 1
+        traj_counter += 1
+        batch = traj_data.get("batch")
+        if batch is not None:
+            buf.add_batch(**batch, traj_id=traj_counter)
+
     for r in range(start_round, end_round):
         lr_mult = _compute_lr_multiplier(
             r,
@@ -3646,458 +4289,102 @@ def train_gumbel_az(
         round_unc_h_sum = 0.0
         round_unc_var_sum = 0.0
         round_unc_td_sum = 0.0
+        ingested_shards = 0
+        ingested_evals = 0
+        local_sp_evals = 0
         use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
-        use_fast_temp = float(cfg.fast_move_temp_early) > 0.0 or float(cfg.fast_move_temp_end) > 0.0
-        track_draw_raw = str(cfg.value_target_mode) != "mix50" and int(cfg.value_bins) == 3
         t_sp_loop0 = perf_counter()
 
-        model.eval()
-        while round_evals < evals_per_round:
-            rem = evals_per_round - round_evals
-            slot_cap = rem if int(cfg.n_evals_fast) <= 1 else max(1, (rem + int(cfg.n_evals_fast) - 1) // int(cfg.n_evals_fast))
-            batch_slots = sp_slots[:min(len(sp_slots), slot_cap)]
-            cur_states = [sl["state"] for sl in batch_slots]
-            round_sp_steps += len(batch_slots)
+        if spool_path is not None:
+            ing = ingest_shards_for_round(
+                spool_path,
+                buf=buf,
+                game_name=game.name,
+                cfg=cfg,
+                current_round=r,
+                target_evals=evals_per_round,
+                max_model_lag_rounds=int(max_model_lag_rounds),
+                traj_counter_start=traj_counter,
+            )
+            ingested_shards = int(ing["shards_consumed"])
+            ingested_evals = int(ing["ingested_evals"])
+            round_evals += ingested_evals
+            round_root_evals += int(ing["root_evals"])
+            round_leaf_evals += int(ing["leaf_evals"])
+            round_sp_trajs += int(ing["n_trajs_added"])
+            n_trajs += int(ing["n_trajs_added"])
+            traj_counter = int(ing["new_traj_counter"])
+            round_sp_vol_term += int(ing["sp_vol_term"])
+            round_sp_lt60 += int(ing["sp_lt60"])
+            round_sp_end_pieces.extend(ing["sp_end_pieces"])
+            round_sp_lengths.extend(ing["sp_lengths"])
+            round_sp_steps += int(ing["sp_steps"])
+            round_sp_fast_steps += int(ing["sp_fast_steps"])
+            round_sp_vol_promos += int(ing.get("sp_vol_promos", 0))
+            round_sp_vol_promo_pass_kept += int(ing.get("sp_vol_promo_pass_kept", 0))
+            round_sp_vol_promo_evals += int(ing.get("sp_vol_promo_evals", 0))
+            round_sp_vol_promo_sec += float(ing.get("sp_vol_promo_sec", 0.0))
+            round_unc_slots += float(ing.get("unc_slots", 0.0))
+            round_unc_p_sum += float(ing.get("unc_p_sum", 0.0))
+            round_unc_h_sum += float(ing.get("unc_h_sum", 0.0))
+            round_unc_var_sum += float(ing.get("unc_var_sum", 0.0))
+            round_unc_td_sum += float(ing.get("unc_td_sum", 0.0))
+            total_dag_hits += int(ing["dag_hits"])
+            rgsc_restarts += int(ing["rgsc_restarts"])
+            ext_restarts += int(ing["ext_restarts"])
+            intra_trees_seen += int(ing["intra_trees_seen"])
+            intra_valid_trees += int(ing["intra_valid_trees"])
+            intra_n1_trees += int(ing["intra_n1_trees"])
+            intra_w_sum += float(ing["intra_w_sum"])
+            intra_elig_sum += int(ing["intra_elig_sum"])
 
-            chosen_acts = [0] * len(batch_slots)
-            tok_map: dict[int, np.ndarray] = {}
-            msk_map: dict[int, np.ndarray] = {}
-            pi_map: dict[int, np.ndarray] = {}
-            vm_map: dict[int, float] = {}
-            vr_map: dict[int, float] = {}
-            dr_map: dict[int, float] = {}
-            lw_map: dict[int, float] = {}
-            kl_map: dict[int, float] = {}
-            is_full_map: dict[int, bool] = {}
-            itok_map: dict[int, np.ndarray] = {}
-            imsk_map: dict[int, np.ndarray] = {}
-            ipi_map: dict[int, np.ndarray] = {}
-            iw_map: dict[int, float] = {}
-            zero_itok = np.zeros((game.n_cells,), dtype=np.uint8)
-            zero_imsk = np.zeros((game.n_actions,), dtype=bool)
-            zero_ipi = np.zeros((game.n_actions,), dtype=np.float32)
-
-            def _run_full_and_populate(
-                target_idxs: list[int],
-                *,
-                reuse_tok_mask: bool = False,
-                precomputed_root_out: dict[str, torch.Tensor] | None = None,
-            ) -> tuple[int, list[int]]:
-                nonlocal round_evals, round_root_evals, round_leaf_evals, total_dag_hits
-                nonlocal intra_trees_seen, intra_valid_trees, intra_n1_trees, intra_w_sum, intra_elig_sum
-                t_states = [cur_states[i] for i in target_idxs]
-                t_kls: list[float] = []
-                t_draws: list[float] | None = [] if track_draw_raw else None
-                t_intra: dict[str, np.ndarray] = {}
-                t_best, t_pis, t_vmix, t_vraw, t_lw, ev_used, d_hits = gumbel_search_batch(
-                    game, t_states, eval_model, device,
-                    n_evals_per_root=cfg.n_evals_full,
-                    max_considered_actions=cfg.max_considered_actions,
-                    tau_model=tau_m,
-                    c_visit=cfg.c_visit, c_scale=cfg.c_scale,
-                    add_gumbel=True,
-                    use_proof_bounds=cfg.use_proof_bounds,
-                    use_dag=cfg.use_dag,
-                    return_stats=True,
-                    seed=int(rng.integers(1, 2**31 - 1)),
-                    amp_dtype=amp_dtype,
-                    out_kl_surprise=t_kls,
-                    out_intra=t_intra if store_intra else None,
-                    intra_min_visits=cfg.intra_tree_min_visits,
-                    intra_scale_mode=cfg.intra_scale_mode,
-                    intra_seed=int(rng.integers(1, 2**31 - 1)) if store_intra else None,
-                    out_draw_probs=t_draws,
-                    precomputed_root_out=precomputed_root_out,
-                )
-                round_evals += ev_used
-                r_ev = min(int(ev_used), len(target_idxs))
-                round_root_evals += r_ev
-                round_leaf_evals += int(ev_used) - r_ev
-                total_dag_hits += d_hits
-                if store_intra and t_intra:
-                    ws_f = t_intra["weights"]
-                    vis_f = t_intra["visits"]
-                    el_f = t_intra["eligible"]
-                    intra_trees_seen += int(ws_f.shape[0])
-                    intra_valid_trees += int((ws_f > 0.0).sum())
-                    intra_n1_trees += int(((ws_f > 0.0) & (vis_f == 1)).sum())
-                    intra_w_sum += float(ws_f.sum())
-                    intra_elig_sum += int(el_f.sum())
-                for row_k, i in enumerate(target_idxs):
-                    chosen_acts[i] = int(t_best[row_k])
-                    if not reuse_tok_mask:
-                        tok_map[i] = game.encode_tokens(cur_states[i])
-                        msk_map[i] = game.legal_mask(cur_states[i])
-                    pi_map[i] = t_pis[row_k].astype(np.float32)
-                    vm_map[i] = float(t_vmix[row_k])
-                    vr_map[i] = float(t_vraw[row_k])
-                    dr_map[i] = float(t_draws[row_k]) if (t_draws is not None and row_k < len(t_draws)) else 0.0
-                    lw_map[i] = float(t_lw[row_k])
-                    kl_map[i] = float(t_kls[row_k]) if row_k < len(t_kls) else 0.0
-                    is_full_map[i] = True
-                    if store_intra and t_intra and float(t_intra["weights"][row_k]) > 0.0:
-                        itok_map[i] = t_intra["tokens"][row_k]
-                        imsk_map[i] = t_intra["masks"][row_k]
-                        ipi_map[i] = t_intra["pis"][row_k]
-                        iw_map[i] = float(t_intra["weights"][row_k])
-                    else:
-                        itok_map[i] = zero_itok
-                        imsk_map[i] = zero_imsk
-                        ipi_map[i] = zero_ipi
-                        iw_map[i] = 0.0
-                return int(ev_used), [int(x) for x in t_best]
-
-            if use_unc:
-                all_toks = np.stack([game.encode_tokens(s) for s in cur_states], axis=0)
-                all_msks = np.stack([game.legal_mask(s) for s in cur_states], axis=0)
-                tok_all_dev = torch.from_numpy(all_toks).to(device)
-                msk_all_dev = torch.from_numpy(all_msks).to(device)
-                root_it = getattr(eval_model, "adaptive_loop_root_iters", None)
-                with torch.no_grad():
-                    out_all = _forward_model(eval_model, tok_all_dev, msk_all_dev, tau=tau_m, amp_dtype=amp_dtype, n_iters=root_it)
-                if rem >= cfg.n_evals_full:
-                    v_all_np = out_all["v"].float().cpu().numpy()
-                    v_var_np = _compute_outcome_var_from_out(out_all, v_all_np)
-                    prev_v_np = np.array([float(sl["vraw"][-1]) if sl["vraw"] else 0.0 for sl in batch_slots], dtype=np.float64)
-                    has_prev_np = np.array([bool(sl["vraw"]) for sl in batch_slots], dtype=bool)
-                    p_vec, unc_st = compute_uncertainty_full_probs(
-                        out_all["log_pi"].float().cpu().numpy(),
-                        all_msks,
-                        v_all_np,
-                        v_var_np,
-                        prev_v_np,
-                        has_prev_np,
-                        p_target=float(cfg.p_full_search),
-                        p_min=float(cfg.unc_p_min),
-                        p_max=float(cfg.unc_p_max),
-                        beta=float(cfg.unc_beta),
-                        w_entropy=float(cfg.unc_w_entropy),
-                        w_v_var=float(cfg.unc_w_v_var),
-                        w_td_jump=float(cfg.unc_w_td_jump),
-                        mode=str(cfg.p_full_mode),
-                    )
-                    w_u = float(len(batch_slots))
-                    round_unc_slots += w_u
-                    round_unc_p_sum += w_u * unc_st["sp_unc_p_mean"]
-                    round_unc_h_sum += w_u * unc_st["sp_unc_entropy_mean"]
-                    round_unc_var_sum += w_u * unc_st["sp_unc_v_var_mean"]
-                    round_unc_td_sum += w_u * unc_st["sp_unc_td_jump_mean"]
-                    full_flags = rng.random(len(batch_slots)) < p_vec
-                else:
-                    full_flags = np.zeros((len(batch_slots),), dtype=bool)
-                full_idxs = [i for i, fl in enumerate(full_flags) if fl]
-                fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
-                if full_idxs and (round_evals + len(fast_idxs) + len(full_idxs) * cfg.n_evals_full <= evals_per_round + cfg.n_evals_full * 2):
-                    for i in full_idxs:
-                        tok_map[i] = all_toks[i]
-                        msk_map[i] = all_msks[i]
-                    full_t = torch.tensor(full_idxs, dtype=torch.long, device=device)
-                    sub_full_out = {
-                        k: v.index_select(0, full_t)
-                        for k, v in out_all.items()
-                        if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
-                    }
-                    _run_full_and_populate(full_idxs, reuse_tok_mask=True, precomputed_root_out=sub_full_out)
-                else:
-                    fast_idxs = list(range(len(batch_slots)))
-            else:
-                full_flags = rng.random(len(batch_slots)) < (cfg.p_full_search if rem >= cfg.n_evals_full else 0.0)
-                full_idxs = [i for i, fl in enumerate(full_flags) if fl]
-                fast_idxs = [i for i, fl in enumerate(full_flags) if not fl]
-                if full_idxs and (round_evals + len(full_idxs) * cfg.n_evals_full <= evals_per_round + cfg.n_evals_full * 2):
-                    _run_full_and_populate(full_idxs, reuse_tok_mask=False)
-                else:
-                    fast_idxs = list(range(len(batch_slots)))
-
-            if fast_idxs:
-                round_sp_fast_steps += len(fast_idxs)
-                if int(cfg.n_evals_fast) > 1:
-                    kf_draws: list[float] | None = [] if track_draw_raw else None
-                    kf_best, kf_pis, _, kf_vraw, _, kf_ev_used, kf_dh = gumbel_search_batch(
-                        game,
-                        [cur_states[i] for i in fast_idxs],
-                        eval_model,
-                        device,
-                        n_evals_per_root=int(cfg.n_evals_fast),
-                        max_considered_actions=cfg.max_considered_actions,
-                        tau_model=1.0,
-                        c_visit=cfg.c_visit,
-                        c_scale=cfg.c_scale,
-                        add_gumbel=bool(cfg.fast_search_add_gumbel),
-                        use_proof_bounds=cfg.use_proof_bounds,
-                        use_dag=cfg.use_dag,
-                        return_stats=True,
-                        seed=int(rng.integers(1, 2**31 - 1)),
-                        amp_dtype=amp_dtype,
-                        out_draw_probs=kf_draws,
-                    )
-                    round_evals += kf_ev_used
-                    r_kf = min(int(kf_ev_used), len(fast_idxs))
-                    round_root_evals += r_kf
-                    round_leaf_evals += int(kf_ev_used) - r_kf
-                    total_dag_hits += kf_dh
-                    for row_k, i in enumerate(fast_idxs):
-                        msk_i = game.legal_mask(cur_states[i])
-                        if use_fast_temp:
-                            ply_i = int(batch_slots[i]["start_ply"]) + len(batch_slots[i]["tokens"])
-                            temp_i = compute_fast_move_temp(
-                                ply_i,
-                                temp_early=cfg.fast_move_temp_early,
-                                temp_end=cfg.fast_move_temp_end,
-                                halflife=cfg.fast_move_temp_halflife,
-                                board_rows=game.rows,
-                                board_cols=game.cols,
-                            )
-                            pi_arr = np.asarray(kf_pis[row_k], dtype=np.float64)
-                            valid_acts = np.flatnonzero(msk_i & (pi_arr > 0.0) & np.isfinite(pi_arr))
-                            if len(valid_acts) > 1 and temp_i > 1e-4:
-                                scaled_logits = np.log(pi_arr[valid_acts]) / temp_i
-                                scaled_logits -= float(np.max(scaled_logits))
-                                weights = np.exp(scaled_logits)
-                                w_sum = float(weights.sum())
-                                if w_sum > 0.0 and math.isfinite(w_sum):
-                                    act_i = int(rng.choice(valid_acts, p=(weights / w_sum)))
-                                else:
-                                    act_i = int(kf_best[row_k])
-                            else:
-                                act_i = int(kf_best[row_k])
-                        else:
-                            act_i = int(kf_best[row_k])
-                        chosen_acts[i] = act_i
-                        tok_map[i] = game.encode_tokens(cur_states[i])
-                        msk_map[i] = msk_i
-                        pi_map[i] = np.empty(0, dtype=np.float32)
-                        vm_map[i] = 0.0
-                        vr_map[i] = float(kf_vraw[row_k])
-                        dr_map[i] = float(kf_draws[row_k]) if (kf_draws is not None and row_k < len(kf_draws)) else 0.0
-                        lw_map[i] = 0.0
-                        kl_map[i] = 0.0
-                        is_full_map[i] = False
-                        itok_map[i] = zero_itok
-                        imsk_map[i] = zero_imsk
-                        ipi_map[i] = zero_ipi
-                        iw_map[i] = 0.0
-                else:
-                    if use_unc:
-                        fast_t = torch.tensor(fast_idxs, dtype=torch.long, device=device)
-                        sub_fast_out = {
-                            k: v.index_select(0, fast_t)
-                            for k, v in out_all.items()
-                            if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
-                        }
-                        msk_dev = msk_all_dev.index_select(0, fast_t)
-                        if not use_fast_temp:
-                            sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, tau_play)
-                        f_toks = all_toks[fast_idxs]
-                        f_msks = all_msks[fast_idxs]
-                    else:
-                        f_toks = np.stack([game.encode_tokens(cur_states[i]) for i in fast_idxs], axis=0)
-                        f_msks = np.stack([game.legal_mask(cur_states[i]) for i in fast_idxs], axis=0)
-                        tok_dev = torch.from_numpy(f_toks).to(device)
-                        msk_dev = torch.from_numpy(f_msks).to(device)
-                        root_it_fast = getattr(eval_model, "adaptive_loop_root_iters", None)
-                        with torch.no_grad():
-                            sub_fast_out = _forward_model(
-                                eval_model,
-                                tok_dev,
-                                msk_dev,
-                                tau=(1.0 if use_fast_temp else tau_play),
-                                amp_dtype=amp_dtype,
-                                n_iters=root_it_fast,
-                            )
-                    sampled, v_fast_list, dr_fast_list = _sample_fast_moves_from_out(
-                        sub_fast_out,
-                        msk_dev,
-                        [batch_slots[i] for i in fast_idxs],
-                        game,
-                        use_fast_temp=use_fast_temp,
-                        temp_early=cfg.fast_move_temp_early,
-                        temp_end=cfg.fast_move_temp_end,
-                        temp_halflife=cfg.fast_move_temp_halflife,
-                        track_draw_raw=track_draw_raw,
-                    )
-                    round_evals += len(fast_idxs)
-                    round_root_evals += len(fast_idxs)
-                    for row_k, i in enumerate(fast_idxs):
-                        chosen_acts[i] = int(sampled[row_k])
-                        tok_map[i] = f_toks[row_k]
-                        msk_map[i] = f_msks[row_k]
-                        pi_map[i] = np.empty(0, dtype=np.float32)
-                        vm_map[i] = 0.0
-                        vr_map[i] = float(v_fast_list[row_k])
-                        dr_map[i] = float(dr_fast_list[row_k]) if dr_fast_list is not None else 0.0
-                        lw_map[i] = 0.0
-                        kl_map[i] = 0.0
-                        is_full_map[i] = False
-                        itok_map[i] = zero_itok
-                        imsk_map[i] = zero_imsk
-                        ipi_map[i] = zero_ipi
-                        iw_map[i] = 0.0
-                    if cfg.promote_voluntary_end_fast:
-                        promo_idxs = [
-                            i
-                            for row_k, i in enumerate(fast_idxs)
-                            if game.is_voluntary_end_step(cur_states[i], int(sampled[row_k]), f_msks[row_k])
-                        ]
-                        if promo_idxs:
-                            t_promo0 = perf_counter()
-                            p_ev_used, p_best = _run_full_and_populate(promo_idxs, reuse_tok_mask=True)
-                            round_sp_vol_promos += len(promo_idxs)
-                            round_sp_vol_promo_evals += int(p_ev_used)
-                            for act_p, i in zip(p_best, promo_idxs):
-                                if game.is_voluntary_end_step(cur_states[i], int(act_p), msk_map[i]):
-                                    round_sp_vol_promo_pass_kept += 1
-                            round_sp_vol_promo_sec += float(perf_counter() - t_promo0)
-
-            for i, sl in enumerate(batch_slots):
-                act = chosen_acts[i]
-                if rgsc_pool is not None:
-                    sl["states"].append(cur_states[i])
-                sl["tokens"].append(tok_map[i])
-                sl["masks"].append(msk_map[i])
-                sl["pis"].append(pi_map[i])
-                sl["vmix"].append(vm_map[i])
-                sl["vraw"].append(vr_map[i])
-                sl["draw_raw"].append(dr_map.get(i, 0.0))
-                sl["log_work"].append(lw_map[i])
-                sl["kl"].append(kl_map[i])
-                sl["is_full"].append(is_full_map[i])
-                if store_intra:
-                    sl["intra_tokens"].append(itok_map[i])
-                    sl["intra_masks"].append(imsk_map[i])
-                    sl["intra_pis"].append(ipi_map[i])
-                    sl["intra_w"].append(iw_map[i])
-                nxt = game.step(cur_states[i], act)
-                term = game.terminal_value(nxt)
-                if term is not None:
-                    n_trajs += 1
-                    length = len(sl["tokens"])
-                    abs_len_sp = int(sl["start_ply"]) + length
-                    round_sp_trajs += 1
-                    round_sp_lengths.append(abs_len_sp)
-                    if game.is_voluntary_termination(cur_states[i], act, nxt):
-                        round_sp_vol_term += 1
-                    if abs_len_sp < 60:
-                        round_sp_lt60 += 1
-                    round_sp_end_pieces.append(int(game.piece_count(nxt)))
-                    t_even = (
-                        game.terminal_ownership_tokens(nxt).astype(np.uint8)
-                        if cfg.ownership_mode == "area"
-                        else game.terminal_field_tokens(nxt).astype(np.uint8)
-                    )
-                    t_odd = game.flip_tokens(t_even).astype(np.uint8)
-                    if rgsc_pool is not None and length >= 4:
-                        for t in range(length):
-                            abs_ply = int(sl["start_ply"]) + t
-                            if abs_ply >= 4 and t < length - 2:
-                                z_t = float(term) if ((length - t) % 2 == 0) else -float(term)
-                                vr_t = float(sl["vraw"][t])
-                                reg = abs(z_t - vr_t) + (0.5 * abs(float(sl["vmix"][t]) - vr_t) if sl["is_full"][t] else 0.0)
-                                if reg >= 0.35:
-                                    rgsc_pool.add(sl["states"][t], abs_ply, reg)
-                    is_draw_term = 1.0 if abs(float(term)) <= 0.5 else 0.0
-                    term_margin = float(game.terminal_score_margin(nxt))
-                    scores_all = np.array(
-                        [term_margin if ((length - t) % 2 == 0) else -term_margin for t in range(length)],
-                        dtype=np.float32,
-                    )
-                    gamma = max(0.0, min(0.99, 1.0 - 1.0 / max(1.0, float(cfg.st_value_horizon))))
-                    st_vs_all = np.empty((length,), dtype=np.float32)
-                    running_st = float(term)
-                    for t in range(length - 1, -1, -1):
-                        v_step_t = float(sl["vmix"][t]) if sl["is_full"][t] else float(sl["vraw"][t])
-                        running_st = (1.0 - gamma) * v_step_t + gamma * (-running_st)
-                        st_vs_all[t] = float(max(-1.0, min(1.0, running_st)))
-                    has_opp_all = np.array(
-                        [bool(t + 1 < length and sl["is_full"][t + 1]) for t in range(length)],
-                        dtype=bool,
-                    )
-                    opp_pis_all = np.zeros((length, game.n_actions), dtype=np.float32) if store_opp else None
-                    if opp_pis_all is not None:
-                        for t in range(length - 1):
-                            if sl["is_full"][t + 1]:
-                                opp_pis_all[t] = sl["pis"][t + 1]
-                    surp_all = np.clip(np.array(sl["kl"], dtype=np.float32), 0.05, 5.0)
-                    traj_counter += 1
-                    if cfg.train_fast_value_field:
-                        rem_par = [(length - t) % 2 for t in range(length)]
-                        vs = np.array([
-                            (0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t])
-                            if sl["is_full"][t] else (float(term) if rp == 0 else -float(term))
-                            for t, rp in enumerate(rem_par)
-                        ], dtype=np.float32)
-                        pis_all = np.zeros((length, game.n_actions), dtype=np.float32)
-                        hps = np.array(sl["is_full"], dtype=bool)
-                        for t in range(length):
-                            if sl["is_full"][t]:
-                                pis_all[t] = sl["pis"][t]
-                        flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
-                        lws = np.array(sl["log_work"], dtype=np.float32)
-                        dps = np.array([0.5 * is_draw_term if sl["is_full"][t] else is_draw_term for t in range(length)], dtype=np.float32)
-                        buf.add_batch(
-                            np.stack(sl["tokens"], axis=0).astype(np.uint8),
-                            np.stack(sl["masks"], axis=0).astype(bool),
-                            pis_all, vs, flds, has_pi=hps, log_works=lws, draw_probs=dps,
-                            scores=scores_all, st_vs=st_vs_all, opp_pis=opp_pis_all,
-                            has_opp_pi=has_opp_all, surprise_ws=surp_all,
-                            intra_tokens=np.stack(sl["intra_tokens"], axis=0).astype(np.uint8) if store_intra else None,
-                            intra_masks=np.stack(sl["intra_masks"], axis=0).astype(bool) if store_intra else None,
-                            intra_pis=np.stack(sl["intra_pis"], axis=0).astype(np.float32) if store_intra else None,
-                            intra_ws=np.array(sl["intra_w"], dtype=np.float32) if store_intra else None,
-                            traj_id=traj_counter,
-                        )
-                    else:
-                        keep_idx = [idx for idx, fl in enumerate(sl["is_full"]) if fl]
-                        if keep_idx:
-                            rem_par = [(length - t) % 2 for t in keep_idx]
-                            if str(cfg.value_target_mode) == "mix50":
-                                vs = np.array([
-                                    0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t]
-                                    for t, rp in zip(keep_idx, rem_par)
-                                ], dtype=np.float32)
-                                dps = np.full((len(keep_idx),), 0.5 * is_draw_term, dtype=np.float32)
-                            else:
-                                vs_all = _compute_consistent_traj_values(
-                                    float(term),
-                                    sl["is_full"],
-                                    sl["vmix"],
-                                    sl["vraw"],
-                                    mode=str(cfg.value_target_mode),
-                                    td_lambda=float(cfg.value_td_lambda),
-                                )
-                                vs = vs_all[keep_idx]
-                                dps_all = _compute_consistent_traj_draws(
-                                    is_draw_term,
-                                    sl["is_full"],
-                                    sl["draw_raw"],
-                                    mode=str(cfg.value_target_mode),
-                                    td_lambda=float(cfg.value_td_lambda),
-                                )
-                                dps = dps_all[keep_idx]
-                            flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
-                            lws = np.array([sl["log_work"][t] for t in keep_idx], dtype=np.float32)
-                            buf.add_batch(
-                                np.stack([sl["tokens"][t] for t in keep_idx], axis=0).astype(np.uint8),
-                                np.stack([sl["masks"][t] for t in keep_idx], axis=0).astype(bool),
-                                np.stack([sl["pis"][t] for t in keep_idx], axis=0).astype(np.float32),
-                                vs,
-                                flds,
-                                log_works=lws,
-                                draw_probs=dps,
-                                scores=scores_all[keep_idx],
-                                st_vs=st_vs_all[keep_idx],
-                                opp_pis=opp_pis_all[keep_idx] if opp_pis_all is not None else None,
-                                has_opp_pi=has_opp_all[keep_idx],
-                                surprise_ws=surp_all[keep_idx],
-                                intra_tokens=np.stack([sl["intra_tokens"][t] for t in keep_idx], axis=0).astype(np.uint8) if store_intra else None,
-                                intra_masks=np.stack([sl["intra_masks"][t] for t in keep_idx], axis=0).astype(bool) if store_intra else None,
-                                intra_pis=np.stack([sl["intra_pis"][t] for t in keep_idx], axis=0).astype(np.float32) if store_intra else None,
-                                intra_ws=np.array([sl["intra_w"][t] for t in keep_idx], dtype=np.float32) if store_intra else None,
-                                traj_id=traj_counter,
-                            )
-                    sp_slots[i] = _spawn_restart_slot(allow_rgsc=True)
-                else:
-                    sl["state"] = nxt
+        rem_evals = evals_per_round - round_evals
+        if rem_evals > 0:
+            model.eval()
+            sp_st = collect_gumbel_selfplay_batch(
+                game,
+                cfg,
+                eval_model,
+                device,
+                amp_dtype,
+                sp_slots,
+                target_evals=rem_evals,
+                tau_play=tau_play,
+                tau_m=tau_m,
+                rng=rng,
+                emit_trajectory=_emit_local_trajectory,
+                external_restart_states=external_restart_states,
+                external_restart_prob=external_restart_prob,
+                rgsc_pool=rgsc_pool,
+            )
+            local_sp_evals = int(sp_st["evals"])
+            round_evals += local_sp_evals
+            round_root_evals += int(sp_st["root_evals"])
+            round_leaf_evals += int(sp_st["leaf_evals"])
+            round_sp_trajs += int(sp_st["sp_trajs"])
+            round_sp_vol_term += int(sp_st["sp_vol_term"])
+            round_sp_lt60 += int(sp_st["sp_lt60"])
+            round_sp_end_pieces.extend(sp_st["sp_end_pieces"])
+            round_sp_lengths.extend(sp_st["sp_lengths"])
+            round_sp_steps += int(sp_st["sp_steps"])
+            round_sp_fast_steps += int(sp_st["sp_fast_steps"])
+            round_sp_vol_promos += int(sp_st["sp_vol_promos"])
+            round_sp_vol_promo_pass_kept += int(sp_st["sp_vol_promo_pass_kept"])
+            round_sp_vol_promo_evals += int(sp_st["sp_vol_promo_evals"])
+            round_sp_vol_promo_sec += float(sp_st["sp_vol_promo_sec"])
+            round_unc_slots += float(sp_st["unc_slots"])
+            round_unc_p_sum += float(sp_st["unc_p_sum"])
+            round_unc_h_sum += float(sp_st["unc_h_sum"])
+            round_unc_var_sum += float(sp_st["unc_var_sum"])
+            round_unc_td_sum += float(sp_st["unc_td_sum"])
+            total_dag_hits += int(sp_st["dag_hits"])
+            rgsc_restarts += int(sp_st["rgsc_restarts"])
+            ext_restarts += int(sp_st["ext_restarts"])
+            intra_trees_seen += int(sp_st["intra_trees_seen"])
+            intra_valid_trees += int(sp_st["intra_valid_trees"])
+            intra_n1_trees += int(sp_st["intra_n1_trees"])
+            intra_w_sum += float(sp_st["intra_w_sum"])
+            intra_elig_sum += int(sp_st["intra_elig_sum"])
 
         cum_evals += round_evals
         round_sp_loop_sec = float(perf_counter() - t_sp_loop0)
@@ -4148,6 +4435,7 @@ def train_gumbel_az(
                     for sp, p in zip(swa_params, model.parameters()):
                         sp.lerp_(p.detach().float(), alpha)
 
+        new_milestone_saved = False
         if save_dir is not None and milestone_evals:
             for ms in milestone_evals:
                 if ms not in saved_milestones and cum_evals >= ms:
@@ -4166,6 +4454,7 @@ def train_gumbel_az(
                         "swa_count": int(swa_count),
                         "swa_saved": bool(swa_params is not None),
                     }
+                    new_milestone_saved = True
 
         early_thresh = max(4, int(round(0.375 * int(getattr(game, "max_moves", 0))))) if int(getattr(game, "max_moves", 0)) > 0 else 60
         sp_round_stats = {
@@ -4179,6 +4468,12 @@ def train_gumbel_az(
             "sp_len_p90": float(np.percentile(round_sp_lengths, 90)) if round_sp_lengths else 0.0,
             "sp_early_end_frac": float(sum(1 for ln in round_sp_lengths if ln < early_thresh) / len(round_sp_lengths)) if round_sp_lengths else 0.0,
         }
+        if spool_path is not None:
+            sp_round_stats.update({
+                "ingested_shards": int(ingested_shards),
+                "ingested_evals": int(ingested_evals),
+                "local_sp_evals": int(local_sp_evals),
+            })
         if cfg.arch in _LOOP_ARCHS:
             sp_round_stats.update({
                 "sp_root_evals": int(round_root_evals),
@@ -4274,8 +4569,39 @@ def train_gumbel_az(
                 flush=True,
             )
 
+        if spool_path is not None:
+            publish_actor_model(
+                spool_path,
+                model=model,
+                round_idx=r + 1,
+                cum_evals=cum_evals,
+                game_name=game.name,
+                arm_name=arm_name,
+                cfg=cfg,
+            )
+
         if round_callback is not None:
-            cb_entry = round_entry if round_entry is not None else {"round": int(r + 1), "cum_nn_evals": int(cum_evals)}
+            if round_entry is not None:
+                cb_entry = {
+                    **round_entry,
+                    "new_milestone": bool(new_milestone_saved),
+                    "milestone_records": dict(milestone_records),
+                    "ext_restarts": int(ext_restarts),
+                    "history": history,
+                }
+            else:
+                cb_entry = {
+                    "round": int(r + 1),
+                    "cum_nn_evals": int(cum_evals),
+                    "train_rows": int(train_rows),
+                    "swa_count": int(swa_count),
+                    "new_milestone": bool(new_milestone_saved),
+                    "milestone_records": dict(milestone_records),
+                    "ext_restarts": int(ext_restarts),
+                    "total_petaflops": float(flop_ledger.total_petaflops()),
+                    "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
+                    "history": history,
+                }
             round_callback(int(r + 1), model, swa_params, buf, cb_entry)
 
         saved_now = False
