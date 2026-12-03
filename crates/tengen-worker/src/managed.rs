@@ -1,3 +1,4 @@
+use crate::install_download as dl;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::StreamExt;
@@ -14,9 +15,7 @@ use std::os::unix::{
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncWriteExt;
 
-const REPOSITORY: &str = include_str!("../../../release/repository");
 const KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/public-key"));
 const UV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uv.zst"));
 const PYTHON: &str = "3.12.13";
@@ -62,6 +61,7 @@ struct Release {
     target: String,
     client: Asset,
     engine: Asset,
+    cpython: Asset,
 }
 fn verified(envelope: &[u8], key: &str) -> Result<Release> {
     let env: Envelope = serde_json::from_slice(envelope)?;
@@ -85,7 +85,27 @@ fn verified(envelope: &[u8], key: &str) -> Result<Release> {
         r.client.filename == BINARY && r.engine.filename == format!("engine-{}.tar.zst", r.release),
         "Unexpected release filename"
     );
-    for a in [&r.client, &r.engine] {
+    let cp = &dl::CATALOG.cpython;
+    ensure!(
+        r.cpython.filename.starts_with("cpython-")
+            && r.cpython
+                .filename
+                .ends_with("-install_only_stripped.tar.gz")
+            && r.cpython
+                .filename
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c)),
+        "Unexpected CPython filename"
+    );
+    if r.release == built() {
+        ensure!(
+            r.cpython.filename == cp.filename
+                && r.cpython.sha256 == cp.sha256
+                && r.cpython.size_bytes == cp.size,
+            "CPython differs from the pinned build"
+        );
+    }
+    for a in [&r.client, &r.engine, &r.cpython] {
         ensure!(
             a.size_bytes > 0
                 && a.sha256.len() == 64
@@ -95,20 +115,31 @@ fn verified(envelope: &[u8], key: &str) -> Result<Release> {
     }
     Ok(r)
 }
-fn base() -> Result<String> {
-    let s = std::env::var("TENGEN_RELEASE_BASE")
-        .unwrap_or_else(|_| format!("https://github.com/{}/releases", REPOSITORY.trim()));
-    let u = Url::parse(&s)?;
-    ensure!(
-        u.scheme() == "https"
-            || (u.scheme() == "http"
-                && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
-        "A release mirror must use HTTPS or local loopback"
-    );
-    Ok(s.trim_end_matches('/').to_owned())
+async fn release_manifest(c: &Client, sources: &[Url], path: &str) -> Result<Release> {
+    let mut last = anyhow!("No release sources");
+    for source in sources {
+        match fetch_manifest(c, source.join(path)?.as_str()).await {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                eprintln!(
+                    "Manifest from {}: {e}",
+                    source.host_str().unwrap_or("source")
+                );
+                last = e;
+            }
+        }
+    }
+    Err(last)
 }
 async fn fetch_manifest(client: &Client, url: &str) -> Result<Release> {
-    let res = client.get(url).send().await?.error_for_status()?;
+    let res = client
+        .get(url)
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| e.without_url())?
+        .error_for_status()
+        .map_err(|e| e.without_url())?;
     let mut chunks = res.bytes_stream();
     let mut envelope = Vec::new();
     while let Some(part) = chunks.next().await {
@@ -125,9 +156,10 @@ async fn fetch_manifest(client: &Client, url: &str) -> Result<Release> {
 pub async fn verify_install() -> Result<()> {
     ensure!(built() > 0, "Expected a distribution build");
     let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
-    let release = fetch_manifest(
+    let release = release_manifest(
         &client,
-        &format!("{}/download/v{}/latest.json", base()?, built()),
+        &dl::release_sources()?,
+        &format!("download/v{}/latest.json", built()),
     )
     .await?;
     ensure!(
@@ -146,44 +178,33 @@ pub async fn verify_install() -> Result<()> {
     Ok(())
 }
 
-async fn download(client: &Client, url: &str, asset: &Asset, path: &Path) -> Result<()> {
-    eprintln!(
-        "Downloading {} ({} bytes)",
-        asset.filename, asset.size_bytes
-    );
-    let mut data = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes_stream();
-    let mut out = tokio::fs::File::create(path).await?;
-    let mut hash = Sha256::new();
-    let mut n = 0u64;
-    let mut progress = std::time::Instant::now();
-    while let Some(chunk) = data.next().await {
-        let chunk = chunk?;
-        n += chunk.len() as u64;
-        ensure!(
-            n <= asset.size_bytes,
-            "{} exceeds signed size",
-            asset.filename
-        );
-        hash.update(&chunk);
-        out.write_all(&chunk).await?;
-        if progress.elapsed() >= Duration::from_secs(5) {
-            eprintln!("{}: {n}/{} bytes", asset.filename, asset.size_bytes);
-            progress = std::time::Instant::now();
-        }
-    }
-    out.flush().await?;
-    ensure!(
-        n == asset.size_bytes && hex::encode(hash.finalize()) == asset.sha256,
-        "{} differs from signed size or SHA-256",
-        asset.filename
-    );
+async fn download(
+    client: &Client,
+    sources: &[Url],
+    version: u64,
+    asset: &Asset,
+    path: &Path,
+) -> Result<()> {
+    dl::release_file(
+        client,
+        sources,
+        version,
+        &asset.filename,
+        asset.size_bytes,
+        &asset.sha256,
+        path,
+    )
+    .await
+}
+fn check_exec_dir(root: &Path) -> Result<()> {
+    let script = tempfile::NamedTempFile::new_in(root)?.into_temp_path();
+    fs::write(&script, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    let ok = Command::new(&*script).status().is_ok_and(|s| s.success());
+    ensure!(ok,"Cannot execute files in {}. Select an executable filesystem for TENGEN_HOME and check /bin/sh",root.display());
     Ok(())
 }
+
 fn available(path: &Path) -> Result<u64> {
     let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::uninit();
@@ -268,71 +289,142 @@ fn extract(input: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
-    ensure!(
-        cmd.status().with_context(|| what.to_owned())?.success(),
-        "{what} failed"
-    );
+    let mut child = cmd.spawn().with_context(|| what.to_owned())?;
+    if what == "Prepare candidate runtime" {
+        ensure!(child.wait()?.success(), "{what} failed");
+        return Ok(());
+    }
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let status = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let started = std::time::Instant::now();
+            while matches!(
+                wait.recv_timeout(Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("{what} in progress ({}s)", started.elapsed().as_secs());
+            }
+        });
+        let status = child.wait();
+        drop(done);
+        status
+    })?;
+    ensure!(status.success(), "{what} failed");
     Ok(())
 }
-fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Result<()> {
+async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Result<()> {
     let uv = dir.join("uv");
     let mut f = File::create(&uv)?;
     zstd::stream::copy_decode(UV, &mut f)?;
     drop(f);
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755))?;
+    let temp = dir.join("work-cache/tmp");
+    fs::create_dir_all(&temp)?;
     let make = || {
         let mut cmd = Command::new(&uv);
-        cmd.env("UV_PYTHON_INSTALL_DIR", root.join("python"))
+        cmd.env("TMPDIR", &temp)
+            .env("UV_PYTHON_INSTALL_DIR", root.join("python"))
             .env("UV_CACHE_DIR", root.join("cache/uv"))
             .env("UV_NO_CONFIG", "1");
-        if let Some(idx) = std::env::var_os("PIP_INDEX_URL") {
-            cmd.env("UV_DEFAULT_INDEX", idx);
-        }
-        if let Some(idx) = std::env::var_os("PIP_EXTRA_INDEX_URL") {
-            cmd.env("UV_INDEX", idx);
-        }
         cmd
     };
+    let key = format!("cpython-{PYTHON}-linux-x86_64-gnu");
+    let interpreter = root.join("python").join(&key).join("bin/python3.12");
+    if !interpreter.is_file() {
+        let temp = tempfile::tempdir_in(root)?;
+        let py = &dl::CATALOG.cpython;
+        let mirror = if let Ok(mirror) = std::env::var("UV_PYTHON_INSTALL_MIRROR") {
+            mirror
+        } else {
+            let sub = temp.path().join(py.path.split('/').next().unwrap());
+            fs::create_dir_all(&sub)?;
+            dl::release_file(
+                &dl::client()?,
+                &dl::release_sources()?,
+                built(),
+                &py.filename,
+                py.size,
+                &py.sha256,
+                &sub.join(&py.filename),
+            )
+            .await?;
+            Url::from_directory_path(temp.path())
+                .map_err(|_| anyhow!("Invalid local Python mirror"))?
+                .to_string()
+        };
+        run(
+            make().args(["python", "install", "--no-bin", "--mirror", &mirror, &key]),
+            "Install verified CPython",
+        )?;
+    }
     let venv = dir.join("venv");
     let python = venv.join("bin/python");
-    eprintln!("Installing CPython {PYTHON} and the {flavor} PyTorch environment");
     run(
         make()
-            .args(["venv", "--managed-python", "--python", PYTHON])
+            .args(["venv", "--no-python-downloads", "--python"])
+            .arg(interpreter)
             .arg(&venv),
-        "Install managed Python",
+        "Create Python environment",
     )?;
-    run(
-        make()
-            .args([
+    let choices = dl::index_order(flavor).await?;
+    let mut last = Ok(());
+    for (i, choice) in choices.iter().enumerate() {
+        if i > 0 {
+            eprintln!("Retrying uv once with the next measured indexes and the same cache");
+        }
+        let mut cmd = make();
+        cmd.env("UV_DEFAULT_INDEX", &choice.primary);
+        if let Some(extra) = &choice.extra {
+            cmd.env("UV_INDEX", extra);
+        }
+        last = run(
+            cmd.args([
                 "pip",
                 "sync",
+                "--index-strategy",
+                "unsafe-best-match",
                 "--only-binary",
                 ":all:",
                 "--require-hashes",
-                "--torch-backend",
-                flavor,
                 "--python",
             ])
             .arg(&python)
             .arg(dir.join("engine/locks").join(format!("{flavor}.txt"))),
-        "Install locked Python dependencies",
-    )?;
-    run(Command::new(&python).current_dir(dir.join("engine")).args(["-c",
-        "import torch,pgrm_core; from scripts.run_hub_task import resolve_run_setup; from minimax_flow.games import GAMES; assert GAMES['othello8'].legal_actions(GAMES['othello8'].initial_state()); print(torch.__version__)"]),"Engine self-check")?;
-    if flavor != "cpu" {
-        run(
-            Command::new(&python).args([
-                "-c",
-                "import sys,torch; assert torch.ones(1,device=sys.argv[1]).item()==1",
-                if device == "auto" { "cuda" } else { device },
-            ]),
-            "CUDA self-check",
-        )?;
+            "uv install locked wheels",
+        );
+        if last.is_ok() {
+            break;
+        }
+    }
+    last?;
+    for (name, contents) in [
+        (
+            "run-python",
+            include_str!("../../../release/runtime/python.sh"),
+        ),
+        ("cc", include_str!("../../../release/runtime/compiler.sh")),
+        ("cxx", include_str!("../../../release/runtime/compiler.sh")),
+    ] {
+        fs::write(dir.join(name), contents)?;
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o755))?;
     }
     fs::write(dir.join("backend"), flavor)?;
+    let managed = dir.join("run-python");
+    run(Command::new(&managed).current_dir(dir.join("engine")).args(["-c",
+        "import torch,pgrm_core; from scripts.run_hub_task import resolve_run_setup; from minimax_flow.games import GAMES; assert GAMES['othello8'].legal_actions(GAMES['othello8'].initial_state()); print(torch.__version__)"]),
+        "Load PyTorch and native rules (check glibc, libstdc++, libgcc and shared-library diagnostics)")?;
+    if flavor != "cpu" {
+        gpu_check(dir, device)?;
+    }
     Ok(())
 }
+fn gpu_check(slot: &Path, device: &str) -> Result<()> {
+    run(Command::new(slot.join("run-python"))
+        .arg(slot.join("engine/scripts/check_gpu_runtime.py"))
+        .arg(if device == "auto" {"cuda"} else {device}),
+        "CUDA compilation self-check (check the NVIDIA driver, bundled compiler, shared libraries and execution permissions in TENGEN_HOME)")
+}
+
 fn disk_check(free: u64, assets: u64, flavor: Option<&str>) -> Result<()> {
     let runtime = match flavor {
         None => 0,
@@ -349,6 +441,7 @@ fn current_ok(root: &Path, flavor: Option<&str>) -> bool {
         && flavor.is_none_or(|f| {
             active.join("engine/scripts/run_hub_task.py").is_file()
                 && active.join("venv/bin/python").is_file()
+                && active.join("run-python").is_file()
                 && fs::read_to_string(active.join("backend")).ok().as_deref() == Some(f)
         })
 }
@@ -367,6 +460,7 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
     let root = root()?;
     fs::create_dir_all(root.join("releases"))?;
     let root = root.canonicalize()?;
+    check_exec_dir(&root)?;
     let _lock = File::options()
         .write(true)
         .create(true)
@@ -387,12 +481,9 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
         .ok()
         .and_then(|n| n.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let base = base()?;
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()?;
-    let release = fetch_manifest(&client, &format!("{base}/latest/download/latest.json")).await?;
+    let sources = dl::release_sources()?;
+    let client = dl::client()?;
+    let release = release_manifest(&client, &sources, "latest/download/latest.json").await?;
     ensure!(
         release.release >= built().max(active_ver),
         "Refusing release downgrade to {}",
@@ -416,7 +507,10 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
         .prefix(&format!("v{}-", release.release))
         .tempdir_in(root.join("releases"))?;
     let slot = temp.path();
-    let loc = format!("{base}/download/v{}", release.release);
+    if let Some(flavor) = flavor {
+        eprintln!("Fresh {flavor} installation: {} bytes (client + engine {} bytes, CPython + locked wheels {} bytes; excludes probes and retries)",
+            assets+dl::cold_runtime_bytes(flavor), assets, dl::cold_runtime_bytes(flavor));
+    }
     let candidate = slot.join("tengen");
     let running = std::env::current_exe()?;
     let mut hash = Sha256::new();
@@ -428,7 +522,8 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
     } else {
         download(
             &client,
-            &format!("{loc}/{}", release.client.filename),
+            &sources,
+            release.release,
             &release.client,
             &slot.join("tengen"),
         )
@@ -448,7 +543,8 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
         let archive = slot.join("engine.tar.zst");
         download(
             &client,
-            &format!("{loc}/{}", release.engine.filename),
+            &sources,
+            release.release,
             &release.engine,
             &archive,
         )
@@ -495,11 +591,11 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
     eprintln!("Activated release {}", release.release);
     Ok(release.release != built())
 }
-pub fn prepare_runtime(slot: &Path, device: &str) -> Result<()> {
+pub async fn prepare_runtime(slot: &Path, device: &str) -> Result<()> {
     let root = root()?;
     let flavor = backend(device)?;
     disk_check(available(&root)?, 0, Some(flavor))?;
-    setup_python(slot, &root, flavor, device)
+    setup_python(slot, &root, flavor, device).await
 }
 
 pub fn hold_active() -> Result<(PathBuf, Option<File>)> {
@@ -566,6 +662,10 @@ pub async fn handle_required_update(
 pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<()> {
     let root = root()?;
     fs::create_dir_all(&root)?;
+    check_exec_dir(&root)?;
+    eprintln!(
+        "Filesystem: executable install directory, kernel temporary files stay in the managed slot"
+    );
     let driver = backend(device);
     match &driver {
         Ok(flavor) => eprintln!("Driver: {flavor} selected"),
@@ -603,7 +703,7 @@ pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<(
         }
     }
     let free = available(&root)?;
-    match disk_check(free, 0, Some(driver.unwrap_or("cpu"))) {
+    match disk_check(free, 0, Some(driver.as_ref().copied().unwrap_or("cpu"))) {
         Ok(()) => eprintln!(
             "Disk: {:.2} GiB available in {}",
             free as f64 / (1u64 << 30) as f64,
@@ -619,6 +719,8 @@ pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<(
             "import torch,pgrm_core; from scripts import run_hub_task; print(torch.__version__)",
         ])
         .output();
+    let broken_engine =
+        slot.join("engine").is_dir() && !engine_ok.as_ref().is_ok_and(|o| o.status.success());
     match engine_ok {
         Ok(o) if o.status.success() => eprintln!(
             "Engine: PyTorch {} and native rules loaded",
@@ -627,7 +729,22 @@ pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<(
         _ if !gnu_runtime() => {
             eprintln!("Engine: PyTorch needs glibc Linux; use --driver rust-rollout on musl")
         }
-        _ => eprintln!("Engine: missing or failed its import check; run tengen setup"),
+        Ok(o) => eprintln!(
+            "Engine: {}. Check required shared libraries or run tengen setup",
+            String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .last()
+                .unwrap_or("import failed")
+        ),
+        Err(e) => eprintln!("Engine: {e}. Run tengen setup"),
+    }
+    let gpu_result = match driver {
+        Ok("cpu") => Ok(()),
+        Ok(_) => gpu_check(&slot, device),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &gpu_result {
+        eprintln!("CUDA: {e:#}");
     }
     let c = Client::builder().timeout(Duration::from_secs(8)).build()?;
     let response = c.get(format!("{}/", cfg.hub_url)).send().await;
@@ -638,6 +755,11 @@ pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<(
         } else {
             "unreachable; check the Hub URL and proxy"
         }
+    );
+    gpu_result?;
+    ensure!(
+        !broken_engine,
+        "Installed engine failed to load; see the shared-library diagnostic above"
     );
     Ok(())
 }
@@ -659,6 +781,8 @@ mod tests {
         let mut data = json!({"schema":1,"target":"x86_64-unknown-linux-musl","release":2,"client_version":4,"engine_commit":"b".repeat(40),
              "client":{"filename":BINARY,"size_bytes":42,"sha256":"a".repeat(64)},
              "engine":{"filename":"engine-2.tar.zst","size_bytes":15,"sha256":"b".repeat(64)}});
+        let cp = &dl::CATALOG.cpython;
+        data["cpython"] = json!({"filename":cp.filename, "size_bytes":cp.size, "sha256":cp.sha256});
         let bytes = serde_json::to_vec(&data).unwrap();
         let mut message = json!({"manifest":STANDARD.encode(&bytes),"signature":STANDARD.encode(key.sign(&bytes).as_ref())});
         assert_eq!(

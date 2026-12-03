@@ -5,7 +5,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import sys
 import time
 
@@ -34,6 +33,11 @@ run = dict(
     total_games=0,
     total_rows=0,
 )
+
+
+def artifact(kind):
+    sha = next(k for k, v in reversed(declared.items()) if k in objects and v["kind"] == kind)
+    return dict(url="/objects/" + sha, sha256=sha, size_bytes=len(objects[sha]), filename=kind + ".zst")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,12 +84,22 @@ class Handler(BaseHTTPRequestHandler):
         if not path.is_file():
             return self.send_error(404)
         size = path.stat().st_size
-        mirror_bytes += size
-        self.send_response(200)
-        self.send_header("Content-Length", str(size))
+        requested = self.headers.get("Range", "")
+        if requested.startswith("bytes=0-") and requested[8:].isdigit():
+            length = min(size, int(requested[8:]) + 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-{length-1}/{size}")
+        else:
+            length = size
+            self.send_response(200)
+        self.send_header("Content-Length", str(length))
         self.end_headers()
         with path.open("rb") as f:
-            shutil.copyfileobj(f, self.wfile)
+            while length:
+                chunk = f.read(min(1 << 18, length))
+                self.wfile.write(chunk)
+                mirror_bytes += len(chunk)
+                length -= len(chunk)
 
     def do_PUT(self):
         key = self.path.rsplit("/", 1)[1]
@@ -134,28 +148,23 @@ class Handler(BaseHTTPRequestHandler):
                     session_id=None,
                     resume_download=None,
                 )
+            elif len(reports) == 2:
+                game = reports[1]
+                shard = dict(
+                    **artifact("shard"), producer_epoch=0, node_id="node", actor_id="user", target_evals=1600,
+                    model_rounds=game["model_rounds"], check_level="normal", shard_id="first", model_round=1,
+                    **{k: game[k] for k in ("games_count", "evals_spent", "rows_count", "signature_json")},
+                )
+                task = dict(kind="learn_round", from_round=1, target_round=2, shards=[shard],
+                            verify_models=[dict(round=1, **artifact("actor_model"))], is_milestone=False,
+                            upload_resume=False, session_id=None, resume_download=artifact("resume"))
             else:
                 run["current_round"] = 1
-                sha = next(
-                    k
-                    for k, v in declared.items()
-                    if k in objects and v["kind"] == "actor_model"
-                )
-                task = dict(
-                    kind="self_play_batch",
-                    model_round=1,
-                    target_evals=256,
-                    model_download=dict(
-                        url="/objects/" + sha,
-                        sha256=sha,
-                        size_bytes=len(objects[sha]),
-                        filename="actor.zst",
-                    ),
-                )
+                task = dict(kind="self_play_batch", model_round=1, target_evals=1600, model_download=artifact("actor_model"))
             task.update(
                 run=run,
                 config_overrides=dict(
-                    n_parallel_sp=2, n_evals_full=4, compile_eval="off"
+                    n_parallel_sp=8, n_evals_full=4, compile_eval="reduce-overhead"
                 ),
             )
             return self.payload(
@@ -184,6 +193,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
         if self.path.endswith("/complete"):
+            (root / ("timing-" + str(len(reports)) + ".json")).write_text(json.dumps(body.get("timings")))
             reports.append(body["report"])
             (root / "results.json").write_text(json.dumps(reports))
             return self.payload(dict(ok=True, next=None, quarantined_shards=[]))
@@ -193,4 +203,6 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_error(404)
 
 
-ThreadingHTTPServer(("127.0.0.1", 18763), Handler).serve_forever()
+with ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2]) if len(sys.argv) > 2 else 18763), Handler) as server:
+    (root / "port").write_text(str(server.server_port))
+    server.serve_forever()

@@ -14,8 +14,13 @@ def asset(path):
 
 def assemble(directory, version, commit):
     repo = Path(__file__).resolve().parent
+    python = json.loads((repo / "locks/downloads.json").read_bytes())["cpython"]
+    archive = asset(directory / python["filename"])
+    if (archive["size_bytes"], archive["sha256"]) != (python["size"], python["sha256"]):
+        raise ValueError("CPython archive differs from the pinned build")
     manifest = dict(
         schema=1,
+        cpython=archive,
         release=version,
         client_version=int((repo.parent / "hub_client_version").read_text()),
         engine_commit=commit,
@@ -23,10 +28,13 @@ def assemble(directory, version, commit):
         client=asset(directory / "tengen-x86_64-unknown-linux-musl"),
         engine=asset(directory / f"engine-{version}.tar.zst"),
     )
+    sources = json.loads((repo / "sources.json").read_bytes())["release"]
+    repo_name = (repo / "repository").read_text().strip()
     script = (
         (repo / "install.sh.in")
         .read_text()
-        .replace("@REPOSITORY@", (repo / "repository").read_text().strip())
+        .replace("@RELEASE_BASES@", "\n".join(s.format(repository=repo_name) for s in sources))
+        .replace("@BYTES@", str(manifest["client"]["size_bytes"]))
     )
     (directory / "install.sh").write_text(
         script.replace("@RELEASE@", str(version)).replace(
@@ -41,6 +49,7 @@ def assemble(directory, version, commit):
         directory / p
         for p in (
             "install.sh",
+            archive["filename"],
             "manifest.json",
             manifest["client"]["filename"],
             manifest["engine"]["filename"],

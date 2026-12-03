@@ -10,7 +10,7 @@ import zipfile
 
 
 def modules(root):
-    pending = ["scripts.run_hub_task", "scripts.hub_verify_eval", "scripts.hub_import"]
+    pending = ["scripts.run_hub_task", "scripts.hub_verify_eval", "scripts.hub_import", "scripts.check_gpu_runtime"]
     paths = set()
     while pending:
         name = pending.pop()

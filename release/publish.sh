@@ -3,6 +3,7 @@
 set -euo pipefail
 version=${1:?usage: publish.sh numeric-release reviewed-directory}
 [[ $version =~ ^[1-9][0-9]*$ ]]
+[[ $version != 1 ]] || { echo "v1 is reserved as an unpublished draft" >&2; exit 1; }
 dir=$(cd "${2:?reviewed release directory}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cat "$here/repository")
@@ -14,6 +15,7 @@ mkdir "$tmp/draft"
 gh release download "$tag" --repo "$repo" --dir "$tmp/draft" --pattern '*'
 commit=$(git -C "$here" rev-parse "$tag^{commit}")
 python3 -I "$here/sign.py" "$dir/manifest.json" > "$tmp/latest.json"
+git -C "$here" show "$tag:release/locks/downloads.json" > "$tmp/catalog.json"
 python3 -I - "$dir" "$tmp" "$version" "$commit" <<'PY'
 import hashlib
 import json
@@ -27,6 +29,11 @@ manifest = json.loads((reviewed / "manifest.json").read_bytes())
 assert manifest["release"] == version and manifest["engine_commit"] == sys.argv[4], "unexpected source"
 assets = ["install.sh", "tengen-x86_64-unknown-linux-musl", f"engine-{version}.tar.zst"]
 assert [manifest[k]["filename"] for k in ("client", "engine")] == assets[1:]
+cpython = manifest["cpython"]["filename"]
+assert Path(cpython).name == cpython and cpython.startswith("cpython-") and cpython.endswith(".tar.gz")
+pin = json.loads((tmp / "catalog.json").read_bytes())["cpython"]
+assert manifest["cpython"] == {"filename": pin["filename"], "size_bytes": pin["size"], "sha256": pin["sha256"]}
+assets.append(cpython)
 
 def digest(path):
     with path.open("rb") as stream:
@@ -37,7 +44,7 @@ def sums(path):
 
 checked = {name: digest(reviewed / name) for name in assets}
 assert {name: digest(draft / name) for name in assets} == checked
-for key in ("client", "engine"):
+for key in ("client", "engine", "cpython"):
     entry = manifest[key]
     name = entry["filename"]
     assert checked[name] == entry["sha256"] and (draft / name).stat().st_size == entry["size_bytes"]

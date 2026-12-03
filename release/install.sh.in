@@ -3,7 +3,8 @@ set -eu
 case "$(uname -s)/$(uname -m)" in Linux/x86_64) ;; *) echo 'This client requires x86_64 Linux or WSL2.' >&2; exit 1 ;; esac
 root=${TENGEN_HOME:-"$HOME/.local/share/tengen"}
 bindir=${TENGEN_BIN_DIR:-"$HOME/.local/bin"}
-base=${TENGEN_RELEASE_BASE:-"https://github.com/@REPOSITORY@/releases"}
+bases=${TENGEN_RELEASE_BASE:-'@RELEASE_BASES@'}
+size=@BYTES@
 version=@RELEASE@
 name=tengen-x86_64-unknown-linux-musl
 mkdir -p "$root/bootstrap" "$bindir"
@@ -11,16 +12,23 @@ root=$(cd "$root" && pwd)
 bindir=$(cd "$bindir" && pwd)
 tmp=$(mktemp -d "$root/bootstrap/install.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-url="$base/download/v$version/$name"
-case "$url" in https://*) proto='=https' ;; http://127.0.0.1:*|http://localhost:*) proto='=http,https' ;; *) echo 'Release source requires HTTPS.' >&2; exit 1 ;; esac
-if command -v curl >/dev/null 2>&1; then
-  curl --fail --show-error --location --proto "$proto" --proto-redir "$proto" "$url" -o "$tmp/tengen"
-else
-  wget -O "$tmp/tengen" "$url"
-fi
-(cd "$tmp" && echo '@SHA256@  tengen' | sha256sum -c -)
-chmod 755 "$tmp/tengen"
-TENGEN_RELEASE_BASE="$base" "$tmp/tengen" verify-install
+ready=false
+while IFS= read -r base; do
+  url="${base%/}/download/v$version/$name"
+  case "$url" in https://*) proto='=https' ;; http://127.0.0.1:*|http://localhost:*) proto='=http,https' ;; *) continue ;; esac
+  echo "Downloading release $version client ($size bytes)" >&2
+  if command -v curl >/dev/null 2>&1; then
+    curl --fail --show-error --location --proto "$proto" --proto-redir "$proto" --connect-timeout 10 --speed-limit 1 --speed-time 45 "$url" -o "$tmp/tengen" || continue
+  else
+    wget -T 45 -O "$tmp/tengen" "$url" || continue
+  fi
+  (cd "$tmp" && echo '@SHA256@  tengen' | sha256sum -c -) || continue
+  chmod 755 "$tmp/tengen"
+  if TENGEN_RELEASE_BASE="$base" "$tmp/tengen" verify-install; then ready=true; break; fi
+done <<SOURCES
+$bases
+SOURCES
+[ "$ready" = true ] || { echo 'Could not download a verified release client.' >&2; exit 1; }
 slot="$root/bootstrap/v$version"
 mkdir -p "$slot"
 mv -f "$tmp/tengen" "$slot/tengen"
@@ -30,7 +38,7 @@ if [ -e "$bindir/tengen" ] && [ "$(readlink "$bindir/tengen" || true)" != "$root
   echo "Existing $bindir/tengen has a different owner. Choose TENGEN_BIN_DIR." >&2; exit 1
 fi
 [ -L "$bindir/tengen" ] || ln -s "$root/current/tengen" "$bindir/tengen"
-rmdir "$tmp"
+rm -rf "$tmp"
 trap - EXIT HUP INT TERM
 echo "Installed $bindir/tengen. Run tengen login --hub YOUR_HUB, then tengen join."
 if [ "$#" -gt 0 ]; then

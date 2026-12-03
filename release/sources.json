@@ -1,0 +1,11 @@
+{
+  "release": ["https://tengen.atoma.one/releases", "https://github.com/{repository}/releases"],
+  "pypi": {
+    "cn": ["https://pypi.tuna.tsinghua.edu.cn/simple", "https://mirrors.aliyun.com/pypi/simple", "https://mirror.nju.edu.cn/pypi/web/simple"],
+    "global": ["https://pypi.org/simple"]
+  },
+  "torch": {
+    "cn": ["https://mirror.nju.edu.cn/pytorch/whl/{flavor}"],
+    "global": ["https://download.pytorch.org/whl/{flavor}"]
+  }
+}

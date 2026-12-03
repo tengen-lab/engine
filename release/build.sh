@@ -11,6 +11,9 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 git -C "$repo" archive "$commit" | tar -xf - -C "$scratch"
 if find "$scratch" -name '._*' -print -quit | grep -q .; then echo 'Apple metadata in source tree' >&2; exit 1; fi
+read -r py_name py_sha py_path < <(python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["cpython"]; print(p["filename"],p["sha256"],p["path"])' "$scratch/release/locks/downloads.json")
+curl -fsSL --retry 3 "https://github.com/astral-sh/python-build-standalone/releases/download/$py_path" -o "$out/$py_name"
+(cd "$out" && echo "$py_sha  $py_name" | sha256sum -c -)
 cp "${TENGEN_BUILD_KEY_FILE:-$scratch/release/public-key}" "$scratch/build-key"
 musl=rust:1.96.0-alpine3.23@sha256:5dc2af9dd547c33f64d5fc1d299ab93b51f39eaa16c426c476b990ce6caf5b3e
 manylinux=quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551
