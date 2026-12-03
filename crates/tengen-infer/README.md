@@ -1,0 +1,48 @@
+# 原生象棋推理
+
+`open(Backend::Cuda, device, weights)` 读取一份 BF16 safetensors 权重，通过 Linux NVIDIA 驱动加载随程序编入的 PTX。`device` 按进程可见的 CUDA 设备编号。下棋程序只需驱动。CPU 参考前向使用 Rust 的 float32 矩阵乘，支持按 PyTorch autocast 的运算位置加入 float16 或 bfloat16 舍入，供设备自查标定。
+
+输入是象棋规则核心的 90 个棋子编号和 2,062 个动作的合法掩码。输出是给定温度下的合法动作对数概率、行棋方价值和和棋概率。非法动作返回负无穷。每份权重的 `config` 决定通道数、层数、注意力头和前馈层宽度。客户端根据张量形状校验网络。XQ_b4c384 和 XQ_b6c512 使用同一份程序。
+
+同一规格在 `load` 时读取新张量，更新位置编码与旋转角度，上传权重后切换到新版本。失败会保留原权重。改变层数或宽度时，发布包含新规格的权重并重新 `open`。新增算子时发布包含该算子和参考实现的新客户端。
+
+## 设备与构建
+
+PTX 7.8 由 CUDA 11.8 生成。Linux 驱动要求 520.61.05 或更新，并满足显卡自身的最低驱动要求。SM 6.0 起可用平铺矩阵乘，SM 7.5 起使用张量核心。两个型号的象棋注意力头宽度都是 32。PTX 的跨代装载依据是 CUDA 驱动的向前兼容机制。[CUDA 11.8 发布说明](https://docs.nvidia.com/cuda/archive/11.8.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Turing 兼容性说明](https://docs.nvidia.com/cuda/archive/12.3.0/turing-compatibility-guide/index.html)
+
+常规 Rust 构建直接使用仓库中的 PTX。修改核后，在有 Python 3 和 pip 的 Linux x86_64 开发机上，从仓库根目录运行以下命令。脚本在临时目录安装固定版本的 NVRTC、CUDA 头文件与 CUTLASS，编译三个模块后清理工具。构建机可以没有显卡。
+
+```sh
+crates/tengen-infer/kernels/regenerate.sh
+git diff --exit-code -- 'crates/tengen-infer/kernels/*.ptx'
+```
+
+脚本使用 NVRTC、CUDA Runtime 和 NVCC 头文件 11.8.89、CCCL 11.8.89.post1、CUTLASS 3.5.1.0。普通 Rust 构建和发布客户端无需这些开发工具。指定开发环境时可以设置 `PYTHON`，选择 PyPI 镜像可以设置 `PIP_INDEX_URL`。
+
+矩阵乘实例化 NVIDIA CUTLASS 的 Turing 模板。源码和生成模块保留 BSD-3-Clause 许可。搜索方攒齐一批局面后调用推理，接口与 Lc0 的批量计算方式相近。KataGo 的 CUDA 实现也按设备能力选择注意力路径。[CUTLASS 3.5.1](https://github.com/NVIDIA/cutlass/tree/v3.5.1) · [KataGo CUDA 后端](https://github.com/lightvector/KataGo/blob/master/cpp/neuralnet/cudabackend.cpp) · [Lc0 批量计算接口](https://github.com/LeelaChessZero/lc0/blob/master/src/neural/network.h)
+
+## 推理对照
+
+`cargo run --release -p tengen-infer --example infer -- --help` 列出对照工具参数。工具按输入文件的逐行温度运行，按原序输出小端 float32 文件。基准模式另外报告冷加载和首次返回的时间、每个批量的吞吐及进程显存。
+
+选型时，`scripts/probe_native_actor_onnx.py` 在 PyTorch 2.6 导出独立于权重的完整 ONNX 图。B4 为 1,001,478 字节，有 161 个独立权重输入，B6 为 1,467,234 字节，有 235 个权重输入。ONNX Runtime CPU 在一个会话内验过两组不同权重。B4 实训权重的四个规则局面、温度 1 和 0.5 上，策略相对 PyTorch CPU float32 的最大绝对误差为 0.000021。B6 的此项测试使用初始化权重及其扰动。
+
+Linux x86_64 的 onnxruntime-webgpu 1.27.0 下载包为 25.2 MB。onnxruntime-gpu 1.20.2 下载包为 291.5 MB，解压后的 CUDA 执行库约 733 MiB。其动态链接表直接要求 cuBLAS、cuDNN 9、cuFFT、cuRAND 和 NVRTC。所测试的官方 CUDA 包必须提供 cuDNN。[ONNX Runtime CUDA 依赖说明](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
+
+### RTX 2080 Ti 实测
+
+XQ_b4c384 使用同一份 BF16 权重和合法局面。GPU 由测试独占，原生程序与 PyTorch 2.6、Triton 3.2 编译版交替运行，输入和三项输出均经过主机内存。表中吞吐是每秒评估的局面数，比值取每组配对测速比的中位数。
+
+| 每批局面数 | 原生 | PyTorch | 比值 |
+|---:|---:|---:|---:|
+| 32 | 9,297 | 6,543 | 1.419 |
+| 48 | 9,751 | 6,598 | 1.483 |
+| 64 | 9,537 | 8,214 | 1.160 |
+| 96 | 9,431 | 7,587 | 1.245 |
+| 100 | 9,345 | 7,850 | 1.191 |
+| 128 | 9,414 | 10,288 | 0.911 |
+| 256 | 9,356 | 10,890 | 0.861 |
+
+固定的 512 个真实局面包含不同温度。原生客户端保持全部非法着法为负无穷，按学习端现有公式逐行比较，超限 0 行。相对 PyTorch CPU float32，合法动作对数概率、价值和和棋概率的最大绝对误差分别为 0.113905、0.006626、0.002478，是同权重 PyTorch CUDA 对照误差的 0.481、0.705、0.285 倍。相同输入在前一版超限的四行均已通过。
+
+在 256 个另行生成的合法局面上，独立 Rust CPU float32 与 PyTorch CPU float32 的上述三项最大误差分别为 0.0000201、0.00000491 和 0.00000291。B6 另外以非零合成权重和混合温度核验完整前向。设备实测限于 2080 Ti；SM 6.1、7.5、8.6、8.9、12.0 已做离线汇编检查。
