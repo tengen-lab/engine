@@ -16,3 +16,4 @@ tengen-games = { path = "../tengen-games" }
 
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }
+tempfile = "3"

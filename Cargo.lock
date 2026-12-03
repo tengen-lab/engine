@@ -1574,6 +1574,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
  "tengen-games",
 ]
 
