@@ -22,7 +22,6 @@ pub struct ProgressSample {
     pub evals_done: u64,
     pub games_done: u64,
     pub sps: f64,
-    pub message: Option<String>,
 }
 
 /// Download one shard; `false` when its content is not what its producer declared. One bad shard must not fail the
@@ -473,7 +472,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             verify_models,
             resume_download,
             upload_resume, session_id,
-            config_overrides,
+            config_overrides, ..
         } = &lease.payload
         else {
             return Err(anyhow!("Expected LearnRound payload"));
@@ -722,7 +721,6 @@ impl RuntimeDriver for RustRolloutDriver {
                 evals_done: evals_spent as u64,
                 games_done: games_count as u64,
                 sps: (evals_spent as f64) / elapsed,
-                message: Some(format!("Rust rollout r={model_round}")),
             });
         }
 
@@ -868,7 +866,6 @@ impl RuntimeDriver for RustRolloutDriver {
                 evals_done: (g_idx + 1) as u64,
                 games_done: (g_idx + 1) as u64,
                 sps: ((g_idx + 1) as f64) / t0.elapsed().as_secs_f64().max(1e-4),
-                message: Some(format!("Rust eval m={milestone}")),
             });
         }
 
@@ -984,7 +981,6 @@ impl RuntimeDriver for RustRolloutDriver {
             evals_done: evals_added as u64,
             games_done: games_added as u64,
             sps: (evals_added as f64) / t0.elapsed().as_secs_f64().max(1e-4),
-            message: Some(format!("Rust learner r={from_round}->{target_round}")),
         });
 
         let state_payload = json!({

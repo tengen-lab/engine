@@ -81,6 +81,7 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。本机补棋遇�
 
 ## 三、Hub 与客户端接口
 
+- 对照 Hub `f031b9a` 的注册、领任务、续约、上传、交付和失败响应。RunSummary 按 Hub 实发字段读取；注册返回 can_evaluate，学习任务包含 is_milestone，幂等重交成功可只返回 ok 和 next。
 - Rust 启动时核对编译进二进制的 hub_client_version 与代码库版本。Python 运行时读取同一文件。注册上报 client_version，Hub 要求的最低版本默认 2，注册或领任务返回 HTTP 426 时应升级并重新编译。升级前已经领到的任务可以交回。
 - self_play_done 含 model_round、升序去重的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。没有完局可以交空的轮次清单。
 - learn_round 每个分片含 node_id、target_evals、model_rounds、check_level；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。Hub 至少保留最大权重滞后范围内的对弈权重。

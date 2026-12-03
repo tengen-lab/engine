@@ -32,7 +32,6 @@ class HubTaskRunnerTests(unittest.TestCase):
                 "shards_per_round": 2,
                 "milestone_interval": 1,
                 "max_model_lag_rounds": 4,
-                "max_pending_shards": 8,
                 "total_evals": 0,
                 "total_games": 0,
                 "total_rows": 0,

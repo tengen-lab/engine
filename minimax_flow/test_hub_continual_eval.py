@@ -142,7 +142,7 @@ def _run_meta(game: str, arm: str, **kw) -> dict:
     return {
         "id": "run_x", "epoch":0, "title": "t", "game": game, "arm": arm, "seed": 17, "status": "active",
         "current_round": 0, "target_rounds": 0, "evals_per_round": 32000, "evals_per_shard": 16000,
-        "shards_per_round": 2, "milestone_interval": 8, "max_model_lag_rounds": 32, "max_pending_shards": 12,
+        "shards_per_round": 2, "milestone_interval": 8, "max_model_lag_rounds": 32,
         "total_evals": 0, "total_games": 0, "total_rows": 0, **kw,
     }  # fmt: skip
 

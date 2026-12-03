@@ -69,6 +69,7 @@ pub struct RegisterNodeResponse {
     pub owner_name: String,
     pub approval_status: String,
     pub can_learn: bool,
+    pub can_evaluate: bool,
     pub allowed_roles: Vec<WorkerRole>,
 }
 
@@ -88,7 +89,6 @@ pub struct RunSummary {
     pub shards_per_round: i64,
     pub milestone_interval: i64,
     pub max_model_lag_rounds: i64,
-    pub max_pending_shards: i64,
     pub total_evals: i64,
     pub total_games: i64,
     pub total_rows: i64,
@@ -215,6 +215,7 @@ pub enum TaskPayload {
         shards: Vec<ShardInput>,
         resume_download: Option<ArtifactDownload>,
         upload_resume: bool,
+        is_milestone: bool,
         session_id: Option<String>,
         config_overrides: Value,
     },
@@ -260,7 +261,6 @@ pub struct TaskHeartbeatRequest {
     pub evals_done: u64,
     pub games_done: u64,
     pub sps: f64,
-    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -362,6 +362,7 @@ pub struct TaskCompleteRequest {
 pub struct TaskCompleteResponse {
     pub next: Option<TaskLeaseResponse>,
     pub ok: bool,
+    #[serde(default)]
     pub quarantined_shards: Vec<String>,
 }
 
@@ -369,7 +370,6 @@ pub struct TaskCompleteResponse {
 pub struct TaskFailRequest {
     pub node_id: String,
     pub error: String,
-    pub retryable: bool,
 }
 
 #[cfg(test)]
@@ -386,7 +386,7 @@ mod tests {
                 self_check_sec: 0.0,
                 epoch: 0,
                 model_round: 3,
-                model_rounds: vec![2, 3],
+                model_rounds: vec![3],
                 evals_spent: 4096,
                 games_count: 12,
                 rows_count: 240,

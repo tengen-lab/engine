@@ -69,7 +69,7 @@ class Hub(BaseHTTPRequestHandler):
                     owner_user_id="u",
                     owner_name="test",
                     approval_status="approved",
-                    can_learn=True,
+                    can_learn=True, can_evaluate=True,
                     allowed_roles=["actor", "learner", "evaluator"],
                 )
             )
@@ -136,7 +136,7 @@ class Hub(BaseHTTPRequestHandler):
                 assert store.applied[task_id] == data["report"]
                 store.done.put(data["report"])
                 store.repeated += 1
-                self.send_json(dict(ok=True, quarantined_shards=[], next=None))
+                self.send_json(dict(ok=True, next=None))
                 return
             store.applied[task_id] = data["report"]
             store.done.put(data["report"])
@@ -204,7 +204,6 @@ def main():
             shards_per_round=2,
             milestone_interval=8,
             max_model_lag_rounds=4,
-            max_pending_shards=8,
             total_evals=0,
             total_games=0,
             total_rows=0,
@@ -290,6 +289,7 @@ def main():
                     target_round=r,
                     shards=shards or [],
                     verify_models=models or [],
+                    is_milestone=r % 8 == 0,
                     upload_resume=r == 1 or r % 8 == 0 or r % 16 == 0,
                     session_id=prev,
                     resume_download=remote,

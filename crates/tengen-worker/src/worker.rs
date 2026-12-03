@@ -337,7 +337,6 @@ async fn heartbeat(
                     evals_done: p.evals_done,
                     games_done: p.games_done,
                     sps: p.sps,
-                    message: p.message,
                 })
         };
         let renewal = tokio::time::timeout_at(
@@ -376,7 +375,6 @@ async fn report_fail(
     let req = TaskFailRequest {
         node_id: node_id.to_string(),
         error: error.chars().take(2000).collect(),
-        retryable: true,
     };
     let _: serde_json::Value = tokio::time::timeout(
         Duration::from_secs(tengen_protocol::LEASE_TTL_SECS),
