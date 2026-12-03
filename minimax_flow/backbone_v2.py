@@ -1075,7 +1075,12 @@ def _ray_scan2_core(
         raise ValueError(f"_ray_scan2_core expected v_lin last dim {2 * c_half}, got {d_tot}")
     v0, v1 = v_lin.view(bsz, n_cells, 2, c_half).unbind(dim=2)
     gates_dtype = torch.float64 if v_lin.dtype == torch.float64 else torch.float32
-    gates = torch.sigmoid(w_gates(x_eff).to(dtype=gates_dtype)).view(bsz, n_cells, 3, 8 * int(n_gate_groups))
+    # Evaluate gate linear + sigmoid in FP32/FP64 so large initial logit biases do not quantize small deltas in BF16.
+    with torch.amp.autocast(device_type=v_lin.device.type, enabled=False):
+        w_g = w_gates.weight.to(dtype=gates_dtype)
+        b_g = w_gates.bias.to(dtype=gates_dtype) if w_gates.bias is not None else None
+        gate_logits = F.linear(x_eff.to(dtype=gates_dtype), w_g, b_g)
+        gates = torch.sigmoid(gate_logits).view(bsz, n_cells, 3, 8 * int(n_gate_groups))
     a0, a1, gam = gates.unbind(dim=2)
     if mask_cells is not None:
         m_cell_b = mask_cells
@@ -1190,7 +1195,8 @@ class PackedTwoStateRayScan2D(nn.Module):
             use_triton=self.use_triton,
             mask_cells=mask_cells,
         )
-        out = self.o_proj(y * F.silu(self.out_gate(x_eff)))
+        g_out = F.silu(self.out_gate(x_eff))
+        out = self.o_proj(y.to(dtype=g_out.dtype) * g_out)
         if mask_cells is not None:
             out = torch.where(mask_cells, out, out.new_zeros(()))
         return out
@@ -1272,7 +1278,8 @@ class NeighborDiffusion2D(nn.Module):
             gate_mode=self.gate_mode,
             gate_rank=self.gate_rank,
         )
-        out = self.o_proj(y * F.silu(self.out_gate(x_eff)))
+        g_out = F.silu(self.out_gate(x_eff))
+        out = self.o_proj(y.to(dtype=g_out.dtype) * g_out)
         if mask_cells is not None:
             out = torch.where(mask_cells, out, out.new_zeros(()))
         return out
@@ -1303,7 +1310,7 @@ class ChannelSplitDiffRay2D(nn.Module):
         if d_diff <= 0 or d_ray <= 0 or (d_ray % 8) != 0:
             raise ValueError(f"Invalid split dimensions for d_model={d_model}: d_diff={d_diff}, d_ray={d_ray}")
         if self.ray_two_state and (d_ray % 16) != 0:
-            raise ValueError(f"ChannelSplitDiffRay2D(ray_two_state=True) requires d_ray divisible by 16, got {d_ray}")
+            raise ValueError(f"ChannelSplitDiffRay2D(ray_two_state=True) requires d_ray divisible by 16 (32 for 2 gate groups), got {d_ray}")
         self.d_diff = d_diff
         self.d_ray = d_ray
         self.n_gate_groups_diff = 2 if (d_diff % 16 == 0) else 1
@@ -1428,7 +1435,8 @@ class ChannelSplitDiffRay2D(nn.Module):
                 mask_cells=mask_cells,
             )
         y_both = torch.cat([y_diff, y_ray], dim=-1)
-        out = self.o_proj(y_both * F.silu(self.out_gate(x_eff)))
+        g_out = F.silu(self.out_gate(x_eff))
+        out = self.o_proj(y_both.to(dtype=g_out.dtype) * g_out)
         if mask_cells is not None:
             out = torch.where(mask_cells, out, out.new_zeros(()))
         return out
