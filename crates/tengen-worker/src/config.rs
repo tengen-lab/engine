@@ -177,7 +177,7 @@ pub fn check_python_available(python_bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn collect_capabilities(python_bin: &str) -> NodeCapabilities {
+pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>) -> NodeCapabilities {
     let (gpu_name, gpu_vram_mb) = probe_gpu();
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -195,5 +195,6 @@ pub fn collect_capabilities(python_bin: &str) -> NodeCapabilities {
         python_available: check_python_available(python_bin),
         supported_games,
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
+        external_engines,
     }
 }

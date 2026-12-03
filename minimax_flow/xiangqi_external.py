@@ -203,8 +203,13 @@ def play_paired_pikafish_openings(
     *,
     opening_seed: int = 2040,
     eval_max_moves: int = 0,
+    games_out: list[dict] | None = None,
 ) -> dict:
-    """Play each UCI opening twice (swapping Red vs Black) against Pikafish under official competition rules."""
+    """Play each UCI opening twice (swapping Red vs Black) against Pikafish under official competition rules.
+
+    `games_out` receives one record per game with the full move list from the start position
+    (`moves` are mover-relative action ids, `moves_uci` absolute coordinates; `our_is_black` means first mover, i.e. Red).
+    """
     del opening_seed, game
     if hasattr(agent, "reset_stats"):
         agent.reset_stats()
@@ -234,8 +239,10 @@ def play_paired_pikafish_openings(
         for op_uci in openings_moves:
             pair_pts = 0.0
             base_state = eval_game.initial_state()
+            op_acts: list[int] = []
             for mv_str in op_uci:
                 act = eval_game.uci_to_action(base_state, mv_str)
+                op_acts.append(int(act))
                 base_state = eval_game.step(base_state, act)
                 if eval_game.terminal_value(base_state) is not None:
                     raise ValueError(f"Opening {op_uci!r} is already terminal")
@@ -247,6 +254,7 @@ def play_paired_pikafish_openings(
                 agent_is_red = (agent_is_first and base_stm == 0) or ((not agent_is_first) and base_stm == 1)
                 st = base_state
                 hist_uci = list(op_uci)
+                hist_acts = list(op_acts)
                 plies = 0
                 turn_is_agent = agent_is_first
 
@@ -276,6 +284,15 @@ def play_paired_pikafish_openings(
                             n_black += 1
                         pair_pts += float(agent_score)
                         lengths.append(plies)
+                        if games_out is not None:
+                            games_out.append(
+                                {
+                                    "our_is_black": bool(agent_is_red),
+                                    "our_res": float(2.0 * agent_score - 1.0),
+                                    "moves": hist_acts,
+                                    "moves_uci": hist_uci,
+                                }
+                            )
                         break
 
                     if turn_is_agent:
@@ -290,6 +307,7 @@ def play_paired_pikafish_openings(
 
                     st = eval_game.step(st, act)
                     hist_uci.append(uci_mv)
+                    hist_acts.append(int(act))
                     plies += 1
                     turn_is_agent = not turn_is_agent
             opening_scores.append(pair_pts / 2.0)

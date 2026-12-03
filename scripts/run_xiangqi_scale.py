@@ -178,6 +178,7 @@ def build_xq_cfg(
     continual: bool = False,
     lr_decay_rounds: int = 256,
     migrate_continual: bool = False,
+    game_name: str = "xiangqi",
 ) -> PBBVWConfig:
     cfg = PBBVWConfig(
         arch=str(spec["arch"]),
@@ -249,7 +250,7 @@ def build_xq_cfg(
     if continual:
         apply_continual_selfplay_preset(
             cfg,
-            "xiangqi",
+            game_name,
             lr_decay_rounds=int(lr_decay_rounds),
             root_buf_cap=int(root_buf_cap),
             allow_schedule_migration=bool(migrate_continual),
@@ -293,6 +294,58 @@ def run_smoke(device: torch.device) -> int:
     return 0
 
 
+def resolve_round_horizon(args: argparse.Namespace) -> tuple[int, int]:
+    """Return `(planned rounds, LR horizon)`; `--continual` has no real horizon, only a large loop bound."""
+    if args.continual:
+        rounds = int(args.rounds) if int(args.rounds) > 0 else int(CONTINUAL_DEFAULT_ROUNDS)
+        return rounds, rounds
+    rounds = int(args.rounds) if int(args.rounds) > 0 else int(XQ_SPECS[args.arm]["default_rounds"])
+    return rounds, int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else rounds
+
+
+def train_cfg_from_args(
+    args: argparse.Namespace,
+    device: torch.device,
+    *,
+    spec: dict | None = None,
+    game_name: str = "xiangqi",
+) -> PBBVWConfig:
+    """Build the exact training config of `--mode train`; the Hub task runner calls this too, so both stay identical.
+
+    `spec` / `game_name` let the Hub apply the same recipe to small networks of games without their own scale script.
+    """
+    _, lr_total_rounds = resolve_round_horizon(args)
+    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (250000 if args.continual else 500000)
+    use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
+    compile_eval = args.compile_eval != "off"
+    compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
+    if compile_eval_mode == "off":
+        compile_eval_mode = "default"
+    compile_train = args.compile_train != "off"
+    compile_train_mode = "default" if args.compile_train == "on" else args.compile_train
+    if compile_train_mode == "off":
+        compile_train_mode = "default"
+
+    return build_xq_cfg(
+        spec if spec is not None else XQ_SPECS[args.arm],
+        lr_total_rounds=lr_total_rounds,
+        n_evals_full=int(args.n_evals_full),
+        n_evals_fast=1,
+        compile_eval=compile_eval,
+        compile_eval_mode=compile_eval_mode,
+        compile_train=compile_train,
+        compile_train_mode=compile_train_mode,
+        use_grad_checkpoint=use_grad_ckpt,
+        n_parallel_sp=int(args.n_parallel_sp),
+        root_buf_cap=eff_buf_cap,
+        tau_schedule_evals=int(args.tau_schedule_evals),
+        continual=bool(args.continual),
+        lr_decay_rounds=int(args.lr_decay_rounds),
+        migrate_continual=bool(args.migrate_continual) or (args.migrate_from is not None),
+        game_name=game_name,
+    )
+
+
 def run_train(args: argparse.Namespace, device: torch.device) -> int:
     spec = XQ_SPECS[args.arm]
     save_dir = Path(args.save_dir)
@@ -303,13 +356,10 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
     ckpt_fp = save_dir / f"xiangqi_{save_tag}.pt"
     swa_fp = save_dir / f"xiangqi_{save_tag}_swa.pt"
 
+    rounds, lr_total_rounds = resolve_round_horizon(args)
     if continual:
-        rounds = int(args.rounds) if int(args.rounds) > 0 else int(CONTINUAL_DEFAULT_ROUNDS)
-        lr_total_rounds = rounds
         default_ms = CONTINUAL_MILESTONES
     else:
-        rounds = int(args.rounds) if int(args.rounds) > 0 else int(spec["default_rounds"])
-        lr_total_rounds = int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else rounds
         default_ms = tuple(int(x) for x in spec["default_milestones"])
     stop_after_round = int(args.stop_after_round)
     target_rounds = min(rounds, stop_after_round) if stop_after_round > 0 else rounds
@@ -374,34 +424,8 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             )
         migrate_from_resume = cand_src
     train_openings = load_xq_train_restarts(Path(args.train_openings_file)) if ext_prob > 0.0 else []
-    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (250000 if continual else 500000)
-    use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
-    compile_eval = args.compile_eval != "off"
-    compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
-    if compile_eval_mode == "off":
-        compile_eval_mode = "default"
-    compile_train = args.compile_train != "off"
-    compile_train_mode = "default" if args.compile_train == "on" else args.compile_train
-    if compile_train_mode == "off":
-        compile_train_mode = "default"
-
-    cfg = build_xq_cfg(
-        spec,
-        lr_total_rounds=lr_total_rounds,
-        n_evals_full=int(args.n_evals_full),
-        n_evals_fast=1,
-        compile_eval=compile_eval,
-        compile_eval_mode=compile_eval_mode,
-        compile_train=compile_train,
-        compile_train_mode=compile_train_mode,
-        use_grad_checkpoint=use_grad_ckpt,
-        n_parallel_sp=int(args.n_parallel_sp),
-        root_buf_cap=eff_buf_cap,
-        tau_schedule_evals=int(args.tau_schedule_evals),
-        continual=continual,
-        lr_decay_rounds=int(args.lr_decay_rounds),
-        migrate_continual=migrate_continual,
-    )
+    cfg = train_cfg_from_args(args, device)
+    compile_eval, compile_eval_mode, use_grad_ckpt = cfg.compile_eval, cfg.compile_eval_mode, cfg.use_grad_checkpoint
 
     game = GAMES["xiangqi"]
     dev_name, amp_name = runtime_hardware_info(device)
@@ -933,7 +957,7 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
     return 0
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["smoke", "train", "eval"], required=True)
     ap.add_argument("--arm", choices=sorted(XQ_SPECS), default="XQ_b3c320")
@@ -973,7 +997,11 @@ def main() -> int:
     ap.add_argument("--root-buf-cap", type=int, default=0)
     ap.add_argument("--tau-schedule-evals", type=int, default=0)
     ap.add_argument("--device", default="cuda:0")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     if args.mode == "smoke":

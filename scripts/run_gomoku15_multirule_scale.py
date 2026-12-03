@@ -225,6 +225,47 @@ def run_smoke(device: torch.device) -> int:
     return 0
 
 
+def resolve_round_horizon(args: argparse.Namespace) -> tuple[int, int]:
+    """Return `(planned rounds, LR horizon)`; `--continual` has no real horizon, only a large loop bound."""
+    if args.continual:
+        rounds = int(args.rounds) if int(args.rounds) > 0 else int(CONTINUAL_DEFAULT_ROUNDS)
+        return rounds, rounds
+    rounds = int(args.rounds) if int(args.rounds) > 0 else int(SPECS[args.arm]["default_rounds"])
+    return rounds, int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else 512
+
+
+def train_cfg_from_args(args: argparse.Namespace, device: torch.device) -> PBBVWConfig:
+    """Build the exact training config of `--mode train`; the Hub task runner calls this too, so both stay identical."""
+    _, lr_total_rounds = resolve_round_horizon(args)
+    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else 500000
+    use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
+    compile_eval = args.compile_eval != "off"
+    compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
+    if compile_eval_mode == "off":
+        compile_eval_mode = "default"
+    compile_train = args.compile_train != "off"
+    compile_train_mode = "default" if args.compile_train == "on" else args.compile_train
+    if compile_train_mode == "off":
+        compile_train_mode = "default"
+
+    return build_gm15_cfg(
+        SPECS[args.arm],
+        lr_total_rounds=lr_total_rounds,
+        n_evals_full=int(args.n_evals_full),
+        n_evals_fast=1,
+        compile_eval=compile_eval,
+        compile_eval_mode=compile_eval_mode,
+        compile_train=compile_train,
+        compile_train_mode=compile_train_mode,
+        use_grad_checkpoint=use_grad_ckpt,
+        n_parallel_sp=int(args.n_parallel_sp),
+        root_buf_cap=eff_buf_cap,
+        continual=bool(args.continual),
+        lr_decay_rounds=int(args.lr_decay_rounds),
+        migrate_continual=bool(args.migrate_continual) or (args.migrate_from is not None),
+    )
+
+
 def run_train(args: argparse.Namespace, device: torch.device) -> int:
     spec = SPECS[args.arm]
     save_dir = Path(args.save_dir)
@@ -235,13 +276,10 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
     ckpt_fp = save_dir / f"gomoku15_multirule_{save_tag}.pt"
     swa_fp = save_dir / f"gomoku15_multirule_{save_tag}_swa.pt"
 
+    rounds, lr_total_rounds = resolve_round_horizon(args)
     if continual:
-        rounds = int(args.rounds) if int(args.rounds) > 0 else int(CONTINUAL_DEFAULT_ROUNDS)
-        lr_total_rounds = rounds
         default_ms = CONTINUAL_MILESTONES
     else:
-        rounds = int(args.rounds) if int(args.rounds) > 0 else int(spec["default_rounds"])
-        lr_total_rounds = int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else 512
         default_ms = tuple(int(x) for x in spec["default_milestones"])
     stop_after_round = int(args.stop_after_round)
     target_rounds = min(rounds, stop_after_round) if stop_after_round > 0 else rounds
@@ -306,33 +344,8 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             )
         migrate_from_resume = cand_src
     train_restarts = load_multirule_train_restarts(Path(args.train_openings_file)) if ext_prob > 0.0 else []
-    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else 500000
-    use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
-    compile_eval = args.compile_eval != "off"
-    compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
-    if compile_eval_mode == "off":
-        compile_eval_mode = "default"
-    compile_train = args.compile_train != "off"
-    compile_train_mode = "default" if args.compile_train == "on" else args.compile_train
-    if compile_train_mode == "off":
-        compile_train_mode = "default"
-
-    cfg = build_gm15_cfg(
-        spec,
-        lr_total_rounds=lr_total_rounds,
-        n_evals_full=int(args.n_evals_full),
-        n_evals_fast=1,
-        compile_eval=compile_eval,
-        compile_eval_mode=compile_eval_mode,
-        compile_train=compile_train,
-        compile_train_mode=compile_train_mode,
-        use_grad_checkpoint=use_grad_ckpt,
-        n_parallel_sp=int(args.n_parallel_sp),
-        root_buf_cap=eff_buf_cap,
-        continual=continual,
-        lr_decay_rounds=int(args.lr_decay_rounds),
-        migrate_continual=migrate_continual,
-    )
+    cfg = train_cfg_from_args(args, device)
+    compile_eval, compile_eval_mode, use_grad_ckpt = cfg.compile_eval, cfg.compile_eval_mode, cfg.use_grad_checkpoint
 
     game = GAMES["gomoku15_multirule"]
     dev_name, amp_name = runtime_hardware_info(device)
@@ -866,7 +879,7 @@ def run_eval(args: argparse.Namespace, device: torch.device) -> int:
     return 0
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["smoke", "train", "eval"], required=True)
     ap.add_argument("--arm", choices=sorted(SPECS), default="GM15_b3c320")
@@ -905,7 +918,11 @@ def main() -> int:
     ap.add_argument("--actor-spool-dir", type=Path, default=None)
     ap.add_argument("--max-model-lag", type=int, default=8)
     ap.add_argument("--device", default="cuda:0")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     if args.mode == "smoke":

@@ -26,7 +26,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 "seed": 17,
                 "status": "active",
                 "current_round": 0,
-                "target_rounds": 2,
+                "target_rounds": 0,  # no endpoint: keep training until the Hub stops dispatching
                 "evals_per_round": 640,
                 "evals_per_shard": 320,
                 "shards_per_round": 2,
@@ -81,6 +81,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                     json.dumps(
                         {
                             "kind": "self_play_batch",
+                            "lease_id": f"lease_{idx}",
                             "run": run_meta,
                             "node_id": f"actor_{idx}",
                             "device": "cpu",

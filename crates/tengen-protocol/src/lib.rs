@@ -38,6 +38,9 @@ pub struct NodeCapabilities {
     pub python_available: bool,
     pub supported_games: Vec<String>,
     pub worker_version: String,
+    /// External engines this node can run evaluations against: "rapfi", "pikafish", "katago".
+    #[serde(default)]
+    pub external_engines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,5 +291,20 @@ mod tests {
         assert_eq!(v["report"]["model_round"], json!(3));
         let dec: TaskCompleteRequest = serde_json::from_value(v).unwrap();
         assert_eq!(dec.node_id, "node_1");
+    }
+
+    #[test]
+    fn test_capabilities_external_engines_default_and_roundtrip() {
+        let legacy = json!({
+            "os": "linux", "arch": "x86_64", "gpu_name": null, "gpu_vram_mb": null,
+            "cpu_cores": 8, "python_available": true, "supported_games": ["go9"],
+            "worker_version": "0.1.0"
+        });
+        let mut caps: NodeCapabilities = serde_json::from_value(legacy).unwrap();
+        assert!(caps.external_engines.is_empty());
+
+        caps.external_engines = vec!["rapfi".to_string(), "katago".to_string()];
+        let v = serde_json::to_value(&caps).unwrap();
+        assert_eq!(v["external_engines"], json!(["rapfi", "katago"]));
     }
 }

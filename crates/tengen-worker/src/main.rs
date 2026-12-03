@@ -2,6 +2,7 @@ mod auth;
 mod cache;
 mod config;
 mod driver;
+mod engines;
 mod npy_npz;
 mod worker;
 
@@ -12,6 +13,7 @@ use tengen_games::registered_games;
 use tengen_protocol::WorkerRole;
 
 use crate::config::{normalize_hub_url, WorkerConfig};
+use crate::engines::EnginePaths;
 use crate::worker::JoinOptions;
 
 #[derive(Parser)]
@@ -28,6 +30,9 @@ struct Cli {
     /// Python interpreter for --driver pytorch
     #[arg(long, default_value = "python3", global = true)]
     python: String,
+
+    #[command(flatten)]
+    engines: EnginePaths,
 
     #[command(subcommand)]
     command: Commands,
@@ -131,6 +136,7 @@ async fn main() -> Result<()> {
                 name.as_deref(),
                 parsed_roles,
                 &cli.python,
+                cli.engines.available(),
             )
             .await
         }
@@ -159,6 +165,7 @@ async fn main() -> Result<()> {
                 games: games_list,
                 driver_kind: &driver,
                 python_bin: &cli.python,
+                engines: &cli.engines,
                 engine_dir: engine_dir.as_deref(),
                 device: &device,
                 poll_sec,

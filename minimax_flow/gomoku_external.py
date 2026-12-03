@@ -260,8 +260,12 @@ def play_paired_rapfi_multirule(
     *,
     rule: int,
     openings_moves: list[list[int]],
+    games_out: list[dict] | None = None,
 ) -> dict:
-    """Color-balanced multi-rule (Freestyle=0 / Standard=1 / Renju=2) match against Rapfi."""
+    """Color-balanced multi-rule (Freestyle=0 / Standard=1 / Renju=2) match against Rapfi.
+
+    `games_out` receives one record per game with the full action list from the empty board.
+    """
     from minimax_flow.gomoku_multirule import Gomoku15MultiRuleGame
 
     expected_rapfi_rule = {0: 0, 1: 1, 2: 4}[int(rule)]
@@ -332,6 +336,15 @@ def play_paired_rapfi_multirule(
                 pair_pts += 0.5
             total_plies += len(seq)
             fingerprints.add(hashlib.sha1(";".join(seq).encode()).hexdigest()[:12])
+            if games_out is not None:
+                # Black moves on even plies, so an even-length opening leaves Black to move.
+                games_out.append(
+                    {
+                        "our_is_black": bool(our_first == (len(op_moves) % 2 == 0)),
+                        "our_res": float(our_res),
+                        "moves": list(hist),
+                    }
+                )
         opening_scores.append(pair_pts / 2.0)
 
     played = wins + draws + losses

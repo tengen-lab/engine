@@ -14,6 +14,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::cache::{ensure_downloaded, upload_file};
+use crate::engines::EnginePaths;
 use crate::npy_npz::{write_npz_file, NpyArray};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -189,6 +190,7 @@ impl RuntimeDriver for AnyDriver {
 
 pub struct PyTorchEngineDriver {
     pub python_bin: String,
+    pub engines: EnginePaths,
     pub engine_dir: PathBuf,
     pub device: String,
     pub node_id: String,
@@ -248,6 +250,7 @@ impl PyTorchEngineDriver {
             .arg("--result-json")
             .arg(&result_json_path)
             .current_dir(&self.engine_dir)
+            .envs(self.engines.child_env())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -360,6 +363,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
         let shard_out = output_dir.join("shard.npz");
         let spec = json!({
             "kind": "self_play_batch",
+            "lease_id": lease.lease_id,
             "run": run,
             "node_id": self.node_id,
             "device": self.device,
@@ -367,6 +371,8 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "target_evals": target_evals,
             "model_path": model_path,
             "output_shard_path": shard_out,
+            // Games still in progress at the end of a shard continue in this node's next shard of the same run.
+            "actor_state_dir": work_dir.join("actor_games").join(&run.id),
             "config_overrides": config_overrides,
         });
 
@@ -465,8 +471,8 @@ impl RuntimeDriver for PyTorchEngineDriver {
         )
         .await?;
 
-        let sample_games: Vec<SampleGameRecord> =
-            serde_json::from_value(res["sample_games"].clone()).unwrap_or_default();
+        let sample_games: Vec<SampleGameRecord> = serde_json::from_value(res["sample_games"].clone())
+            .context("run_hub_task.py returned malformed sample_games")?;
 
         Ok(CompletionReport::EvalDone {
             milestone: *milestone,

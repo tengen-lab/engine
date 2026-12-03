@@ -37,7 +37,7 @@ class KataGoGTPPlayer:
         katago_bin: str | Path,
         model_path: str | Path,
         visits: int = 1,
-        gpu_id: int = 0,
+        gpu_id: int | str = 0,
         work_dir: str | Path | None = None,
         early_temp: float = 0.60,
         late_temp: float = 0.20,
@@ -48,7 +48,7 @@ class KataGoGTPPlayer:
         self.katago_bin = str(katago_bin)
         self.model_path = str(model_path)
         self.visits = int(visits)
-        self.gpu_id = int(gpu_id)
+        self.gpu_id = gpu_id
         self.komi = float(komi)
         self.nn_randomize = bool(nn_randomize)
         self._tmp_ctx = tempfile.TemporaryDirectory() if work_dir is None else None
@@ -181,6 +181,12 @@ class KataGoGTPPlayer:
                     self.proc.kill()
                     self.proc.wait(timeout=5)
         finally:
+            for stream in (self.proc.stdin, self.proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
                 self._stderr_file.close()
             except Exception:

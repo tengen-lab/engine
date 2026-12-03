@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use crate::auth::register_node;
 use crate::config::WorkerConfig;
 use crate::driver::{AnyDriver, ProgressSample, RuntimeDriver};
+use crate::engines::EnginePaths;
 
 pub struct JoinOptions<'a> {
     pub config_path: &'a Path,
@@ -20,6 +21,7 @@ pub struct JoinOptions<'a> {
     pub games: Vec<String>,
     pub driver_kind: &'a str,
     pub python_bin: &'a str,
+    pub engines: &'a EnginePaths,
     pub engine_dir: Option<&'a Path>,
     pub device: &'a str,
     pub poll_sec: u64,
@@ -40,7 +42,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
 
-    let reg = register_node(&client, &mut cfg, &opts.roles, opts.python_bin).await?;
+    // Only the PyTorch driver can play external engines; rust-rollout must not attract rated evaluations.
+    let external_engines = match opts.driver_kind {
+        "pytorch" => opts.engines.available(),
+        _ => Vec::new(),
+    };
+    let reg = register_node(&client, &mut cfg, &opts.roles, opts.python_bin, external_engines).await?;
     cfg.save(opts.config_path)?;
 
     if reg.approval_status != "approved" {
@@ -66,6 +73,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             let ed = crate::driver::PyTorchEngineDriver::resolve_engine_dir(opts.engine_dir)?;
             AnyDriver::PyTorch(crate::driver::PyTorchEngineDriver {
                 python_bin: opts.python_bin.to_string(),
+                engines: opts.engines.clone(),
                 engine_dir: ed,
                 device: opts.device.to_string(),
                 node_id: node_id.clone(),

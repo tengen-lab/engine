@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Unified PyTorch/Triton execution entrypoint invoked by `tengen-worker` (`--driver pytorch`)."""
+"""Unified PyTorch/Triton execution entrypoint invoked by `tengen-worker` (`--driver pytorch`).
+
+Every Hub run trains with Continual Self-Play v2.1: the config comes from the `--continual` path of the scale
+scripts. `run.target_rounds` never reaches this file's hyperparameters; it only tells the Hub when to stop
+dispatching (0 = never).
+"""
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import json
+import math
 import shutil
-import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import torch
@@ -18,36 +27,71 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker
-from minimax_flow.games import GAMES
-from minimax_flow.idea30_kit import (
-    compute_file_sha256,
-    read_ckpt_state_dict_with_sha,
-    save_json_atomic,
-)
+import scripts.run_gomoku15_multirule_scale as gm_scale
+import scripts.run_xiangqi_scale as xq_scale
+from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
+from minimax_flow.games import GAMES, Game
+from minimax_flow.idea30_kit import read_ckpt_state_dict_with_sha, save_json_atomic
 from minimax_flow.pb_bvw import (
     GumbelSearchAgent,
     PBBVWConfig,
     _build_gumbel_model_and_eval,
     train_gumbel_az,
 )
-from scripts.run_gomoku15_multirule_scale import (
-    SPECS as GM_SPECS,
-    build_gm15_cfg,
-    load_multirule_train_restarts,
-)
-from scripts.run_xiangqi_scale import (
-    XQ_SPECS,
-    build_xq_cfg,
-    load_xq_train_restarts,
-)
+from scripts.hub_external_eval import load_ladder, resolve_engine, run_external_ladder
 
 
-_SIMPLE_ARM_SPECS: dict[str, dict[str, Any]] = {
-    "mini": {"arch": "transformer", "d_model": 32, "n_heads": 4, "depth": 2, "lr": 1.0e-3, "n_evals_full": 8, "n_parallel_sp": 4},
-    "b2c64": {"arch": "u_dw_ray", "d_model": 64, "n_heads": 4, "depth": 4, "lr": 8.0e-4, "n_evals_full": 16, "n_parallel_sp": 32},
-    "b3c128": {"arch": "u_dw_ray", "d_model": 128, "n_heads": 4, "depth": 6, "lr": 6.0e-4, "n_evals_full": 32, "n_parallel_sp": 64},
+def _small_arm(d_model: int, n_outer: int, *, lr: float) -> dict[str, Any]:
+    """Scale the `u_dw_ray` layout of `XQ_SPECS` down: 64 channels per head, half-width inner blocks."""
+    return {
+        "arch": "u_dw_ray",
+        "d_model": d_model,
+        "n_heads": d_model // 64,
+        "depth": 3 * n_outer,
+        "n_outer_override": n_outer,
+        "d_inner_override": d_model // 2,
+        "ffn_hidden_override": d_model,
+        "pos_mode": "edge_dist",
+        "edge_dist_k": 5,
+        "loop_mid_iters": 1,
+        "loop_train_iters": (),
+        "cond_mode": "sc_ada",
+        "cond_start_layer": 1,
+        "cond_norm": False,
+        "lr": lr,
+        "lr_warmup_rounds": 8,
+    }
+
+
+# Networks for games without a scale script (go9, othello). An arm only defines the network; the training recipe
+# is the one of the scale scripts.
+_SMALL_ARMS: dict[str, dict[str, Any]] = {
+    "mini": {**_small_arm(64, 2, lr=1.0e-3), "arch": "transformer", "d_model": 32, "n_heads": 4, "depth": 2, "cond_mode": "none"},
+    "b2c64": _small_arm(64, 2, lr=8.0e-4),
+    "b3c128": _small_arm(128, 3, lr=6.0e-4),
 }
+
+# `config_overrides` keys -> scale-script flags. Anything else is rejected, so that a typo or a retired key
+# (static openings, fixed LR horizons) cannot silently train a different recipe.
+_TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
+    "train_steps_per_round": "--train-steps",
+    "n_parallel_sp": "--n-parallel-sp",
+    "n_evals_full": "--n-evals-full",
+    "root_buf_cap": "--root-buf-cap",
+    "lr_decay_rounds": "--lr-decay-rounds",
+    "compile_eval": "--compile-eval",
+    "grad_checkpoint": "--grad-checkpoint",
+}
+_SMOKE_EVAL_OVERRIDES = frozenset({"eval_mcts_evals", "eval_pairs"})
+
+
+@dataclass(frozen=True)
+class RunSetup:
+    game: Game
+    cfg: PBBVWConfig
+    save_tag: str
+    rounds: int
+    train_steps: int
 
 
 def _resolve_device(raw: str) -> torch.device:
@@ -56,132 +100,90 @@ def _resolve_device(raw: str) -> torch.device:
     return torch.device(raw)
 
 
-def _resolve_compile_flag(flag: str | bool | None) -> tuple[bool, str]:
-    if flag is False or flag == "off":
-        return False, "default"
-    if flag is True or flag == "on":
-        return True, "reduce-overhead"
-    if isinstance(flag, str) and flag:
-        return True, flag
-    return torch.cuda.is_available(), "reduce-overhead"
+def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: torch.device) -> RunSetup:
+    """Derive the `--continual` training setup shared by this run's self-play, learning and evaluation tasks."""
+    game_name, arm, seed = str(run["game"]), str(run["arm"]), int(run["seed"])
+    unknown = sorted(set(overrides) - set(_TRAIN_OVERRIDE_FLAGS) - _SMOKE_EVAL_OVERRIDES)
+    if unknown:
+        raise ValueError(f"Unsupported config_overrides {unknown}; valid: {sorted({*_TRAIN_OVERRIDE_FLAGS, *_SMOKE_EVAL_OVERRIDES})}")
+    argv = ["--mode", "train", "--continual", "--seed", str(seed)]
+    for key, flag in _TRAIN_OVERRIDE_FLAGS.items():
+        if key in overrides:
+            argv += [flag, str(overrides[key])]
 
-
-def _resolve_game_spec(
-    game_name: str,
-    arm: str,
-    seed: int,
-    target_rounds: int,
-    overrides: dict[str, Any],
-    device: torch.device,
-) -> tuple[Any, PBBVWConfig, str, list[tuple[bytes, int]] | None, float]:
-    compile_eval, compile_eval_mode = _resolve_compile_flag(overrides.get("compile_eval", "off" if device.type != "cuda" else "reduce-overhead"))
-    n_parallel_sp = int(overrides.get("n_parallel_sp", 64 if device.type == "cuda" else 4))
-    n_evals_full = int(overrides.get("n_evals_full", 32 if device.type == "cuda" else 8))
-    use_grad_ckpt = bool(overrides.get("use_grad_checkpoint", device.type == "cuda"))
-
-    if game_name == "gomoku15_multirule":
-        if arm not in GM_SPECS:
-            raise ValueError(f"Unknown gomoku15_multirule arm {arm!r}; valid: {sorted(GM_SPECS)}")
-        spec = GM_SPECS[arm]
-        cfg = build_gm15_cfg(
-            spec,
-            lr_total_rounds=max(int(target_rounds), int(spec["default_rounds"])),
-            n_evals_full=n_evals_full,
-            n_evals_fast=1,
-            compile_eval=compile_eval,
-            compile_eval_mode=compile_eval_mode,
-            compile_train=False,
-            use_grad_checkpoint=use_grad_ckpt,
-            n_parallel_sp=n_parallel_sp,
-        )
-        op_file = Path(overrides["train_openings_file"]) if overrides.get("train_openings_file") else (REPO / "data" / "gomoku15_multirule_train.json")
-        restarts = load_multirule_train_restarts(op_file) if op_file.is_file() else None
-        ext_prob = float(overrides.get("external_restart_prob", 1.0 if restarts else 0.0))
-        save_tag = f"{arm}_allrules_s{int(seed)}"
-        return GAMES["gomoku15_multirule"], cfg, save_tag, restarts, ext_prob
-
-    if game_name == "xiangqi":
-        if arm not in XQ_SPECS:
-            raise ValueError(f"Unknown xiangqi arm {arm!r}; valid: {sorted(XQ_SPECS)}")
-        spec = XQ_SPECS[arm]
-        cfg = build_xq_cfg(
-            spec,
-            lr_total_rounds=max(int(target_rounds), int(spec["default_rounds"])),
-            n_evals_full=n_evals_full,
-            n_evals_fast=1,
-            compile_eval=compile_eval,
-            compile_eval_mode=compile_eval_mode,
-            compile_train=False,
-            use_grad_checkpoint=use_grad_ckpt,
-            n_parallel_sp=n_parallel_sp,
-        )
-        op_file = Path(overrides["train_openings_file"]) if overrides.get("train_openings_file") else (REPO / "data" / "xiangqi_balanced_train.json")
-        restarts = load_xq_train_restarts(op_file) if op_file.is_file() else None
-        ext_prob = float(overrides.get("external_restart_prob", 0.5 if restarts else 0.0))
-        save_tag = f"{arm}_r6b_bal_s{int(seed)}"
-        return GAMES["xiangqi"], cfg, save_tag, restarts, ext_prob
-
-    if game_name not in GAMES:
+    if game_name in ("gomoku15_multirule", "xiangqi"):
+        scale, arms = (gm_scale, gm_scale.SPECS) if game_name == "gomoku15_multirule" else (xq_scale, xq_scale.XQ_SPECS)
+        if arm not in arms:
+            raise ValueError(f"Unknown {game_name} arm {arm!r}; valid: {sorted(arms)}")
+        args = scale.build_arg_parser().parse_args([*argv, "--arm", arm])
+        cfg = scale.train_cfg_from_args(args, device)
+        save_tag = scale.save_tag_for(arm, seed=seed, continual=True)
+    elif game_name in GAMES:
+        scale = xq_scale
+        if arm not in _SMALL_ARMS:
+            raise ValueError(f"Unknown {game_name} arm {arm!r}; valid: {sorted(_SMALL_ARMS)}")
+        args = scale.build_arg_parser().parse_args(argv)
+        cfg = scale.train_cfg_from_args(args, device, spec=_SMALL_ARMS[arm], game_name=game_name)
+        if GAMES[game_name].action_mode == "place_pass":
+            cfg.pass_token_mode = "cls"  # PASS has no board cell to read its logit from
+        save_tag = f"{arm}_cont_s{seed}"
+    else:
         raise ValueError(f"Unsupported game {game_name!r}; known: {sorted(GAMES)}")
-    base = _SIMPLE_ARM_SPECS.get(arm, _SIMPLE_ARM_SPECS["mini"])
-    cfg = PBBVWConfig(
-        arch=str(overrides.get("arch", base["arch"])),
-        d_model=int(overrides.get("d_model", base["d_model"])),
-        n_heads=int(overrides.get("n_heads", base["n_heads"])),
-        depth=int(overrides.get("depth", base["depth"])),
-        lr=float(overrides.get("lr", base["lr"])),
-        lr_schedule="cosine",
-        lr_warmup_rounds=max(1, min(8, int(target_rounds))),
-        lr_total_rounds=max(1, int(target_rounds)),
-        node_batch_size=int(overrides.get("node_batch_size", 32 if device.type != "cuda" else 256)),
-        td_batch_size=int(overrides.get("td_batch_size", 32 if device.type != "cuda" else 256)),
-        n_parallel_sp=int(overrides.get("n_parallel_sp", base["n_parallel_sp"])),
-        n_evals_full=int(overrides.get("n_evals_full", base["n_evals_full"])),
-        n_evals_fast=1,
-        p_full_mode="uniform",
-        p_full_search=0.25,
-        intra_tree_policy=True,
-        intra_tree_min_visits=2,
-        compile_eval=compile_eval,
-        compile_eval_mode=compile_eval_mode,
-        compile_train=False,
-        use_grad_checkpoint=use_grad_ckpt,
-        root_buf_cap=int(overrides.get("root_buf_cap", 32768)),
-    )
-    save_tag = f"{arm}_s{int(seed)}"
-    return GAMES[game_name], cfg, save_tag, None, 0.0
+
+    rounds, _ = scale.resolve_round_horizon(args)
+    if "train_steps_per_round" in overrides:
+        train_steps = int(args.train_steps)
+    else:
+        # The recipe fixes trained rows per new evaluation, so steps follow the run's round size.
+        train_steps = max(1, round(int(args.train_steps) * int(run["evals_per_round"]) / int(args.evals_per_round)))
+    return RunSetup(game=GAMES[game_name], cfg=cfg, save_tag=save_tag, rounds=rounds, train_steps=train_steps)
+
+
+def _task_seed(task: dict[str, Any]) -> int:
+    """Give every lease its own self-play stream; shards of one round share weights and would otherwise repeat games."""
+    run = task["run"]
+    key = f"{run['id']}|{int(run['seed'])}|{int(task['model_round'])}|{task['lease_id']}"
+    return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big")
+
+
+@contextlib.contextmanager
+def _claim_unfinished_games(state_dir: str | None) -> Iterator[Path | None]:
+    """Lock one unfinished-games file for this process (one file per concurrently running actor of the run)."""
+    if not state_dir:
+        yield None
+        return
+    root = Path(state_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    idx = 0
+    while True:
+        with (root / f"actor_{idx}.lock").open("a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                idx += 1
+                continue
+            yield root / f"actor_{idx}.games"
+            return
 
 
 def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
-    overrides = dict(task.get("config_overrides") or {})
-    game, cfg, save_tag, restarts, ext_prob = _resolve_game_spec(
-        run["game"], run["arm"], int(run["seed"]), int(run["target_rounds"]), overrides, device
-    )
-    model_path = Path(task["model_path"])
+    setup = resolve_run_setup(run, dict(task.get("config_overrides") or {}), device)
+    game, cfg = setup.game, setup.cfg
+    model_round = int(task["model_round"])
     out_shard = Path(task["output_shard_path"])
     out_shard.parent.mkdir(parents=True, exist_ok=True)
     spool_dir = out_shard.parent / "_sp_spool"
-    spool = ActorSpool(spool_dir)
-    shutil.copy2(model_path, spool.model_pt_path)
-    sha256 = compute_file_sha256(spool.model_pt_path)
-
-    save_json_atomic(
-        spool.model_json_path,
-        {
-            "schema_version": 1,
-            "round": int(task["model_round"]),
-            "cum_evals": int(run.get("total_evals", 0)),
-            "sha256": sha256,
-            "game_name": str(game.name),
-            "arm_name": save_tag,
-            "arch": str(cfg.arch),
-            "d_model": int(cfg.d_model),
-            "n_heads": int(cfg.n_heads),
-            "depth": int(cfg.depth),
-            "rule_cond_modes": 4 if game.name == "gomoku15_multirule" else 0,
-        },
+    publish_actor_model_file(
+        spool_dir,
+        model_path=Path(task["model_path"]),
+        round_idx=model_round,
+        cum_evals=int(run.get("total_evals", 0)),
+        game=game,
+        arm_name=setup.save_tag,
+        cfg=cfg,
+        tau_play=float(cfg.tau_play_start),
     )
 
     worker = SelfPlayActorWorker(
@@ -191,14 +193,18 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
         device=device,
         actor_id=str(task.get("node_id", "hub_actor")),
         evals_per_shard=int(task["target_evals"]),
-        max_pending_shards=64,
-        seed=int(run["seed"]) + int(task["model_round"]) * 131 + 17,
-        external_restart_states=restarts,
-        external_restart_prob=ext_prob,
+        seed=_task_seed(task),
     )
-    shard_fp = worker.run_one_shard(tau_play=float(overrides.get("tau_play", 0.35)))
-    if shard_fp is None:
-        raise RuntimeError("SelfPlayActorWorker did not emit a shard")
+    with _claim_unfinished_games(task.get("actor_state_dir")) as games_fp:
+        if games_fp is not None:
+            worker.load_unfinished_games(
+                games_fp, current_round=model_round, max_model_lag_rounds=int(run["max_model_lag_rounds"])
+            )
+        shard_fp = worker.run_one_shard()
+        if shard_fp is None:
+            raise RuntimeError("SelfPlayActorWorker did not emit a shard")
+        if games_fp is not None:
+            worker.save_unfinished_games(games_fp)
     shutil.move(str(shard_fp), str(out_shard))
 
     with np.load(out_shard, allow_pickle=False) as z:
@@ -206,38 +212,29 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
         rows_count = int(z["tokens"].shape[0])
 
     wall_sec = perf_counter() - t0
-    evals_spent = int(meta.get("evals", task["target_evals"]))
-    games_count = int(meta.get("n_trajs_added", 0))
-    print(
-        f"[progress] {json.dumps({'evals_done': evals_spent, 'games_done': games_count, 'sps': evals_spent / max(wall_sec, 1e-4)})}",
-        flush=True,
-    )
-    sig = json.dumps(
-        {
-            "game_name": meta.get("game_name"),
-            "arch": meta.get("arch"),
-            "d_model": meta.get("d_model"),
-            "depth": meta.get("depth"),
-            "model_round": meta.get("model_round"),
-        },
-        ensure_ascii=False,
-    )
+    evals_spent = int(meta["evals"])
+    games_count = int(meta["n_trajs_added"])
+    _print_progress(evals_spent, games_count, wall_sec)
+    sig = {k: meta[k] for k in ("game_name", "arch", "d_model", "depth", "continual", "tau_play", "model_round")}
     return {
         "evals_spent": evals_spent,
         "games_count": games_count,
         "rows_count": rows_count,
         "wall_sec": wall_sec,
-        "signature_json": sig,
+        "signature_json": json.dumps({**sig, "n_evals_full": int(cfg.n_evals_full)}, ensure_ascii=False),
     }
+
+
+def _print_progress(evals_done: int, games_done: int, wall_sec: float) -> None:
+    payload = {"evals_done": int(evals_done), "games_done": int(games_done), "sps": evals_done / max(wall_sec, 1e-4)}
+    print(f"[progress] {json.dumps(payload)}", flush=True)
 
 
 def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
-    overrides = dict(task.get("config_overrides") or {})
-    game, cfg, save_tag, restarts, ext_prob = _resolve_game_spec(
-        run["game"], run["arm"], int(run["seed"]), int(run["target_rounds"]), overrides, device
-    )
+    setup = resolve_run_setup(run, dict(task.get("config_overrides") or {}), device)
+    game, cfg, save_tag = setup.game, setup.cfg, setup.save_tag
     out_actor = Path(task["output_actor_model_path"])
     out_resume = Path(task["output_resume_path"])
     out_actor.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +250,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     resume_fp = save_dir / f"{prefix}_resume.pt"
     if task.get("resume_path"):
         shutil.copy2(task["resume_path"], resume_fp)
+    elif from_round > 0:
+        raise ValueError(f"learn_round from_round={from_round} needs a resume checkpoint; refusing to restart training from scratch")
 
     fname_to_shard_id: dict[str, str] = {}
     for idx, sh in enumerate(task.get("shards") or []):
@@ -261,129 +260,82 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         shutil.copy2(src, spool.incoming_dir / dst_name)
         fname_to_shard_id[dst_name] = str(sh["shard_id"])
 
-    evals_per_round = int(run["evals_per_round"])
-    milestone_evals_list: list[int] = [int(x) for x in (overrides.get("milestones") or []) if int(x) > 0]
-    if task.get("output_milestone_ckpt_path"):
-        ms_target = int(run.get("total_evals", 0))
-        for sh in task.get("shards") or []:
-            ms_target += int(sh.get("evals_spent", 0))
-        if ms_target <= 0:
-            ms_target = target_round * evals_per_round
-        if int(overrides.get("milestone_evals_target", 0)) > 0:
-            ms_target = int(overrides["milestone_evals_target"])
-        elif int(run.get("milestone_interval", 0)) > 0:
-            ms_target = max(1, target_round) * evals_per_round
-        milestone_evals_list.append(ms_target)
-
-    train_steps = int(overrides.get("train_steps_per_round", 2 if run["game"] == "othello4" else 32))
-
-    def _on_round(r_done: int, _m, _swa, _b, cb_entry: dict[str, Any]) -> None:
-        ev = int(cb_entry.get("cum_nn_evals", 0))
-        wt = max(float(perf_counter() - t0), 1e-4)
-        print(
-            f"[progress] {json.dumps({'evals_done': ev, 'games_done': int(cb_entry.get('sp_trajs', 0)), 'sps': ev / wt})}",
-            flush=True,
-        )
+    def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
+        _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
 
     res = train_gumbel_az(
         game,
         cfg,
         seed=int(run["seed"]),
-        rounds=max(int(run["target_rounds"]), target_round),
-        evals_per_round=evals_per_round,
-        train_steps_per_round=train_steps,
+        rounds=setup.rounds,
+        evals_per_round=int(run["evals_per_round"]),
+        train_steps_per_round=setup.train_steps,
         device=device,
         save_dir=save_dir,
         arm_name=save_tag,
-        milestone_evals=tuple(sorted(set(milestone_evals_list))),
         eval_every=1,
         checkpoint_every=1,
-        resume=bool(from_round > 0 and resume_fp.is_file()),
+        resume=from_round > 0,
         stop_after_round=target_round,
-        external_restart_states=restarts,
-        external_restart_prob=ext_prob,
         round_callback=_on_round,
         actor_spool_dir=spool_dir,
-        max_model_lag_rounds=int(run.get("max_model_lag_rounds", 4)),
+        max_model_lag_rounds=int(run["max_model_lag_rounds"]),
     )
 
     if not spool.model_pt_path.is_file():
         raise FileNotFoundError(f"Missing published actor weights at {spool.model_pt_path}")
-    if not resume_fp.is_file():
-        raise FileNotFoundError(f"Missing saved resume checkpoint at {resume_fp}")
     shutil.copy2(spool.model_pt_path, out_actor)
     shutil.copy2(resume_fp, out_resume)
-
     if task.get("output_milestone_ckpt_path"):
-        ms_recs = res.get("milestone_records") or {}
-        selected_ckpt = None
-        for k in sorted((int(x) for x in ms_recs.keys()), reverse=True):
-            cand = save_dir / f"{prefix}_e{k}.pt"
-            if cand.is_file():
-                selected_ckpt = cand
-                break
-        if selected_ckpt is None:
-            selected_ckpt = out_actor
-        shutil.copy2(selected_ckpt, task["output_milestone_ckpt_path"])
+        # Hub milestones are round numbers, so a milestone is the full-precision raw weights of this round.
+        shutil.copy2(save_dir / f"{prefix}.pt", task["output_milestone_ckpt_path"])
+
+    history = res["history"]
+    last = history[-1]
+    prev = history[-2] if len(history) > 1 else {}
+
+    def _added(key: str) -> float:
+        return last[key] - prev.get(key, 0)
 
     if task.get("output_meta_path"):
-        meta_payload = {
-            "game": game.name,
-            "arm": save_tag,
-            "completed_rounds": int(res.get("completed_rounds", target_round)),
-            "cum_nn_evals": int(res.get("cum_nn_evals", 0)),
-            "milestone_records": res.get("milestone_records") or {},
-            "history": res.get("history") or [],
-        }
-        save_json_atomic(Path(task["output_meta_path"]), meta_payload)
+        save_json_atomic(
+            Path(task["output_meta_path"]),
+            {
+                "game": game.name,
+                "arm": save_tag,
+                "continual": True,
+                "completed_rounds": int(res["completed_rounds"]),
+                "cum_nn_evals": int(res["cum_nn_evals"]),
+                "history": history,
+            },
+        )
 
-    ingested_ids: list[str] = []
-    rejected_ids: list[str] = []
-    if spool.consumed_log.is_file():
-        for line in spool.consumed_log.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            fn = rec.get("shard") or rec.get("file") or ""
-            if fn in fname_to_shard_id:
-                ingested_ids.append(fname_to_shard_id[fn])
-    if spool.rejected_log.is_file():
-        for line in spool.rejected_log.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            fn = rec.get("file") or rec.get("shard") or ""
-            if fn in fname_to_shard_id:
-                rejected_ids.append(fname_to_shard_id[fn])
-
-    sp_log = save_dir / f"{prefix}_sp_rounds.jsonl"
-    evals_added = int(res.get("cum_nn_evals", 0))
-    rows_added = int(res.get("train_rows", 0))
-    games_added = 0
-    loss_total = 0.0
-    if sp_log.is_file():
-        lines = [json.loads(ln) for ln in sp_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if lines:
-            last = lines[-1]
-            evals_added = int(last.get("ingested_evals", 0)) + int(last.get("local_sp_evals", evals_added))
-            games_added = int(last.get("sp_trajs", 0))
-    hist = res.get("history") or []
-    if hist:
-        loss_total = float(hist[-1].get("train_loss", 0.0))
+    def _shard_ids(log_fp: Path, key: str) -> list[str]:
+        if not log_fp.is_file():
+            return []
+        names = [json.loads(ln)[key] for ln in log_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        return [fname_to_shard_id[n] for n in names if n in fname_to_shard_id]
 
     return {
-        "new_round": int(res.get("completed_rounds", target_round)),
-        "evals_added": evals_added,
-        "games_added": games_added,
-        "rows_added": rows_added,
-        "flops_added": float(res.get("cum_eval_flops_total", 0.0)),
-        "loss_total": loss_total,
-        "loss_policy": loss_total * 0.7,
-        "loss_value": loss_total * 0.3,
+        "new_round": int(res["completed_rounds"]),
+        "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),
+        "games_added": int(last["sp_trajs"]),
+        "rows_added": int(_added("buf_rows_added")),
+        "flops_added": float(_added("total_petaflops")) * 1e15,
+        "loss_total": float(last["train_loss"]),
+        "loss_policy": float(last["train_policy_loss"]),
+        "loss_value": float(last["train_value_loss"]),
         "wall_sec": perf_counter() - t0,
-        "ingested_shard_ids": ingested_ids,
-        "rejected_shard_ids": rejected_ids,
+        "ingested_shard_ids": _shard_ids(spool.consumed_log, "shard"),
+        "rejected_shard_ids": _shard_ids(spool.rejected_log, "file"),
     }
+
+
+def _load_eval_model(setup: RunSetup, ckpt_path: Path, device: torch.device) -> torch.nn.Module:
+    model, _, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)
+    sd, _sha = read_ckpt_state_dict_with_sha(ckpt_path, device)
+    model.load_state_dict(sd, strict=True)
+    return model.eval()
 
 
 def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
@@ -391,70 +343,55 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     run = task["run"]
     overrides = dict(task.get("config_overrides") or {})
     milestone = int(task["milestone"])
-    ckpt_path = Path(task["checkpoint_path"])
     out_report = Path(task["output_report_path"])
     out_report.parent.mkdir(parents=True, exist_ok=True)
+    setup = resolve_run_setup(run, overrides, device)
+    ckpt_path = Path(task["checkpoint_path"])
+    game_id_prefix = f"{run['id']}_m{milestone}"
 
-    # Delegate external Rapfi/Pikafish benchmarks to canonical scale runners when explicitly requested.
-    if overrides.get("use_scale_eval") and run["game"] in ("gomoku15_multirule", "xiangqi"):
-        script = REPO / "scripts" / (
-            "run_gomoku15_multirule_scale.py" if run["game"] == "gomoku15_multirule" else "run_xiangqi_scale.py"
+    ladder = load_ladder()
+    if setup.game.name in ladder["games"]:
+        engine = resolve_engine(setup.game.name, ladder)
+        report, sample_games = run_external_ladder(
+            setup.game.name,
+            _load_eval_model(setup, ckpt_path, device),
+            device,
+            engine=engine,
+            ladder=ladder,
+            game_id_prefix=game_id_prefix,
+            on_tier_done=lambda games, evals: _print_progress(evals, games, perf_counter() - t0),
         )
-        game, _cfg, save_tag, _r, _p = _resolve_game_spec(
-            run["game"], run["arm"], int(run["seed"]), int(run["target_rounds"]), overrides, device
-        )
-        eval_dir = out_report.parent / "_scale_eval"
-        eval_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ckpt_path, eval_dir / f"{game.name}_{save_tag}_e{milestone}.pt")
-        if task.get("meta_path"):
-            shutil.copy2(task["meta_path"], eval_dir / f"{game.name}_{save_tag}_meta.json")
-        cmd = [
-            sys.executable,
-            "-u",
-            str(script),
-            "--mode",
-            "eval",
-            "--arm",
-            run["arm"],
-            "--seed",
-            str(int(run["seed"])),
-            "--save-dir",
-            str(eval_dir),
-            "--milestone",
-            str(milestone),
-            "--device",
-            str(device),
-            "--out-file",
-            str(out_report),
-        ]
-        if overrides.get("rapfi_bin"):
-            cmd.extend(["--rapfi-bin", str(overrides["rapfi_bin"])])
-        if overrides.get("pikafish_bin"):
-            cmd.extend(["--pikafish-bin", str(overrides["pikafish_bin"])])
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Scale eval script failed with returncode={proc.returncode}")
-        report = json.loads(out_report.read_text(encoding="utf-8"))
-        return {
-            "elo_estimate": report.get("elo_estimate"),
-            "win_rate": float(report.get("win_rate", 0.5)),
-            "games_played": int(report.get("games_played", 0)),
-            "wall_sec": perf_counter() - t0,
-            "summary_json": report,
-            "sample_games": [],
-        }
+        # Ratings are computed by the Hub from the per-tier rows; a single Elo over mixed opponents means nothing.
+        elo = None
+    elif setup.game.name.startswith("othello"):
+        report, sample_games = _eval_vs_untrained(setup, ckpt_path, device, overrides, game_id_prefix)
+        elo = report["elo_estimate"]
+    else:
+        raise ValueError(f"No evaluation ladder is defined for {setup.game.name!r}")
 
-    game, cfg, _save_tag, _restarts, _prob = _resolve_game_spec(
-        run["game"], run["arm"], int(run["seed"]), int(run["target_rounds"]), overrides, device
-    )
-    model, _, _ = _build_gumbel_model_and_eval(game, cfg, device)
-    sd, _sha = read_ckpt_state_dict_with_sha(ckpt_path, device)
-    if isinstance(sd, dict) and "model" in sd and isinstance(sd["model"], dict):
-        sd = sd["model"]
-    getattr(model, "_orig_mod", model).load_state_dict(sd, strict=True)
-    model.eval()
+    report = {"milestone": milestone, **report}
+    save_json_atomic(out_report, report)
+    return {
+        "elo_estimate": elo,
+        "win_rate": float(report["win_rate"]),
+        "games_played": int(report["games_played"]),
+        "wall_sec": perf_counter() - t0,
+        "summary_json": report,
+        "sample_games": sample_games,
+    }
 
-    rand_model, _, _ = _build_gumbel_model_and_eval(game, cfg, device)
+
+def _eval_vs_untrained(
+    setup: RunSetup,
+    ckpt_path: Path,
+    device: torch.device,
+    overrides: dict[str, Any],
+    game_id_prefix: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Othello has no external engine: only verify the pipeline against an untrained network."""
+    game = setup.game
+    model = _load_eval_model(setup, ckpt_path, device)
+    rand_model, _, _ = _build_gumbel_model_and_eval(game, setup.cfg, device)
     rand_model.eval()
 
     evals_per_move = int(overrides.get("eval_mcts_evals", 8))
@@ -466,25 +403,18 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     draws = 0
     total_games = 0
     sample_games: list[dict[str, Any]] = []
-    max_eval_plies = min(int(getattr(game, "max_moves", 80)), 80)
 
-    for pair_idx in range(n_pairs):
+    for _ in range(n_pairs):
         for swap in (False, True):
             st = game.initial_state()
             moves: list[int] = []
             cand_is_p0 = not swap
-            res_p0 = 0.0
-            for ply in range(max_eval_plies):
-                tv = game.terminal_value(st)
-                if tv is not None:
-                    res_p0 = float(tv) if (ply % 2 == 0) else -float(tv)
-                    break
-                cur_agent = agent_cand if ((ply % 2 == 0) == cand_is_p0) else agent_base
+            while (tv := game.terminal_value(st)) is None:
+                cur_agent = agent_cand if ((len(moves) % 2 == 0) == cand_is_p0) else agent_base
                 act = int(cur_agent.select_action(st))
                 moves.append(act)
                 st = game.step(st, act)
-            else:
-                res_p0 = 0.0
+            res_p0 = float(tv) if len(moves) % 2 == 0 else -float(tv)
             cand_score = res_p0 if cand_is_p0 else -res_p0
             total_games += 1
             if cand_score > 0.0:
@@ -494,7 +424,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             if len(sample_games) < 2:
                 sample_games.append(
                     {
-                        "game_id": f"{run['id']}_m{milestone}_g{total_games}",
+                        "game_id": f"{game_id_prefix}_g{total_games}",
                         "opponent": "untrained_init",
                         "rule": "standard",
                         "result": "win" if cand_score > 0 else ("loss" if cand_score < 0 else "draw"),
@@ -506,11 +436,11 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     win_rate = (wins + 0.5 * draws) / max(1, total_games)
     clamped = min(0.95, max(0.05, win_rate))
-    import math
-
     elo_est = 400.0 * math.log10(clamped / (1.0 - clamped))
     report = {
-        "milestone": milestone,
+        "game": game.name,
+        "opponent": "untrained_init",
+        "our_evals": evals_per_move,
         "wins": wins,
         "draws": draws,
         "losses": total_games - wins - draws,
@@ -518,15 +448,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "win_rate": win_rate,
         "elo_estimate": elo_est,
     }
-    save_json_atomic(out_report, report)
-    return {
-        "elo_estimate": elo_est,
-        "win_rate": win_rate,
-        "games_played": total_games,
-        "wall_sec": perf_counter() - t0,
-        "summary_json": report,
-        "sample_games": sample_games,
-    }
+    return report, sample_games
 
 
 def main(argv: list[str] | None = None) -> int:

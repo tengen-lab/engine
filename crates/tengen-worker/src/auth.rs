@@ -51,6 +51,7 @@ pub async fn cmd_login(
     node_name_arg: Option<&str>,
     roles: Vec<WorkerRole>,
     python_bin: &str,
+    external_engines: Vec<String>,
 ) -> Result<()> {
     let mut cfg = WorkerConfig::load_or_init(config_path, hub_url_arg)?;
     if let Some(hub) = hub_url_arg {
@@ -160,7 +161,7 @@ pub async fn cmd_login(
         }
     }
 
-    let reg = register_node(&client, &mut cfg, &roles, python_bin).await?;
+    let reg = register_node(&client, &mut cfg, &roles, python_bin, external_engines).await?;
     cfg.save(config_path)?;
 
     println!("节点注册成功 / Node registered:");
@@ -187,6 +188,7 @@ pub async fn register_node(
     cfg: &mut WorkerConfig,
     roles: &[WorkerRole],
     python_bin: &str,
+    external_engines: Vec<String>,
 ) -> Result<RegisterNodeResponse> {
     if cfg.api_token.trim().is_empty() {
         return Err(anyhow!(
@@ -198,7 +200,7 @@ pub async fn register_node(
         node_name: cfg.node_name.clone(),
         machine_fingerprint: cfg.machine_fingerprint.clone(),
         roles: roles.to_vec(),
-        capabilities: collect_capabilities(python_bin),
+        capabilities: collect_capabilities(python_bin, external_engines),
     };
     let resp = client
         .post(&url)

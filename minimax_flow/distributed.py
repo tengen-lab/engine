@@ -119,6 +119,68 @@ class ActorSpool:
         return self.models_dir / "latest_actor_model.json"
 
 
+def _actor_model_meta(
+    *,
+    sha256: str,
+    round_idx: int,
+    cum_evals: int,
+    game_name: str,
+    arm_name: str,
+    cfg: PBBVWConfig,
+    rule_cond_modes: int,
+    save_dtype: str,
+    tau_play: float | None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "schema_version": 1,
+        "round": int(round_idx),
+        "cum_evals": int(cum_evals),
+        "sha256": sha256,
+        "save_dtype": save_dtype,
+        "game_name": str(game_name),
+        "arm_name": str(arm_name),
+        "arch": str(cfg.arch),
+        "d_model": int(cfg.d_model),
+        "n_heads": int(cfg.n_heads),
+        "depth": int(cfg.depth),
+        "rule_cond_modes": int(rule_cond_modes),
+        "continual": bool(cfg.replay_window_enabled),
+        "published_at": _utc_now_iso(),
+    }
+    if tau_play is not None:
+        meta["tau_play"] = float(tau_play)
+    return meta
+
+
+def publish_actor_model_file(
+    spool_dir: Path,
+    *,
+    model_path: Path,
+    round_idx: int,
+    cum_evals: int,
+    game: Game,
+    arm_name: str,
+    cfg: PBBVWConfig,
+    tau_play: float | None = None,
+) -> dict[str, Any]:
+    """Publish an already serialized Learner snapshot (as downloaded from the Hub) to a local Actor spool."""
+    spool = ActorSpool(spool_dir)
+    shutil.copy2(model_path, spool.model_pt_path)
+    meta = _actor_model_meta(
+        sha256=compute_file_sha256(spool.model_pt_path),
+        round_idx=round_idx,
+        cum_evals=cum_evals,
+        game_name=game.name,
+        arm_name=arm_name,
+        cfg=cfg,
+        rule_cond_modes=int(getattr(game, "rule_cond_modes", 0)),
+        save_dtype="preserve",
+        tau_play=tau_play,
+    )
+    save_json_atomic(spool.model_json_path, meta)
+    return meta
+
+
 def publish_actor_model(
     spool_dir: Path,
     *,
@@ -135,26 +197,18 @@ def publish_actor_model(
     spool = ActorSpool(spool_dir)
     sd = _clean_cpu_state_dict(model, dtype=save_dtype)
     _save_torch_atomic(spool.model_pt_path, sd)
-    sha256 = compute_file_sha256(spool.model_pt_path)
     raw = getattr(model, "_orig_mod", model)
-    meta: dict[str, Any] = {
-        "schema_version": 1,
-        "round": int(round_idx),
-        "cum_evals": int(cum_evals),
-        "sha256": sha256,
-        "save_dtype": (str(save_dtype).replace("torch.", "") if save_dtype is not None else "preserve"),
-        "game_name": str(game_name),
-        "arm_name": str(arm_name),
-        "arch": str(cfg.arch),
-        "d_model": int(cfg.d_model),
-        "n_heads": int(cfg.n_heads),
-        "depth": int(cfg.depth),
-        "rule_cond_modes": int(getattr(raw, "rule_cond_modes", 0)),
-        "continual": bool(cfg.replay_window_enabled),
-        "published_at": _utc_now_iso(),
-    }
-    if tau_play is not None:
-        meta["tau_play"] = float(tau_play)
+    meta = _actor_model_meta(
+        sha256=compute_file_sha256(spool.model_pt_path),
+        round_idx=round_idx,
+        cum_evals=cum_evals,
+        game_name=game_name,
+        arm_name=arm_name,
+        cfg=cfg,
+        rule_cond_modes=int(getattr(raw, "rule_cond_modes", 0)),
+        save_dtype=(str(save_dtype).replace("torch.", "") if save_dtype is not None else "preserve"),
+        tau_play=tau_play,
+    )
     save_json_atomic(spool.model_json_path, meta)
     return meta
 
@@ -640,6 +694,38 @@ class SelfPlayActorWorker:
             "intra_ws": np.empty((0,), dtype=np.float32) if store_intra else None,
             "traj_ids": np.empty((0,), dtype=np.int64),
         }
+
+    def save_unfinished_games(self, path: Path) -> None:
+        """Persist in-flight games and the regret pool so the next process continues them instead of dropping them."""
+        _save_torch_atomic(
+            Path(path),
+            {
+                "schema_version": 1,
+                "game_name": str(self.game.name),
+                "n_parallel_sp": int(self.cfg.n_parallel_sp),
+                "model_round": int(self.loaded_round),
+                "sp_slots": self.sp_slots,
+                "rgsc_pool": self.rgsc_pool.state_dict() if self.rgsc_pool is not None else None,
+            },
+        )
+
+    def load_unfinished_games(self, path: Path, *, current_round: int, max_model_lag_rounds: int) -> bool:
+        """Resume games saved by `save_unfinished_games`; ignore them when they exceed the shard freshness limit."""
+        path = Path(path)
+        if not path.is_file():
+            return False
+        # Written by this machine's previous actor task; never downloaded.
+        sd = torch.load(path, map_location="cpu", weights_only=False)
+        if (
+            str(sd.get("game_name")) != str(self.game.name)
+            or int(sd.get("n_parallel_sp", -1)) != int(self.cfg.n_parallel_sp)
+            or not 0 <= int(current_round) - int(sd["model_round"]) <= int(max_model_lag_rounds)
+        ):
+            return False
+        self.sp_slots = list(sd["sp_slots"])
+        if self.rgsc_pool is not None and sd.get("rgsc_pool") is not None:
+            self.rgsc_pool.load_state_dict(sd["rgsc_pool"])
+        return True
 
     def resolve_tau_play(self, tau_play: float | None = None) -> float:
         if tau_play is None or float(tau_play) < 0.0:

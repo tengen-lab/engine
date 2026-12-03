@@ -14,3 +14,20 @@
 - **单卡独立模式**（不传 `--actor-spool-dir`）：自对弈与训练单进程轮流独占 GPU（保留 CUDA Graph 满利用率）。
 - **旁路评测守护进程**（`scripts/run_evaluator_daemon.py`）：独立监听里程碑权重 `_e{M}.pt` 并执行天梯与外部引擎对局，训练卡零停顿直冲 16M。
 - **跨卡 Actor–Learner 协同**（`--actor-spool-dir` + `scripts/run_actor_worker.py` + `scripts/colab_actor_bridge.py`）：多张 GPU（含可抢占 Colab 卡）并行产棋谱回传，Learner 在每轮开头按严格回放比锁死消费、本地兜底补齐余量。
+
+## Hub 分布式任务
+
+`crates/tengen-worker`（命令 `tengen`）从 Hub 领任务，再调用 `scripts/run_hub_task.py` 执行自对弈、学习和评测。
+
+- **训练配置**：一律是 scale 脚本 `--continual` 的配置，两边共用 `train_cfg_from_args`。`run.target_rounds` 只是停止点，0 表示一直训，不影响任何超参。`config_overrides` 只接受 `run_hub_task.py` 里列出的键，其他键直接报错。
+- **自对弈**：分片结束时没下完的棋局存在客户端工作目录的 `actor_games/`，本机下一个分片接着下。
+- **评测**：五子棋对 Rapfi、象棋对 Pikafish、9 路围棋对 KataGo，档位只写在 `data/external_eval_ladder.json`。改动已有档位会让历史成绩失去可比性，只追加新档位。黑白棋没有外部引擎，只和未训练网络对局来验证流程。
+
+引擎路径用命令行参数或环境变量指定。客户端注册时上报可用的引擎；缺引擎时评测任务直接失败。
+
+| 参数 | 环境变量 | 内容 |
+|---|---|---|
+| `--rapfi-bin` | `TENGEN_RAPFI_BIN` | Rapfi 可执行文件 |
+| `--pikafish-bin` | `TENGEN_PIKAFISH_BIN` | Pikafish 可执行文件，`pikafish.nnue` 放在旁边 |
+| `--katago-bin` | `TENGEN_KATAGO_BIN` | KataGo 可执行文件 |
+| `--katago-nets-dir` | `TENGEN_KATAGO_NETS_DIR` | 存放档位表里列出的 KataGo 网络文件，按 SHA-256 校验 |

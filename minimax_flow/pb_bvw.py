@@ -2660,6 +2660,8 @@ class _GumbelStepRunner:
         self.skipped_nonfinite_steps: int = 0
         self.train_root_rows: int = 0
         self.train_intra_rows: int = 0
+        self.last_policy_loss: float = 0.0
+        self.last_value_loss: float = 0.0
 
     def _backward_root(
         self,
@@ -2681,7 +2683,7 @@ class _GumbelStepRunner:
             self.model, tok_b, msk_b, tau=tau_m, amp_dtype=self.amp_dtype,
             return_interface=self.is_iface_mode, n_iters=step_n_iters,
         )
-        main_loss, _, _, has_any_pi = compute_root_losses(out_b, b, self.cfg, self.device)
+        main_loss, v_loss, pi_loss, has_any_pi = compute_root_losses(out_b, b, self.cfg, self.device)
         loss = main_loss
         fld_loss_priv: torch.Tensor | None = None
         hook_handle = None
@@ -2746,6 +2748,8 @@ class _GumbelStepRunner:
                     loss = loss + self.cfg.opp_policy_weight * (-(opp_pi_b * opp_log_p).sum(dim=-1))[has_opp_b].mean()
 
         root_loss_val = float(loss.item())
+        self.last_policy_loss = float(pi_loss.item())
+        self.last_value_loss = float(v_loss.item())
         priv_ce_val = float(fld_loss_priv.detach().item()) if (self.is_iface_mode and fld_loss_priv is not None) else None
         backward_loss = (loss + fld_loss_priv) if fld_loss_priv is not None else loss
         try:
@@ -4484,6 +4488,8 @@ def train_gumbel_az(
     saved_swa_milestones: set[int] = set()
     milestone_records: dict[str, dict] = {}
     latest_loss = 0.0
+    latest_policy_loss = 0.0
+    latest_value_loss = 0.0
     intra_trees_seen = 0
     intra_valid_trees = 0
     intra_n1_trees = 0
@@ -4594,6 +4600,8 @@ def train_gumbel_az(
         migrated_at_evals = int(ck.get("migrated_at_evals", 0))
         saved_milestones = set(int(x) for x in ck.get("saved_milestones", []))
         latest_loss = float(ck.get("latest_loss", 0.0))
+        latest_policy_loss = float(ck.get("latest_policy_loss", 0.0))
+        latest_value_loss = float(ck.get("latest_value_loss", 0.0))
         intra_trees_seen = int(ck.get("intra_trees_seen", 0))
         intra_valid_trees = int(ck.get("intra_valid_trees", 0))
         intra_n1_trees = int(ck.get("intra_n1_trees", 0))
@@ -4793,6 +4801,8 @@ def train_gumbel_az(
             "train_steps": int(train_steps_per_round),
             "evals_per_round": int(evals_per_round),
             "latest_loss": float(latest_loss),
+            "latest_policy_loss": float(latest_policy_loss),
+            "latest_value_loss": float(latest_value_loss),
             "intra_trees_seen": int(intra_trees_seen),
             "intra_valid_trees": int(intra_valid_trees),
             "intra_n1_trees": int(intra_n1_trees),
@@ -5075,6 +5085,8 @@ def train_gumbel_az(
             flop_ledger.record_evals(round_evals)
         model.train()
         losses = []
+        policy_losses: list[float] = []
+        value_losses: list[float] = []
         round_steps_applied = 0
         if buf.size >= 16:
             w_eff = buf.active_window_size()
@@ -5100,9 +5112,13 @@ def train_gumbel_az(
                 if step_ok:
                     round_steps_applied += 1
                 losses.append(loss_val)
+                policy_losses.append(runner.last_policy_loss)
+                value_losses.append(runner.last_value_loss)
 
         if losses:
             latest_loss = float(np.mean(losses))
+            latest_policy_loss = float(np.mean(policy_losses))
+            latest_value_loss = float(np.mean(value_losses))
 
         round_num = r + 1
         if (
@@ -5223,11 +5239,14 @@ def train_gumbel_az(
                 "total_petaflops": float(petaflops),
                 "wall_seconds": float(elapsed),
                 "root_buf_size": int(buf.size),
+                "buf_rows_added": int(buf.total_rows_added),
                 "n_trajs": int(n_trajs),
                 "dag_hits": int(total_dag_hits),
                 "rgsc_restarts": int(rgsc_restarts),
                 "ews_nonzero_grad_frac": 1.0 if cfg.use_ews_flow else 0.0,
                 "train_loss": float(latest_loss),
+                "train_policy_loss": float(latest_policy_loss),
+                "train_value_loss": float(latest_value_loss),
                 "wnorm": float(wnorm),
                 "lr": float(cur_lr),
                 "tau_play": float(cur_tau_play),
