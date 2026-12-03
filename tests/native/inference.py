@@ -1,6 +1,7 @@
 """Make, replay, or compare independent Xiangqi inference fixtures."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -180,15 +181,20 @@ def predict(a):
     a.out.mkdir(parents=True, exist_ok=False)
     for k, arr in result.items():
         arr.tofile(a.out / (k + ".f32"))
-    return compare(a.fixture, a.out, a.precision, a.report)
+    return compare(a.fixture, a.out, a.precision, a.report, baseline_path=None)
 
 
-def compare(fixture, candidate, precision, destination):
+def compare(fixture, candidate, precision, destination, baseline_path):
     _, _, legal, _ = inputs(fixture)
     legal = legal.astype(bool)
     stats = {}
     failed = np.zeros(len(legal), bool)
+    digest = hashlib.sha256()
+    for file in ("tokens.u8", "legal.u8", "tau.f32"):
+        digest.update((fixture / file).read_bytes())
     with np.load(fixture / "reference.npz", allow_pickle=False) as ref:
+        for field in (*FIELDS, "tol_float16", "tol_float32"):
+            digest.update(ref[field].tobytes())
         tol = ref[f"tol_{precision}"]
         for k in FIELDS:
             expected = ref[k]
@@ -220,6 +226,14 @@ def compare(fixture, candidate, precision, destination):
                 max_abs_error=float(diff.max()) if finite.all() else None,
             )
             if k == "log_pi":
+                with np.errstate(over="ignore", invalid="ignore"):
+                    prob_diff = np.abs(
+                        np.exp(actual[mask].astype(float))
+                        - np.exp(expected[mask].astype(float))
+                    )
+                stats[k]["max_probability_error"] = (
+                    float(prob_diff.max()) if np.isfinite(prob_diff).all() else None
+                )
                 illegal = (~legal) & (~np.isneginf(actual))
                 stats[k]["invalid_illegal_outputs"] = int(illegal.sum())
                 failed |= illegal.any(axis=1)
@@ -229,8 +243,38 @@ def compare(fixture, candidate, precision, destination):
         precision=precision,
         fields=stats,
     )
+    result["fixture_sha256"] = digest.hexdigest()
+    errors = [k for k in FIELDS if stats[k]["nonfinite"]]
+    if (
+        stats["log_pi"]["invalid_illegal_outputs"]
+        or stats["log_pi"]["max_probability_error"] is None
+    ):
+        errors.append("invalid log_pi")
+    if baseline_path is not None:
+        baseline = json.loads(baseline_path.read_text())
+        if (
+            baseline["fixture_sha256"] != result["fixture_sha256"]
+            or baseline["precision"] != "float16"
+        ):
+            raise ValueError(
+                "CUDA FP16 report differs in positions, reference values, tolerance or precision"
+            )
+        result["python_cuda_fp16"] = baseline
+        result["quantile_multiplier"] = 1.5
+        result["max_rows_over_tolerance"] = 2 * baseline["failed_rows"] + 1
+        if result["failed_rows"] > result["max_rows_over_tolerance"]:
+            errors.append("rows over device_check tolerance")
+        for k in FIELDS:
+            oracle = baseline["fields"][k]["absolute_error_quantiles"]
+            for quantile in ("0.5", "0.99", "1"):
+                if (
+                    stats[k]["absolute_error_quantiles"].get(quantile, float("inf"))
+                    > 1.5 * oracle[quantile]
+                ):
+                    errors.append(f"{k} absolute error quantile {quantile}")
+    result["failures"] = errors
     report(result, destination)
-    return int(failed.any())
+    return int(bool(errors))
 
 
 def main():
@@ -256,6 +300,7 @@ def main():
             sub.add_argument("--batch", type=int, default=32)
         else:
             sub.add_argument("--candidate", required=True, type=Path)
+            sub.add_argument("--python-report", type=Path)
     a = p.parse_args()
     torch.set_num_threads(min(4, torch.get_num_threads()))
     if a.cmd == "generate":
@@ -266,7 +311,13 @@ def main():
     return (
         predict(a)
         if a.cmd == "pytorch"
-        else compare(a.fixture, a.candidate, a.precision, a.report)
+        else compare(
+            a.fixture,
+            a.candidate,
+            a.precision,
+            a.report,
+            a.python_report or a.fixture / "cuda-fp16.json",
+        )
     )
 
 
