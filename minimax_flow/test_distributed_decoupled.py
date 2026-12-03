@@ -127,48 +127,56 @@ class DistributedDecoupledTests(unittest.TestCase):
             meta1 = json.loads(spool.model_json_path.read_text(encoding="utf-8"))
             self.assertEqual(int(meta1["round"]), 1)
 
-            # Two independent Actors hot-load round=1 weights and each generate 1 shard (~320 evals, completing several games)
+            # Both actors hot-load round 1. Actor B supplies whole games until the learner has a full round.
             actor_a = SelfPlayActorWorker(
                 g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_a", evals_per_shard=415, max_pending_shards=8, seed=101,
             )
             actor_b = SelfPlayActorWorker(
-                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_b", evals_per_shard=525, max_pending_shards=8, seed=202,
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_b", evals_per_shard=1, seed=202,
             )
             model_obj_id = id(actor_a.model)
             eval_model_obj_id = id(actor_a.eval_model)
             raw_mod = getattr(actor_a.model, "_orig_mod", actor_a.model)
             first_param_ptr = next(raw_mod.parameters()).data_ptr()
 
+            sampling_state = torch.get_rng_state()
             shard_a = actor_a.run_one_shard(tau_play=0.35)
-            shard_b = actor_b.run_one_shard(tau_play=0.35)
             self.assertIsNotNone(shard_a)
-            self.assertIsNotNone(shard_b)
+            self.assertTrue(actor_b.maybe_reload_model())
             self.assertEqual(actor_a.loaded_round, 1)
             self.assertEqual(actor_b.loaded_round, 1)
 
-            # Compute expected shard evals & FLOPs cleanly before ingestion
             seen, counts_a, counts_b = set(), [], []
-            expected_ingested_evals = (completed_evals(shard_a,g,seen=seen,row_counts=counts_a) +
-                                       completed_evals(shard_b,g,seen=seen,row_counts=counts_b))
+            expected_ingested_evals = completed_evals(shard_a, g, seen=seen, row_counts=counts_a)
+            b_shards = 0
+            while expected_ingested_evals < 640:
+                self.assertLess(b_shards, 64, "Actor B did not supply a full learner round")
+                shard_b, _ = actor_b.run_complete_shard(None)
+                expected_ingested_evals += completed_evals(shard_b, g, seen=seen, row_counts=counts_b)
+                b_shards += 1
             rows_a, rows_b = sum(counts_a), sum(counts_b)
             self.assertGreater(rows_a,0)
             self.assertGreater(rows_b,0)
-            with np.load(shard_a) as z:
-                off = 0
-                copies = []
-                for rec in z["games"]:
-                    length = int(rec["length"])
-                    if z["moves"][off:off+length].tolist() == [1,0,11,2,4,15,14,8,16,7,3,13,12]:
-                        copies.append(length)
-                    off += length
-                self.assertEqual(copies,[13,13])
+            # Independent actors using the same seed must get one contribution for their common games.
+            replica = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_a_repeat",
+                evals_per_shard=actor_a.evals_per_shard, max_pending_shards=2 + b_shards, seed=actor_a.seed,
+            )
+            with torch.random.fork_rng(devices=[]):
+                torch.set_rng_state(sampling_state)
+                repeated = replica.run_one_shard(tau_play=0.35)
+            with np.load(shard_a, allow_pickle=False) as first, np.load(repeated, allow_pickle=False) as second:
+                self.assertGreater(len(first["games"]), 0)
+                np.testing.assert_array_equal(first["games"], second["games"])
+                np.testing.assert_array_equal(first["moves"], second["moves"])
+                repeated_games = len(first["games"])
 
             captured_bufs: list[RootReplayBuffer] = []
 
             def _cap_cb(_r: int, _m, _swa, b: RootReplayBuffer, _entry: dict) -> None:
                 captured_bufs.append(b)
 
-            # Phase 2: Resume Learner for round 2 with evals_per_round == 640; must consume BOTH shards and run 0 local SP
+            # Phase 2: Resume Learner for round 2 with evals_per_round == 640; must consume both contributions and the duplicate shard with zero local self-play
             with mock.patch("minimax_flow.pb_bvw.collect_gumbel_selfplay_batch", wraps=collect_gumbel_selfplay_batch) as sp_spy:
                 res_r2 = train_gumbel_az(
                     g,
@@ -193,7 +201,10 @@ class DistributedDecoupledTests(unittest.TestCase):
             sp_lines = (save_dir / "othello4_ot4_test_sp_rounds.jsonl").read_text(encoding="utf-8").splitlines()
             r2_rec = json.loads(sp_lines[-1])
             self.assertEqual(int(r2_rec["round"]), 2)
-            self.assertEqual(int(r2_rec["ingested_shards"]), 2)
+            self.assertEqual(int(r2_rec["ingested_shards"]), 2 + b_shards)
+            duplicate = next(v for v in res_r2["shard_verdicts"] if v["shard_id"] == repeated.name)
+            self.assertEqual((duplicate["outcome"], duplicate["games_skipped"]), ("ingested", repeated_games))
+            self.assertEqual((duplicate["evals_verified"], duplicate["games_verified"]), (0, 0))
             self.assertEqual(int(r2_rec["ingested_evals"]), expected_ingested_evals)
             self.assertEqual(int(r2_rec["local_sp_evals"]), 0)
             self.assertEqual(int(res_r2["cum_nn_evals"]), r1_evals + expected_ingested_evals)
@@ -210,7 +221,7 @@ class DistributedDecoupledTests(unittest.TestCase):
             tail_start = tail_end - (rows_a + rows_b)
             tids_first = set(int(x) for x in buf_r2.traj_id[tail_start : tail_start + rows_a])
             tids_second = set(int(x) for x in buf_r2.traj_id[tail_start + rows_a : tail_end])
-            # Either ordering (newest-first ties broken by filename: actor_a before actor_b) -> first=rows_a, second=rows_b
+            # Files at the same round sort by name, placing actor A before actor B.
             self.assertTrue(tids_first)
             self.assertTrue(tids_second)
             self.assertTrue(tids_first.isdisjoint(tids_second), f"Colliding traj_ids across actors: {tids_first & tids_second}")

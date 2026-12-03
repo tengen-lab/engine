@@ -1,9 +1,10 @@
 """Rigorous cross-validation & test gate for Rust full-rule Gomoku + 7 pro opening rules vs Rapfi."""
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 import random
-import json
 import sys
 import tempfile
 from time import perf_counter
@@ -17,7 +18,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import pgrm_core  # noqa: E402
-from minimax_flow.external_binaries import engine_binary
+from minimax_flow.external_binaries import engine_binary  # noqa: E402
 import minimax_flow.games  # noqa: E402
 from minimax_flow.games import GAMES  # noqa: E402
 from minimax_flow.gomoku_external import RapfiGomocupPlayer, play_paired_rapfi_multirule  # noqa: E402
@@ -42,6 +43,8 @@ from minimax_flow.pb_bvw import GumbelSearchAgent, PBBVWConfig, PBSearchAgent, t
 from scripts.upgrade_gm15_resume_to_multirule import ARM_SPECS, upgrade_checkpoint_dir  # noqa: E402
 
 RAPFI_BIN = engine_binary("rapfi")
+RAPFI_AVAILABLE = RAPFI_BIN.is_file() and os.access(RAPFI_BIN, os.X_OK)
+RAPFI_REQUIRED = "Rapfi executable unavailable; set TENGEN_RAPFI_BIN to run engine comparisons"
 
 
 def _rc(r: int, c: int) -> int:
@@ -60,7 +63,6 @@ def _state_from_bw(rule: int, blacks: list[int], whites: list[int]) -> bytes:
 
 class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
     def test_01_rapfi_adversarial_renju_forbids_and_white_exemption(self) -> None:
-        self.assertTrue(RAPFI_BIN.exists(), f"Missing Rapfi binary: {RAPFI_BIN}")
         game = GAMES["gomoku15_multirule"]
 
         # 1) Cross 3-3 forbid + White free on exact same shape
@@ -126,30 +128,31 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
         ]
         cases.append(("false_33_blocked_by_44", false33_b, false33_w, set()))
 
-        with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=4, max_node=16) as rp:
-            for name, bs, ws, must_contain in cases:
-                st = _state_from_bw(RULE_RENJU, bs, ws)
-                rust_forbid = {sq for sq, v in enumerate(game.forbidden_mask(st)) if v}
-                rapfi_forbid = rp.yxshowforbid(bs, ws)
-                self.assertEqual(
-                    rust_forbid,
-                    rapfi_forbid,
-                    f"Case {name}: rust={sorted(rust_forbid)} vs rapfi={sorted(rapfi_forbid)}",
-                )
-                for sq in must_contain:
-                    self.assertIn(sq, rust_forbid, f"Expected {sq} forbidden in {name}")
-                if name == "false_33_blocked_by_44":
-                    self.assertNotIn(_rc(7, 7), rust_forbid, "False 3-3 at (7,7) must NOT be forbidden")
+        checks = []
+        for name, bs, ws, must_contain in cases:
+            st = _state_from_bw(RULE_RENJU, bs, ws)
+            rust_forbid = {sq for sq, v in enumerate(game.forbidden_mask(st)) if v}
+            checks.append((name, bs, ws, rust_forbid))
+            for sq in must_contain:
+                self.assertIn(sq, rust_forbid, f"Expected {sq} forbidden in {name}")
+            if name == "false_33_blocked_by_44":
+                self.assertNotIn(_rc(7, 7), rust_forbid, "False 3-3 at (7,7) must NOT be forbidden")
 
-                # Verify White has 0 forbidden points on the exact same Black shapes (extra Black move leaves White to move)
-                extra_w = [sq for sq in range(225) if sq not in set(bs) and sq not in set(ws)][0]
-                st_b = _state_from_bw(RULE_RENJU, bs, ws)
-                # Find any legal black move not at target, play it -> now White to move
-                non_win = [a for a in game.legal_actions(st_b) if game.terminal_value(game.step(st_b, a)) is None][0]
-                st_w = game.step(st_b, non_win)
-                self.assertEqual(int(game.state_to_move(st_w)), 2)
-                self.assertEqual(int(np.count_nonzero(game.forbidden_mask(st_w))), 0)
+            # Verify White has 0 forbidden points on the exact same Black shapes (extra Black move leaves White to move)
+            # Find any legal black move not at target, play it -> now White to move
+            non_win = [a for a in game.legal_actions(st) if game.terminal_value(game.step(st, a)) is None][0]
+            st_w = game.step(st, non_win)
+            self.assertEqual(int(game.state_to_move(st_w)), 2)
+            self.assertEqual(int(np.count_nonzero(game.forbidden_mask(st_w))), 0)
 
+        with self.subTest(engine="Rapfi forbidden moves"):
+            if not RAPFI_AVAILABLE:
+                self.skipTest(RAPFI_REQUIRED)
+            with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=4, max_node=16) as rp:
+                for name, bs, ws, rust_forbid in checks:
+                    self.assertEqual(rust_forbid, rp.yxshowforbid(bs, ws), name)
+
+    @unittest.skipUnless(RAPFI_AVAILABLE, RAPFI_REQUIRED)
     def test_02_rapfi_cross_validation_2200_dense_positions(self) -> None:
         """Exhaustively compare all 225 cells per board against Rapfi YXSHOWFORBID across >=2,200 boards (~495,000 cell checks)."""
         rng = random.Random(20261202)
@@ -339,12 +342,15 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             self.assertIn("declared_n", infc)
 
         # Test Rapfi SWAP2BOARD protocol on 0-stone and 3-stone positions
-        with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=6, max_node=64) as rp:
-            kind0, mvs0 = rp.swap2board([])
-            self.assertEqual(kind0, "OPEN3")
-            self.assertEqual(len(mvs0), 3)
-            kind3, mvs3 = rp.swap2board([_rc(7, 7), _rc(7, 8), _rc(6, 7)])
-            self.assertIn(kind3, ("SWAP", "MOVE", "ADD2"))
+        with self.subTest(engine="Rapfi SWAP2BOARD"):
+            if not RAPFI_AVAILABLE:
+                self.skipTest(RAPFI_REQUIRED)
+            with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=6, max_node=64) as rp:
+                kind0, mvs0 = rp.swap2board([])
+                self.assertEqual(kind0, "OPEN3")
+                self.assertEqual(len(mvs0), 3)
+                kind3, mvs3 = rp.swap2board([_rc(7, 7), _rc(7, 8), _rc(6, 7)])
+                self.assertIn(kind3, ("SWAP", "MOVE", "ADD2"))
 
     def test_05_rust_throughput_benchmark(self) -> None:
         for rule, label in ((RULE_FREESTYLE, "freestyle"), (RULE_STANDARD, "standard"), (RULE_RENJU, "renju")):
@@ -848,11 +854,14 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
 
             # P1-12: PBSearchAgent doesn't raise AttributeError on reset_stats inside paired match (terminated opening checked first or mock rp)
             pb_ag = PBSearchAgent(game, m_save, torch.device("cpu"), budget_evals=2)
-            with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=4, max_node=16) as rp:
-                res_empty = play_paired_rapfi_multirule(pb_ag, rp, rule=RULE_RENJU, openings_moves=[])
-                self.assertEqual(res_empty["games"], 0)
-                with self.assertRaises(ValueError):
-                    play_paired_rapfi_multirule(pb_ag, rp, rule=RULE_RENJU, openings_moves=[[110, 0, 111, 1, 112, 2, 113, 3, 114]])
+            with self.subTest(engine="Rapfi Renju pairs"):
+                if not RAPFI_AVAILABLE:
+                    self.skipTest(RAPFI_REQUIRED)
+                with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=4, max_node=16) as rp:
+                    res_empty = play_paired_rapfi_multirule(pb_ag, rp, rule=RULE_RENJU, openings_moves=[])
+                    self.assertEqual(res_empty["games"], 0)
+                    with self.assertRaises(ValueError):
+                        play_paired_rapfi_multirule(pb_ag, rp, rule=RULE_RENJU, openings_moves=[[110, 0, 111, 1, 112, 2, 113, 3, 114]])
 
 
     def test_08_round2_audit_regressions(self) -> None:
@@ -1095,9 +1104,12 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
                 load_rule_eval_moves(empty_eval)
 
             pb_ag = GumbelSearchAgent(game, build_idea30_model(game, ARM_SPECS["GM15_b3c320"], pass_token_mode="legacy", value_bins=3), torch.device("cpu"), budget_evals=1)
-            with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=0, max_node=16) as rp:
-                res0 = play_paired_rapfi_multirule(pb_ag, rp, rule=RULE_FREESTYLE, openings_moves=[])
-                self.assertEqual(res0["elo_diff"], 0.0)
+            with self.subTest(engine="Rapfi freestyle pairs"):
+                if not RAPFI_AVAILABLE:
+                    self.skipTest(RAPFI_REQUIRED)
+                with RapfiGomocupPlayer(binary_path=RAPFI_BIN, rule=0, max_node=16) as rp:
+                    res0 = play_paired_rapfi_multirule(pb_ag, rp, rule=RULE_FREESTYLE, openings_moves=[])
+                    self.assertEqual(res0["elo_diff"], 0.0)
 
             # P2-04: relative --rapfi-bin resolves before running subprocess in parent dir
             rel_dir = td_p / "rel_rapfi"
@@ -1257,9 +1269,11 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             lad_data = td_p / "gm_ladder_data"
             lad_dir.mkdir()
             lad_data.mkdir()
+            # Paired colors and real search exercise ladder bookkeeping with short, decisive games.
+            ladder_openings = [[110, 0, 111, 2, 112, 4, 113, 6], [50, 1, 65, 3, 80, 5, 95, 7]]
             for r_id, r_nm in ((RULE_FREESTYLE, "freestyle"), (RULE_STANDARD, "standard"), (RULE_RENJU, "renju")):
                 (lad_data / f"gomoku15_eval_{r_nm}_50.json").write_text(
-                    json.dumps({"rule": r_id, "openings": [{"rule": r_id, "moves": [112, 97, 82, 0]}]}),
+                    json.dumps({"rule": r_id, "openings": [{"rule": r_id, "moves": ladder_openings[0]}]}),
                     encoding="utf-8",
                 )
             m_lad = build_idea30_model(game, spec_s, pass_token_mode="legacy", value_bins=3)
@@ -1317,7 +1331,7 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
 
             for r_id, r_nm in ((RULE_FREESTYLE, "freestyle"), (RULE_STANDARD, "standard"), (RULE_RENJU, "renju")):
                 (lad_data / f"gomoku15_eval_{r_nm}_50.json").write_text(
-                    json.dumps({"rule": r_id, "openings": [{"rule": r_id, "moves": [112, 97, 82, 0]}, {"rule": r_id, "moves": [112, 97, 82, 1]}]}),
+                    json.dumps({"rule": r_id, "openings": [{"rule": r_id, "moves": moves} for moves in ladder_openings]}),
                     encoding="utf-8",
                 )
             torch.save(m_lad.state_dict(), lad_dir / "gomoku15_multirule_GM15_b3c320_allrules_s17.pt")

@@ -2995,7 +2995,7 @@ class _GumbelStepRunner:
             else:
                 self.optimizer.zero_grad(set_to_none=True)
                 backoff = float(self.scaler.get_backoff_factor()) if hasattr(self.scaler, "get_backoff_factor") else 0.5
-                new_scale = max(1.0, prev_scale * backoff) if prev_scale > 0.0 else prev_scale
+                new_scale = prev_scale * backoff
                 self.scaler.update(new_scale)
                 step_ok = False
         else:

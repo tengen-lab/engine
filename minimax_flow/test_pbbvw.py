@@ -1793,13 +1793,13 @@ class LongHorizonLrSwaTests(unittest.TestCase):
         import json
         import os
         from unittest import mock
-        from minimax_flow import pb_bvw, run_idea29
+        from minimax_flow import pb_bvw, run_pbbvw
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for save, name in ((pb_bvw._save_state_dict, "raw.pt"),
                                (pb_bvw._save_resume_ckpt, "resume.pt"),
-                               (run_idea29._save_json, "meta.json")):
+                               (run_pbbvw._save_json, "meta.json")):
                 path = root / name
                 replace = os.replace
                 writes = []
@@ -1823,16 +1823,16 @@ class LongHorizonLrSwaTests(unittest.TestCase):
         import sys
         from unittest import mock
         from filelock import Timeout
-        from minimax_flow import run_idea29
+        from minimax_flow import run_pbbvw
 
         with tempfile.TemporaryDirectory() as tmp:
             sd = Path(tmp)
-            argv = ["run_idea29", "--game", "othello8", "--arms", "n0", "--save-dir", tmp,
+            argv = ["run_pbbvw", "--cpu-threads", "0", "--mode", "train", "--game", "othello8", "--arm", "gumbel_az", "--save-dir", tmp,
                     "--device", "cpu", "--rounds", "1", "--evals-per-round", "128",
                     "--train-steps", "0", "--root-buf-cap", "32", "--checkpoint-every", "1",
-                    "--d-model", "32", "--depth", "2", "--train-only"]
+                    "--d-model", "32", "--depth", "2", "--n-parallel-sp", "2"]
             with mock.patch.object(sys, "argv", argv):
-                self.assertEqual(run_idea29.main(), 0)
+                self.assertEqual(run_pbbvw.main(), 0)
             meta = next(sd.glob("*_meta.json"))
             weights = sd / meta.name.replace("_meta.json", ".pt")
             original = (meta.read_bytes(), weights.read_bytes())
@@ -1840,20 +1840,15 @@ class LongHorizonLrSwaTests(unittest.TestCase):
                 (["--resume", "--lr", "0.004"], "base_lrs"),
                 (["--resume", "--train-steps", "1"], "train_steps"),
                 (["--resume", "--evals-per-round", "64"], "evals_per_round"),
-                (["--skip-existing", "--evals-per-round", "64"], "evals_per_round"),
             ]:
                 with mock.patch.object(sys, "argv", argv + flags), self.assertRaisesRegex(ValueError, error):
-                    run_idea29.main()
+                    run_pbbvw.main()
                 self.assertEqual((meta.read_bytes(), weights.read_bytes()), original)
 
-            save_json = run_idea29._save_json
-            def publish(path, obj):
-                with mock.patch.object(sys, "argv", argv + ["--lr", "0.004"]), self.assertRaises(Timeout):
-                    run_idea29.main()
-                save_json(path, obj)
-
-            with mock.patch.object(run_idea29, "_save_json", side_effect=publish), mock.patch.object(sys, "argv", argv):
-                self.assertEqual(run_idea29.main(), 0)
+            with run_pbbvw.experiment_lock(sd, "othello8_gumbel_az"):
+                with mock.patch.object(sys, "argv", argv), self.assertRaises(Timeout):
+                    run_pbbvw.main()
+            self.assertEqual((meta.read_bytes(), weights.read_bytes()), original)
             self.assertEqual(json.loads(meta.read_text())["lr"], 0.001)
 
     @unittest.skipUnless(HAS_RUST, "Requires compiled pgrm_core Rust extension")
@@ -1892,7 +1887,7 @@ class LongHorizonLrSwaTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             sd = Path(tmp)
-            argv = ["run_pbbvw", "--mode", "train", "--game", "othello8", "--save-dir", tmp,
+            argv = ["run_pbbvw", "--cpu-threads", "0", "--mode", "train", "--game", "othello8", "--save-dir", tmp,
                     "--device", "cpu", "--rounds", "1", "--evals-per-round", "64",
                     "--train-steps", "0", "--d-model", "32", "--depth", "2", "--milestones", "64"]
             for flags in ([], ["--arm-tag", "_extra", "--seed", "23"]):
@@ -2273,182 +2268,69 @@ class LongHorizonLrSwaTests(unittest.TestCase):
             self.assertFalse(stale_ms_final_swa.exists())
             self.assertTrue(sibling_ms_swa.exists())
 
-        # Real train_gumbel_az with CPU GradScaler under repeated overflow (1.0 -> 0.0 -> 0.0) must skip SWA
-        scaler_cpu = torch.amp.GradScaler("cpu", init_scale=1.0, backoff_factor=0.0, enabled=True)
-        opt_steps = 0
-        orig_adamw = torch.optim.AdamW
+        for backoff in (0.0, 0.5):
+            with self.subTest(backoff=backoff):
+                scaler_cpu = torch.amp.GradScaler("cpu", init_scale=1.0, backoff_factor=backoff, enabled=True)
+                opt_steps = 0
+                orig_adamw = torch.optim.AdamW
 
-        def _counting_adamw(*args, **kwargs):
-            opt = orig_adamw(*args, **kwargs)
-            orig_opt_step = opt.step
+                def _counting_adamw(*args, **kwargs):
+                    opt = orig_adamw(*args, **kwargs)
+                    orig_opt_step = opt.step
 
-            def _wrapped_step(*sargs, **skwargs):
-                nonlocal opt_steps
-                opt_steps += 1
-                return orig_opt_step(*sargs, **skwargs)
+                    def _wrapped_step(*sargs, **skwargs):
+                        nonlocal opt_steps
+                        opt_steps += 1
+                        return orig_opt_step(*sargs, **skwargs)
 
-            opt.step = _wrapped_step
-            return opt
+                    opt.step = _wrapped_step
+                    return opt
 
-        orig_unscale_hook = scaler_cpu.unscale_
+                orig_unscale_hook = scaler_cpu.unscale_
 
-        def _inject_inf_and_unscale(optimizer):
-            for pg in optimizer.param_groups:
-                for p in pg["params"]:
-                    if p.grad is not None:
-                        p.grad.fill_(float("inf"))
+                def _inject_inf_and_unscale(optimizer):
+                    for pg in optimizer.param_groups:
+                        for p in pg["params"]:
+                            if p.grad is not None:
+                                p.grad.fill_(float("inf"))
+                                break
                         break
-                break
-            return orig_unscale_hook(optimizer)
+                    return orig_unscale_hook(optimizer)
 
-        scaler_cpu.unscale_ = _inject_inf_and_unscale
-        scaler_cfg = PBBVWConfig(
-            arch="hybrid", d_model=32, depth=2, lr=1.0e-3, node_batch_size=8, td_batch_size=8,
-            n_parallel_sp=2, p_full_search=0.5, field_weight=0.0, field_balance_mode="fixed",
-            use_proof_bounds=False, value_bins=3, train_fast_value_field=False, value_loss_weight=0.35,
-            swa_scale=2, swa_every=1, swa_start_round=1,
-        )
-        with tempfile.TemporaryDirectory() as tmpdir_sc:
-            sd_sc = Path(tmpdir_sc)
-            with (
-                mock.patch.object(pb_mod, "select_amp_dtype", return_value=(None, True)),
-                mock.patch.object(torch.amp, "GradScaler", return_value=scaler_cpu),
-                mock.patch.object(torch.optim, "AdamW", side_effect=_counting_adamw),
-            ):
-                res_sc = train_gumbel_az(
-                    o8, scaler_cfg, seed=17, rounds=2, evals_per_round=1200, train_steps_per_round=2,
-                    device=torch.device("cpu"), save_dir=sd_sc, arm_name="zero_scale",
-                    eval_every=1, checkpoint_every=2, resume=False,
+                scaler_cpu.unscale_ = _inject_inf_and_unscale
+                scaler_cfg = PBBVWConfig(
+                    arch="hybrid", d_model=32, depth=2, lr=1.0e-3, node_batch_size=8, td_batch_size=8,
+                    n_parallel_sp=2, p_full_search=0.5, field_weight=0.0, field_balance_mode="fixed",
+                    use_proof_bounds=False, value_bins=3, train_fast_value_field=False, value_loss_weight=0.35,
+                    swa_scale=2, swa_every=1, swa_start_round=1,
                 )
-            self.assertGreater(res_sc["train_rows"], 0)
-            self.assertEqual(opt_steps, 0)
-            self.assertEqual(res_sc["swa_count"], 0)
-            self.assertEqual(scaler_cpu.get_scale(), 0.0)
-            self.assertFalse((sd_sc / "othello8_zero_scale_swa.pt").exists())
+                with tempfile.TemporaryDirectory() as tmpdir_sc:
+                    sd_sc = Path(tmpdir_sc)
+                    with (
+                        mock.patch.object(pb_mod, "select_amp_dtype", return_value=(None, True)),
+                        mock.patch.object(torch.amp, "GradScaler", return_value=scaler_cpu),
+                        mock.patch.object(torch.optim, "AdamW", side_effect=_counting_adamw),
+                    ):
+                        res_sc = train_gumbel_az(
+                            o8, scaler_cfg, seed=17, rounds=2, evals_per_round=1200, train_steps_per_round=2,
+                            device=torch.device("cpu"), save_dir=sd_sc, arm_name="zero_scale",
+                            eval_every=1, checkpoint_every=2, resume=False,
+                        )
+                    self.assertGreater(res_sc["train_rows"], 0)
+                    self.assertEqual(opt_steps, 0)
+                    self.assertEqual(res_sc["swa_count"], 0)
+                    self.assertGreater(res_sc["skipped_nonfinite_steps"], 0)
+                    self.assertEqual(scaler_cpu.get_scale(), backoff ** res_sc["skipped_nonfinite_steps"])
+                    self.assertFalse((sd_sc / "othello8_zero_scale_swa.pt").exists())
 
     @unittest.skipUnless(HAS_RUST, "Requires compiled pgrm_core Rust extension")
-    def test_cli_skip_existing_and_unsupported_arm_guards(self) -> None:
-        import json
+    def test_cli_rejects_unsupported_arm_flags(self) -> None:
         import sys
         from unittest import mock
-        from minimax_flow import run_idea29, run_pbbvw
+        from minimax_flow import run_pbbvw
 
-        o8 = GAMES["othello8"]
         with tempfile.TemporaryDirectory() as tmpdir:
             sd = Path(tmpdir)
-            m = BoardTransformer(o8, d_model=32, n_heads=4, depth=2, enable_work_head=False, detach_work_head=True, arch="hybrid", value_bins=3, pass_token_mode="legacy")
-            ckpt_fp = sd / "othello8_idea29_intra_b_st_rcos_s17.pt"
-            meta_fp = sd / "othello8_idea29_intra_b_st_rcos_s17_meta.json"
-            torch.save(m.state_dict(), ckpt_fp)
-
-            # 1) Legacy Gate 2-style metadata without Option B fields reuses cleanly even with inert flags changed
-            legacy_meta = {
-                "d_model": 32,
-                "depth": 2,
-                "field_balance_mode": "rmsnorm_cos",
-                "intra_scale_mode": "prop",
-                "two_fold_replay": True,
-                "tau_schedule_evals": 0,
-                "eval_every": 2,
-                "root_buf_cap": 200000,
-                "completed_rounds": 4,
-                "cum_nn_evals": 512,
-                "train_rows": 256,
-                "wall_seconds": 1.0,
-                "history": [{"round": 4}],
-            }
-            meta_fp.write_text(json.dumps(legacy_meta), encoding="utf-8")
-            argv_ok = [
-                "run_idea29.py", "--game", "othello8", "--save-dir", str(sd), "--arms", "intra_b_st_rcos",
-                "--d-model", "32", "--depth", "2", "--rounds", "4", "--evals-per-round", "128",
-                "--lr-schedule", "constant", "--lr-min-ratio", "0.02",
-                "--swa-scale", "0", "--swa-start-round", "2", "--swa-every", "3",
-                "--skip-existing", "--train-only", "--device", "cpu",
-            ]
-            with mock.patch.object(sys, "argv", argv_ok):
-                self.assertEqual(run_idea29.main(), 0)
-
-            # Legacy metadata with train_rows=0 must be rejected when train_steps > 0
-            legacy_zero = dict(legacy_meta, train_rows=0)
-            meta_fp.write_text(json.dumps(legacy_zero), encoding="utf-8")
-            with mock.patch.object(sys, "argv", argv_ok):
-                with self.assertRaises(ValueError):
-                    run_idea29.main()
-            meta_fp.write_text(json.dumps(legacy_meta), encoding="utf-8")
-
-            # 2) Requested rounds < completed_rounds must be rejected
-            argv_short = [*argv_ok]
-            argv_short[argv_short.index("--rounds") + 1] = "2"
-            with mock.patch.object(sys, "argv", argv_short):
-                with self.assertRaises(ValueError):
-                    run_idea29.main()
-
-            # 3) Completed SWA run with missing *_swa.pt must not skip cleanly
-            swa_meta = dict(legacy_meta, lr_schedule="cosine", swa_scale=4, swa_every=1, swa_start_round=2, swa_count=3)
-            meta_fp.write_text(json.dumps(swa_meta), encoding="utf-8")
-            argv_swa = [
-                "run_idea29.py", "--game", "othello8", "--save-dir", str(sd), "--arms", "intra_b_st_rcos",
-                "--d-model", "32", "--depth", "2", "--rounds", "4", "--evals-per-round", "128",
-                "--lr-schedule", "cosine", "--swa-scale", "4", "--swa-every", "1", "--swa-start-round", "2",
-                "--skip-existing", "--train-only", "--device", "cpu",
-            ]
-            with mock.patch.object(sys, "argv", argv_swa):
-                with self.assertRaises(ValueError):
-                    run_idea29.main()
-            torch.save(m.state_dict(), sd / "othello8_idea29_intra_b_st_rcos_s17_swa.pt")
-            with mock.patch.object(sys, "argv", argv_swa):
-                self.assertEqual(run_idea29.main(), 0)
-
-            # 4) --root-buf-cap < 16 and --train-steps < 0 rejected in run_idea29 CLI
-            with mock.patch.object(sys, "argv", [*argv_ok, "--root-buf-cap", "8"]):
-                with self.assertRaises(ValueError):
-                    run_idea29.main()
-            with mock.patch.object(sys, "argv", [*argv_ok, "--train-steps", "-1"]):
-                with self.assertRaises(ValueError):
-                    run_idea29.main()
-
-            # 5) Zero-step run must not be skipped when train_steps > 0 is requested
-            argv_zsteps = [
-                "run_idea29.py", "--game", "othello8", "--save-dir", str(sd), "--arms", "intra_b_st_rcos",
-                "--seed", "23", "--d-model", "32", "--depth", "2", "--rounds", "2", "--evals-per-round", "64",
-                "--train-steps", "0", "--lr-schedule", "cosine", "--swa-scale", "2", "--swa-start-round", "1",
-                "--train-only", "--device", "cpu",
-            ]
-            with mock.patch.object(sys, "argv", argv_zsteps):
-                self.assertEqual(run_idea29.main(), 0)
-            argv_zsteps_bad = [*argv_zsteps]
-            argv_zsteps_bad[argv_zsteps_bad.index("0")] = "1"
-            argv_zsteps_bad.append("--skip-existing")
-            with mock.patch.object(sys, "argv", argv_zsteps_bad):
-                with self.assertRaises(ValueError):
-                    run_idea29.main()
-
-            # 6) Interrupted overwrite must invalidate stale meta before new weights land so --skip-existing cannot lie
-            argv_ow_2 = [
-                "run_idea29.py", "--game", "othello8", "--save-dir", str(sd), "--arms", "intra_b_st_rcos",
-                "--seed", "29", "--d-model", "32", "--depth", "2", "--rounds", "2", "--evals-per-round", "64",
-                "--train-steps", "0", "--lr-schedule", "cosine", "--eval-every", "2",
-                "--train-only", "--device", "cpu",
-            ]
-            with mock.patch.object(sys, "argv", argv_ow_2):
-                self.assertEqual(run_idea29.main(), 0)
-            ow_ckpt_fp = sd / "othello8_idea29_intra_b_st_rcos_s29.pt"
-            ow_meta_fp = sd / "othello8_idea29_intra_b_st_rcos_s29_meta.json"
-            self.assertEqual(json.loads(ow_meta_fp.read_text(encoding="utf-8"))["completed_rounds"], 2)
-
-            argv_ow_4 = [*argv_ow_2]
-            argv_ow_4[argv_ow_4.index("--rounds") + 1] = "4"
-            with mock.patch.object(run_idea29, "_save_json", side_effect=RuntimeError("sim_meta_write_crash")):
-                with mock.patch.object(sys, "argv", argv_ow_4):
-                    with self.assertRaises(RuntimeError):
-                        run_idea29.main()
-            self.assertTrue(ow_ckpt_fp.exists())
-            self.assertFalse(ow_meta_fp.exists())
-            with mock.patch.object(sys, "argv", [*argv_ow_2, "--skip-existing"]):
-                self.assertEqual(run_idea29.main(), 0)
-            self.assertEqual(json.loads(ow_meta_fp.read_text(encoding="utf-8"))["completed_rounds"], 2)
-
-            # 7) run_pbbvw rejects Option B flags on unsupported pb_bvw / az_fixed / pgrm_l1
             for unsupported_arm, flag, val in (
                 ("pb_bvw", "--lr-schedule", "cosine"),
                 ("pb_bvw", "--swa-scale", "4"),
@@ -2456,7 +2338,7 @@ class LongHorizonLrSwaTests(unittest.TestCase):
                 ("pgrm_l1", "--swa-scale", "4"),
             ):
                 argv_pb = [
-                    "run_pbbvw.py", "--mode", "train", "--game", "othello8", "--arm", unsupported_arm,
+                    "run_pbbvw.py", "--cpu-threads", "0", "--mode", "train", "--game", "othello8", "--arm", unsupported_arm,
                     "--save-dir", str(sd), flag, val, "--device", "cpu",
                 ]
                 with mock.patch.object(sys, "argv", argv_pb):
