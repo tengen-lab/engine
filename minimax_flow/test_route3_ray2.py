@@ -13,6 +13,20 @@ from minimax_flow.ray_scan_triton import ray_scan_triton
 
 
 class TestRoute3RayScan2(unittest.TestCase):
+    def test_cpu_autocast_fallbacks_accept_low_precision_inputs(self):
+        from minimax_flow.backbone_v2 import PackedRayScan2D, PackedTwoStateRayScan2D, AxialLoSAttention2D
+        for module in (PackedRayScan2D(32, 4, 4, use_triton=False),
+                       PackedTwoStateRayScan2D(32, 4, 4, use_triton=False),
+                       AxialLoSAttention2D(32, 4, 4, 4, use_triton=False)):
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(module=type(module).__name__,dtype=dtype):
+                    x = torch.randn(2,16,32).to(dtype)
+                    expected = module(x.float()).detach()
+                    with torch.autocast("cpu",dtype=dtype):
+                        actual = module(x)
+                    self.assertTrue(torch.isfinite(actual).all())
+                    torch.testing.assert_close(actual.float(),expected,atol=0.025,rtol=0.025)
+
     def test_fp64_gradcheck_exact(self) -> None:
         torch.manual_seed(7)
         rows, cols, g, c_g = 4, 5, 2, 3

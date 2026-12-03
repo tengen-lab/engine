@@ -613,7 +613,7 @@ class ShardChecks(unittest.TestCase):
         path = actor.run_one_shard()
         _, base = read_shard(path, self.game, cfg, 680)
         candidates = []
-        index = offset = full = 0
+        index = offset = q_offset = full = 0
         seen = set()
         for steps, *_, digest in unpack_games(base, self.game, cfg):
             unique = digest not in seen
@@ -629,23 +629,28 @@ class ShardChecks(unittest.TestCase):
                         root.q_sum = [n * (0.45 if k % 2 else -0.45) for k, n in enumerate(root.visits)]
                         vm, predicted, _ = _compute_v_mix_and_completed(root, cfg.c_visit, cfg.c_scale, False)
                         if abs(vm - value) > 0.05:
-                            candidates.append((index, offset, np.array(predicted), vm))
+                            changed_q = [root.q_sum[root.acts.index(a)]/n for p,a,_,n in edges.tolist() if p==0 and n]
+                            candidates.append((index, offset, q_offset, np.array(predicted), vm, changed_q))
                 index += 1
                 offset += len(pi) + len(inner)
+                q_offset += len(supplied_q)
         for rate in (0.05, 0.10):
             changed_n = math.ceil(rate * full)
             stats = []
             mixed = alarms = None
             c = 0.0
             for trial in range(64):
-                arr = {**base, "steps": base["steps"].copy(), "policies": base["policies"].copy()}
+                arr = {**base, "steps": base["steps"].copy(), "policies": base["policies"].copy(), "root_q": base["root_q"].copy()}
                 for n in rng.choice(len(candidates), changed_n, replace=False):
-                    idx, pos, pi, v = candidates[n]
+                    idx, pos, qpos, pi, v, q = candidates[n]
+                    arr["root_q"][qpos:qpos+len(q)] = q
                     arr["steps"]["value"][idx] = v
                     arr["policies"][pos : pos + len(pi)] = pi
                 _, _, verdict, s = verify_games(
                     arr, self.game, cfg, lambda _: actor.model, {}, check_level="normal", tau_play=0.35, rng=rng
                 )
+                self.assertEqual(s["trees_recomputed"],s["spotcheck_moves"])
+                self.assertLessEqual(s["trees_recomputed"],64)
                 stats.append(s["numeric_error"] is not None)
                 c = max(c, 0.0) + verdict["log_e"]
                 if c >= math.log(1e6) and alarms is None:

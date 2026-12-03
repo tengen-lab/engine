@@ -746,10 +746,13 @@ def _bump_dynamo_recompile_limit(min_limit: int = 128) -> None:
         dyn = getattr(torch, "_dynamo", None)
         cfg_d = getattr(dyn, "config", None) if dyn is not None else None
         if cfg_d is not None:
-            if hasattr(cfg_d, "recompile_limit") and int(cfg_d.recompile_limit) < int(min_limit):
-                cfg_d.recompile_limit = int(min_limit)
-            if hasattr(cfg_d, "accumulated_recompile_limit") and int(cfg_d.accumulated_recompile_limit) < max(512, int(min_limit) * 4):
-                cfg_d.accumulated_recompile_limit = max(512, int(min_limit) * 4)
+            for choices, limit in ((("recompile_limit","cache_size_limit"),min_limit),
+                                   (("accumulated_recompile_limit","accumulated_cache_size_limit"),max(512,min_limit*4))):
+                for key in choices:
+                    if hasattr(cfg_d,key):
+                        if getattr(cfg_d,key) < limit:
+                            setattr(cfg_d,key,limit)
+                        break
     except Exception:
         pass
 

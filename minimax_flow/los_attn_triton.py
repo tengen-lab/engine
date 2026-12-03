@@ -201,7 +201,8 @@ def axial_los_attn_ref(
     gam_dir = torch.where(is_fwd2, gam_f, torch.where(is_bwd2, gam_b, 0.0))
     nu_dir = torch.where(is_fwd1, nu_f, torch.where(is_bwd1, nu_b, 0.0))
 
-    scores = torch.matmul(q_l, k_l.transpose(-1, -2)) * sm_scale
+    with torch.autocast(q.device.type, enabled=False):
+        scores = torch.matmul(q_l, k_l.transpose(-1, -2)) * sm_scale
     scores = scores + dE + gam_dir * O_cnt * torch.exp(-O_cnt) + nu_dir
 
     key_valid = valid_s[None, None, :, None, :]  # (1, 1, M, 1, S)
@@ -219,7 +220,8 @@ def axial_los_attn_ref(
         q_valid_m = mask_cells[:, cells_l].unsqueeze(1).unsqueeze(-1)  # (B, 1, M, T, 1)
         attn = attn.masked_fill(~q_valid_m, 0.0)
 
-    out_l = torch.matmul(attn, v_l)  # (B, H, M, T, D)
+    with torch.autocast(q.device.type, enabled=False):
+        out_l = torch.matmul(attn, v_l)  # (B, H, M, T, D)
 
     # Scatter valid (m, t) positions back to disjoint (B, 4, H, N, D)
     o_bh = q_w.new_zeros((bsz, n_heads, 4, n_cells, d_head))

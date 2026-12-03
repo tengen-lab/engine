@@ -1,3 +1,4 @@
+mod xiangqi_verify;
 pub use tengen_games::{
     fe_search, go9, gomoku15, gomoku_opening, gumbel_search, othello8, pb_search, xiangqi,
 };
@@ -1029,6 +1030,7 @@ fn pgrm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xiangqi_move_table, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_initial_state, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_from_fen, m)?)?;
+    m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_verify_trees, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_legal_actions, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_step, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_terminal_value, m)?)?;
