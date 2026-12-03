@@ -162,6 +162,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         live_sessions: vec![],
     };
     let mut supplied: Option<TaskLeaseResponse> = None;
+    let mut last_wait = None;
     loop {
         if *shutdown_rx.borrow() {
             if let Some(lease) = supplied.take().and_then(|r| r.lease) {
@@ -190,6 +191,17 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             }
         };
         let Some(lease) = response.lease else {
+            let reason = response.reason.as_deref().unwrap_or("waiting_for_work");
+            if last_wait.as_deref() != Some(reason) {
+                let message = match reason {
+                    "enough_workers" => "算力已够，等待中",
+                    "no_active_runs" => "目前没有运行中的训练线",
+                    "too_many_active_leases" => "账号正在执行的任务已达上限，等待中",
+                    _ => "目前没有适合这台机器的任务，等待中",
+                };
+                tracing::info!(reason, "{message}");
+                last_wait = Some(reason.to_owned());
+            }
             if opts.once_if_available {
                 break;
             }
@@ -199,6 +211,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             }
             continue;
         };
+        last_wait = None;
         if *shutdown_rx.borrow() {
             report_fail(
                 &client,
