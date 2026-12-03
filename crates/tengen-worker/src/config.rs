@@ -132,41 +132,36 @@ pub fn compute_machine_fingerprint() -> String {
     hex::encode(hasher.finalize())
 }
 
-pub fn probe_gpu() -> (Option<String>, Option<u64>) {
-    let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
-        .output()
-    else {
-        return (None, None);
-    };
-    if !out.status.success() {
-        return (None, None);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut names = Vec::new();
-    let mut total_vram: Option<u64> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.splitn(2, ',');
-        if let Some(name) = parts.next() {
-            names.push(name.trim().to_string());
-        }
-        if let Some(vram) = parts.next() {
-            if let Ok(mb) = vram.trim().parse::<u64>() {
-                total_vram = Some(total_vram.unwrap_or(0) + mb);
-            }
-        }
-    }
-    if names.is_empty() {
-        (None, None)
-    } else if names.len() == 1 {
-        (Some(names.remove(0)), total_vram)
-    } else {
-        (Some(format!("{}x {}", names.len(), names[0])), total_vram)
-    }
+pub fn nvidia_smi() -> &'static str {
+    let wsl = "/usr/lib/wsl/lib/nvidia-smi";
+    if Path::new(wsl).is_file() { wsl } else { "nvidia-smi" }
+}
+
+#[derive(Default, Deserialize)]
+pub struct TorchDevice {
+    pub version: Option<String>,
+    pub name: Option<String>,
+    pub vram_mib: Option<u64>,
+    pub uuid: Option<String>,
+}
+
+pub fn probe_torch(python: &str, device: &str) -> TorchDevice {
+    const PROBE: &str = r#"import json, sys, torch, numpy
+device = sys.argv[1]
+result = {"version": torch.__version__}
+if device == "auto":
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+if torch.device(device).type == "cuda" and torch.cuda.is_available():
+    p = torch.cuda.get_device_properties(device)
+    result.update(name=p.name, vram_mib=p.total_memory // 2**20)
+    uuid = str(getattr(p, "uuid", "") or "")
+    if uuid:
+        result["uuid"] = uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid
+print(json.dumps(result))"#;
+    Command::new(python).args(["-c", PROBE, device]).output().ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default()
 }
 
 pub fn client_version() -> u32 {
@@ -181,8 +176,8 @@ pub fn check_checkout_version(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, engine_dir: Option<&Path>) -> NodeCapabilities {
-    let (gpu_name, gpu_vram_mb) = probe_gpu();
+pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, engine_dir: Option<&Path>, device: &str) -> (NodeCapabilities, Option<String>) {
+    let probe = probe_torch(python_bin, device);
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -194,19 +189,24 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned());
     let commit=engine_dir.and_then(|dir|output(Command::new("git").current_dir(dir).args(["rev-parse","HEAD"])));
     let dirty=engine_dir.and_then(|dir|output(Command::new("git").current_dir(dir).args(["status","--porcelain"]))).map(|s|!s.is_empty());
-    let torch_version=output(Command::new(python_bin).args(["-c","import torch,numpy;print(torch.__version__)"]));
-    let driver_version=output(Command::new("nvidia-smi").args(["--query-gpu=driver_version","--format=csv,noheader"])).and_then(|s|s.lines().next().map(str::to_owned));
-    NodeCapabilities {
+    let torch_version = probe.version;
+    let hardware = probe.uuid.as_deref().and_then(|uuid| output(Command::new(nvidia_smi())
+        .args(["-i", uuid, "--query-gpu=driver_version,memory.total", "--format=csv,noheader,nounits"])));
+    let (driver_version, gpu_vram_mb) = hardware.as_deref()
+        .and_then(|s| s.split_once(','))
+        .map(|(driver, mb)| (Some(driver.trim().to_owned()), mb.trim().parse().ok()))
+        .unwrap_or_default();
+    (NodeCapabilities {
         client_version: client_version(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        gpu_name,
-        gpu_vram_mb,
+        gpu_name: probe.name,
+        gpu_vram_mb: gpu_vram_mb.or(probe.vram_mib),
         cpu_cores,
         python_available: torch_version.is_some(),
         engine_commit:commit, engine_dirty:dirty, torch_version, driver_version,
         supported_games,
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         external_engines,
-    }
+    }, probe.uuid)
 }

@@ -161,7 +161,7 @@ pub async fn cmd_login(
         }
     }
 
-    let reg = register_node(&client, &mut cfg, &roles, collect_capabilities(python_bin, external_engines, None)).await?;
+    let reg = register_node(&client, &mut cfg, &roles, collect_capabilities(python_bin, external_engines, None, "auto").0).await?;
     cfg.save(config_path)?;
 
     println!("节点注册成功 / Node registered:");

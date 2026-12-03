@@ -71,7 +71,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     } else {
         opts.roles.clone()
     };
-    let mut capabilities = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref());
+    let device = if opts.driver_kind == "rust-rollout" { "cpu" } else { opts.device };
+    let (mut capabilities, mut gpu_uuid) = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref(), device);
     let mut next_probe = Instant::now()+Duration::from_secs(600);
     let reg = register_node(
         &client,
@@ -180,7 +181,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             break;
         }
         if Instant::now() >= next_probe {
-            let current=crate::config::collect_capabilities(opts.python_bin,external_engines.clone(),checkout.as_deref());
+            let (current, uuid) = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref(), device);
+            gpu_uuid = uuid;
             if capabilities != current {
                 register_node(&client,&mut cfg,&requested,current.clone()).await?;
                 capabilities=current;
@@ -237,11 +239,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let one = opts.once || opts.once_if_available;
         let metrics=crate::telemetry::new(previous_end.map(|t| if chained {0.} else {t.elapsed().as_secs_f64()}));
         crate::telemetry::lease(Some(&lease.lease_id));
-        let gpu_index=opts.device.strip_prefix("cuda:").or_else(||matches!(opts.device,"cuda"|"auto").then_some("0"));
-        let sampler=gpu_index.map(|i|{
-            let index=std::env::var("CUDA_VISIBLE_DEVICES").ok().and_then(|s|s.split(',').nth(i.parse().ok()?).map(str::to_owned)).unwrap_or_else(||i.into());
-            tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(),index))
-        });
+        let sampler = gpu_uuid.clone().map(|uuid|
+            tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(), uuid))
+        );
         let result = crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
             &client,
             &cfg,

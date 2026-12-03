@@ -62,7 +62,9 @@ class Hub(BaseHTTPRequestHandler):
         node = self.headers["Authorization"].split()[-1]
         store.counts[(node, self.path.split("/")[-1])] += 1
         if self.path.endswith("/register"):
-            assert data["capabilities"]["client_version"] == int((REPO / "hub_client_version").read_text())
+            caps = data["capabilities"]
+            assert caps["client_version"] == int((REPO / "hub_client_version").read_text())
+            assert caps.get("gpu_name") is None and caps.get("gpu_vram_mb") is None
             self.send_json(
                 dict(
                     node_id="n",

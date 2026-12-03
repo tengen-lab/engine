@@ -129,7 +129,7 @@ pub async fn sample_gpu(record: Shared, index: String) {
     let mut power = 0.;
     let mut powers = 0.;
     loop {
-        let result = tokio::process::Command::new("nvidia-smi")
+        let result = tokio::process::Command::new(crate::config::nvidia_smi())
             .args([
                 "-i",
                 &index,

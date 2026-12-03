@@ -35,7 +35,7 @@ pub async fn command(
         &client,
         &mut cfg,
         &[WorkerRole::Learner],
-        config::collect_capabilities(python, vec![], Some(&root)),
+        config::collect_capabilities(python, vec![], Some(&root), "cpu").0,
     )
     .await?;
     ensure!(
