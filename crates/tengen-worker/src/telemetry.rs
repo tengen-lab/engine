@@ -223,31 +223,48 @@ fn line(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write_all(bytes)
 }
 pub fn clean(text: &str, secret: &str) -> String {
-    let mut s = text.to_string();
+    use regex::{Captures, Regex};
+    use std::sync::LazyLock;
+    static VALUES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?ix)(?P<key>\b(?:access_token|api_token|token|password|secret|sig(?:nature)?|x-amz-(?:credential|security-token|signature))["']?\s*[:=]\s*)(?P<value>\[redacted\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,"'<>)}\]]+)"#
+    ).unwrap()
+    });
+    static AUTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?i)(\b(?:bearer|basic)\s+|\bauthorization["']?\s*:\s*["']?(?:(?:bearer|basic)\s+)?)(?:\[redacted\]|[^\s"',<>)}\]]+)"#
+    ).unwrap()
+    });
+    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\btengen_[A-Za-z0-9_-]+").unwrap());
+    static USERINFO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(https?://)[^/\s?#@]+@").unwrap());
+
+    let mut s = String::from(text);
     if !secret.is_empty() {
-        s = s.replace(secret, "[redacted]");
+        let token_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        for (i, _) in text
+            .match_indices(secret)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let end = i + secret.len();
+            if !text[..i].ends_with(token_char) && !text[end..].starts_with(token_char) {
+                s.replace_range(i..end, "[redacted]");
+            }
+        }
     }
-    let low = s.to_ascii_lowercase();
-    if [
-        "http://",
-        "https://",
-        "bearer ",
-        "authorization:",
-        "x-amz-signature",
-        "access_token",
-        "api_token",
-        "tengen_",
-        "token=",
-        "sig=",
-        "secret=",
-        "password=",
-    ]
-    .iter()
-    .any(|v| low.contains(v))
-    {
-        return "[redacted diagnostic]".into();
-    }
-    s
+    let s = USERINFO.replace_all(&s, "${1}[redacted]@");
+    let s = AUTH.replace_all(&s, "${1}[redacted]");
+    let s = VALUES.replace_all(&s, |c: &Captures<'_>| {
+        let quote = match c["value"].as_bytes()[0] {
+            b'"' => "\"",
+            b'\'' => "'",
+            _ => "",
+        };
+        format!("{}{quote}[redacted]{quote}", &c["key"])
+    });
+    KEY.replace_all(&s, "[redacted]").into_owned()
 }
 pub fn safe_diagnostic(message: &str) -> String {
     if let Some(logs) = LOGS.get().and_then(|logs| logs.lock().ok()) {
@@ -296,7 +313,7 @@ impl Drop for Writer {
                 return;
             }
         }
-        let _ = io::stderr().write_all(self.0.as_slice());
+        let _ = io::stderr().write_all(clean(&text, "").as_bytes());
     }
 }
 
@@ -308,9 +325,20 @@ mod tests {
         assert!(!clean("invalid fakekey", "fakekey").contains("fakekey"));
         assert_eq!(
             clean("cannot GET https://storage.test/file?sig=abc", ""),
-            "[redacted diagnostic]"
+            "cannot GET https://storage.test/file?sig=[redacted]"
         );
     }
+    #[test]
+    fn diagnostics_keep_context_around_secrets() {
+        let text = r#"401 at https://name:pass@store.test/blob?id=7&X-Amz-Credential=key&X-Amz-Signature=abc Authorization: Bearer xyz, {"api_token":"two words"} token=中文 tengen_other measured measure"#;
+        let cleaned = clean(text, "measure");
+        assert_eq!(clean(&cleaned, "measure"), cleaned);
+        assert_eq!(
+            clean(text, "measure"),
+            r#"401 at https://[redacted]@store.test/blob?id=7&X-Amz-Credential=[redacted]&X-Amz-Signature=[redacted] Authorization: Bearer [redacted], {"api_token":"[redacted]"} token=[redacted] [redacted] measured [redacted]"#
+        );
+    }
+
     #[test]
     fn rotate_retains_five_generations() {
         let dir = tempfile::tempdir().unwrap();
