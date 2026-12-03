@@ -142,10 +142,19 @@ impl AnyDriver {
             Self::RustRollout(d)=>d.sessions.lock().await.values().cloned().collect(),
         }
     }
-    pub async fn cancel(&self) {
+    pub async fn discard_learning_session(&self, run: &tengen_protocol::RunSummary) {
         match self {
-            Self::PyTorch(d)=>d.executor.stop().await,
-            Self::RustRollout(d)=>d.sessions.lock().await.clear(),
+            Self::PyTorch(d) => {
+                if d.executor.sessions().await.iter().any(|s| s.run_id == run.id) {
+                    let (progress, _) = watch::channel(ProgressSample::default());
+                    let task = json!({"kind":"discard_learning_session", "run":run, "device":"cpu"});
+                    if let Err(e) = d.invoke_python_runner(task, &progress).await {
+                        tracing::warn!(error=%e,"Cannot confirm session removal; stopping executor");
+                        d.executor.stop().await;
+                    }
+                }
+            }
+            Self::RustRollout(d) => { d.sessions.lock().await.remove(&run.id); }
         }
     }
 }

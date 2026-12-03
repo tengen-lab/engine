@@ -572,6 +572,11 @@ def execute(task):
     device = _resolve_device(str(task.get("device", "auto")))
     kind = str(task["kind"])
 
+    if kind == "discard_learning_session":
+        session = _active.get().sessions.pop(task["run"]["id"], None)
+        if session:
+            session["rounds"].close()
+        return {}
     if kind == "shard_limits":
         from minimax_flow.shard_records import limits, DTYPES
 

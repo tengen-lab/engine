@@ -241,8 +241,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         match result.unwrap_or_else(TaskEnd::Failed) {
             TaskEnd::Completed(next) => supplied = next,
             TaskEnd::Cancelled(reason) => {
-                if matches!(lease.payload, tengen_protocol::TaskPayload::LearnRound { .. }) {
-                    driver.cancel().await;
+                if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
+                    driver.discard_learning_session(run).await;
                 }
                 tracing::warn!(%reason,lease_id=%lease.lease_id,"Lease ended");
             }
@@ -250,8 +250,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 if connection::fatal_hub_error(&e) {
                     return Err(e);
                 }
-                if matches!(lease.payload, tengen_protocol::TaskPayload::LearnRound { .. }) {
-                    driver.cancel().await;
+                if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
+                    driver.discard_learning_session(run).await;
                 }
                 if connection::obsolete_task(&e) {
                     tracing::warn!(error=%e,lease_id=%lease.lease_id,"Discarded obsolete task");

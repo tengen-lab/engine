@@ -132,7 +132,7 @@ class HubSessions(unittest.TestCase):
                 process.wait(timeout=10)
                 process.stdout.close()
 
-    def test_process_loss_drops_learner_but_continues_actor_history(self):
+    def test_discard_one_session_then_recover_from_process_loss(self):
         run = _run_meta("othello4", "mini", evals_per_round=96)
         opts = {"n_parallel_sp": 1, "n_evals_full": 4, "train_steps_per_round": 1}
 
@@ -168,6 +168,11 @@ class HubSessions(unittest.TestCase):
                 first = request(p, _learn_task(root / "r1", run, config_overrides=opts))
                 self.assertEqual(first["event"], "result", first)
                 sid = first["data"]["session_id"]
+                other_run = dict(run, id="other")
+                other = request(p, _learn_task(root / "other", other_run, config_overrides=opts))
+                self.assertEqual(len(other["live_sessions"]), 2)
+                dropped = request(p, dict(kind="discard_learning_session", run=other_run, device="cpu"))
+                self.assertEqual(dropped["live_sessions"], first["live_sessions"])
                 path = root / "r1" / "actor.pt"
 
                 def play(r, n, tag):
