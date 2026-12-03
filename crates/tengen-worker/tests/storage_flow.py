@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import queue
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -41,17 +42,22 @@ class Hub(BaseHTTPRequestHandler):
                 )
             )
         elif self.path.endswith("/lease"):
-            store.inventory = data["local_resumes"]
+            node = self.headers["Authorization"].split()[-1]
+            task = store.jobs[node].get(timeout=90)
+            if task is None:
+                self.send_json({"error": "client_outdated", "min_client_version": 99}, 426)
+                return
+            store.inventory = data["live_sessions"]
             self.send_json(
                 dict(
                     lease=dict(
                         lease_id="job",
                         run_id="run",
-                        expires_at="",
-                        heartbeat_interval_sec=60,
-                        payload=store.payload,
+                        expires_at="2099-01-01T00:00:00Z",
+                        heartbeat_interval_sec=120,
+                        payload=task,
                     ),
-                    retry_after_sec=1,
+                    retry_after_sec=15,
                     reason=None,
                 )
             )
@@ -62,10 +68,10 @@ class Hub(BaseHTTPRequestHandler):
                 dict(url=store.url + key, headers={"Content-Length": str(data["size_bytes"])}, expires_in=60)
             )
         elif self.path.endswith("/complete"):
-            store.report = data["report"]
+            store.done.put(data["report"])
             self.send_json(dict(ok=True, quarantined_shards=[]))
         elif self.path.endswith("/fail"):
-            store.failure = data["error"]
+            store.done.put({"error": data["error"]})
             self.send_json(dict(ok=True))
         elif self.path.endswith("/heartbeat"):
             self.send_json(dict(ok=True, cancel=False))
@@ -121,58 +127,61 @@ def main():
         )
         overrides = dict(n_parallel_sp=2, n_evals_full=4, train_steps_per_round=2)
 
+        procs = {}
+        logs = {}
+        hub.jobs = {}
+        hub.done = queue.Queue()
+
         def command(payload, node):
-            hub.report, hub.failure = None, None
-            hub.payload = dict(run=run, config_overrides=overrides, **payload)
             root = base / node
             root.mkdir(exist_ok=True)
-            config = root / "config.json"
-            config.write_text(
-                json.dumps(
-                    dict(
-                        hub_url=hub.url,
-                        api_token="fixture",
-                        node_name=node,
-                        machine_fingerprint=node,
-                        node_id=None,
-                        cache_dir=str(root / "cache"),
-                        work_dir=str(root / "work"),
+            if node not in procs:
+                hub.jobs[node] = queue.Queue()
+                config = root / "config.json"
+                config.write_text(
+                    json.dumps(
+                        dict(
+                            hub_url=hub.url,
+                            api_token=node,
+                            node_name=node,
+                            machine_fingerprint=node,
+                            node_id=None,
+                            cache_dir=str(root / "cache"),
+                            work_dir=str(root / "work"),
+                        )
                     )
                 )
-            )
-            env = dict(
-                os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", RUST_LOG="info", OMP_NUM_THREADS="1"
-            )
-            p = subprocess.run(
-                [
-                    binary,
-                    "--config",
-                    str(config),
-                    "--python",
-                    sys.executable,
-                    "join",
-                    "--once",
-                    "--driver",
-                    driver,
-                    "--roles",
-                    "learner,actor,evaluator",
-                    "--device",
-                    "cpu",
-                    "--engine-dir",
-                    str(REPO),
-                ],
-                cwd=REPO,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=90,
-            )
-            assert p.returncode == 0, (p.stdout, p.stderr, hub.failure)
-            if driver == "pytorch":
-                for line in p.stdout.splitlines() + p.stderr.splitlines():
-                    if "Compressed artifact" in line:
-                        print(line)
-            return hub.report
+                env = dict(
+                    os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", RUST_LOG="info", OMP_NUM_THREADS="1"
+                )
+                logs[node] = (root / "worker.log").open("w+")
+                procs[node] = subprocess.Popen(
+                    [
+                        binary,
+                        "--config",
+                        str(config),
+                        "--python",
+                        sys.executable,
+                        "join",
+                        "--driver",
+                        driver,
+                        "--device",
+                        "cpu",
+                        "--engine-dir",
+                        str(REPO),
+                    ],
+                    cwd=REPO,
+                    env=env,
+                    stdout=logs[node],
+                    stderr=subprocess.STDOUT,
+                )
+            hub.jobs[node].put(dict(run=run.copy(), config_overrides=overrides, **payload))
+            try:
+                report = hub.done.get(timeout=90)
+            except queue.Empty:
+                raise AssertionError((root / "worker.log").read_text()[-3000:])
+            assert "error" not in report, (report, (root / "worker.log").read_text()[-3000:])
+            return report
 
         def artifact(kind):
             declared = next(p for p in reversed(hub.puts) if p["kind"] == kind)
@@ -194,7 +203,7 @@ def main():
                     shards=shards or [],
                     verify_models=models or [],
                     upload_resume=r == 1 or r % 8 == 0 or r % 16 == 0,
-                    resume_sha256=prev,
+                    session_id=prev,
                     resume_download=remote,
                 ),
                 node,
@@ -206,20 +215,23 @@ def main():
             for r in range(1, 41):
                 report = learn(r, last)
                 if r > 1:
-                    assert hub.inventory == [dict(run_id="run", sha256=last)], (r, hub.inventory)
-                last = report["resume_sha256"]
+                    assert hub.inventory == [dict(run_id="run", session_id=last, round=r - 1, epoch=0)], (
+                        r,
+                        hub.inventory,
+                    )
+                last = report["session_id"]
                 if r == 1 or r % 8 == 0:
                     uploaded[r] = artifact("resume")
-                    assert uploaded[r]["sha256"] == last
+                    assert len(uploaded[r]["sha256"]) == 64
             assert not hub.gets
             counts = Counter(x["kind"] for x in hub.puts)
             assert counts == {"actor_model": 40, "resume": 6}, counts
             # A fresh process on another machine has no local copy of the rollback point.
             run["epoch"] = 1
             rollback = uploaded[32]
-            next_report = learn(33, rollback["sha256"], "b", rollback)
+            next_report = learn(33, None, "b", rollback)
             assert next_report["new_round"] == 33 and len(hub.gets) == 1
-            learn(34, next_report["resume_sha256"], "b")
+            learn(34, next_report["session_id"], "b")
             assert len(hub.gets) == 1
             print(
                 "40 rounds: actor_model=40 resume=6, same-node downloads=0; new node rollback from round 32 downloaded once"
@@ -247,8 +259,8 @@ def main():
             )
             model = dict(weights, round=1)
             corrupt = dict(shard, shard_id="corrupt", sha256="a" * 64)
-            run["epoch"] = 1  # Hub explicitly reassigned the surviving round-1 shard.
-            result = learn(2, first["resume_sha256"], shards=[shard, corrupt], models=[model])
+            # The current learning session continues without a local checkpoint.
+            result = learn(2, first["session_id"], shards=[shard, corrupt], models=[model])
             verdicts = {v["shard_id"]: v for v in result["shard_verdicts"]}
             assert verdicts["s"]["outcome"] == "ingested" and verdicts["corrupt"]["reason_code"] == "corrupt", (
                 result
@@ -260,6 +272,18 @@ def main():
             report = json.loads(hub.objects["/objects/" + artifact("report")["sha256"]])
             assert len(report["games"]) == report["games_played"] and len(report["sample_games"]) == 2
             print("PyTorch compressed actor, learner and evaluation flow passed")
+        for node, proc in procs.items():
+            hub.jobs[node].put(None)
+            proc.wait(timeout=15)
+            logs[node].close()
+            if driver == "pytorch":
+                for line in (base / node / "worker.log").read_text().splitlines():
+                    if (
+                        "Compressed artifact" in line
+                        or "executor ready" in line
+                        or "Executor task finished" in line
+                    ):
+                        print(line)
         hub.shutdown()
         thread.join()
 

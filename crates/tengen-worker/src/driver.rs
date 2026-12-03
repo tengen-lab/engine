@@ -4,15 +4,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::collections::HashMap;
+use tokio::sync::Mutex;
+use tengen_protocol::LiveSession;
+use crate::executor::Executor;
 use tengen_games::{find_game_descriptor, GameKind, GameState};
 use tengen_protocol::{ArtifactKind, CompletionReport, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::artifacts::{download_model,pack,unpack,keep_resume,restore_resume,Corrupt};
-use crate::cache::{ensure_downloaded, upload_artifact, upload_wire, ChecksumMismatch};
+use crate::artifacts::{download_model,unpack,download_resume,Corrupt};
+use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use crate::npy_npz::{write_npz_file, NpyArray};
 
@@ -132,6 +133,21 @@ pub enum AnyDriver {
     RustRollout(RustRolloutDriver),
 }
 
+impl AnyDriver {
+    pub async fn live_sessions(&self) -> Vec<LiveSession> {
+        match self {
+            Self::PyTorch(d) => d.executor.sessions().await,
+            Self::RustRollout(d)=>d.sessions.lock().await.values().cloned().collect(),
+        }
+    }
+    pub async fn cancel(&self) {
+        match self {
+            Self::PyTorch(d)=>d.executor.stop().await,
+            Self::RustRollout(d)=>d.sessions.lock().await.clear(),
+        }
+    }
+}
+
 impl RuntimeDriver for AnyDriver {
     fn driver_name(&self) -> &'static str {
         match self {
@@ -220,6 +236,7 @@ impl RuntimeDriver for AnyDriver {
 }
 
 pub struct PyTorchEngineDriver {
+    pub executor: Executor,
     pub python_bin: String,
     pub engines: EnginePaths,
     pub engine_dir: PathBuf,
@@ -263,92 +280,10 @@ impl PyTorchEngineDriver {
         ))
     }
 
-    async fn invoke_python_runner(
-        &self,
-        lease_dir: &Path,
-        task_spec: Value,
-        progress: &watch::Sender<ProgressSample>,
-    ) -> Result<Value> {
-        let task_json_path = lease_dir.join("task.json");
-        let result_json_path = lease_dir.join("result.json");
-        tokio::fs::write(&task_json_path, serde_json::to_vec_pretty(&task_spec)?).await?;
-
-        let script = self.engine_dir.join("scripts/run_hub_task.py");
-        let mut child = Command::new(&self.python_bin)
-            .arg(&script)
-            .env("TENGEN_BINARY_VERSION", crate::config::client_version().to_string())
-            .arg("--task-json")
-            .arg(&task_json_path)
-            .arg("--result-json")
-            .arg(&result_json_path)
-            .current_dir(&self.engine_dir)
-            .envs(self.engines.child_env())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "Failed to spawn {} {}",
-                    self.python_bin,
-                    script.display()
-                )
-            })?;
-
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
-        let prog_tx = progress.clone();
-        let stdout_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            let mut tail = Vec::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(rest) = line.strip_prefix("[progress]") {
-                    if let Ok(sample) = serde_json::from_str::<ProgressSample>(rest.trim()) {
-                        let _ = prog_tx.send(sample);
-                        continue;
-                    }
-                }
-                tracing::info!(target: "engine", "{}", line);
-                if tail.len() >= 30 {
-                    tail.remove(0);
-                }
-                tail.push(line);
-            }
-            tail
-        });
-
-        let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut tail = Vec::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::warn!(target: "engine_err", "{}", line);
-                if tail.len() >= 40 {
-                    tail.remove(0);
-                }
-                tail.push(line);
-            }
-            tail
-        });
-
-        let status = child.wait().await?;
-        let _out_tail = stdout_task.await.unwrap_or_default();
-        let err_tail = stderr_task.await.unwrap_or_default();
-
-        if !status.success() {
-            if let Some(msg) = err_tail.iter().rev().find(|line| line.starts_with("device_self_check_failed") || line.starts_with("verifier_self_test_failed")) {
-                return Err(anyhow!("{msg}"));
-            }
-            return Err(anyhow!(
-                "run_hub_task.py failed (exit {:?}):\n{}",
-                status.code(),
-                err_tail.join("\n")
-            ));
-        }
-
-        let raw = tokio::fs::read_to_string(&result_json_path)
-            .await
-            .with_context(|| format!("Missing runner result file {}", result_json_path.display()))?;
-        Ok(serde_json::from_str(&raw)?)
+    async fn invoke_python_runner(&self,task_spec:Value,progress:&watch::Sender<ProgressSample>) -> Result<Value> {
+        self.executor.invoke(&self.python_bin,&self.engine_dir,&self.engines,task_spec,progress).await
     }
+
 }
 
 impl RuntimeDriver for PyTorchEngineDriver {
@@ -394,14 +329,14 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "device": self.device,
             "model_round": model_round,
             "target_evals": target_evals,
-            "model_path": model_path,
+            "model_path": model_path, "model_digest":model_download.sha256,
             "output_shard_path": shard_out,
             // Games still in progress at the end of a shard continue in this node's next shard of the same run.
             "actor_state_dir": work_dir.join("actor_games").join(&run.id),
             "config_overrides": config_overrides,
         });
 
-        let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
+        let res = self.invoke_python_runner(spec, progress).await?;
         upload_artifact(
             client,
             hub_url,
@@ -459,8 +394,8 @@ impl RuntimeDriver for PyTorchEngineDriver {
             };
             let (outcome, reason_code, log_e, reason) = if intact {
                 download_model(client,hub_url,cache_dir,checkpoint_download,&checkpoint).await?;
-                let result = self.invoke_python_runner(&dir, json!({"kind":"verify_eval", "run":run,
-                    "milestone":milestone, "checkpoint_path":checkpoint, "report_path":report,
+                let result = self.invoke_python_runner(json!({"kind":"verify_eval", "run":run,
+                    "milestone":milestone, "checkpoint_path":checkpoint,"model_digest":checkpoint_download.sha256, "report_path":report,
                     "device":self.device, "config_overrides":config_overrides}), progress).await?;
                 (serde_json::from_value(result["outcome"].clone())?,serde_json::from_value(result["reason_code"].clone())?,
                  serde_json::from_value(result["log_e"].clone())?,serde_json::from_value(result["reason"].clone())?)
@@ -495,12 +430,12 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "node_id": self.node_id,
             "device": self.device,
             "milestone": milestone,
-            "checkpoint_path": ckpt_path,
+            "checkpoint_path": ckpt_path, "model_digest":checkpoint_download.sha256,
             "output_report_path": report_out,
             "config_overrides": config_overrides,
         });
 
-        let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
+        let res = self.invoke_python_runner(spec, progress).await?;
         upload_artifact(
             client,
             hub_url,
@@ -537,7 +472,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             shards,
             verify_models,
             resume_download,
-            upload_resume, resume_sha256,
+            upload_resume, session_id,
             config_overrides,
         } = &lease.payload
         else {
@@ -554,7 +489,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
         let mut shard_verdicts = Vec::new();
         let mut shard_specs = Vec::with_capacity(shards.len());
         let limits:Vec<u64> = if shards.is_empty() {Vec::new()} else {
-            serde_json::from_value(self.invoke_python_runner(&lease_dir,json!({"kind":"shard_limits","run":run,
+            serde_json::from_value(self.invoke_python_runner(json!({"kind":"shard_limits","run":run,
                 "config_overrides":config_overrides,"device":self.device,
                 "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),progress).await?["limits"].clone())?
         };
@@ -579,10 +514,9 @@ impl RuntimeDriver for PyTorchEngineDriver {
             let artifact = tengen_protocol::ArtifactDownload {url:model.url.clone(),sha256:Some(model.sha256.clone()),
                 size_bytes:Some(model.size_bytes),filename:model.filename.clone()};
             download_model(client,hub_url,cache_dir,&artifact,&path).await?;
-            models.push(json!({"round": model.round, "path": path}));
+            models.push(json!({"round": model.round, "path": path, "sha256":model.sha256}));
         }
-        let resume_path_opt = restore_resume(work_dir,&run.id,resume_sha256.as_deref(),resume_download.as_ref(),
-            client,hub_url,cache_dir,&input_dir.join("resume.pt")).await?;
+        let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
         let actor_out = output_dir.join("latest_actor_model.pt");
         let resume_out = output_dir.join("resume.pt");
 
@@ -594,25 +528,23 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "from_round": from_round,
             "target_round": target_round,
             "shards": shard_specs, "verify_models":models,
-            "resume_path": resume_path_opt,
+            "resume_path": resume_path_opt, "session_id":session_id, "upload_resume":upload_resume,
             "output_actor_model_path": actor_out,
             "output_resume_path": resume_out,
             "config_overrides": config_overrides,
         });
 
-        let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
+        let res = self.invoke_python_runner(spec, progress).await?;
 
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
-        let wire = pack(&resume_out,ArtifactKind::Resume).await?;
-        let next_sha = keep_resume(work_dir,&run.id,&wire).await?;
         if *upload_resume {
-            upload_wire(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&wire).await?;
+            upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&resume_out).await?;
         }
 
         shard_verdicts.extend(serde_json::from_value::<Vec<ShardVerdict>>(res["shard_verdicts"].clone())?);
 
         Ok(CompletionReport::LearnDone {
-            resume_sha256: next_sha,
+            session_id: serde_json::from_value(res["session_id"].clone())?,
             from_round: *from_round,
             new_round: res["new_round"].as_i64().unwrap_or(*target_round),
             evals_added: res["evals_added"].as_i64().unwrap_or(0),
@@ -631,6 +563,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
 /// Pure-Rust zero-Python driver using `tengen-games` legal move generation and rollouts.
 /// Serves both as full offline E2E verification and as the clean seam for Phase 2 ONNX Runtime.
 pub struct RustRolloutDriver {
+    pub sessions: Mutex<HashMap<String,LiveSession>>,
     pub node_id: String,
 }
 
@@ -990,7 +923,7 @@ impl RuntimeDriver for RustRolloutDriver {
             target_round,
             shards,
             resume_download,
-            upload_resume, resume_sha256,
+            upload_resume, session_id,
             ..
         } = &lease.payload
         else {
@@ -1005,8 +938,22 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::create_dir_all(&input_dir).await?;
         tokio::fs::create_dir_all(&output_dir).await?;
 
-        restore_resume(work_dir,&run.id,resume_sha256.as_deref(),resume_download.as_ref(),
-            client,hub_url,cache_dir,&input_dir.join("resume.json")).await?;
+        let id = if let Some(id)=session_id {
+            let sessions=self.sessions.lock().await;
+            anyhow::ensure!(sessions.get(&run.id).is_some_and(|s| &s.session_id==id && s.epoch==run.epoch && s.round==*from_round),
+                            "Rust learning session differs from lease");
+            id.clone()
+        } else {
+            let resume=download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.json")).await?;
+            if *from_round>0 {
+                let file=resume.context("Rust learner requires resume")?;
+                let state:Value=serde_json::from_slice(&tokio::fs::read(file).await?)?;
+                anyhow::ensure!(state["run_id"]==run.id && state["round"]==*from_round,"Rust resume differs from lease");
+            }
+            let mut bytes=[0u8;16];
+            getrandom::fill(&mut bytes).map_err(|e|anyhow!("session id: {e}"))?;
+            hex::encode(bytes)
+        };
         let game = GameKind::from_name(&run.game).map_err(|e|anyhow!(e))?;
         let mut shard_verdicts = Vec::new();
         let mut evals_added = 0i64;
@@ -1052,13 +999,11 @@ impl RuntimeDriver for RustRolloutDriver {
         let actor_out = output_dir.join("latest_actor_model.json");
         let resume_out = output_dir.join("resume.json");
         tokio::fs::write(&actor_out, &raw_bytes).await?;
-        tokio::fs::write(&resume_out, &raw_bytes).await?;
+        if *upload_resume { tokio::fs::write(&resume_out, &raw_bytes).await?; }
 
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
-        let wire = pack(&resume_out,ArtifactKind::Resume).await?;
-        let next_sha = keep_resume(work_dir,&run.id,&wire).await?;
         if *upload_resume {
-            upload_wire(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&wire).await?;
+            upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&resume_out).await?;
         }
 
         let r_f = (*target_round).max(0) as f64;
@@ -1066,8 +1011,10 @@ impl RuntimeDriver for RustRolloutDriver {
         let loss_value = 0.72 / (1.0 + 0.15 * r_f);
         let loss_total = loss_policy + loss_value;
 
+        self.sessions.lock().await.insert(run.id.clone(),LiveSession {run_id:run.id.clone(),epoch:run.epoch,
+            round:*target_round,session_id:id.clone()});
         Ok(CompletionReport::LearnDone {
-            resume_sha256: next_sha,
+            session_id: id,
             from_round: *from_round,
             new_round: *target_round,
             evals_added,

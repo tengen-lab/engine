@@ -5,9 +5,13 @@ Every Hub run trains with Continual Self-Play v2.1: the config comes from the `-
 scripts. `run.target_rounds` never reaches this file's hyperparameters; it only tells the Hub when to stop
 dispatching (0 = never).
 """
+
 from __future__ import annotations
 
-import argparse
+from time import perf_counter
+
+_IMPORTED_AT = perf_counter()
+
 import contextlib
 import fcntl
 import hashlib
@@ -16,9 +20,15 @@ import math
 import os
 import shutil
 import sys
+import uuid
+import gc
+import queue
+import signal
+import threading
+import traceback
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter
 from typing import Any, Iterator
 
 import numpy as np
@@ -31,17 +41,58 @@ if str(REPO) not in sys.path:
 import scripts.run_gomoku15_multirule_scale as gm_scale
 import scripts.run_xiangqi_scale as xq_scale
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
-from minimax_flow.shard_verification import VerifierSelfTestFailed, verifier_self_test
-from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
+from minimax_flow.shard_verification import verifier_self_test
+from minimax_flow.device_check import check_device, sample_roots
 from minimax_flow.games import GAMES, Game
 from minimax_flow.idea30_kit import read_ckpt_state_dict_with_sha, save_json_atomic
 from minimax_flow.pb_bvw import (
     GumbelSearchAgent,
     PBBVWConfig,
     _build_gumbel_model_and_eval,
-    train_gumbel_az,
+    train_gumbel_rounds,
 )
 from scripts.hub_external_eval import load_ladder, resolve_engine, run_external_ladder
+
+
+class HubExecutor:
+    def __init__(self):
+        self.sessions = {}
+        self.actors = {}
+        self.models = {}
+        self.load_sec = 0.0
+        self.peak_working_bytes = {}
+
+    def inventory(self):
+        return [s["descriptor"] for s in self.sessions.values()]
+
+    def release_models(self):
+        self.actors.clear()
+        self.models.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def model(self, setup, path, device, digest):
+        start = perf_counter()
+        key = (setup.game.name, repr(setup.cfg), str(device))
+        previous, model = self.models.get(key, (None, None))
+        if model is None:
+            # Keep at most one reconstructible model of each device type.
+            for old in [k for k in self.models if k[-1] == str(device)]:
+                del self.models[old]
+            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                model = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)[0].eval()
+        if not digest or previous != digest:
+            sd = torch.load(path, map_location="cpu", weights_only=True)
+            model.load_state_dict(sd, strict=True, assign=False)
+        self.models[key] = (digest, model)
+        self.load_sec += perf_counter() - start
+        return model
+
+
+_active = ContextVar("hub_executor", default=None)
+_active_digest = ContextVar("leased_model_digest", default=None)
+_protocol = ContextVar("hub_protocol", default=None)
 
 
 def _small_arm(d_model: int, n_outer: int, *, lr: float) -> dict[str, Any]:
@@ -69,7 +120,14 @@ def _small_arm(d_model: int, n_outer: int, *, lr: float) -> dict[str, Any]:
 # Networks for games without a scale script (go9, othello). An arm only defines the network; the training recipe
 # is the one of the scale scripts.
 _SMALL_ARMS: dict[str, dict[str, Any]] = {
-    "mini": {**_small_arm(64, 2, lr=1.0e-3), "arch": "transformer", "d_model": 32, "n_heads": 4, "depth": 2, "cond_mode": "none"},
+    "mini": {
+        **_small_arm(64, 2, lr=1.0e-3),
+        "arch": "transformer",
+        "d_model": 32,
+        "n_heads": 4,
+        "depth": 2,
+        "cond_mode": "none",
+    },
     "b2c64": _small_arm(64, 2, lr=8.0e-4),
     "b3c128": _small_arm(128, 3, lr=6.0e-4),
 }
@@ -108,14 +166,18 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
     game_name, arm, seed = str(run["game"]), str(run["arm"]), int(run["seed"])
     unknown = sorted(set(overrides) - set(_TRAIN_OVERRIDE_FLAGS) - _SMOKE_EVAL_OVERRIDES)
     if unknown:
-        raise ValueError(f"Unsupported config_overrides {unknown}; valid: {sorted({*_TRAIN_OVERRIDE_FLAGS, *_SMOKE_EVAL_OVERRIDES})}")
+        raise ValueError(
+            f"Unsupported config_overrides {unknown}; valid: {sorted({*_TRAIN_OVERRIDE_FLAGS, *_SMOKE_EVAL_OVERRIDES})}"
+        )
     argv = ["--mode", "train", "--continual", "--seed", str(seed)]
     for key, flag in _TRAIN_OVERRIDE_FLAGS.items():
         if key in overrides:
             argv += [flag, str(overrides[key])]
 
     if game_name in ("gomoku15_multirule", "xiangqi"):
-        scale, arms = (gm_scale, gm_scale.SPECS) if game_name == "gomoku15_multirule" else (xq_scale, xq_scale.XQ_SPECS)
+        scale, arms = (
+            (gm_scale, gm_scale.SPECS) if game_name == "gomoku15_multirule" else (xq_scale, xq_scale.XQ_SPECS)
+        )
         if arm not in arms:
             raise ValueError(f"Unknown {game_name} arm {arm!r}; valid: {sorted(arms)}")
         args = scale.build_arg_parser().parse_args([*argv, "--arm", arm])
@@ -138,7 +200,9 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
         train_steps = int(args.train_steps)
     else:
         # The recipe fixes trained rows per new evaluation, so steps follow the run's round size.
-        train_steps = max(1, round(int(args.train_steps) * int(run["evals_per_round"]) / int(args.evals_per_round)))
+        train_steps = max(
+            1, round(int(args.train_steps) * int(run["evals_per_round"]) / int(args.evals_per_round))
+        )
     return RunSetup(game=GAMES[game_name], cfg=cfg, save_tag=save_tag, rounds=rounds, train_steps=train_steps)
 
 
@@ -178,26 +242,49 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
     out_shard = Path(task["output_shard_path"])
     out_shard.parent.mkdir(parents=True, exist_ok=True)
     spool_dir = out_shard.parent / "_sp_spool"
-    publish_actor_model_file(
-        spool_dir,
-        model_path=Path(task["model_path"]),
-        round_idx=model_round,
-        cum_evals=int(run.get("total_evals", 0)),
-        game=game,
-        arm_name=setup.save_tag,
-        cfg=cfg,
-        tau_play=float(cfg.tau_play_start),
-    )
-
-    worker = SelfPlayActorWorker(
-        game,
-        cfg,
-        spool_dir=spool_dir,
-        device=device,
-        actor_id=str(task.get("node_id", "hub_actor")), epoch=run["epoch"],
-        evals_per_shard=int(task["target_evals"]),
-        seed=_task_seed(task),
-    )
+    state = _active.get()
+    key = (run["id"], run["epoch"], repr(cfg), str(device))
+    worker = state.actors.get(key) if state else None
+    if worker is None:
+        if state:
+            state.actors.clear()
+        worker = SelfPlayActorWorker(
+            game,
+            cfg,
+            spool_dir=spool_dir,
+            device=device,
+            actor_id=str(task.get("node_id", "hub_actor")),
+            epoch=run["epoch"],
+            evals_per_shard=int(task["target_evals"]),
+            seed=_task_seed(task),
+        )
+        if state:
+            state.actors[key] = worker
+    worker.spool = ActorSpool(spool_dir)
+    worker.evals_per_shard = int(task["target_evals"])
+    worker.rng = np.random.default_rng(_task_seed(task))
+    # Each server uses the same lock and local continuation file as a fresh actor.
+    worker.sp_slots = []
+    if worker.rgsc_pool is not None:
+        worker.rgsc_pool = type(worker.rgsc_pool)(worker.rgsc_pool.max_size)
+    digest = _active_digest.get()
+    if not digest or getattr(worker, "wire_digest", None) != digest:
+        began = perf_counter()
+        publish_actor_model_file(
+            spool_dir,
+            model_path=Path(task["model_path"]),
+            round_idx=model_round,
+            cum_evals=int(run.get("total_evals", 0)),
+            game=game,
+            arm_name=setup.save_tag,
+            cfg=cfg,
+            tau_play=float(cfg.tau_play_start),
+        )
+        worker.maybe_reload_model()
+        worker.wire_digest = digest
+        if state:
+            state.load_sec += perf_counter() - began
+    worker.loaded_round = model_round
     with _claim_unfinished_games(task.get("actor_state_dir")) as games_fp:
         if games_fp is not None:
             worker.load_unfinished_games(
@@ -207,7 +294,7 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
             shard_fp = worker.run_one_shard()
         check_started = perf_counter()
         check_device(samples, _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu")), cfg)
-        self_check_sec = perf_counter()-check_started
+        self_check_sec = perf_counter() - check_started
         if shard_fp is None:
             raise RuntimeError("SelfPlayActorWorker did not emit a shard")
         if games_fp is not None:
@@ -235,8 +322,15 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
 
 
 def _print_progress(evals_done: int, games_done: int, wall_sec: float) -> None:
-    payload = {"evals_done": int(evals_done), "games_done": int(games_done), "sps": evals_done / max(wall_sec, 1e-4)}
-    print(f"[progress] {json.dumps(payload)}", flush=True)
+    payload = {
+        "evals_done": int(evals_done),
+        "games_done": int(games_done),
+        "sps": evals_done / max(wall_sec, 1e-4),
+    }
+    if _protocol.get() is not None:
+        print(json.dumps({"event": "progress", "data": payload}), file=_protocol.get(), flush=True)
+    else:
+        print(f"[progress] {json.dumps(payload)}", flush=True)
 
 
 def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
@@ -245,7 +339,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     setup = resolve_run_setup(run, dict(task.get("config_overrides") or {}), device)
     game, cfg, save_tag = setup.game, setup.cfg, setup.save_tag
     out_actor = Path(task["output_actor_model_path"])
-    out_resume = Path(task["output_resume_path"])
+    out_resume = Path(task["output_resume_path"]) if task["upload_resume"] else None
     out_actor.parent.mkdir(parents=True, exist_ok=True)
     work_root = out_actor.parent / "_learn_work"
     save_dir = work_root / "save"
@@ -257,10 +351,29 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     target_round = int(task["target_round"])
     prefix = f"{game.name}_{save_tag}"
     resume_fp = save_dir / f"{prefix}_resume.pt"
+    executor = _active.get() or HubExecutor()
+    previous = executor.sessions.get(run["id"])
+    session_id = task["session_id"]
+    if session_id is not None:
+        expected = dict(run_id=run["id"], epoch=run["epoch"], round=from_round, session_id=session_id)
+        if (
+            not previous
+            or previous["descriptor"] != expected
+            or previous["recipe"]
+            != (repr(cfg), run["evals_per_round"], setup.train_steps, run["seed"], str(device))
+        ):
+            raise ValueError("learning session does not match the leased state")
+    elif previous:
+        previous["rounds"].close()
+        del executor.sessions[run["id"]]
+    if target_round != from_round + 1:
+        raise ValueError("a learning lease must advance exactly one round")
     if task.get("resume_path"):
         shutil.copyfile(task["resume_path"], resume_fp)
-    elif from_round > 0:
-        raise ValueError(f"learn_round from_round={from_round} needs a resume checkpoint; refusing to restart training from scratch")
+    elif from_round > 0 and session_id is None:
+        raise ValueError(
+            f"learn_round from_round={from_round} needs a resume checkpoint; refusing to restart training from scratch"
+        )
 
     shard_inputs = {}
     for idx, sh in enumerate(task.get("shards") or []):
@@ -272,30 +385,61 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
         _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
 
-    res = train_gumbel_az(
-        game,
-        cfg,
-        seed=int(run["seed"]),
-        rounds=setup.rounds,
-        evals_per_round=int(run["evals_per_round"]),
-        train_steps_per_round=setup.train_steps,
-        device=device,
+    verification_weights = {m["round"]: m for m in task["verify_models"]}
+
+    def verification_model(r):
+        item = verification_weights[r]
+        return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
+
+    inputs = dict(
+        verification_model=verification_model,
+        from_round=from_round,
         save_dir=save_dir,
-        arm_name=save_tag,
-        eval_every=1,
-        checkpoint_every=1,
-        resume=from_round > 0,
-        stop_after_round=target_round,
-        round_callback=_on_round,
-        actor_spool_dir=spool_dir, shard_inputs=shard_inputs,
-        verify_models={m["round"]:Path(m["path"]) for m in task["verify_models"]},
-        max_model_lag_rounds=int(run["max_model_lag_rounds"]),
+        spool=spool_dir,
+        shards=shard_inputs,
+        models={m["round"]: Path(m["path"]) for m in task["verify_models"]},
+        callback=_on_round,
+        upload_resume=task["upload_resume"],
+    )
+    if session_id is None:
+        session_id = uuid.uuid4().hex
+        rounds = train_gumbel_rounds(
+            game,
+            cfg,
+            seed=int(run["seed"]),
+            rounds=setup.rounds,
+            evals_per_round=int(run["evals_per_round"]),
+            train_steps_per_round=setup.train_steps,
+            device=device,
+            save_dir=save_dir,
+            arm_name=save_tag,
+            eval_every=1,
+            resume=from_round > 0,
+            actor_spool_dir=spool_dir,
+            max_model_lag_rounds=int(run["max_model_lag_rounds"]),
+            live_round=inputs,
+        )
+        request = None
+    else:
+        rounds = previous["rounds"]
+        request = inputs
+    try:
+        res = rounds.send(request)
+    except BaseException:
+        executor.sessions.pop(run["id"], None)
+        rounds.close()
+        raise
+    executor.sessions[run["id"]] = dict(
+        rounds=rounds,
+        recipe=(repr(cfg), run["evals_per_round"], setup.train_steps, run["seed"], str(device)),
+        descriptor=dict(run_id=run["id"], epoch=run["epoch"], round=target_round, session_id=session_id),
     )
 
     if not spool.model_pt_path.is_file():
         raise FileNotFoundError(f"Missing published actor weights at {spool.model_pt_path}")
     shutil.copy2(spool.model_pt_path, out_actor)
-    shutil.copyfile(resume_fp, out_resume)
+    if out_resume is not None:
+        shutil.copyfile(resume_fp, out_resume)
 
     history = res["history"]
     last = history[-1]
@@ -305,8 +449,9 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         return last[key] - prev.get(key, 0)
 
     for verdict in res["shard_verdicts"]:
-        print(f"[shard_verdict] {json.dumps(verdict)}",flush=True)
+        print(f"[shard_verdict] {json.dumps(verdict)}", flush=True)
     return {
+        "session_id": session_id,
         "new_round": int(res["completed_rounds"]),
         "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),
         "games_added": int(last["sp_trajs"]),
@@ -316,11 +461,14 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "loss_policy": float(last["train_policy_loss"]),
         "loss_value": float(last["train_value_loss"]),
         "wall_sec": perf_counter() - t0,
-        "shard_verdicts": res["shard_verdicts"], "verification_sec": last["verification_sec"],
+        "shard_verdicts": res["shard_verdicts"],
+        "verification_sec": last["verification_sec"],
     }
 
 
 def _load_eval_model(setup: RunSetup, ckpt_path: Path, device: torch.device) -> torch.nn.Module:
+    if _active.get() is not None:
+        return _active.get().model(setup, ckpt_path, device, _active_digest.get())
     model, _, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)
     sd, _sha = read_ckpt_state_dict_with_sha(ckpt_path, device)
     model.load_state_dict(sd, strict=True)
@@ -343,14 +491,14 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         engine = resolve_engine(setup.game.name, ladder)
         with sample_roots() as samples:
             report, sample_games = run_external_ladder(
-            setup.game.name,
-            _load_eval_model(setup, ckpt_path, device),
-            device,
-            engine=engine,
-            ladder=ladder,
-            game_id_prefix=game_id_prefix,
-            on_tier_done=lambda games, evals: _print_progress(evals, games, perf_counter() - t0),
-        )
+                setup.game.name,
+                _load_eval_model(setup, ckpt_path, device),
+                device,
+                engine=engine,
+                ladder=ladder,
+                game_id_prefix=game_id_prefix,
+                on_tier_done=lambda games, evals: _print_progress(evals, games, perf_counter() - t0),
+            )
         # Ratings are computed by the Hub from the per-tier rows; a single Elo over mixed opponents means nothing.
         elo = None
     elif setup.game.name.startswith("othello"):
@@ -361,7 +509,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     check_started = perf_counter()
     check_device(samples, _load_eval_model(setup, ckpt_path, torch.device("cpu")), setup.cfg)
-    self_check_sec = perf_counter()-check_started
+    self_check_sec = perf_counter() - check_started
     report.update(milestone=milestone, elo_estimate=elo, sample_games=sample_games)
     save_json_atomic(out_report, report)
     return {"wall_sec": perf_counter() - t0, "self_check_sec": self_check_sec}
@@ -416,7 +564,8 @@ def _eval_vs_untrained(
             games.append(
                 {
                     "game_id": f"{game_id_prefix}_g{total_games}",
-                    "tier": 0, "opening_id": opening_id,
+                    "tier": 0,
+                    "opening_id": opening_id,
                     "opponent": "untrained_init",
                     "rule": "standard",
                     "result": "win" if cand_score > 0 else ("loss" if cand_score < 0 else "draw"),
@@ -444,46 +593,111 @@ def _eval_vs_untrained(
     return report, [{k: v for k, v in g.items() if k not in ("tier", "opening_id")} for g in games[:2]], samples
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Execute one Tengen Hub distributed task.")
-    ap.add_argument("--task-json", type=Path, required=True)
-    ap.add_argument("--result-json", type=Path, required=True)
-    args = ap.parse_args(argv)
-
-    version = int((REPO / "hub_client_version").read_text())
-    if int(os.environ.get("TENGEN_BINARY_VERSION", version)) != version:
-        raise RuntimeError("Rebuild tengen to match this checkout before running tasks")
-    task = json.loads(args.task_json.read_text(encoding="utf-8"))
+def execute(task):
     device = _resolve_device(str(task.get("device", "auto")))
     kind = str(task["kind"])
 
     if kind == "shard_limits":
         from minimax_flow.shard_records import limits, DTYPES
-        setup = resolve_run_setup(task["run"],task["config_overrides"],device)
-        res = {"limits":[sum(limits(setup.game,setup.cfg,n)[1].values()) + 256*len(DTYPES) + 22
-                         for n in task["targets"]]}
+
+        setup = resolve_run_setup(task["run"], task["config_overrides"], device)
+        res = {
+            "limits": [
+                sum(limits(setup.game, setup.cfg, n)[1].values()) + 256 * len(DTYPES) + 22 for n in task["targets"]
+            ]
+        }
     elif kind == "self_play_batch":
         res = _handle_selfplay(task, device)
     elif kind == "learn_round":
         res = _handle_learn(task, device)
     elif kind == "verify_eval":
         from scripts.hub_verify_eval import verify_report
+
         setup = resolve_run_setup(task["run"], task["config_overrides"], device)
         model = _load_eval_model(setup, Path(task["checkpoint_path"]), device)
-        verifier_self_test(setup.game,setup.cfg,model,device)
-        res = verify_report(Path(task["report_path"]), setup.game.name, task["run"]["id"],
-                            task["milestone"], load_ladder(), model, device)
+        verifier_self_test(setup.game, setup.cfg, model, device)
+        res = verify_report(
+            Path(task["report_path"]),
+            setup.game.name,
+            task["run"]["id"],
+            task["milestone"],
+            load_ladder(),
+            model,
+            device,
+        )
     elif kind == "eval_milestone":
         res = _handle_eval(task, device)
     else:
         raise ValueError(f"Unsupported task kind {kind!r}")
 
-    save_json_atomic(args.result_json, res)
-    return 0
+    return res
+
+
+def main():
+    version = int((REPO / "hub_client_version").read_text())
+    if int(os.environ.get("TENGEN_BINARY_VERSION", version)) != version:
+        raise RuntimeError("Rebuild tengen to match this checkout before running tasks")
+    state = HubExecutor()
+    _active.set(state)
+    wire = sys.stdout
+    _protocol.set(wire)
+    imported = perf_counter() - _IMPORTED_AT
+    print(json.dumps(dict(event="ready", version=version, import_sec=imported)), file=wire, flush=True)
+    inbox = queue.SimpleQueue()
+
+    def read_requests():
+        for line in sys.stdin:
+            inbox.put(line)
+        # A crashed Rust owner closes its pipe even while this thread's peer is running an opponent.
+        if os.name == "posix" and os.getpgrp() == os.getpid():
+            os.killpg(os.getpid(), signal.SIGTERM)
+        inbox.put(None)
+
+    threading.Thread(target=read_requests, daemon=True).start()
+    with contextlib.redirect_stdout(sys.stderr):
+        for line in iter(inbox.get, None):
+            request = json.loads(line)
+            task = request["task"]
+            _active_digest.set(task.get("model_digest"))
+            state.load_sec = 0.0
+            start = perf_counter()
+            try:
+                # Free disposable GPU models before retrying work that cannot mutate a live learner.
+                device = _resolve_device(task.get("device", "auto"))
+                recipe = (task["kind"], task["run"]["game"], task["run"]["arm"])
+                if device.type == "cuda":
+                    free, _ = torch.cuda.mem_get_info(device)
+                    available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                    required = state.peak_working_bytes.get(recipe)
+                    if (required is None and task["kind"] == "learn_round") or (
+                        required is not None and available < required
+                    ):
+                        state.release_models()
+                    before = torch.cuda.memory_allocated(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                try:
+                    result = execute(task)
+                except torch.OutOfMemoryError:
+                    state.release_models()
+                    if task["kind"] == "learn_round":
+                        raise
+                    result = execute(task)
+                if device.type == "cuda":
+                    state.peak_working_bytes[recipe] = max(
+                        state.peak_working_bytes.get(recipe, 0), torch.cuda.max_memory_allocated(device) - before
+                    )
+                response = dict(event="result", data=result)
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                response = dict(event="error", error=str(exc))
+            response.update(
+                id=request["id"],
+                live_sessions=state.inventory(),
+                load_sec=state.load_sec,
+                execution_sec=perf_counter() - start,
+            )
+            print(json.dumps(response, allow_nan=False), file=wire, flush=True)
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except (DeviceCheckFailed,VerifierSelfTestFailed) as exc:
-        sys.exit(str(exc))
+    main()

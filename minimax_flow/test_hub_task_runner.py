@@ -38,6 +38,26 @@ class HubTaskRunnerTests(unittest.TestCase):
                 "total_rows": 0,
             }
 
+            proc = subprocess.Popen([sys.executable,"-u",str(script)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+            def close():
+                proc.stdin.close()
+                proc.wait(timeout=10)
+                proc.stdout.close()
+            self.addCleanup(close)
+            self.assertEqual(json.loads(proc.stdout.readline())["event"],"ready")
+            seq=0
+            def step(task_path,result_path):
+                nonlocal seq
+                seq+=1
+                proc.stdin.write(json.dumps({"id":seq,"task":json.loads(task_path.read_text())})+"\n")
+                proc.stdin.flush()
+                while True:
+                    msg=json.loads(proc.stdout.readline())
+                    if msg["event"]!="progress":
+                        break
+                self.assertEqual(msg["event"],"result",msg)
+                self.assertEqual(msg["id"],seq)
+                result_path.write_text(json.dumps(msg["data"]))
             # 1. Learn round 0 -> 1 bootstrap
             r1_dir = root / "learn1"
             r1_dir.mkdir(parents=True)
@@ -53,7 +73,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "from_round": 0,
                         "target_round": 1,
                         "shards": [], "verify_models": [],
-                        "resume_path": None,
+                        "resume_path": None, "session_id":None, "upload_resume":True,
                         "output_actor_model_path": str(r1_dir / "actor_r1.pt"),
                         "output_resume_path": str(r1_dir / "resume_r1.pt"),
                         "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
@@ -61,8 +81,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            p1 = subprocess.run([sys.executable, str(script), "--task-json", str(t1_json), "--result-json", str(res1_json)], check=True)
-            self.assertEqual(p1.returncode, 0)
+            step(t1_json,res1_json)
             out1 = json.loads(res1_json.read_text(encoding="utf-8"))
             self.assertEqual(out1["new_round"], 1)
             self.assertTrue((r1_dir / "actor_r1.pt").is_file())
@@ -92,7 +111,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                subprocess.run([sys.executable, str(script), "--task-json", str(sp_t), "--result-json", str(sp_r)], check=True)
+                step(sp_t,sp_r)
                 sp_out = json.loads(sp_r.read_text(encoding="utf-8"))
                 self.assertGreater(sp_out["games_count"], 0)
                 self.assertGreater(sp_out["rows_count"], 0)
@@ -114,7 +133,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "from_round": 1,
                         "target_round": 2,
                         "shards": shard_paths, "verify_models": [{"round":1,"path":str(r1_dir / "actor_r1.pt")}],
-                        "resume_path": str(r1_dir / "resume_r1.pt"),
+                        "resume_path": None, "session_id":out1["session_id"], "upload_resume":False,
                         "output_actor_model_path": str(r2_dir / "actor_r2.pt"),
                         "output_resume_path": str(r2_dir / "resume_r2.pt"),
                         "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
@@ -122,8 +141,10 @@ class HubTaskRunnerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([sys.executable, str(script), "--task-json", str(t2_json), "--result-json", str(res2_json)], check=True)
+            step(t2_json,res2_json)
             out2 = json.loads(res2_json.read_text(encoding="utf-8"))
+            self.assertEqual(out2["session_id"],out1["session_id"])
+            self.assertFalse((r2_dir/"resume_r2.pt").exists())
             self.assertEqual(out2["new_round"], 2)
             self.assertEqual(sorted(v["shard_id"] for v in out2["shard_verdicts"] if v["outcome"]=="ingested"), ["sh_0", "sh_1"])
             self.assertTrue(all(v["outcome"]=="ingested" for v in out2["shard_verdicts"]),out2["shard_verdicts"])
@@ -148,7 +169,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            subprocess.run([sys.executable, str(script), "--task-json", str(ev_t), "--result-json", str(ev_r)], check=True)
+            step(ev_t,ev_r)
             self.assertEqual(set(json.loads(ev_r.read_text())), {"wall_sec", "self_check_sec"})
             ev_out = json.loads((ev_dir / "report.json").read_text())
             self.assertEqual(ev_out["games_played"], 2)

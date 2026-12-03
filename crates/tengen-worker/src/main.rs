@@ -1,4 +1,5 @@
 mod artifacts;
+mod executor;
 mod auth;
 mod cache;
 mod config;
@@ -58,9 +59,9 @@ enum Commands {
     },
     /// Pull and run distributed selfplay / evaluation / learning tasks from the Hub
     Join {
-        /// Comma-separated roles: actor,evaluator,learner
-        #[arg(long, default_value = "actor,evaluator")]
-        roles: String,
+        /// Optional subset of the roles granted by the Hub.
+        #[arg(long)]
+        roles: Option<String>,
         /// Optional run ID filter
         #[arg(long)]
         run: Option<String>,
@@ -152,7 +153,7 @@ async fn main() -> Result<()> {
             once,
             once_if_available,
         } => {
-            let parsed_roles = parse_roles(&roles)?;
+            let parsed_roles = roles.as_deref().map(parse_roles).transpose()?.unwrap_or_default();
             let games_list = games
                 .split(',')
                 .map(str::trim)

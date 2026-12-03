@@ -4290,7 +4290,16 @@ def collect_gumbel_selfplay_batch(
     }
 
 
-def train_gumbel_az(
+def train_gumbel_az(game, cfg, **kwargs):
+    rounds = train_gumbel_rounds(game,cfg,**kwargs)
+    try:
+        next(rounds)
+    except StopIteration as completed:
+        return completed.value
+    raise RuntimeError("unexpected suspension outside a Hub learning session")
+
+
+def train_gumbel_rounds(
     game: Game,
     cfg: PBBVWConfig,
     *,
@@ -4310,7 +4319,7 @@ def train_gumbel_az(
     external_restart_prob: float = 0.0,
     round_callback=None,
     actor_spool_dir: Path | None = None,
-    verify_models=None, shard_inputs=None,
+    verify_models=None, shard_inputs=None, live_round=None,
     max_model_lag_rounds: int = 8,
     migrate_from_resume: Path | None = None,
 ) -> dict:
@@ -4754,6 +4763,8 @@ def train_gumbel_az(
             flush=True,
         )
 
+        del ck
+
     init_slot_evals_list: list[int] = []
     if not resumed or not sp_slots_loaded:
         sp_slots = [
@@ -4793,7 +4804,7 @@ def train_gumbel_az(
     hb_path_str = os.environ.get("TENGEN_ROUNDS_JSONL", "").strip()
     hb_path = Path(hb_path_str) if hb_path_str else None
     _stop_requested = False
-    _is_main_thread = threading.current_thread() is threading.main_thread()
+    _is_main_thread = live_round is None and threading.current_thread() is threading.main_thread()
     _prev_sigterm = None
     if _is_main_thread:
         def _on_sigterm(_signum, _frame) -> None:
@@ -4969,6 +4980,12 @@ def train_gumbel_az(
             buf.add_batch(**batch, traj_id=traj_counter)
 
     for r in range(start_round, end_round):
+        if live_round is not None:
+            if live_round["from_round"] != r:
+                raise ValueError(f"expected round {r}, got {live_round['from_round']}")
+            save_dir,spool_path = live_round["save_dir"],live_round["spool"]
+            verify_models,shard_inputs = live_round["models"],live_round["shards"]
+            round_callback = live_round["callback"]
         lr_mult = _compute_lr_multiplier(
             r,
             lr_horizon,
@@ -5026,6 +5043,7 @@ def train_gumbel_az(
                 max_model_lag_rounds=int(max_model_lag_rounds),
                 traj_counter_start=traj_counter, game=game, device=device, recent=recent_games,
                 verify_models=verify_models, shard_inputs=shard_inputs,
+                verification_model=live_round["verification_model"] if live_round is not None else None,
             )
             ingested_shards = int(ing["shards_consumed"])
             ingested_evals = int(ing["ingested_evals"])
@@ -5351,7 +5369,9 @@ def train_gumbel_az(
             round_callback(int(r + 1), model, swa_params, buf, cb_entry)
 
         saved_now = False
-        if save_dir is not None and checkpoint_every > 0 and ((r + 1) % checkpoint_every == 0 or r == end_round - 1):
+        save_checkpoint = (live_round["upload_resume"] if live_round is not None else
+                           checkpoint_every > 0 and ((r + 1) % checkpoint_every == 0 or r == end_round - 1))
+        if save_dir is not None and save_checkpoint:
             _save_round_resume(r + 1)
             saved_now = True
 
@@ -5385,6 +5405,18 @@ def train_gumbel_az(
             if _is_main_thread and _prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, _prev_sigterm)
             raise SystemExit(75)
+
+        if live_round is not None:
+            cpu_rng = torch.get_rng_state()
+            np_rng = np.random.get_state()
+            cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+            wall_offset += perf_counter() - wall_start
+            live_round = yield {"history": history, "completed_rounds": r+1, "shard_verdicts":ing["shard_verdicts"]}
+            wall_start = perf_counter()
+            torch.set_rng_state(cpu_rng)
+            np.random.set_state(np_rng)
+            if cuda_rng is not None:
+                torch.cuda.set_rng_state(cuda_rng,device)
 
     if _is_main_thread and _prev_sigterm is not None:
         signal.signal(signal.SIGTERM, _prev_sigterm)

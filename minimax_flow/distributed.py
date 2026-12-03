@@ -303,6 +303,7 @@ def ingest_shards_for_round(
     verify_models=None,
     shard_inputs=None,
     recent=None,
+    verification_model=None,
 ) -> dict[str, Any]:
     """Verify each complete shard before changing the replay buffer."""
     started = perf_counter()
@@ -323,7 +324,8 @@ def ingest_shards_for_round(
 
     @lru_cache(maxsize=2)
     def load_model(r):
-        model, _, _ = _build_gumbel_model_and_eval(game, cfg, device)
+        with torch.random.fork_rng(devices=[device] if device.type=="cuda" else []):
+            model, _, _ = _build_gumbel_model_and_eval(game, cfg, device)
         model.load_state_dict(torch.load(verify_models[r], map_location="cpu", weights_only=True))
         return model.eval()
 
@@ -380,7 +382,7 @@ def ingest_shards_for_round(
                 arrays,
                 game,
                 cfg,
-                load_model,
+                verification_model or load_model,
                 recent,
                 check_level=lease.get("check_level", "normal"),
                 tau_play=cfg.tau_play_start if lease else meta["tau_play"],

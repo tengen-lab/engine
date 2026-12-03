@@ -58,7 +58,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     if let Some(dir) = &checkout {
         crate::config::check_checkout_version(dir)?;
     }
-    let reg = register_node(&client, &mut cfg, &opts.roles, opts.python_bin, external_engines).await?;
+    let requested = if opts.roles.is_empty() {vec![WorkerRole::Actor,WorkerRole::Evaluator,WorkerRole::Learner]} else {opts.roles.clone()};
+    let reg = register_node(&client, &mut cfg, &requested, opts.python_bin, external_engines).await?;
     cfg.save(opts.config_path)?;
 
     if reg.approval_status != "approved" {
@@ -78,6 +79,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
     }
 
+    let roles = if opts.roles.is_empty() {reg.allowed_roles} else {opts.roles.clone()};
     let node_id = reg.node_id;
     let driver = match opts.driver_kind {
         "pytorch" => {
@@ -85,13 +87,13 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             AnyDriver::PyTorch(crate::driver::PyTorchEngineDriver {
                 python_bin: opts.python_bin.to_string(),
                 engines: opts.engines.clone(),
-                engine_dir: ed,
+                executor:Default::default(), engine_dir: ed,
                 device: opts.device.to_string(),
                 node_id: node_id.clone(),
             })
         }
         "rust-rollout" | "rust_rollout" => AnyDriver::RustRollout(crate::driver::RustRolloutDriver {
-            node_id: node_id.clone(),
+            sessions:Default::default(), node_id: node_id.clone(),
         }),
         other => {
             return Err(anyhow!(
@@ -113,7 +115,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         node_id = %node_id,
         hub = %cfg.hub_url,
         driver = %driver.driver_name(),
-        roles = ?opts.roles,
+        roles = ?roles,
         "Worker online and polling for tasks"
     );
 
@@ -131,8 +133,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let lease_url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
         let req = TaskLeaseRequest {
             node_id: node_id.clone(),
-            local_resumes: if opts.roles.contains(&WorkerRole::Learner) {crate::artifacts::list_resumes(&cfg.work_dir).await?} else {vec![]},
-            roles: opts.roles.clone(),
+            live_sessions: driver.live_sessions().await,
+            roles: roles.clone(),
             games: games_filter.clone(),
             run_id: opts.run_id.clone(),
             driver: driver.driver_name().to_string(),
@@ -187,18 +189,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             "Leased task"
         );
 
-        let res = match run_leased_task(&client, &cfg, &node_id, &driver, &lease).await {
-            Ok(report) => {
-                let result = complete_lease(&client,&cfg,&node_id,&lease.lease_id,report).await;
-                if result.is_ok() {
-                    if let tengen_protocol::TaskPayload::LearnRound {run,resume_sha256:Some(prev),..}=&lease.payload {
-                        if let Err(e)=crate::artifacts::forget_resume(&cfg.work_dir,&run.id,prev).await {
-                            tracing::warn!("Could not retire previous local resume: {e}");
-                        }
-                    }
-                }
-                result
-            },
+        let res = match run_leased_task(&client, &cfg, &node_id, &driver, &lease,shutdown_rx.clone()).await {
+            Ok(report) => complete_lease(&client,&cfg,&node_id,&lease.lease_id,report).await,
             Err(err) => Err(err),
         };
         // Inputs and outputs of a round can be gigabytes; everything worth keeping is in the cache or on the Hub.
@@ -242,6 +234,7 @@ async fn run_leased_task(
     node_id: &str,
     driver: &AnyDriver,
     lease: &TaskLease,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<CompletionReport> {
     let (prog_tx, prog_rx) = watch::channel(ProgressSample::default());
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -293,6 +286,7 @@ async fn run_leased_task(
     );
 
     let outcome = tokio::select! {
+        _ = shutdown.changed() => Err(anyhow!("Client shutting down")),
         res = exec_fut => res,
         _ = async {
             loop {
@@ -307,6 +301,7 @@ async fn run_leased_task(
     };
 
     hb_handle.abort();
+    if *shutdown.borrow() || *cancel_rx.borrow() {driver.cancel().await;}
     outcome
 }
 

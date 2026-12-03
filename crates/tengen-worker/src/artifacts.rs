@@ -1,11 +1,11 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::Result;
 use reqwest::Client;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use tengen_protocol::{ArtifactDownload, ArtifactKind, LocalResume};
+use tengen_protocol::{ArtifactDownload, ArtifactKind};
 
-use crate::cache::{ensure_downloaded, sha256_file};
+use crate::cache::ensure_downloaded;
 
 pub const MODEL_LIMIT: u64 = 2 << 30;
 pub const RESUME_LIMIT: u64 = 16 << 30;
@@ -160,138 +160,28 @@ pub async fn download_model(
     unpack(&wire, raw, ArtifactKind::ActorModel, MODEL_LIMIT).await
 }
 
-fn resume_path(work: &Path, run: &str, digest: &str) -> Result<PathBuf> {
-    anyhow::ensure!(
-        !run.is_empty()
-            && !run.starts_with('.')
-            && run
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
-        "invalid run id"
-    );
-    anyhow::ensure!(
-        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid resume SHA-256"
-    );
-    Ok(work.join("resumes").join(run).join(format!("{digest}.zst")))
-}
-
-pub async fn keep_resume(work: &Path, run: &str, wire: &Path) -> Result<String> {
-    let (digest, _) = sha256_file(wire).await?;
-    let path = resume_path(work, run, &digest)?;
-    tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-    match tokio::fs::hard_link(wire, &path).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            anyhow::ensure!(
-                sha256_file(&path).await?.0 == digest,
-                "existing local resume is corrupt"
-            );
-        }
-        Err(e) => return Err(e.into()),
-    }
-    Ok(digest)
-}
-
-pub async fn forget_resume(work: &Path, run: &str, digest: &str) -> Result<()> {
-    let path = resume_path(work, run, digest)?;
-    match tokio::fs::remove_file(path).await {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => Ok(result?),
-    }
-}
-
-pub async fn list_resumes(work: &Path) -> Result<Vec<LocalResume>> {
-    let mut runs = match tokio::fs::read_dir(work.join("resumes")).await {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e.into()),
-    };
-    let mut resumes = Vec::new();
-    while let Some(run) = runs.next_entry().await? {
-        if !run.file_type().await?.is_dir() {
-            continue;
-        }
-        let run_id = run.file_name().to_string_lossy().into_owned();
-        let mut files = tokio::fs::read_dir(run.path()).await?;
-        while let Some(file) = files.next_entry().await? {
-            let path = file.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("zst") {
-                continue;
-            }
-            let expected = path.file_stem().unwrap().to_string_lossy();
-            if let Ok((sha256, _)) = sha256_file(&path).await {
-                if sha256 == expected {
-                    resumes.push(LocalResume {
-                        run_id: run_id.clone(),
-                        sha256,
-                    });
-                    continue;
-                }
-            }
-            tracing::warn!(%run_id, "Removing unreadable local resume");
-            tokio::fs::remove_file(&path).await?;
-        }
-    }
-    Ok(resumes)
-}
-
-pub async fn restore_resume(
-    work: &Path,
-    run: &str,
-    expected: Option<&str>,
-    remote: Option<&ArtifactDownload>,
+pub async fn download_resume(
     client: &Client,
     hub: &str,
     cache: &Path,
+    source: Option<&ArtifactDownload>,
     raw: &Path,
 ) -> Result<Option<PathBuf>> {
-    let Some(digest) = expected else {
-        anyhow::ensure!(remote.is_none(), "resume URL without a fingerprint");
+    let Some(source) = source else {
         return Ok(None);
     };
-    let local = resume_path(work, run, digest)?;
-    let present = tokio::fs::try_exists(&local).await?;
-    let wire = if present {
-        local.clone()
-    } else {
-        let source = remote.context("Expected local resume is missing")?;
-        anyhow::ensure!(
-            source.sha256.as_deref() == Some(digest),
-            "leased resume fingerprints disagree"
-        );
-        let wire = raw.with_added_extension("zst");
-        let (_, size) = ensure_downloaded(
-            client,
-            hub,
-            cache,
-            &source.url,
-            Some(digest),
-            source.size_bytes,
-            &wire,
-        )
-        .await?;
-        anyhow::ensure!(
-            Some(size) == source.size_bytes,
-            "downloaded resume size mismatch"
-        );
-        wire
-    };
-    if present && !matches!(sha256_file(&local).await,Ok((h,_)) if h==digest) {
-        forget_resume(work, run, digest).await?;
-        return Err(anyhow!(
-            "Local resume fingerprint mismatch; removed damaged copy"
-        ));
-    }
-    if let Err(e) = unpack(&wire, raw, ArtifactKind::Resume, RESUME_LIMIT).await {
-        if present && e.is::<Corrupt>() {
-            forget_resume(work, run, digest).await?;
-        }
-        return Err(e);
-    }
-    if !present {
-        keep_resume(work, run, &wire).await?;
-    }
+    let wire = raw.with_added_extension("zst");
+    ensure_downloaded(
+        client,
+        hub,
+        cache,
+        &source.url,
+        source.sha256.as_deref(),
+        source.size_bytes,
+        &wire,
+    )
+    .await?;
+    unpack(&wire, raw, ArtifactKind::Resume, RESUME_LIMIT).await?;
     Ok(Some(raw.to_owned()))
 }
 
@@ -330,7 +220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_decompression_and_damaged_local_resume() {
+    async fn bounded_decompression_and_resume_roundtrip() {
         let temp = tempfile::tempdir().unwrap();
         let (raw, wire, out) = (
             temp.path().join("raw"),
@@ -344,35 +234,9 @@ mod tests {
             .unwrap_err()
             .is::<Corrupt>());
         assert!(!out.exists());
-        let hash = keep_resume(temp.path(), "run", &wire).await.unwrap();
-        assert_eq!(list_resumes(temp.path()).await.unwrap()[0].sha256, hash);
-        let client = Client::new();
-        restore_resume(
-            temp.path(),
-            "run",
-            Some(&hash),
-            None,
-            &client,
-            "",
-            temp.path(),
-            &out,
-        )
-        .await
-        .unwrap();
+        unpack(&wire, &out, ArtifactKind::Resume, RESUME_LIMIT)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(out).unwrap(), std::fs::read(raw).unwrap());
-        std::fs::write(resume_path(temp.path(), "run", &hash).unwrap(), b"changed").unwrap();
-        assert!(restore_resume(
-            temp.path(),
-            "run",
-            Some(&hash),
-            None,
-            &client,
-            "",
-            temp.path(),
-            &temp.path().join("bad")
-        )
-        .await
-        .is_err());
-        assert!(list_resumes(temp.path()).await.unwrap().is_empty());
     }
 }

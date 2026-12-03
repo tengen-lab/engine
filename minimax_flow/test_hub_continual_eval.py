@@ -148,7 +148,7 @@ def _run_meta(game: str, arm: str, **kw) -> dict:
 def _learn_task(root: Path, run: dict, **kw) -> dict:
     return {
         "kind": "learn_round", "run": run, "node_id": "n", "device": "cpu", "from_round": 0, "target_round": 1,
-        "shards": [], "verify_models": [], "resume_path": None,
+        "shards": [], "verify_models": [], "resume_path": None,"upload_resume":True,"session_id":None,
         "output_actor_model_path": str(root / "actor.pt"), "output_resume_path": str(root / "resume.pt"),
         "config_overrides": {}, **kw,
     }  # fmt: skip
@@ -173,7 +173,7 @@ class HubContinualConfigTests(unittest.TestCase):
                 m_script = st.enter_context(_capture(scale, "train_gumbel_az"))
                 with self.assertRaises(_Captured):
                     scale.run_train(args, CPU)
-                m_hub = st.enter_context(_capture(hub, "train_gumbel_az"))
+                m_hub = st.enter_context(_capture(hub, "train_gumbel_rounds"))
                 with self.assertRaises(_Captured):
                     hub._handle_learn(_learn_task(root, _run_meta(game, arm)), CPU)
 

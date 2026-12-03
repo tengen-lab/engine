@@ -210,7 +210,7 @@ pub enum TaskPayload {
         shards: Vec<ShardInput>,
         resume_download: Option<ArtifactDownload>,
         upload_resume: bool,
-        resume_sha256: Option<String>,
+        session_id: Option<String>,
         config_overrides: Value,
     },
 }
@@ -225,14 +225,16 @@ pub struct TaskLease {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LocalResume {
+pub struct LiveSession {
     pub run_id: String,
-    pub sha256: String,
+    pub session_id: String,
+    pub round: i64,
+    pub epoch: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskLeaseRequest {
-    pub local_resumes: Vec<LocalResume>,
+    pub live_sessions: Vec<LiveSession>,
     pub node_id: String,
     pub roles: Vec<WorkerRole>,
     pub games: Vec<String>,
@@ -329,7 +331,7 @@ pub enum CompletionReport {
         wall_sec: f64,
     },
     LearnDone {
-        resume_sha256: String,
+        session_id: String,
         from_round: i64,
         new_round: i64,
         evals_added: i64,
