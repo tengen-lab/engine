@@ -3,6 +3,9 @@
 from collections import Counter
 from contextvars import ContextVar
 import math
+import tempfile
+from time import perf_counter
+from collections import defaultdict
 
 import numpy as np
 import torch
@@ -55,7 +58,7 @@ def forward(game, cfg, model, states, precision, *, leaf=False):
         device.type, dtype=dtype if dtype != torch.float32 else torch.bfloat16, enabled=dtype != torch.float32
     ):
         low = _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
-    high = _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
+    high = low if dtype == torch.float32 else _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
     result = []
     for i in range(len(states)):
 
@@ -189,17 +192,7 @@ class SearchTree:
                 )
         self.game, self.cfg = game, cfg
 
-    def complete(self, model, root_output, precision):
-        leaves = [i for i, n in enumerate(self.nodes) if i and not n.is_terminal]
-        outputs = {0: root_output}
-        for start in range(0, len(leaves), 32):
-            ids = leaves[start : start + 32]
-            outputs.update(
-                zip(
-                    ids,
-                    forward(self.game, self.cfg, model, [self.nodes[i].state for i in ids], precision, leaf=True),
-                )
-            )
+    def backup(self, outputs):
         delta = max(o[3] for o in outputs.values())
         for i in reversed(range(len(self.nodes))):
             nd = self.nodes[i]
@@ -303,7 +296,6 @@ def fast_p(game, cfg, st, action, ply, lp, tau, rng, delta):
 
 
 def unpack_games(arrays, game, cfg):
-    games = []
     offsets = dict(moves=0, steps=0, edges=0, policies=0)
 
     def take(name, n):
@@ -364,64 +356,69 @@ def unpack_games(arrays, game, cfg):
             st = game.step(st, act)
         term = game.terminal_value(st)
         require(term is not None and term == result, "incomplete game or incorrect terminal result")
-        games.append((steps, st, rule, label, result, digest))
+        yield steps, st, rule, label, result, digest
     require(all(len(arrays[k]) == off for k, off in offsets.items()), "unreferenced records at end of shard")
-    return games
 
 
-def verify_games(arrays, game, cfg, load_model, recent, *, check_level, tau_play, rng):
+def verify_games(arrays, game, cfg, load_model, recent, *, check_level, tau_play, rng, stage_batch=None):
     errors = {"max_ratio": 0.0, "reason": None}
     token = _numeric.set(errors)
     try:
-        return _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, rng, errors)
+        with tempfile.TemporaryFile() as predictions:
+            return _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, rng, errors, predictions, stage_batch)
     finally:
         _numeric.reset(token)
 
 
-def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, rng, errors):
-    games = unpack_games(arrays, game, cfg)
-    all_steps = [step for steps, *_ in games for step in steps]
-    root_outputs = {}
-    for r, precision in sorted({(step[0], step[5]) for step in all_steps}):
-        group = [(i, s[1]) for i, s in enumerate(all_steps) if (s[0], s[5]) == (r, precision)]
-        model = load_model(r)
-        for start in range(0, len(group), 32):
-            chunk = group[start : start + 32]
-            root_outputs.update(
-                zip([i for i, _ in chunk], forward(game, cfg, model, [st for _, st in chunk], precision))
-            )
+def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, rng, errors, predictions, stage_batch):
+    root_seconds = tree_seconds = research_seconds = 0.0
+    n_trees = 0
+    # The tolerance and audit draw belong to the whole shard. Spool only legal
+    # root predictions while replaying one game at a time, then check with that tolerance.
+    new_steps = np.zeros(len(arrays["steps"]), dtype=bool)
     shard_delta = {}
-    for i, (_, _, _, delta) in root_outputs.items():
-        precision = all_steps[i][5]
-        shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
-    new_steps = set()
     seen = set()
     offset = 0
-    for steps, *_, digest in games:
+    for steps, *_, digest in unpack_games(arrays, game, cfg):
         if digest not in recent and digest not in seen:
-            new_steps.update(range(offset, offset + len(steps)))
+            new_steps[offset:offset + len(steps)] = True
             seen.add(digest)
         offset += len(steps)
-    full_steps = sorted(i for i in new_steps if all_steps[i][4])
-    fast_steps = sorted(i for i in new_steps if not all_steps[i][4])
+        started = perf_counter()
+        roots = [None] * len(steps)
+        for r, precision in sorted({(s[0], s[5]) for s in steps}):
+            indices = [i for i, s in enumerate(steps) if (s[0], s[5]) == (r, precision)]
+            model = load_model(r)
+            for start in range(0, len(indices), 256):
+                chunk = indices[start:start + 256]
+                for i, (lp, value, draw, delta) in zip(chunk, forward(game, cfg, model, [steps[i][1] for i in chunk], precision)):
+                    shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
+                    roots[i] = np.append(lp, (value, draw)).tobytes()
+        predictions.writelines(roots)
+        root_seconds += perf_counter() - started
+    predictions.seek(0)
+    full_steps = np.flatnonzero(new_steps & (arrays["steps"]["mode"] != 0))
+    fast_steps = np.flatnonzero(new_steps & (arrays["steps"]["mode"] == 0))
     multiplier = 4 if check_level == "high" else 1
     research = set(rng.choice(full_steps, min(multiplier, len(full_steps)), replace=False).tolist())
     fast_sample = set(rng.choice(fast_steps, min(multiplier, len(fast_steps)), replace=False).tolist())
-    audit_count = min(len(full_steps), multiplier * max(4, math.ceil(len(full_steps) / 16)))
+    audit_count = min(len(full_steps), multiplier * min(64, max(4, math.ceil(len(full_steps) / 16))))
     remainder = sorted(set(full_steps) - research)
     audited = research | set(rng.choice(remainder, audit_count - len(research), replace=False).tolist())
     batches, p_values, outcomes, digests = [], [], Counter(), []
     verified = roots = index = 0
     lengths, ends = [], []
     rows_submitted = fast_steps = skips = 0
-    for steps, terminal, rule, source, result, digest in games:
-        include = index in new_steps
+    for steps, terminal, rule, source, result, digest in unpack_games(arrays, game, cfg):
+        pending = defaultdict(list)
+        include = new_steps[index]
         sl = _new_sp_slot(steps[0][1], steps[0][3])
         for r, st, act, ply, mode, precision, edges, inode, sparse, inner, value, weight in steps:
-            lp, raw, draw, _ = root_outputs[index]
             delta = shard_delta[precision]
             errors["precision"] = getattr(torch, precision)
             mask = game.legal_mask(st)
+            output = np.frombuffer(predictions.read(8 * (int(mask.sum()) + 2)), dtype=np.float64)
+            lp, raw, draw = output[:-2], output[-2], output[-1]
             model = load_model(r)
             work = kl = 0.0
             pi = np.empty(0, np.float32)
@@ -457,27 +454,17 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
                         ipi = checked_policy(inner, imask)
                     subset = sparse.astype(float)
                     identifiable = tree.root_estimate(subset, value, (lp, raw, draw, delta))
+                    if identifiable:
+                        work = _compute_root_ews_log_work(tree, subset, value)
                     if index in audited or not identifiable:
-                        delta = tree.complete(model, (lp, raw, draw, delta), precision)
-                        predicted, pred_pi, _ = _compute_v_mix_and_completed(
-                            root, cfg.c_visit, cfg.c_scale, cfg.use_proof_bounds
-                        )
-                        close(value, predicted, delta, cfg, "tree value")
-                        scale = 1 + abs((cfg.c_visit + max(root.visits)) * cfg.c_scale)
-                        close(subset, pred_pi, delta, cfg, "tree policy", factor=scale)
-                        if inode:
-                            cv = cfg.c_visit * (
-                                elig[inode] / sum(root.visits) if cfg.intra_scale_mode == "prop" else 1
-                            )
-                            _, pred_inner, _ = _compute_v_mix_and_completed(
-                                inside, cv, cfg.c_scale, cfg.use_proof_bounds
-                            )
-                            close(ipi[imask], pred_inner, delta, cfg, "intra policy", factor=scale)
-                    work = _compute_root_ews_log_work(tree, subset, value)
+                        pending[r, precision].append((tree, {0: (lp, raw, draw, delta)}, inode, subset, ipi,
+                                                        value, identifiable, len(sl["log_work"])))
                     pos = subset > 1e-8
                     kl = np.clip(np.sum(subset[pos] * (np.log(subset[pos]) - lp[pos])), 0, 5)
                     if index in research:
+                        started = perf_counter()
                         p_values.append(search_p(game, cfg, model, st, act, pi, value, rng, precision))
+                        research_seconds += perf_counter() - started
             else:
                 require(len(edges) == 0, "fast move contains search tree")
                 verified += int(include)
@@ -504,11 +491,38 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
             ):
                 sl[k].append(item)
             index += 1
+        started = perf_counter()
+        for (r, precision), trees in pending.items():
+            model = load_model(r)
+            leaves = [(outputs, i, n.state) for tree, outputs, *_ in trees
+                      for i, n in enumerate(tree.nodes) if i and not n.is_terminal]
+            for start in range(0, len(leaves), 256):
+                chunk = leaves[start:start + 256]
+                for (outputs, i, _), out in zip(chunk, forward(game, cfg, model, [x[2] for x in chunk], precision, leaf=True)):
+                    outputs[i] = out
+            errors["precision"] = getattr(torch, precision)
+            for tree, outputs, inode, subset, ipi, value, identifiable, j in trees:
+                delta = tree.backup(outputs)
+                root = tree.nodes[0]
+                predicted, pred_pi, _ = _compute_v_mix_and_completed(root, cfg.c_visit, cfg.c_scale, cfg.use_proof_bounds)
+                close(value, predicted, delta, cfg, "tree value")
+                scale = 1 + abs((cfg.c_visit + max(root.visits)) * cfg.c_scale)
+                close(subset, np.asarray(pred_pi), delta, cfg, "tree policy", factor=scale)
+                if inode:
+                    inner = tree.nodes[inode]
+                    cv = cfg.c_visit * (sum(inner.visits) / sum(root.visits) if cfg.intra_scale_mode == "prop" else 1)
+                    _, pred_inner, _ = _compute_v_mix_and_completed(inner, cv, cfg.c_scale, cfg.use_proof_bounds)
+                    close(ipi[game.legal_mask(inner.state)], pred_inner, delta, cfg, "intra policy", factor=scale)
+                if not identifiable:
+                    sl["log_work"][j] = _compute_root_ews_log_work(tree, subset, value)
+            n_trees += len(trees)
+        tree_seconds += perf_counter() - started
         rows_submitted += len(steps) if cfg.train_fast_value_field else sum(sl["is_full"])
         if not include:
             skips += 1
             continue
-        batches.append(finished_game_rows(game, cfg, sl, terminal))
+        batch = finished_game_rows(game, cfg, sl, terminal)
+        batches.append(stage_batch(batch) if stage_batch is not None else batch)
         length = steps[-1][3] + 1
         lengths.append(length)
         ends.append(int(game.piece_count(terminal)))
@@ -530,7 +544,7 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
         for r, rule in sorted({(r, rule) for r, rule, _ in outcomes})
     ]
     evidence = [p_to_e(p) for p in p_values]
-    if new_steps:
+    if new_steps.any():
         evidence.append(50.0 if errors["reason"] else 0.5 / 0.99)
     log_e = math.log(sum(evidence) / len(evidence)) if evidence else None
     return (
@@ -538,9 +552,11 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
         digests,
         dict(evals_verified=verified, games_verified=len(digests), log_e=log_e, outcomes=distribution),
         dict(
+            verify_forward_sec=root_seconds, verify_tree_sec=tree_seconds, verify_research_sec=research_seconds,
+            spotcheck_moves=len(audited), trees_recomputed=n_trees,
             root_evals=roots,
             leaf_evals=verified - roots,
-            sp_steps=len(new_steps),
+            sp_steps=int(new_steps.sum()),
             sp_fast_steps=fast_steps,
             rows_submitted=rows_submitted,
             duplicates=skips,

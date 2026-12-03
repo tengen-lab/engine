@@ -14,22 +14,33 @@ from scripts import run_hub_task as hub
 
 class HubSessions(unittest.TestCase):
     def test_resident_and_checkpoint_resume_match_bit_for_bit(self):
-        run = _run_meta("othello4", "mini", evals_per_round=160)
-        opts = {"n_parallel_sp": 2, "n_evals_full": 4, "train_steps_per_round": 2}
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = {"n_parallel_sp": 2, "n_evals_full": 4}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
 
+            fixtures = {}
             def train(resident):
                 executor = hub.HubExecutor()
                 token = hub._active.set(executor if resident else None)
+                run["sample_credit"] = 0
                 ckpt = None
                 live = None
                 try:
                     for r in range(1, 5):
                         directory = root / str(resident) / str(r)
+                        if not resident and r > 1:
+                            play = _selfplay_task(root, run, ckpt.parent / "actor.pt", f"sample{r}", model_round=r-1,
+                                                  target_evals=1300, config_overrides=opts)
+                            res = hub._handle_selfplay(play, torch.device("cpu"))
+                            fixtures[r] = dict(shard_id=f"s{r}", path=play["output_shard_path"], model_round=r-1,
+                                               producer_epoch=0, target_evals=1300,
+                                               **{k:res[k] for k in ("rows_count","model_rounds","evals_spent")})
                         task = _learn_task(
                             directory,
                             run,
+                            shards=[fixtures[r]] if r>1 else [],
+                            verify_models=[dict(round=r-1,path=str(ckpt.parent/"actor.pt"))] if r>1 else [],
                             from_round=r - 1,
                             target_round=r,
                             resume_path=ckpt if not resident else None,
@@ -38,6 +49,8 @@ class HubSessions(unittest.TestCase):
                             config_overrides=opts,
                         )
                         result = hub._handle_learn(task, torch.device("cpu"))
+                        earned = run["sample_credit"] + result["rows_added"] * run["reuse"]
+                        run["sample_credit"] = min(run["samples_per_round"], earned - result["samples_trained"])
                         live = result["session_id"]
                         ckpt = directory / "resume.pt"
                         self.assertEqual(ckpt.exists(), task["upload_resume"])
@@ -48,8 +61,9 @@ class HubSessions(unittest.TestCase):
                     hub._active.reset(token)
 
             cold, live = train(False), train(True)
-            for slot in live["sp_slots"]:
-                self.assertTrue(all(n >= 0 for n in slot["rounds"][slot["start_ply"]:] ))
+            self.assertGreater(live["train_root_rows"],0)
+            self.assertEqual(live["sp_slots"], [])
+            self.assertNotIn("rgsc_pool", live)
 
             def same(a, b):
                 if torch.is_tensor(a):
@@ -73,7 +87,6 @@ class HubSessions(unittest.TestCase):
                 "scaler",
                 "buf",
                 "sp_slots",
-                "rgsc_pool",
                 "torch_rng_state",
                 "gen_rng_state",
                 "loop_depth_rng_state",
@@ -87,8 +100,8 @@ class HubSessions(unittest.TestCase):
     def test_fifty_actor_tasks_one_process(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            run = _run_meta("othello4", "mini", evals_per_round=160)
-            opts = {"n_parallel_sp": 2, "n_evals_full": 4, "train_steps_per_round": 2}
+            run = _run_meta("othello4", "mini", samples_per_round=512)
+            opts = {"n_parallel_sp": 2, "n_evals_full": 4}
             hub._handle_learn(_learn_task(root, run, config_overrides=opts), torch.device("cpu"))
             process = subprocess.Popen(
                 [sys.executable, "-u", hub.__file__],
@@ -133,8 +146,8 @@ class HubSessions(unittest.TestCase):
                 process.stdout.close()
 
     def test_discard_one_session_then_recover_from_process_loss(self):
-        run = _run_meta("othello4", "mini", evals_per_round=96)
-        opts = {"n_parallel_sp": 1, "n_evals_full": 4, "train_steps_per_round": 1}
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = {"n_parallel_sp": 1, "n_evals_full": 4}
 
         def start():
             proc = subprocess.Popen(

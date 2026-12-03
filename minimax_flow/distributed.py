@@ -1,6 +1,7 @@
 """Decoupled Actor-Learner-Evaluator orchestration for scaling multi-game self-play and evaluation."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import fcntl
 import gzip
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
 from typing import Any
 import uuid
 import zipfile
@@ -25,7 +27,7 @@ import numpy as np
 import torch
 
 from minimax_flow.games import Game, GAMES
-from minimax_flow.shard_records import encode, read_shard, trim_recent_games
+from minimax_flow.shard_records import MAX_HUB_ROOTS, max_game_plies, encode, read_shard, trim_recent_games
 from minimax_flow.shard_verification import verify_games
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
@@ -263,6 +265,8 @@ def _zero_ingest_stats(traj_counter: int) -> dict[str, Any]:
         "sp_steps": 0,
         "sp_fast_steps": 0,
         "n_trajs_added": 0,
+        "verify_forward_sec": 0.0, "verify_tree_sec": 0.0, "verify_research_sec": 0.0,
+        "spotcheck_moves": 0, "trees_recomputed": 0,
         "new_traj_counter": int(traj_counter),
         "sp_vol_term": 0,
         "sp_lt60": 0,
@@ -335,7 +339,22 @@ def ingest_shards_for_round(
         match = re.match(r"shard_r([0-9]+)_", path.name)
         return -int(match[1]) if match else 0, path.name
 
-    for path in sorted((p for p in spool.incoming_dir.glob("*.npz") if not p.name.startswith(".")), key=priority):
+    def files():
+        for path in sorted((p for p in spool.incoming_dir.glob("*.npz") if not p.name.startswith(".")), key=priority):
+            with tempfile.TemporaryFile(dir=spool.root) if shard_inputs is not None else nullcontext() as stage:
+                yield path, stage
+
+    for path, stage in files():
+        def stage_batch(batch):
+            if batch is None:
+                return None
+            offset = stage.tell()
+            keys = [key for key, value in batch.items() if value is not None]
+            np.save(stage, keys, allow_pickle=False)
+            for key in keys:
+                np.save(stage, batch[key], allow_pickle=False)
+            return offset
+
         lease = shard_inputs[path.name] if shard_inputs is not None else {}
         verdict = dict(
             shard_id=lease.get("shard_id", path.name),
@@ -375,6 +394,8 @@ def ingest_shards_for_round(
                 raise ValueError("invalid producing round")
             if lease and rounds != [r]:
                 raise ValueError("Hub games must use only the leased model round")
+            if lease and meta["rows"] != lease["rows_count"]:
+                raise ValueError("leased rows_count differs from shard")
             if lease and meta["evals"] != lease["evals_spent"]:
                 raise ValueError("reported evaluations differ from leased shard")
             if current_round - r > max_model_lag_rounds or any(t not in verify_models for t in rounds):
@@ -387,6 +408,7 @@ def ingest_shards_for_round(
                 verification_model or load_model,
                 recent,
                 check_level=lease.get("check_level", "normal"),
+                stage_batch=stage_batch if stage is not None else None,
                 tau_play=cfg.tau_play_start if lease else meta["tau_play"],
                 rng=rng,
             )
@@ -404,7 +426,7 @@ def ingest_shards_for_round(
         if numeric_error:
             verdict.update(reason_code="numeric", reason=numeric_error, log_e=verified["log_e"])
             continue
-        if verified["games_verified"] and (
+        if shard_inputs is None and verified["games_verified"] and (
             out["ingested_evals"] >= target_evals
             or (
                 out["ingested_evals"]
@@ -415,6 +437,9 @@ def ingest_shards_for_round(
             continue
         for batch in batches:
             if batch is not None:
+                if stage is not None:
+                    stage.seek(batch)
+                    batch = {key: np.load(stage, allow_pickle=False) for key in np.load(stage, allow_pickle=False)}
                 traj_counter += 1
                 buf.add_batch(**batch, traj_id=traj_counter)
         recent.update(dict.fromkeys(digests))
@@ -657,7 +682,9 @@ class SelfPlayActorWorker:
         while evals < self.evals_per_shard:
             remaining = self.evals_per_shard - evals
             wanted = max(1, round(remaining / estimated_cost)) if estimated_cost else 1
-            count = min(self.cfg.n_parallel_sp, wanted)
+            count = min(self.cfg.n_parallel_sp, wanted, (MAX_HUB_ROOTS - rows) // max_game_plies(self.game))
+            if count == 0:
+                break
             slots, opening_cost = self._open_games(count, complete=True)
             st = collect_gumbel_selfplay_batch(
                 self.game, self.cfg, self.eval_model, self.device, self.amp_dtype, slots,

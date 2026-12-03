@@ -213,6 +213,8 @@ pub async fn upload_wire(
     local_path: &Path,
 ) -> Result<()> {
     let (sha256, size_bytes) = sha256_file(local_path).await?;
+    if kind == ArtifactKind::Shard { anyhow::ensure!(size_bytes <= crate::artifacts::SHARD_WIRE_LIMIT, "shard exceeds 256 MiB"); }
+    if kind == ArtifactKind::Resume { anyhow::ensure!(size_bytes <= 4 << 30, "resume exceeds 4 GiB"); }
     let grant_url = format!(
         "{}/api/v1/tasks/{lease_id}/uploads",
         hub_url.trim_end_matches('/')

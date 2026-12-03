@@ -321,6 +321,19 @@ class ShardChecks(unittest.TestCase):
         self.assertLess(distance, critical)
         print(f"[complete lengths] n={len(lengths)}/{len(reference)} means={np.mean(lengths):.3f}/{np.mean(reference):.3f} KS={distance:.4f} critical={critical:.4f}")
 
+    def test_hub_root_limit_counts_actual_full_searches(self):
+        actor = self.worker(budget=100)
+        actor.maybe_reload_model()
+        path, _ = actor.run_complete_shard(20)
+        meta, data = read_shard(path,self.game,self.cfg,100,complete=True)
+        full = data["steps"][data["steps"]["mode"] != 0][:1]
+        self.assertEqual(len(full),1)
+        data["steps"] = np.repeat(full,65537)
+        meta["rows"] = 1
+        np.savez(path, meta_json=np.frombuffer(json.dumps(meta).encode(),np.uint8), **data)
+        with self.assertRaisesRegex(ValueError,"65536 full-search roots"):
+            read_shard(path,self.game,self.cfg,100000,complete=True)
+
     def test_regret_restart_uses_previous_round_as_fixed_opening(self):
         cfg = self.cfg
         cfg.rgsc_prob = 1

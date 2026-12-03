@@ -34,7 +34,7 @@ async fn download_shard(
     dest: &Path,
     raw_limit: u64,
 ) -> Result<bool> {
-    if !shard.sha256.as_deref().is_some_and(|s| s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit())) || shard.size_bytes.is_none() {
+    if !shard.sha256.as_deref().is_some_and(|s| s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit())) || !shard.size_bytes.is_some_and(|n| n <= crate::artifacts::SHARD_WIRE_LIMIT) {
         return Ok(false);
     }
     let wire = dest.with_added_extension("zst");
@@ -512,7 +512,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
                 "path": p,
                 "model_round": sh.model_round,
                 "actor_id": sh.actor_id, "node_id": sh.node_id, "target_evals": sh.target_evals,
-                "producer_epoch":sh.producer_epoch, "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent,
+                "producer_epoch":sh.producer_epoch, "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent, "rows_count":sh.rows_count,
             }));
         }
 
@@ -557,7 +557,8 @@ impl RuntimeDriver for PyTorchEngineDriver {
             new_round: res["new_round"].as_i64().unwrap_or(*target_round),
             evals_added: res["evals_added"].as_i64().unwrap_or(0),
             games_added: res["games_added"].as_i64().unwrap_or(0),
-            rows_added: res["rows_added"].as_i64().unwrap_or(0),
+            rows_added: serde_json::from_value(res["rows_added"].clone())?,
+            samples_trained: serde_json::from_value(res["samples_trained"].clone())?,
             flops_added: res["flops_added"].as_f64().unwrap_or(0.0),
             loss_total: res["loss_total"].as_f64().unwrap_or(0.0),
             loss_policy: res["loss_policy"].as_f64().unwrap_or(0.0),
@@ -1019,6 +1020,7 @@ impl RuntimeDriver for RustRolloutDriver {
             evals_added,
             games_added,
             rows_added,
+            samples_trained: 0,
             flops_added: (evals_added.max(1) as f64) * 1.0e8,
             loss_total,
             loss_policy,

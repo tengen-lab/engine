@@ -10,6 +10,13 @@ import zipfile
 import numpy as np
 
 SOURCES = ("initial", "random", "balanced", "book", "rgsc")
+MAX_HUB_ROOTS = 65_536
+
+
+def max_game_plies(game):
+    return getattr(game, "max_moves", 0) or (2 * game.n_cells + 2 if game.name.startswith("othello") else game.n_cells)
+
+
 PRECISIONS = ("float32", "bfloat16", "float16")
 DTYPES = {
     "meta_json": np.dtype("u1"),
@@ -102,9 +109,7 @@ def limits(game, cfg, target, *, complete=False):
     search = max(cfg.n_evals_full, cfg.n_evals_fast)
     # Last fast batch can promote every slot and every resulting new game can balance its opening.
     spent = target + parallel * (search + 1 + max(2, cfg.balanced_opening_candidates))
-    plies = getattr(game, "max_moves", 0) or (
-        2 * game.n_cells + 2 if game.name.startswith("othello") else game.n_cells
-    )
+    plies = max_game_plies(game)
     steps = spent + parallel * plies
     moves = steps + spent * max(plies, cfg.random_opening_max_plies)
     games = spent
@@ -121,7 +126,7 @@ def limits(game, cfg, target, *, complete=False):
         rounds=moves,
         steps=steps,
         edges=2 * search * steps,
-        policies=2 * game.n_actions * steps,
+        policies=2 * game.n_actions * (min(steps, MAX_HUB_ROOTS) if complete else steps),
     )
     return spent, {k: n * DTYPES[k].itemsize + 1024 for k, n in counts.items()}
 
@@ -227,4 +232,6 @@ def _read_shard(path, game, cfg, target, complete):
             raise ValueError(f"invalid {k}")
     if meta["evals"] > spent:
         raise ValueError(f"claimed {meta['evals']} evaluations exceeds {spent}")
+    if complete and (meta["rows"] > MAX_HUB_ROOTS or np.count_nonzero(arrays["steps"]["mode"]) > MAX_HUB_ROOTS):
+        raise ValueError("shard exceeds 65536 full-search roots")
     return meta, arrays

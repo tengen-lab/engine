@@ -210,9 +210,7 @@ def main():
             status="active",
             current_round=0,
             target_rounds=40,
-            evals_per_round=320,
-            evals_per_shard=160,
-            shards_per_round=2,
+            samples_per_round=512, reuse=4, sample_credit=0,
             milestone_interval=8,
             max_model_lag_rounds=4,
             total_evals=0,
@@ -220,7 +218,7 @@ def main():
             total_rows=0,
             epoch=0,
         )
-        overrides = dict(n_parallel_sp=2, n_evals_full=4, train_steps_per_round=2)
+        overrides = dict(n_parallel_sp=2, n_evals_full=4)
 
         procs = {}
         logs = {}

@@ -8,6 +8,7 @@ use tengen_protocol::{ArtifactDownload, ArtifactKind};
 use crate::cache::ensure_downloaded;
 
 pub const MODEL_LIMIT: u64 = 2 << 30;
+pub const SHARD_WIRE_LIMIT: u64 = 256 << 20;
 pub const RESUME_LIMIT: u64 = 16 << 30;
 const BLOCK: usize = 64 * 1024;
 

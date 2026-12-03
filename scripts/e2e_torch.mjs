@@ -42,8 +42,8 @@ const admin = await login("admin@tengen.local", "Admin"), bob = await login("bob
 await req("/api/v1/admin/users/" + bob.user.id + "/approve", { cookie: admin.cookie, body: { approval_status: "approved" } });
 const keyOf = async (u) => (await req("/api/v1/account/keys", { cookie: u.cookie, body: { name: "k" } })).d.key;
 const ak = await keyOf(admin), bk = await keyOf(bob);
-let run = (await req("/api/v1/admin/runs", { cookie: admin.cookie, body: { title: "e2e", game: "othello8", arm: "mini", target_rounds: 0, evals_per_round: 1536, evals_per_shard: 768, shards_per_round: 2, milestone_interval: 4, max_model_lag_rounds: 4,
-  config_overrides: { train_steps_per_round: 4, n_parallel_sp: 8, n_evals_full: 8, compile_eval: "off", eval_mcts_evals: 8, eval_pairs: 2 } } })).d.run;
+let run = (await req("/api/v1/admin/runs", { cookie: admin.cookie, body: { title: "e2e", game: "othello8", arm: "mini", target_rounds: 0, samples_per_round: 8192, reuse: 4, milestone_interval: 4, max_model_lag_rounds: 4,
+  config_overrides: { n_parallel_sp: 64, n_evals_full: 8, compile_eval: "off", eval_mcts_evals: 8, eval_pairs: 2 } } })).d.run;
 log("run", run.id, DIR);
 const sql = (statement) => JSON.parse(execFileSync(join(HUB, "node_modules/.bin/wrangler"),
   ["d1", "execute", "tengen-hub", "--local", "--persist-to", DIR, "--json", "--command", statement],
@@ -129,8 +129,8 @@ r = await runRow(); log("final round", r.current_round, "epoch", r.epoch);
 // Keep four independent contributors active on the same open-ended line.
 run = (await req("/api/v1/admin/runs", {cookie: admin.cookie, body:{
   title:"four simultaneous actors", game:"othello8", arm:"mini", target_rounds:0,
-  evals_per_round:8192, evals_per_shard:2048, shards_per_round:4, max_model_lag_rounds:4, milestone_interval:4,
-  config_overrides:{train_steps_per_round:4, n_parallel_sp:8, n_evals_full:8, compile_eval:"off", eval_mcts_evals:8, eval_pairs:2}
+  samples_per_round:32768, reuse:4, max_model_lag_rounds:4, milestone_interval:4,
+  config_overrides:{n_parallel_sp:64, n_evals_full:8, compile_eval:"off", eval_mcts_evals:8, eval_pairs:2}
 }})).d.run;
 const keys = [];
 for (let i=0; i<4; i++) {

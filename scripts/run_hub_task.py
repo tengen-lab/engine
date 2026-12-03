@@ -75,19 +75,20 @@ class HubExecutor:
     def model(self, setup, path, device, digest):
         start = perf_counter()
         key = (setup.game.name, repr(setup.cfg), str(device))
-        previous, model = self.models.get(key, (None, None))
+        previous, model, compiled = self.models.get(key, (None, None, None))
         if model is None:
             # Keep at most one reconstructible model of each device type.
             for old in [k for k in self.models if k[-1] == str(device)]:
                 del self.models[old]
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-                model = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)[0].eval()
+                model, compiled, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)
+                model.eval()
         if not digest or previous != digest:
             sd = torch.load(path, map_location="cpu", weights_only=True)
             model.load_state_dict(sd, strict=True, assign=False)
-        self.models[key] = (digest, model)
+        self.models[key] = (digest, model, compiled)
         self.load_sec += perf_counter() - start
-        return model
+        return compiled
 
 
 _active = ContextVar("hub_executor", default=None)
@@ -135,7 +136,6 @@ _SMALL_ARMS: dict[str, dict[str, Any]] = {
 # `config_overrides` keys -> scale-script flags. Anything else is rejected, so that a typo or a retired key
 # (static openings, fixed LR horizons) cannot silently train a different recipe.
 _TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
-    "train_steps_per_round": "--train-steps",
     "n_parallel_sp": "--n-parallel-sp",
     "n_evals_full": "--n-evals-full",
     "root_buf_cap": "--root-buf-cap",
@@ -196,13 +196,7 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
         raise ValueError(f"Unsupported game {game_name!r}; known: {sorted(GAMES)}")
 
     rounds, _ = scale.resolve_round_horizon(args)
-    if "train_steps_per_round" in overrides:
-        train_steps = int(args.train_steps)
-    else:
-        # The recipe fixes trained rows per new evaluation, so steps follow the run's round size.
-        train_steps = max(
-            1, round(int(args.train_steps) * int(run["evals_per_round"]) / int(args.evals_per_round))
-        )
+    train_steps = run["samples_per_round"] // (cfg.node_batch_size + cfg.td_batch_size)
     return RunSetup(game=GAMES[game_name], cfg=cfg, save_tag=save_tag, rounds=rounds, train_steps=train_steps)
 
 
@@ -335,7 +329,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             not previous
             or previous["descriptor"] != expected
             or previous["recipe"]
-            != (repr(cfg), run["evals_per_round"], setup.train_steps, run["seed"], str(device))
+            != (repr(cfg), run["samples_per_round"], run["reuse"], run["seed"], str(device))
         ):
             raise ValueError("learning session does not match the leased state")
     elif previous:
@@ -375,6 +369,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         models={m["round"]: Path(m["path"]) for m in task["verify_models"]},
         callback=_on_round,
         upload_resume=task["upload_resume"],
+        sample_credit=run["sample_credit"], reuse=run["reuse"], samples_per_round=run["samples_per_round"],
     )
     if session_id is None:
         session_id = uuid.uuid4().hex
@@ -383,7 +378,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             cfg,
             seed=int(run["seed"]),
             rounds=setup.rounds,
-            evals_per_round=int(run["evals_per_round"]),
+            evals_per_round=None,
             train_steps_per_round=setup.train_steps,
             device=device,
             save_dir=save_dir,
@@ -406,7 +401,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         raise
     executor.sessions[run["id"]] = dict(
         rounds=rounds,
-        recipe=(repr(cfg), run["evals_per_round"], setup.train_steps, run["seed"], str(device)),
+        recipe=(repr(cfg), run["samples_per_round"], run["reuse"], run["seed"], str(device)),
         descriptor=dict(run_id=run["id"], epoch=run["epoch"], round=target_round, session_id=session_id),
     )
 
@@ -430,7 +425,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "new_round": int(res["completed_rounds"]),
         "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),
         "games_added": int(_added("n_trajs")),
-        "rows_added": int(_added("buf_rows_added")),
+        "rows_added": last["rows_added"],
+        "samples_trained": last["samples_trained"],
         "flops_added": float(_added("total_petaflops")) * 1e15,
         "loss_total": float(last["train_loss"]),
         "loss_policy": float(last["train_policy_loss"]),

@@ -164,7 +164,7 @@ def main():
         if args.config:
             cfg = PBBVWConfig(**json.loads(args.config.read_text()))
         else:
-            run = dict(game=name, arm=args.arm, seed=args.seed, evals_per_round=32000)
+            run = dict(game=name, arm=args.arm, seed=args.seed, samples_per_round=65536)
             cfg = resolve_run_setup(run, {}, device).cfg
         model = _build_gumbel_model_and_eval(game, cfg, device)[0].eval()
         for path, searches in (

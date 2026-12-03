@@ -2259,9 +2259,10 @@ class RootReplayBuffer:
         surprise_frac: float = 0.0,
         two_fold_disjoint: bool = False,
         persistent_fold_parity: bool = False,
+        exact_size: bool = False,
     ) -> dict[str, np.ndarray | int | bool]:
         w_eff = self.active_window_size()
-        n = min(batch_size, w_eff)
+        n = batch_size if exact_size else min(batch_size, w_eff)
         idxs = self._draw_from_indices(rng, n, surprise_frac)
         fold_split = n // 2
         folds_disjoint = False
@@ -2958,7 +2959,7 @@ def _validate_gumbel_resume(
     if ck_round > int(rounds):
         raise ValueError(f"Resume checkpoint already at round={ck_round} > requested rounds={rounds}")
     for key, requested in (("train_steps", train_steps_per_round), ("evals_per_round", evals_per_round)):
-        if key in ck and int(ck[key]) != requested:
+        if requested is not None and key in ck and int(ck[key]) != requested:
             raise ValueError(f"Resume {key} mismatch: checkpoint={ck[key]} vs requested={requested}")
     ck_has_intra = bool(ck["intra_tree_policy"]) if "intra_tree_policy" in ck else (
         isinstance(ck.get("buf"), dict) and ck["buf"].get("intra_tokens") is not None
@@ -4319,7 +4320,7 @@ def train_gumbel_rounds(
     *,
     seed: int,
     rounds: int,
-    evals_per_round: int,
+    evals_per_round: int | None,
     train_steps_per_round: int,
     device: torch.device,
     save_dir: Path | None = None,
@@ -4466,7 +4467,7 @@ def train_gumbel_rounds(
         window_beta=cfg.replay_window_beta,
         window_min=cfg.replay_window_min,
     )
-    rgsc_pool = RegretStatePool(4096) if cfg.rgsc_prob > 0.0 else None
+    rgsc_pool = RegretStatePool(4096) if live_round is None and cfg.rgsc_prob > 0.0 else None
 
     flop_ledger = FlopLedger.for_model(model, game, cfg)
     iface_tracker = InterfaceGradTracker(model.d_model)
@@ -4633,7 +4634,7 @@ def train_gumbel_rounds(
             scaler.load_state_dict(ck["scaler"])
         if rgsc_pool is not None and "rgsc_pool" in ck:
             rgsc_pool.load_state_dict(ck["rgsc_pool"])
-        if "sp_slots" in ck:
+        if live_round is None and "sp_slots" in ck:
             sp_slots = ck["sp_slots"]
             sp_slots_loaded = bool(sp_slots)
             for sl in sp_slots:
@@ -4780,7 +4781,7 @@ def train_gumbel_rounds(
         del ck
 
     init_slot_evals_list: list[int] = []
-    if not resumed or not sp_slots_loaded:
+    if live_round is None and (not resumed or not sp_slots_loaded):
         sp_slots = [
             _spawn_restart_slot(allow_rgsc=False, use_bal_eval=True, out_evals=init_slot_evals_list)
             for _ in range(cfg.n_parallel_sp)
@@ -4855,7 +4856,7 @@ def train_gumbel_rounds(
             "saved_milestones": sorted(saved_milestones),
             "saved_swa_milestones": sorted(saved_swa_milestones),
             "train_steps": int(train_steps_per_round),
-            "evals_per_round": int(evals_per_round),
+            **({"evals_per_round": int(evals_per_round)} if evals_per_round is not None else {}),
             "latest_loss": float(latest_loss),
             "latest_policy_loss": float(latest_policy_loss),
             "latest_value_loss": float(latest_value_loss),
@@ -5053,6 +5054,7 @@ def train_gumbel_rounds(
         use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
         t_sp_loop0 = perf_counter()
 
+        rows_before = buf.total_rows_added
         if spool_path is not None:
             ing = ingest_shards_for_round(
                 spool_path,
@@ -5060,7 +5062,7 @@ def train_gumbel_rounds(
                 game_name=game.name,
                 cfg=cfg,
                 current_round=r,
-                target_evals=max(0, evals_per_round - round_evals),
+                target_evals=max(0, (evals_per_round or 0) - round_evals),
                 max_model_lag_rounds=int(max_model_lag_rounds),
                 traj_counter_start=traj_counter, game=game, device=device, recent=recent_games,
                 verify_models=verify_models, shard_inputs=shard_inputs,
@@ -5098,7 +5100,7 @@ def train_gumbel_rounds(
             intra_w_sum += float(ing["intra_w_sum"])
             intra_elig_sum += int(ing["intra_elig_sum"])
 
-        rem_evals = evals_per_round - round_evals
+        rem_evals = (evals_per_round or 0) - round_evals
         if rem_evals > 0:
             model.eval()
             sp_st = collect_gumbel_selfplay_batch(
@@ -5163,9 +5165,13 @@ def train_gumbel_rounds(
         policy_losses: list[float] = []
         value_losses: list[float] = []
         round_steps_applied = 0
-        if buf.size >= 16:
+        rows_added = buf.total_rows_added - rows_before
+        if buf.size >= (1 if live_round is not None else 16):
             w_eff = buf.active_window_size()
-            if float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0 and w_eff > 0:
+            if live_round is not None:
+                credit = live_round["sample_credit"] + rows_added * live_round["reuse"]
+                eff_train_steps = min(live_round["samples_per_round"], credit) // gumbel_batch_size if r else 0
+            elif float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0 and w_eff > 0:
                 eff_bs = min(int(gumbel_batch_size), int(w_eff))
                 max_steps_by_buf = int((float(cfg.max_replay_per_round) * float(w_eff)) // float(eff_bs))
                 eff_train_steps = min(int(train_steps_per_round), max_steps_by_buf)
@@ -5179,6 +5185,7 @@ def train_gumbel_rounds(
                     surprise_frac=cfg.policy_surprise_weight,
                     two_fold_disjoint=use_two_fold,
                     persistent_fold_parity=False,
+                    exact_size=live_round is not None,
                 )
                 loss_val, step_rows, step_ok = runner.train_step(
                     b, rng, tau_m, round_idx=r, loop_depth_rng=loop_depth_rng,
@@ -5247,9 +5254,12 @@ def train_gumbel_rounds(
         if spool_path is not None:
             sp_round_stats.update({
                 "ingested_shards": int(ingested_shards),
-                "verification_sec": ing["verification_sec"] if spool_path is not None else 0.0,
+                "verification_sec": ing["verification_sec"],
+                **{k: ing[k] for k in ("verify_forward_sec","verify_tree_sec","verify_research_sec","spotcheck_moves","trees_recomputed")},
                 "ingested_evals": int(ingested_evals),
                 "local_sp_evals": int(local_sp_evals),
+                "rows_added": rows_added,
+                "samples_trained": round_steps_applied * gumbel_batch_size,
             })
         if cfg.arch in _LOOP_ARCHS:
             sp_round_stats.update({

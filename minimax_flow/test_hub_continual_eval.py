@@ -141,8 +141,8 @@ def _tiny_spec(spec: dict) -> dict:
 def _run_meta(game: str, arm: str, **kw) -> dict:
     return {
         "id": "run_x", "epoch":0, "title": "t", "game": game, "arm": arm, "seed": 17, "status": "active",
-        "current_round": 0, "target_rounds": 0, "evals_per_round": 32000, "evals_per_shard": 16000,
-        "shards_per_round": 2, "milestone_interval": 8, "max_model_lag_rounds": 32,
+        "current_round": 0, "target_rounds": 0, "samples_per_round": 65536, "reuse": 4, "sample_credit": 0,
+        "milestone_interval": 8, "max_model_lag_rounds": 32,
         "total_evals": 0, "total_games": 0, "total_rows": 0, **kw,
     }  # fmt: skip
 
@@ -184,8 +184,9 @@ class HubContinualConfigTests(unittest.TestCase):
                 self.assertIs(g_h, g_s)
                 self.assertEqual(dataclasses.asdict(cfg_h), dataclasses.asdict(cfg_s))
                 self.assertEqual(cfg_h.lr_schedule, "inv_sqrt")
-                for key in ("seed", "rounds", "evals_per_round", "train_steps_per_round", "arm_name"):
+                for key in ("seed", "rounds", "train_steps_per_round", "arm_name"):
                     self.assertEqual(kw_h[key], kw_s[key], key)
+                self.assertIsNone(kw_h["evals_per_round"])
                 # No static training openings on either side.
                 self.assertFalse(kw_s["external_restart_states"])
                 self.assertEqual(kw_s["external_restart_prob"], 0.0)
@@ -219,13 +220,13 @@ class HubContinualConfigTests(unittest.TestCase):
                 self.assertLessEqual(diff, network, f"{game}/{arm}")
                 self.assertEqual(cfg.pass_token_mode, "cls")
 
-    def test_train_steps_keep_samples_per_evaluation_and_overrides_are_strict(self) -> None:
+    def test_train_steps_follow_samples_per_round_and_overrides_are_strict(self) -> None:
         self.assertEqual(hub.resolve_run_setup(_run_meta("xiangqi", "XQ_b3c320"), {}, CPU).train_steps, 128)
-        half = _run_meta("xiangqi", "XQ_b3c320", evals_per_round=16000)
+        half = _run_meta("xiangqi", "XQ_b3c320", samples_per_round=32768)
         self.assertEqual(hub.resolve_run_setup(half, {}, CPU).train_steps, 64)
-        s = hub.resolve_run_setup(half, {"train_steps_per_round": 9, "n_parallel_sp": 12, "compile_eval": "off"}, CPU)
-        self.assertEqual((s.train_steps, s.cfg.n_parallel_sp, s.cfg.compile_eval), (9, 12, False))
-        for bad in ("external_restart_prob", "train_openings_file", "use_scale_eval", "rapfi_bin", "tau_play", "n_paralel_sp"):
+        s = hub.resolve_run_setup(half, {"n_parallel_sp": 12, "compile_eval": "off"}, CPU)
+        self.assertEqual((s.train_steps, s.cfg.n_parallel_sp, s.cfg.compile_eval), (64, 12, False))
+        for bad in ("train_steps_per_round", "external_restart_prob", "train_openings_file", "use_scale_eval", "rapfi_bin", "tau_play", "n_paralel_sp"):
             with self.assertRaisesRegex(ValueError, bad):
                 hub.resolve_run_setup(half, {bad: 1}, CPU)
 
@@ -262,14 +263,45 @@ class HubSelfPlayLearnTests(unittest.TestCase):
             self.assertEqual(state.actor_history[run["id"]][0], epoch)
         self.assertEqual(len({hub._task_seed(_selfplay_task(self.root, run, model, f"l{i}")) for i in range(4)}), 4)
 
+    def test_quota_counts_only_verified_unique_rows(self):
+        run = _run_meta("othello4", "mini", samples_per_round=1024)
+        opts = {"n_parallel_sp": 4, "n_evals_full": 4}
+        first = self.root / "bootstrap"
+        initial = hub._handle_learn(_learn_task(first,run,config_overrides=opts),CPU)
+        self.assertEqual((initial["samples_trained"],initial["rows_added"]), (0,0))
+        def play(tag, budget):
+            task = _selfplay_task(self.root,run,first/"actor.pt",tag,target_evals=budget,config_overrides=opts)
+            data = hub._handle_selfplay(task,CPU)
+            return dict(shard_id=tag,path=task["output_shard_path"],target_evals=budget,producer_epoch=0,
+                        model_round=1, **{k:data[k] for k in ("model_rounds","rows_count","evals_spent")})
+        small, large = play("small",220), play("large",3800)
+        def learn(tag, shards, credit):
+            return hub._handle_learn(_learn_task(self.root/tag,dict(run,sample_credit=credit),
+                from_round=1,target_round=2,shards=shards,config_overrides=opts,
+                verify_models=[dict(round=1,path=str(first/"actor.pt"))],resume_path=str(first/"resume.pt")),CPU)
+        bad = dict(large, rows_count=large["rows_count"]+1)
+        rejected = learn("partial",[small,bad],0)
+        self.assertEqual(rejected["samples_trained"],0)
+        self.assertGreater(rejected["rows_added"],0)
+        self.assertEqual(rejected["shard_verdicts"][1]["reason_code"],"violation")
+        self.assertEqual(learn("carry",[small],512)["samples_trained"],512)
+        abundant = learn("surplus",[large,small,dict(small,shard_id="repeat")],1024)
+        self.assertEqual(abundant["samples_trained"],1024)
+        self.assertTrue(all(v["outcome"]=="ingested" for v in abundant["shard_verdicts"]))
+        self.assertGreater(abundant["rows_added"]*4,1024)
+        self.assertLess(abundant["rows_added"],large["rows_count"]+2*small["rows_count"])
+        ck = torch.load(self.root/"surplus"/"resume.pt",weights_only=False)
+        self.assertEqual(ck["buf"]["total_rows_added"],abundant["rows_added"])
+        self.assertNotIn("sample_credit",ck)
+
     def test_open_ended_learning_reports_real_per_round_numbers(self) -> None:
-        run = _run_meta("othello4", "mini", evals_per_round=320, evals_per_shard=170)
-        ov = {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 3}
+        run = _run_meta("othello4", "mini", samples_per_round=1024)
+        ov = {"n_parallel_sp": 4, "n_evals_full": 8}
         resume = model = None
         shards: list[dict] = []
         total_rows = 0
+        seen = set()
         timed_learn = timed_verify = 0.0
-        # Every shard overshoots its target a little, so cumulative evaluations run ahead of round * evals_per_round.
         # Each round is also a milestone: this must keep working for a run without an endpoint.
         for r in range(1, 7):
             d = self.root / f"r{r}"
@@ -285,13 +317,22 @@ class HubSelfPlayLearnTests(unittest.TestCase):
             self.assertTrue(all(v["outcome"] == "ingested" for v in out["shard_verdicts"]),out["shard_verdicts"])
             if shards:
                 from minimax_flow.test_distributed_decoupled import completed_evals
-                verified = sum(completed_evals(s["path"], GAMES["othello4"]) for s in shards)
+                counts = []
+                verified = sum(completed_evals(s["path"], GAMES["othello4"], seen=seen, row_counts=counts) for s in shards)
+                self.assertEqual(out["rows_added"], sum(counts))
                 self.assertEqual(sum(v["evals_verified"] for v in out["shard_verdicts"]),verified)
                 last = torch.load(d/"resume.pt",weights_only=False)["history"][-1]
                 self.assertEqual(out["evals_added"],verified + last["local_sp_evals"])
                 self.assertEqual(last["ingested_evals"],verified)
-                self.assertGreaterEqual(out["rows_added"], sum(s["rows"] for s in shards))
-            self.assertGreater(out["flops_added"], 0.0)
+                self.assertLessEqual(out["rows_added"], sum(s["rows_count"] for s in shards))
+                self.assertEqual(last["local_sp_evals"], 0)
+            earned = run["sample_credit"] + out["rows_added"] * run["reuse"]
+            self.assertEqual(out["samples_trained"], min(run["samples_per_round"], earned) // 512 * 512)
+            run["sample_credit"] = min(run["samples_per_round"], earned - out["samples_trained"])
+            if r == 1:
+                self.assertEqual((out["rows_added"], out["flops_added"], out["evals_added"]), (0, 0.0, 0))
+            else:
+                self.assertGreater(out["flops_added"], 0.0)
             self.assertLess(out["flops_added"], 1e12)  # one tiny round, not the running total
             if r == 6:
                 self.assertGreater(out["loss_policy"], 0.0)
@@ -304,12 +345,12 @@ class HubSelfPlayLearnTests(unittest.TestCase):
             resume, model = str(d / "resume.pt"), d / "actor.pt"
             shards = []
             for i in range(2):
-                t = _selfplay_task(d, run, model, f"s{i}", model_round=r, target_evals=170, config_overrides=ov,
+                t = _selfplay_task(d, run, model, f"s{i}", model_round=r, target_evals=850, config_overrides=ov,
                                    )  # fmt: skip
                 sp = hub._handle_selfplay(t, CPU)
                 shards.append({"shard_id": f"r{r}_{i}", "path": t["output_shard_path"], "model_round": r,
-                               "rows": sp["rows_count"], "evals_spent": sp["evals_spent"], "model_rounds":sp["model_rounds"], "target_evals":170, "producer_epoch":0})  # fmt: skip
-            total_rows += sum(s["rows"] for s in shards)
+                               "rows_count": sp["rows_count"], "evals_spent": sp["evals_spent"], "model_rounds":sp["model_rounds"], "target_evals":850, "producer_epoch":0})  # fmt: skip
+            total_rows += sum(s["rows_count"] for s in shards)
             first, second = (self._shard(s["path"])["moves"].tobytes() for s in shards)
             self.assertNotEqual(first, second)  # same weights, different leases -> different games
         self.assertGreater(total_rows, 0)

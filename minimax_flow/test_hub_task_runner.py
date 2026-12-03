@@ -27,9 +27,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 "status": "active",
                 "current_round": 0, "epoch":0,
                 "target_rounds": 0,  # no endpoint: keep training until the Hub stops dispatching
-                "evals_per_round": 640,
-                "evals_per_shard": 320,
-                "shards_per_round": 2,
+                "samples_per_round": 512, "reuse": 4, "sample_credit": 0,
                 "milestone_interval": 1,
                 "max_model_lag_rounds": 4,
                 "total_evals": 0,
@@ -75,7 +73,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "resume_path": None, "session_id":None, "upload_resume":True,
                         "output_actor_model_path": str(r1_dir / "actor_r1.pt"),
                         "output_resume_path": str(r1_dir / "resume_r1.pt"),
-                        "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
+                        "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8},
                     }
                 ),
                 encoding="utf-8",
@@ -114,7 +112,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 sp_out = json.loads(sp_r.read_text(encoding="utf-8"))
                 self.assertGreater(sp_out["games_count"], 0)
                 self.assertGreater(sp_out["rows_count"], 0)
-                shard_paths.append({"shard_id": f"sh_{idx}", "path": str(sp_dir / f"shard_{idx}.npz"), "model_round": 1, "producer_epoch":0, "target_evals":320, "model_rounds":sp_out["model_rounds"], "evals_spent":sp_out["evals_spent"]})
+                shard_paths.append({"shard_id": f"sh_{idx}", "path": str(sp_dir / f"shard_{idx}.npz"), "model_round": 1, "producer_epoch":0, "target_evals":320, "model_rounds":sp_out["model_rounds"], "evals_spent":sp_out["evals_spent"],"rows_count":sp_out["rows_count"]})
 
             # 3. Learn round 1 -> 2 consuming both shards
             r2_dir = root / "learn2"
@@ -135,7 +133,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "resume_path": None, "session_id":out1["session_id"], "upload_resume":False,
                         "output_actor_model_path": str(r2_dir / "actor_r2.pt"),
                         "output_resume_path": str(r2_dir / "resume_r2.pt"),
-                        "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
+                        "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8},
                     }
                 ),
                 encoding="utf-8",
