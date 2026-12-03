@@ -187,7 +187,7 @@ async fn main() -> Result<()> {
         }
         Commands::Setup { device, driver, with_learner } => {
             managed::setup(&device, with_learner || driver.as_deref() == Some("pytorch") ||
-                (driver.is_none() && managed::root()?.join("current/run-python").is_file()), true).await?;
+                (driver.is_none() && managed::root()?.join("current/run-python").is_file()), managed::UpdateReason::Repair).await?;
             Ok(())
         }
         Commands::Doctor { device } => {

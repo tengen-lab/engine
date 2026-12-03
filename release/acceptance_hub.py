@@ -152,15 +152,14 @@ class Handler(BaseHTTPRequestHandler):
                 game = reports[1]
                 shard = dict(
                     **artifact("shard"), producer_epoch=0, node_id="node", actor_id="user", target_evals=1600,
-                    model_rounds=game["model_rounds"], check_level="normal", shard_id="first", model_round=1,
+                    model_rounds=game["model_rounds"], check_level="normal", shard_id="first", model_round=game["model_round"],
                     **{k: game[k] for k in ("games_count", "evals_spent", "rows_count", "signature_json")},
                 )
                 task = dict(kind="learn_round", from_round=1, target_round=2, shards=[shard],
                             verify_models=[dict(round=1, **artifact("actor_model"))], is_milestone=False,
                             upload_resume=False, session_id=None, resume_download=artifact("resume"))
             else:
-                run["current_round"] = 1
-                task = dict(kind="self_play_batch", model_round=1, target_evals=1600, model_download=artifact("actor_model"))
+                task = dict(kind="self_play_batch", model_round=run["current_round"], target_evals=1600, model_download=artifact("actor_model"))
             task.update(
                 run=run,
                 config_overrides=dict(
@@ -194,7 +193,12 @@ class Handler(BaseHTTPRequestHandler):
             )
         if self.path.endswith("/complete"):
             (root / ("timing-" + str(len(reports)) + ".json")).write_text(json.dumps(body.get("timings")))
-            reports.append(body["report"])
+            report = body["report"]
+            if report["kind"] == "learn_done":
+                assert report["from_round"] == run["current_round"]
+                assert report["new_round"] == run["current_round"] + 1
+                run["current_round"] = report["new_round"]
+            reports.append(report)
             (root / "results.json").write_text(json.dumps(reports))
             return self.payload(dict(ok=True, next=None, quarantined_shards=[]))
         if self.path.endswith("/fail"):

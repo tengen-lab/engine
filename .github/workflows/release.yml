@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c SHA256SUMS
-          files=(install.sh tengen-x86_64-unknown-linux-musl "engine-${GITHUB_REF_NAME#v}.tar.zst" "$(jq -er .cpython.filename manifest.json)" manifest.json SHA256SUMS)
+          files=(install.sh tengen-x86_64-unknown-linux-gnu "engine-${GITHUB_REF_NAME#v}.tar.zst" "$(jq -er .cpython.filename manifest.json)" manifest.json SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]
             [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "latest.json")') == false ]]

@@ -27,7 +27,7 @@ draft = tmp / "draft"
 version = int(sys.argv[3])
 manifest = json.loads((reviewed / "manifest.json").read_bytes())
 assert manifest["release"] == version and manifest["engine_commit"] == sys.argv[4], "unexpected source"
-assets = ["install.sh", "tengen-x86_64-unknown-linux-musl", f"engine-{version}.tar.zst"]
+assets = ["install.sh", "tengen-x86_64-unknown-linux-gnu", f"engine-{version}.tar.zst"]
 assert [manifest[k]["filename"] for k in ("client", "engine")] == assets[1:]
 cpython = manifest["cpython"]["filename"]
 assert Path(cpython).name == cpython and cpython.startswith("cpython-") and cpython.endswith(".tar.gz")
@@ -52,7 +52,8 @@ original = dict(checked, **{"manifest.json": digest(reviewed / "manifest.json")}
 public = dict(checked, **{"latest.json": digest(tmp / "latest.json")})
 assert sums(reviewed / "SHA256SUMS") == original
 # Allow resuming an interrupted publication using the same reviewed files.
-assert sums(draft / "SHA256SUMS") in (original, public)
+if (draft / "SHA256SUMS").exists():
+    assert sums(draft / "SHA256SUMS") in (original, public)
 assert set(p.name for p in draft.iterdir()) <= set(original) | {"latest.json", "SHA256SUMS"}
 if (draft / "latest.json").exists():
     assert digest(draft / "latest.json") == public["latest.json"]
@@ -62,7 +63,12 @@ else:
     assert (draft / "latest.json").exists()
 (tmp / "SHA256SUMS").write_text("".join(f"{h}  {name}\n" for name, h in public.items()))
 PY
-gh release upload "$tag" --repo "$repo" "$tmp/latest.json" "$tmp/SHA256SUMS" --clobber
+if [[ ! -e "$tmp/draft/latest.json" ]]; then
+  gh release upload "$tag" --repo "$repo" "$tmp/latest.json"
+fi
+if ! cmp -s "$tmp/SHA256SUMS" "$tmp/draft/SHA256SUMS"; then
+  gh release upload "$tag" --repo "$repo" "$tmp/SHA256SUMS" --clobber
+fi
 if [[ -e "$tmp/draft/manifest.json" ]]; then
   gh release delete-asset "$tag" manifest.json --repo "$repo" --yes
 fi

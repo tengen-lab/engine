@@ -54,6 +54,16 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _copy_verified_model(src: Path, dst: Path, sha: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        staged = Path(tmp) / dst.name
+        shutil.copy2(src, staged)
+        if _sha256_file(staged) != sha:
+            raise ValueError("Actor model SHA-256 differs from its metadata")
+        os.replace(staged, dst)
+
+
 def _sha256_bytes(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
@@ -277,10 +287,10 @@ class SpoolEndpoint:
     def read_model_meta(self) -> dict[str, Any] | None:
         raise NotImplementedError
 
-    def pull_model_to_local(self, dst_pt: Path, dst_json: Path) -> dict[str, Any] | None:
+    def pull_model_to_local(self, dst_pt: Path, meta: dict[str, Any]) -> bool:
         raise NotImplementedError
 
-    def push_model_from_local(self, src_pt: Path, src_json: Path, meta: dict[str, Any]) -> None:
+    def push_model_from_local(self, src_pt: Path, meta: dict[str, Any]) -> None:
         raise NotImplementedError
 
     def push_model_meta_only(self, meta: dict[str, Any], *, existing_meta: dict[str, Any] | None = None) -> None:
@@ -325,36 +335,13 @@ class LocalEndpoint(SpoolEndpoint):
         except Exception:
             return None
 
-    def pull_model_to_local(self, dst_pt: Path, dst_json: Path) -> dict[str, Any] | None:
-        meta = self.read_model_meta()
-        if meta is None:
-            return None
-        dst_pt.parent.mkdir(parents=True, exist_ok=True)
-        dst_json.parent.mkdir(parents=True, exist_ok=True)
-        tmp_pt = dst_pt.parent / f".{dst_pt.name}.tmp.{os.getpid()}"
-        tmp_js = dst_json.parent / f".{dst_json.name}.tmp.{os.getpid()}"
-        try:
-            shutil.copy2(self.model_file(meta), tmp_pt)
-            if _sha256_file(tmp_pt) != meta["sha256"]:
-                raise RuntimeError("Model changed while copying from learner spool")
-            tmp_js.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_pt, dst_pt)
-            os.replace(tmp_js, dst_json)
-        except BaseException:
-            tmp_pt.unlink(missing_ok=True)
-            tmp_js.unlink(missing_ok=True)
-            raise
-        return meta
+    def pull_model_to_local(self, dst_pt: Path, meta: dict[str, Any]) -> bool:
+        _copy_verified_model(self.model_file(meta), dst_pt, meta["sha256"])
+        return True
 
-    def push_model_from_local(self, src_pt: Path, src_json: Path, meta: dict[str, Any]) -> None:
-        target = self.model_file(meta)
-        tmp_pt = target.parent / f".{target.name}.tmp.{os.getpid()}"
-        try:
-            shutil.copy2(src_pt, tmp_pt)
-            os.replace(tmp_pt, target)
-            _save_json_atomic(self.model_json, meta)
-        finally:
-            tmp_pt.unlink(missing_ok=True)
+    def push_model_from_local(self, src_pt: Path, meta: dict[str, Any]) -> None:
+        _copy_verified_model(src_pt, self.model_file(meta), meta["sha256"])
+        _save_json_atomic(self.model_json, meta)
 
     def push_model_meta_only(self, meta: dict[str, Any], *, existing_meta: dict[str, Any] | None = None) -> None:
         meta_out = _prepare_meta_only_payload(meta, existing_meta=existing_meta)
@@ -404,46 +391,27 @@ class ColabEndpoint(SpoolEndpoint):
             return None
         return meta if isinstance(meta, dict) else None
 
-    def pull_model_to_local(self, dst_pt: Path, dst_json: Path) -> dict[str, Any] | None:
-        meta = self.read_model_meta()
-        if meta is None:
-            return None
-        expected_sha = str(meta.get("sha256", ""))
+    def pull_model_to_local(self, dst_pt: Path, meta: dict[str, Any]) -> bool:
         raw_pt = self.client.rest_read_bytes(f"{self.root}/models/{_model_filename(meta)}", missing_ok=True, timeout=300)
         if raw_pt is None:
-            return None
-        if expected_sha and _sha256_bytes(raw_pt) != expected_sha:
-            # Learner may have replaced .pt just before reading .json; re-read both once
-            meta = self.read_model_meta()
-            if meta is None:
-                return None
-            expected_sha = str(meta.get("sha256", ""))
-            raw_pt = self.client.rest_read_bytes(f"{self.root}/models/{_model_filename(meta)}", missing_ok=True, timeout=300)
-            if raw_pt is None or (expected_sha and _sha256_bytes(raw_pt) != expected_sha):
-                raise RuntimeError(f"SHA mismatch downloading model from {self.spec.session}")
-
+            return False
+        if _sha256_bytes(raw_pt) != meta["sha256"]:
+            raise ValueError(f"Actor model SHA-256 differs from its metadata on {self.spec.session}")
         dst_pt.parent.mkdir(parents=True, exist_ok=True)
-        dst_json.parent.mkdir(parents=True, exist_ok=True)
-        tmp_pt = dst_pt.parent / f".{dst_pt.name}.tmp.{os.getpid()}"
-        tmp_js = dst_json.parent / f".{dst_json.name}.tmp.{os.getpid()}"
-        try:
-            tmp_pt.write_bytes(raw_pt)
-            tmp_js.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp_pt, dst_pt)
-            os.replace(tmp_js, dst_json)
-        except BaseException:
-            tmp_pt.unlink(missing_ok=True)
-            tmp_js.unlink(missing_ok=True)
-            raise
-        return meta
+        with tempfile.TemporaryDirectory(dir=dst_pt.parent) as tmp:
+            staged = Path(tmp) / dst_pt.name
+            staged.write_bytes(raw_pt)
+            os.replace(staged, dst_pt)
+        return True
 
-    def push_model_from_local(self, src_pt: Path, src_json: Path, meta: dict[str, Any]) -> None:
+    def push_model_from_local(self, src_pt: Path, meta: dict[str, Any]) -> None:
         models_dir = f"{self.root}/models"
         self.client.rest_mkdir_p(models_dir)
         pt_bytes = Path(src_pt).read_bytes()
-        expected_sha = str(meta.get("sha256") or _sha256_bytes(pt_bytes))
+        expected_sha = meta["sha256"]
+        if _sha256_bytes(pt_bytes) != expected_sha:
+            raise ValueError("Actor model SHA-256 differs from its metadata")
         meta_out = dict(meta)
-        meta_out["sha256"] = expected_sha
 
         if len(pt_bytes) <= CHUNK_THRESHOLD_BYTES:
             meta_out.pop("parts_dir", None)
@@ -612,44 +580,21 @@ def sync_once(
             learner_pending = 0
 
         cached_pt: Path | None = None
-        cached_js: Path | None = None
 
-        def _ensure_learner_model() -> tuple[dict[str, Any] | None, Path | None, Path | None]:
-            nonlocal l_meta, learner_round, cached_pt, cached_js
-            if l_meta is None:
-                return None, None, None
-            if cached_pt is not None and cached_js is not None and cached_pt.is_file() and cached_js.is_file():
-                return l_meta, cached_pt, cached_js
-            sha = str(l_meta.get("sha256", ""))
-            if cache_dir is not None and sha:
-                cdir = Path(cache_dir)
-                cdir.mkdir(parents=True, exist_ok=True)
-                pt_c = cdir / f"model_{sha[:16]}.pt"
-                js_c = cdir / f"model_{sha[:16]}.json"
-                if pt_c.is_file() and js_c.is_file() and _sha256_file(pt_c) == sha:
-                    cached_pt, cached_js = pt_c, js_c
-                    return l_meta, cached_pt, cached_js
-                pulled_meta = learner.pull_model_to_local(pt_c, js_c)
-                if pulled_meta is not None:
-                    l_meta = pulled_meta
-                    learner_round = int(l_meta.get("round", 0))
-                    stats["learner_round"] = learner_round
-                    stats["learner_sha"] = str(l_meta.get("sha256", ""))
-                    cached_pt, cached_js = pt_c, js_c
-                    return l_meta, cached_pt, cached_js
-                return None, None, None
-
-            pt_s = stage_dir / "latest_actor_model.pt"
-            js_s = stage_dir / "latest_actor_model.json"
-            pulled_meta = learner.pull_model_to_local(pt_s, js_s)
-            if pulled_meta is not None:
-                l_meta = pulled_meta
-                learner_round = int(l_meta.get("round", 0))
-                stats["learner_round"] = learner_round
-                stats["learner_sha"] = str(l_meta.get("sha256", ""))
-                cached_pt, cached_js = pt_s, js_s
-                return l_meta, cached_pt, cached_js
-            return None, None, None
+        def _ensure_learner_model(meta: dict[str, Any]) -> Path | None:
+            nonlocal cached_pt
+            if cached_pt is None:
+                sha = meta["sha256"]
+                if cache_dir is not None:
+                    dest = Path(cache_dir) / f"model_{sha[:16]}.pt"
+                    if dest.is_file() and _sha256_file(dest) == sha:
+                        cached_pt = dest
+                        return dest
+                else:
+                    dest = stage_dir / "latest_actor_model.pt"
+                if learner.pull_model_to_local(dest, meta):
+                    cached_pt = dest
+            return cached_pt
 
         # Phase 1: push model weights or lightweight metadata updates to all actors
         if l_meta is not None:
@@ -657,13 +602,13 @@ def sync_once(
                 try:
                     a_meta = actor.read_model_meta()
                     if _needs_model_push(l_meta, a_meta, min_model_round_step):
-                        cur_meta, m_pt, m_js = _ensure_learner_model()
-                        if cur_meta is not None and m_pt is not None and m_js is not None:
-                            actor.push_model_from_local(m_pt, m_js, cur_meta)
+                        m_pt = _ensure_learner_model(l_meta)
+                        if m_pt is not None:
+                            actor.push_model_from_local(m_pt, l_meta)
                             stats["models_pushed"] += 1
                             print(
-                                f"[{_utc_now_iso()}][bridge] Pushed model r={cur_meta.get('round')} "
-                                f"sha={str(cur_meta.get('sha256'))[:12]} -> {label}",
+                                f"[{_utc_now_iso()}][bridge] Pushed model r={l_meta.get('round')} "
+                                f"sha={str(l_meta.get('sha256'))[:12]} -> {label}",
                                 flush=True,
                             )
                     elif _needs_meta_only_push(l_meta, a_meta, min_model_round_step):

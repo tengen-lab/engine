@@ -605,6 +605,45 @@ class DistributedDecoupledTests(unittest.TestCase):
             self.assertEqual(st2["models_pushed"], 0, "Should skip push when round delta < min_model_round_step")
             shutil.rmtree(src_tmp, ignore_errors=True)
 
+    def test_bridge_publishes_only_bytes_matching_the_selected_metadata(self) -> None:
+        import hashlib
+        from scripts.colab_actor_bridge import LocalEndpoint, sync_once
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            learner = LocalEndpoint(root / "learner")
+            actor = LocalEndpoint(root / "actor")
+            cached = root / "selected.pt"
+            first, second = b"first weights", b"second weights"
+            m1 = {"round": 1, "sha256": hashlib.sha256(first).hexdigest()}
+            m2 = {"round": 2, "sha256": hashlib.sha256(second).hexdigest()}
+            learner.model_file(m1).write_bytes(first)
+            learner.model_json.write_text(json.dumps(m1))
+            selected = learner.read_model_meta()
+            learner.model_json.write_text(json.dumps(m2))
+            self.assertTrue(learner.pull_model_to_local(cached, selected))
+            actor.push_model_from_local(cached, selected)
+            self.assertEqual(actor.read_model_meta(), m1)
+            self.assertEqual(actor.model_file(m1).read_bytes(), first)
+
+            learner.model_file(m1).write_bytes(second)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                learner.pull_model_to_local(cached, selected)
+            self.assertEqual(cached.read_bytes(), first)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                actor.push_model_from_local(cached, m2)
+            self.assertEqual(actor.read_model_meta(), m1)
+            self.assertEqual(actor.model_file(m1).read_bytes(), first)
+            self.assertEqual(set(actor.model_file(m1).parent.iterdir()), {actor.model_json, actor.model_file(m1)})
+
+            cache = root / "cache"
+            self.assertEqual(sync_once(learner, [("actor", actor)], cache_dir=cache)["models_pushed"], 1)
+            learner.model_json.write_text(json.dumps({**m2, "round": 3}))
+            fresh = LocalEndpoint(root / "fresh")
+            self.assertEqual(sync_once(learner, [("fresh", fresh)], cache_dir=cache)["models_pushed"], 1)
+            self.assertEqual(fresh.read_model_meta(), {**m2, "round": 3})
+            self.assertEqual(fresh.model_file(m2).read_bytes(), second)
+
     def test_09_bridge_max_learner_pending_shards(self) -> None:
         from scripts.colab_actor_bridge import LocalEndpoint, sync_once
 

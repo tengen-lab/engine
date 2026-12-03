@@ -13,6 +13,7 @@ use tokio::{
 pub struct FileSpec {
     pub name: String,
     pub filename: String,
+    #[serde(default)]
     pub path: String,
     pub sha256: String,
     pub size: u64,
@@ -155,7 +156,7 @@ fn user_var(keys: &[&str]) -> Option<String> {
 }
 pub struct Selection {
     pub primary: String,
-    pub extra: Option<String>,
+    pub extra: String,
 }
 struct Score {
     url: String,
@@ -278,7 +279,7 @@ async fn rank(
 pub async fn index_order(flavor: &str) -> Result<Vec<Selection>> {
     let primary = user_var(&["UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL"]);
     let extra = user_var(&["UV_INDEX", "UV_EXTRA_INDEX_URL", "PIP_EXTRA_INDEX_URL"]);
-    if primary.is_some() || extra.is_some() {
+    if let Some(extra) = extra {
         eprintln!("Using configured uv/pip indexes; retaining the caller's source selection");
         return Ok(vec![Selection {
             primary: primary.unwrap_or_else(|| "https://pypi.org/simple".into()),
@@ -313,19 +314,26 @@ pub async fn index_order(flavor: &str) -> Result<Vec<Selection>> {
         .unwrap();
     let c = client()?;
     let (py, torch) = tokio::join!(
-        rank(
-            &c,
-            "PyPI",
-            &SOURCES.pypi,
-            flavor,
-            mode.as_deref(),
-            pkg,
-            wheels
-                .iter()
-                .filter(|w| w.name != "torch")
-                .map(|w| w.size)
-                .sum()
-        ),
+        async {
+            if let Some(index) = primary {
+                vec![index]
+            } else {
+                rank(
+                    &c,
+                    "PyPI",
+                    &SOURCES.pypi,
+                    flavor,
+                    mode.as_deref(),
+                    pkg,
+                    wheels
+                        .iter()
+                        .filter(|w| w.name != "torch")
+                        .map(|w| w.size)
+                        .sum(),
+                )
+                .await
+            }
+        },
         rank(
             &c,
             "PyTorch",
@@ -338,12 +346,12 @@ pub async fn index_order(flavor: &str) -> Result<Vec<Selection>> {
     );
     let mut order = vec![Selection {
         primary: py[0].clone(),
-        extra: Some(torch[0].clone()),
+        extra: torch[0].clone(),
     }];
     if py.len() > 1 || torch.len() > 1 {
         order.push(Selection {
             primary: py.get(1).unwrap_or(&py[0]).clone(),
-            extra: Some(torch.get(1).unwrap_or(&torch[0]).clone()),
+            extra: torch.get(1).unwrap_or(&torch[0]).clone(),
         });
     }
     Ok(order)
