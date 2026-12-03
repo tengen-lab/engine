@@ -1,17 +1,18 @@
 mod artifacts;
-mod telemetry;
-mod executor;
-mod import;
 mod auth;
 mod cache;
 mod config;
 mod connection;
 mod driver;
 mod engines;
+mod executor;
+mod import;
+mod managed;
 mod npy_npz;
+mod telemetry;
 mod worker;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tengen_games::registered_games;
@@ -33,8 +34,8 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Python interpreter for --driver pytorch
-    #[arg(long, default_value = "python3", global = true)]
-    python: String,
+    #[arg(long, global = true)]
+    python: Option<String>,
 
     #[command(flatten)]
     engines: EnginePaths,
@@ -45,12 +46,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Install or repair the signed client and its managed Python environment
+    Setup {
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long,default_value="pytorch",value_parser=["pytorch","rust-rollout"])]
+        driver: String,
+    },
+    /// Check driver, disk, engine and Hub availability
+    Doctor {
+        #[arg(long, default_value = "auto")]
+        device: String,
+    },
+    #[command(hide = true)]
+    ReleaseInfo,
+    #[command(hide = true)]
+    VerifyInstall,
+    #[command(hide = true)]
+    PrepareRuntime { slot: PathBuf, device: String },
+    /// Display notices for code bundled in the binary
+    Licenses,
     /// Attach a validated continual checkpoint to a paused Hub training line
     Import {
-        #[arg(long)] run: String,
-        #[arg(long)] resume: PathBuf,
-        #[arg(long)] meta: Option<PathBuf>,
-        #[arg(long)] engine_dir: Option<PathBuf>,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        resume: PathBuf,
+        #[arg(long)]
+        meta: Option<PathBuf>,
+        #[arg(long)]
+        engine_dir: Option<PathBuf>,
     },
     /// Register & authorize this machine with a Tengen Hub server
     Login {
@@ -119,19 +144,75 @@ fn parse_roles(csv: &str) -> Result<Vec<WorkerRole>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(telemetry::Writer::default)
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(telemetry::Writer::default)
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info,tengen_worker=info".to_string()),
         )
         .init();
 
     let cli = Cli::parse();
-    let cfg_path = cli
-        .config
-        .unwrap_or_else(WorkerConfig::default_config_path);
+    let cfg_path = cli.config.unwrap_or_else(WorkerConfig::default_config_path);
 
+    let python = cli.python.as_deref().unwrap_or("python3");
     match cli.command {
-        Commands::Import{run,resume,meta,engine_dir} => import::command(&cfg_path,&cli.python,&cli.engines,engine_dir.as_deref(),&run,&resume,meta.as_deref()).await,
+        Commands::Licenses => {
+            println!(
+                "{}\n{}",
+                include_str!("../../../LICENSE"),
+                include_str!(concat!(env!("OUT_DIR"), "/notices"))
+            );
+            Ok(())
+        }
+        Commands::PrepareRuntime { slot, device } => managed::prepare_runtime(&slot, &device),
+        Commands::VerifyInstall => managed::verify_install().await,
+        Commands::ReleaseInfo => {
+            println!("{} {}", managed::built(), config::client_version());
+            Ok(())
+        }
+        Commands::Setup { device, driver } => {
+            managed::setup(&device, driver == "pytorch", true).await?;
+            Ok(())
+        }
+        Commands::Doctor { device } => {
+            managed::doctor(&WorkerConfig::load_or_init(&cfg_path, None)?, &device).await
+        }
+        Commands::Import {
+            run,
+            resume,
+            meta,
+            engine_dir,
+        } => {
+            if managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref()) {
+                managed::refresh("cpu", true, false).await?;
+                let (root, _active) = managed::hold_active()?;
+                let res = import::command(
+                    &cfg_path,
+                    root.join("venv/bin/python")
+                        .to_str()
+                        .context("Non-UTF8 install path")?,
+                    &cli.engines,
+                    Some(&root.join("engine")),
+                    &run,
+                    &resume,
+                    meta.as_deref(),
+                )
+                .await;
+                return managed::handle_required_update(res, "cpu", true, true).await;
+            }
+            import::command(
+                &cfg_path,
+                python,
+                &cli.engines,
+                engine_dir.as_deref(),
+                &run,
+                &resume,
+                meta.as_deref(),
+            )
+            .await
+        }
         Commands::Login {
             hub,
             token,
@@ -139,14 +220,21 @@ async fn main() -> Result<()> {
             roles,
         } => {
             let parsed_roles = parse_roles(&roles)?;
-            auth::cmd_login(
+            let result = auth::cmd_login(
                 &cfg_path,
                 hub.as_deref(),
                 token.as_deref(),
                 name.as_deref(),
                 parsed_roles,
-                &cli.python,
+                python,
                 cli.engines.available(),
+            )
+            .await;
+            managed::handle_required_update(
+                result,
+                "cpu",
+                false,
+                managed::managed_mode(None, cli.python.as_deref()),
             )
             .await
         }
@@ -160,27 +248,51 @@ async fn main() -> Result<()> {
             once,
             once_if_available,
         } => {
-            let parsed_roles = roles.as_deref().map(parse_roles).transpose()?.unwrap_or_default();
+            let parsed_roles = roles
+                .as_deref()
+                .map(parse_roles)
+                .transpose()?
+                .unwrap_or_default();
             let games_list = games
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect();
-            worker::cmd_join(JoinOptions {
+            let installed = managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
+            let with_engine = driver == "pytorch";
+            let mut engine_dir = engine_dir;
+            let mut interpreter = python.to_owned();
+            let mut _active = None;
+            if installed {
+                managed::refresh(&device, with_engine, false).await?;
+                let (slot, guard) = managed::hold_active()?;
+                _active = guard;
+                if with_engine {
+                    engine_dir = Some(slot.join("engine"));
+                    interpreter = slot
+                        .join("venv/bin/python")
+                        .to_str()
+                        .context("Non-UTF8 install path")?
+                        .into();
+                }
+            }
+            let result = worker::cmd_join(JoinOptions {
+                managed: installed,
                 config_path: &cfg_path,
                 roles: parsed_roles,
                 run_id: run,
                 games: games_list,
                 driver_kind: &driver,
-                python_bin: &cli.python,
+                python_bin: &interpreter,
                 engines: &cli.engines,
                 engine_dir: engine_dir.as_deref(),
                 device: &device,
-                    once,
+                once,
                 once_if_available,
             })
-            .await
+            .await;
+            managed::handle_required_update(result, &device, with_engine, installed).await
         }
         Commands::Games => {
             let games = registered_games();
@@ -195,7 +307,10 @@ async fn main() -> Result<()> {
                 .unwrap_or(cfg.hub_url.clone());
             println!("Local config : {}", cfg_path.display());
             println!("Hub URL      : {hub_url}");
-            println!("Node ID      : {}", cfg.node_id.as_deref().unwrap_or("<unregistered>"));
+            println!(
+                "Node ID      : {}",
+                cfg.node_id.as_deref().unwrap_or("<unregistered>")
+            );
             println!("Node Name    : {}", cfg.node_name);
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))

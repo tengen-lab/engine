@@ -187,8 +187,14 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         .collect();
     let output=|cmd:&mut Command| cmd.output().ok().filter(|o|o.status.success())
         .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned());
-    let commit=engine_dir.and_then(|dir|output(Command::new("git").current_dir(dir).args(["rev-parse","HEAD"])));
-    let dirty=engine_dir.and_then(|dir|output(Command::new("git").current_dir(dir).args(["status","--porcelain"]))).map(|s|!s.is_empty());
+    let packaged = engine_dir.and_then(|dir| std::fs::read_to_string(dir.join("ENGINE_COMMIT")).ok())
+        .map(|s| s.trim().to_owned());
+    let commit = packaged.clone().or_else(|| engine_dir.and_then(|dir|
+        output(Command::new("git").current_dir(dir).args(["rev-parse", "HEAD"]))));
+    let dirty = if packaged.is_some() { Some(false) } else {
+        engine_dir.and_then(|dir| output(Command::new("git").current_dir(dir).args(["status", "--porcelain"])))
+            .map(|s| !s.is_empty())
+    };
     let torch_version = probe.version;
     let hardware = probe.uuid.as_deref().and_then(|uuid| output(Command::new(nvidia_smi())
         .args(["-i", uuid, "--query-gpu=driver_version,memory.total", "--format=csv,noheader,nounits"])));

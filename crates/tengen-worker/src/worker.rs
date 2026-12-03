@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 
 pub struct JoinOptions<'a> {
+    pub managed: bool,
     pub config_path: &'a Path,
     pub roles: Vec<WorkerRole>,
     pub run_id: Option<String>,
@@ -166,6 +167,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let mut supplied: Option<TaskLeaseResponse> = None;
     let mut last_wait = None;
     let mut previous_end: Option<Instant> = None;
+    let mut saved_rounds=std::collections::HashMap::new();
     loop {
         if *shutdown_rx.borrow() {
             if let Some(lease) = supplied.take().and_then(|r| r.lease) {
@@ -179,6 +181,10 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 .await?;
             }
             break;
+        }
+        if opts.managed && supplied.as_ref().is_none_or(|next|next.lease.is_none()) && crate::managed::due() &&
+            driver.live_sessions().await.iter().all(|s|saved_rounds.get(&s.run_id)==Some(&(s.epoch,s.round))) {
+            crate::managed::refresh(opts.device,opts.driver_kind=="pytorch",false).await?;
         }
         if Instant::now() >= next_probe {
             let (current, uuid) = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref(), device);
@@ -249,7 +255,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             &driver,
             &lease,
             shutdown_rx.clone(),
-            if one { None } else { Some(&request) },
+            if one || (opts.managed && crate::managed::due()) { None } else { Some(&request) },
             None,
         )).await;
         previous_end=Some(Instant::now());
@@ -273,7 +279,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             tracing::warn!("Cannot prune cache: {e}");
         }
         match result.unwrap_or_else(TaskEnd::Failed) {
-            TaskEnd::Completed(next) => supplied = next,
+            TaskEnd::Completed(next) => {
+                if let tengen_protocol::TaskPayload::LearnRound{run,target_round,upload_resume:true,..}=&lease.payload{
+                    saved_rounds.insert(run.id.clone(),(run.epoch,*target_round));
+                }
+                supplied=next;
+            },
             TaskEnd::Cancelled(reason) => {
                 if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
                     driver.discard_learning_session(run).await;
