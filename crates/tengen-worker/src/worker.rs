@@ -75,8 +75,10 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             caps.gpu_vram_mb=Some(info.memory_bytes >> 20);
             caps.driver_version=Some(info.driver_version.clone());
             uuid=Some(info.uuid.clone());
-            if !python {
+            if !python || opts.driver_kind == "native" {
                 caps.supported_games=vec!["xiangqi".into()];
+            }
+            if !python {
                 caps.external_engines.clear();
             }
         } else if rollout {
@@ -160,7 +162,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let games_filter = if opts.games.is_empty() {
         capabilities.supported_games.clone()
     } else {
-        anyhow::ensure!(!actor_only || opts.games.iter().all(|s|s=="xiangqi"),"Native actor supports xiangqi");
+        anyhow::ensure!(!(actor_only || opts.driver_kind == "native") || opts.games.iter().all(|s|s=="xiangqi"),
+            "Native actor supports xiangqi");
         opts.games.clone()
     };
 

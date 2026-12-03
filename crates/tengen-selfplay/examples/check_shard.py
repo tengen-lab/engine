@@ -32,10 +32,6 @@ def main():
         dict(n_evals_full=args.evals, compile_eval="off"), cpu,
     )
     cfg, game = setup.cfg, setup.game
-    if not args.weights:
-        # A small network lets a CPU regression exercise the full 400-ply rule limit.
-        cfg.arch, cfg.d_model, cfg.depth, cfg.n_heads = "transformer", 32, 2, 4
-        cfg.cond_mode = "none"
     model = _build_gumbel_model_and_eval(game, cfg, cpu)[0].eval()
     if args.weights:
         from minimax_flow.actor_weights import load_actor_weights
@@ -45,6 +41,7 @@ def main():
             tensor.zero_()
     if args.mode == "verify":
         meta, arrays = read_shard(args.shard, game, cfg, args.target, complete=True)
+        assert (meta["arch"], meta["d_model"], meta["depth"]) == (cfg.arch, cfg.d_model, cfg.depth)
         batches, _, verdict, stats = verify_games(
             arrays, game, cfg, lambda r: model, OrderedDict(),
             check_level="normal", tau_play=meta["tau_play"], rng=np.random.default_rng(17),
@@ -59,8 +56,10 @@ def main():
         n, tau = struct.unpack("<If", header)
         def read(size):
             return torch.from_numpy(np.frombuffer(src.read(n * size), np.uint8).copy().reshape(n, size))
-        result = model(read(game.n_cells).long(), read(game.n_actions).bool(), tau=tau)
-        for tensor in (result["log_pi"], result["v"], result["v_logits"].float().softmax(-1)[:, 1]):
+        tokens = read(game.n_cells).long()
+        legal = read(game.n_actions).bool()
+        result = model(tokens, legal, tau=tau)
+        for tensor in (result["log_pi"].masked_fill(~legal, -torch.inf), result["v"], result["v_logits"].float().softmax(-1)[:, 1]):
             dst.write(tensor.float().contiguous().numpy().astype("<f4", copy=False).tobytes())
         dst.flush()
 
@@ -68,4 +67,3 @@ def main():
 if __name__ == "__main__":
     with torch.inference_mode():
         main()
-

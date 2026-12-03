@@ -224,4 +224,5 @@ def _check_cpu(samples, model, cfg, measure=None):
     if nonfinite or len(failures) >= _rule["outliers_to_fail"]:
         raise DeviceCheckFailed(failures[0], rows, cfg)
     if failures:
-        logging.getLogger(__name__).warning("%d device check roots exceeded tolerance: %s", len(failures), failures[0])
+        detail = failures[0].removeprefix("device_self_check_failed ")
+        logging.getLogger(__name__).warning("One device check root exceeded tolerance: %s", detail)

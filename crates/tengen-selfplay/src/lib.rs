@@ -261,7 +261,7 @@ pub fn play(
     let mut reservoir = Reservoir {
         rows: vec![],
         seen: 0,
-        rng: Rng::with_seed(rng.u64(..)),
+        rng: Rng::new(),
     };
     let mut cost = task.estimated_cost.filter(|v| *v > 0.);
     let cold = cost.is_none();

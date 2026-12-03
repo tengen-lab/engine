@@ -135,7 +135,7 @@ pub(super) fn check(
         return Ok(());
     };
     if !nonfinite && outliers < tengen_selfplay::DEVICE_CHECK.outliers_to_fail {
-        tracing::warn!(outliers,%reason, "Device check roots exceeded tolerance");
+        tracing::warn!(outliers, detail=%reason.trim_start_matches("device_self_check_failed "), "Device check root exceeded tolerance");
         return Ok(());
     }
     let mut save = || -> Result<()> {

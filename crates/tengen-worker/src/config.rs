@@ -177,7 +177,6 @@ fn probe_engine(python: &str, device: &str, checkout: Option<&Path>) -> TorchDev
     const PROBE: &str = r#"import json, sys, torch, numpy
 device = sys.argv[1]
 if len(sys.argv) > 2:
-    import pgrm_core, safetensors
     from scripts.run_hub_task import resolve_run_setup
 result = {"version": torch.__version__}
 if device == "auto":

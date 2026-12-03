@@ -221,7 +221,7 @@ class Hub(BaseHTTPRequestHandler):
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2] if len(sys.argv) > 2 else "rust-rollout"
-    driver = "rust-rollout" if mode == "connections" else mode
+    driver = {"connections": "rust-rollout", "auto": "pytorch"}.get(mode, mode)
     with tempfile.TemporaryDirectory() as td, ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.url = f"http://127.0.0.1:{hub.server_port}"
         hub.objects, hub.declarations, hub.puts, hub.gets = {}, {}, [], []
@@ -289,7 +289,7 @@ def main():
                         sys.executable,
                         "join",
                         "--driver",
-                        driver,
+                        "auto" if mode == "auto" else driver,
                         "--device",
                         "cpu",
                         "--engine-dir",
