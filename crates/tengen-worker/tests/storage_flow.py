@@ -341,6 +341,15 @@ def main():
             task = dict(
                 kind="self_play_batch", model_round=1, target_evals=64, model_download=artifact("actor_model")
             )
+            config = base / "a" / "config.json"
+            alias = base / "same-config.json"
+            alias.symlink_to(config)
+            competing = subprocess.run(
+                [binary, "--config", str(alias), "join", "--driver", "rust-rollout", "--once"],
+                capture_output=True, text=True, timeout=5,
+            )
+            assert competing.returncode != 0 and "Another tengen process is using config" in competing.stderr
+            assert hub.counts["a", "register"] == 1 and hub.counts["a", "lease"] == 1
             for _ in range(50):
                 result = command(task, "actor50")
                 assert result["evals_spent"] > 64 and result["model_rounds"] == [1], result
@@ -381,6 +390,11 @@ def main():
             procs["net"].wait(timeout=15)
             assert hub.failed == ["not-started"], hub.failed
             print("[shutdown] acquired next task explicitly failed exactly once")
+            hub.jobs["net"].put(dict(**task, run=run.copy(), config_overrides=overrides))
+            restarted = subprocess.run([*procs["net"].args, "--once"], capture_output=True, text=True, timeout=15)
+            assert restarted.returncode == 0, restarted.stderr
+            assert hub.done.get(timeout=5)["kind"] == "self_play_done"
+            print("[config lock] concurrent alias refused before registration; next process used released config")
         elif driver == "rust-rollout":
             uploaded = {}
             for r in range(1, 41):

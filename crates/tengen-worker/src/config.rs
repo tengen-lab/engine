@@ -28,6 +28,31 @@ impl WorkerConfig {
         default_tengen_dir().join("worker.json")
     }
 
+    pub fn lock_for_worker(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::absolute(path)?,
+            Err(e) => return Err(e.into()),
+        };
+        let lock_path = path.with_added_extension("lock");
+        std::fs::create_dir_all(lock_path.parent().context("Config has no parent directory")?)?;
+        // Saving the config replaces its inode. The sidecar stays in place across saves and exits.
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Cannot open worker lock {}", lock_path.display()))?;
+        match lock.try_lock() {
+            Ok(()) => Ok((path, lock)),
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "Another tengen process is using config {}. Stop it before starting this node again.", path.display()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => Err(e).context("Cannot lock worker config"),
+        }
+    }
+
     pub fn load_or_init(path: &Path, hub_override: Option<&str>) -> Result<Self> {
         if path.exists() {
             let raw = std::fs::read_to_string(path)
@@ -59,7 +84,7 @@ impl WorkerConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_added_extension("tmp");
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(&tmp, content.as_bytes())?;
         #[cfg(unix)]

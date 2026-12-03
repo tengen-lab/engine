@@ -156,6 +156,14 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(WorkerConfig::default_config_path);
 
+    let (cfg_path, _config_lock) = match &cli.command {
+        Commands::Login { .. } | Commands::Join { .. } | Commands::Import { .. } => {
+            let (path, lock) = WorkerConfig::lock_for_worker(&cfg_path)?;
+            (path, Some(lock))
+        }
+        _ => (cfg_path, None),
+    };
+
     let python = cli.python.as_deref().unwrap_or("python3");
     match cli.command {
         Commands::Licenses => {
