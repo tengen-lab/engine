@@ -193,6 +193,10 @@ impl Native {
         name(self.backend)
     }
 
+    pub async fn release_model(&self) {
+        self.session.lock().await.model = None;
+    }
+
     pub async fn execute(
         &self,
         lease: &TaskLease,
@@ -405,5 +409,42 @@ impl Session {
             json!({"model_rounds":[model_round],"evals_spent":evals,"games_count":games,"rows_count":m["rows"],
                     "self_check_sec":self_check,"signature_json":sig.to_string(),"wall_sec":elapsed}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn releasing_the_actor_model_keeps_self_play_history() {
+        let native = Native::new(Backend::Cuda, 0).unwrap();
+        {
+            let mut session = native.session.lock().await;
+            session.model = Some((
+                "XQ_b4c384".into(),
+                "digest".into(),
+                Box::new(tengen_infer::Uniform),
+            ));
+            session.history.insert(
+                "run".into(),
+                History {
+                    epoch: 2,
+                    cost: Some(500.0),
+                    sequence: 3,
+                    ..History::default()
+                },
+            );
+        }
+
+        native.release_model().await;
+
+        let session = native.session.lock().await;
+        assert!(session.model.is_none());
+        let history = &session.history["run"];
+        assert_eq!(
+            (history.epoch, history.cost, history.sequence),
+            (2, Some(500.0), 3)
+        );
     }
 }

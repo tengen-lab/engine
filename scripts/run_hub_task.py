@@ -433,6 +433,9 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         recipe=(repr(cfg), run["samples_per_round"], run["reuse"], run["seed"], str(device)),
         descriptor=dict(run_id=run["id"], epoch=run["epoch"], round=target_round, session_id=session_id),
     )
+    if device.type == "cuda":
+        # A native actor lease can run next while this learner session stays alive.
+        torch.cuda.empty_cache()
 
     if not spool.model_path.is_file():
         raise FileNotFoundError(f"Missing published actor weights at {spool.model_path}")

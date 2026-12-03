@@ -515,6 +515,11 @@ impl RuntimeDriver for NetworkDriver {
             return Err(anyhow!("Expected LearnRound payload"));
         };
 
+        // The actor's cached CUDA model must leave room for the learner on the same device.
+        if let Some(native) = &self.native {
+            native.release_model().await;
+        }
+
         let lease_dir = work_dir.join("leases").join(&lease.lease_id);
         let input_dir = lease_dir.join("inputs");
         let shards_dir = input_dir.join("shards");
