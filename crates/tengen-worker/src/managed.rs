@@ -353,39 +353,36 @@ async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Re
         cmd.env("TMPDIR", &temp)
             .env("UV_PYTHON_INSTALL_DIR", dir.join("python"))
             .env("UV_CACHE_DIR", root.join("cache/uv"))
-            .env("UV_NO_CONFIG", "1");
+            .env("UV_NO_CONFIG", "1")
+            .env_remove("UV_PYTHON_INSTALL_MIRROR");
         cmd
     };
     let key = format!("cpython-{PYTHON}-linux-x86_64-gnu");
     let interpreter = dir.join("python").join(&key).join("bin/python3.12");
     let py = &dl::CATALOG.cpython;
-    let mirror = if let Ok(mirror) = std::env::var("UV_PYTHON_INSTALL_MIRROR") {
-        mirror
-    } else {
-        let cache = root.join("cache/cpython").join(&py.sha256);
-        let sub = cache.join(py.path.split('/').next().unwrap());
-        fs::create_dir_all(&sub)?;
-        let archive = sub.join(&py.filename);
-        if !matches_file(&archive, py.size, &py.sha256)? {
-            let staged = dir.join(&py.filename);
-            dl::release_file(
-                &dl::client()?,
-                &dl::release_sources()?,
-                built(),
-                &py.filename,
-                py.size,
-                &py.sha256,
-                &staged,
-            )
-            .await?;
-            // A separately mounted cache can require a copy; readers verify its hash.
-            fs::copy(&staged, &archive)?;
-            fs::remove_file(staged)?;
-        }
-        Url::from_directory_path(cache)
-            .map_err(|_| anyhow!("Invalid Python cache path"))?
-            .to_string()
-    };
+    let cache = root.join("cache/cpython").join(&py.sha256);
+    let sub = cache.join(py.path.split('/').next().unwrap());
+    fs::create_dir_all(&sub)?;
+    let archive = sub.join(&py.filename);
+    if !matches_file(&archive, py.size, &py.sha256)? {
+        let staged = dir.join(&py.filename);
+        dl::release_file(
+            &dl::client()?,
+            &dl::release_sources()?,
+            built(),
+            &py.filename,
+            py.size,
+            &py.sha256,
+            &staged,
+        )
+        .await?;
+        // A separately mounted cache can require a copy; readers verify its hash.
+        fs::copy(&staged, &archive)?;
+        fs::remove_file(staged)?;
+    }
+    let mirror = Url::from_directory_path(cache)
+        .map_err(|_| anyhow!("Invalid Python cache path"))?
+        .to_string();
     run(
         make().args(["python", "install", "--no-bin", "--mirror", &mirror, &key]),
         "Install verified CPython",
@@ -534,11 +531,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
         .open(root.join("update.lock"))?;
     _lock.lock()?;
     prune_releases(&root)?;
-    let flavor = if engine {
-        Some(backend(device)?)
-    } else {
-        None
-    };
+    let flavor = if engine { Some(backend(device)?) } else { None };
     let active = fs::canonicalize(root.join("current")).ok();
     let active_ver = fs::read_to_string(root.join("current/release"))
         .ok()
