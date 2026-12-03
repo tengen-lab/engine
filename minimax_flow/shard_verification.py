@@ -1,4 +1,4 @@
-"""Rule, network and statistical checks for schema-2 game records."""
+"""Rule, network and statistical checks for schema-3 game records."""
 
 from collections import Counter
 from contextvars import ContextVar
@@ -345,7 +345,8 @@ def unpack_games(arrays, game, cfg):
                 mode, precision, ne, inode, np_, ni, v, w = take("steps", 1)[0].tolist()
                 require(mode <= 2 and precision < len(PRECISIONS), "invalid search mode or precision")
                 require(mode != 2 or cfg.promote_voluntary_end_fast, "unexpected fast-move promotion")
-                mask = game.legal_mask(st)
+                if cfg.promote_voluntary_end_fast:
+                    mask = game.legal_mask(st)
                 if mode == 2:
                     require(
                         any(game.is_voluntary_end_step(st, a, mask) for a in np.flatnonzero(mask)),
@@ -477,6 +478,9 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
     verified = roots = index = 0
     lengths, ends = [], []
     rows_submitted = fast_steps = skips = 0
+    zero_tokens = np.zeros(game.n_cells,np.uint8)
+    zero_mask = np.zeros(game.n_actions,bool)
+    zero_policy = np.zeros(game.n_actions,np.float32)
     for steps, terminal, rule, source, result, digest in unpack_games(arrays, game, cfg):
         pending = defaultdict(list)
         include = new_steps[index]
@@ -490,16 +494,15 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
         for r, st, act, ply, mode, precision, edges, inode, sparse, inner, value, weight, root_q in steps:
             delta = shard_delta.get(precision,0.0)
             errors["precision"] = getattr(torch, precision)
-            mask = game.legal_mask(st)
+            needs_row = mode or cfg.train_fast_value_field
+            mask = game.legal_mask(st) if needs_row or selected[index] else None
             raw = draw = 0.0
             if selected[index]:
                 output = np.frombuffer(predictions.read(8 * (int(mask.sum()) + 2)), dtype=np.float64)
                 lp, raw, draw = output[:-2], output[-2], output[-1]
             work = kl = 0.0
             pi = np.empty(0, np.float32)
-            itok = np.zeros(game.n_cells, np.uint8)
-            imask = np.zeros(game.n_actions, bool)
-            ipi = np.zeros(game.n_actions, np.float32)
+            itok, imask, ipi = zero_tokens, zero_mask, zero_policy
             if mode or cfg.n_evals_fast > 1:
                 proof = proofs.get(index)
                 tree = (audit_trees[index][0] if index in audited else
@@ -556,7 +559,7 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
             roots += (1 + int(mode == 2)) if include else 0
             fast_steps += int(include and mode != 1)
             for k, item in (
-                ("tokens", game.encode_tokens(st)),
+                ("tokens", game.encode_tokens(st) if needs_row else None),
                 ("masks", mask),
                 ("is_full", bool(mode)),
                 ("pis", pi),

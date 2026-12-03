@@ -55,9 +55,21 @@ def tolerance(delta, cfg, precision=None):
     return max(2 * delta, spacing) + n * eps / (1 - n * eps)
 
 
-@torch.no_grad()
 def check_device(samples, model, cfg):
     start = perf_counter()
+    threads = torch.get_num_threads()
+    try:
+        if threads > 4:
+            torch.set_num_threads(4)
+        _check_cpu(samples, model, cfg)
+    finally:
+        if threads > 4:
+            torch.set_num_threads(threads)
+    return perf_counter() - start
+
+
+@torch.no_grad()
+def _check_cpu(samples, model, cfg):
     model.eval()
     groups = {}
     for sample in samples:
@@ -87,4 +99,3 @@ def check_device(samples, model, cfg):
             for field, diff in differences:
                 if not np.isfinite(diff) or diff > tol:
                     raise DeviceCheckFailed(f"device_self_check_failed {field} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}")
-    return perf_counter() - start

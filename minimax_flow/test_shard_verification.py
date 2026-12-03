@@ -175,6 +175,8 @@ class ShardChecks(unittest.TestCase):
         for field, value in (("rule", 2), ("start", 4), ("result", 5)):
             modify(field, "games", lambda a: a[field].__setitem__(0, value))
         modify("round", "rounds", lambda a: a.__setitem__(-1, 9))
+        modify("root Q range", "root_q", lambda q: q.__setitem__(0, 1.25))
+        modify("root Q finite", "root_q", lambda q: q.__setitem__(0, np.nan))
         modify("policy", "policies", lambda p: p.__setitem__(0, -0.01))
         modify("illegal support", "steps", lambda s: s["pi_size"].__setitem__(0, self.game.n_actions))
         fi = np.flatnonzero(payload["steps"]["mode"])[0]

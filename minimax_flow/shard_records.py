@@ -175,7 +175,7 @@ def _read_shard(path, game, cfg, target, complete):
         names = [k + ".npy" for k in DTYPES]
         infos = z.infolist()
         if sorted(i.filename for i in infos) != sorted(names):
-            raise ValueError("archive member list differs from schema 2")
+            raise ValueError("archive member list differs from schema 3")
         if sum(i.file_size for i in infos) > sum(caps.values()):
             raise ValueError("archive total exceeds task limit")
         for i in infos:

@@ -1,4 +1,4 @@
-"""Measure complete schema-2 shards on CPU/MPS using a small trained Othello model."""
+"""Measure complete schema-3 shards on CPU/MPS using a small trained Othello model."""
 
 import argparse
 import json
