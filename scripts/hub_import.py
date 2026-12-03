@@ -12,6 +12,8 @@ from minimax_flow.pb_bvw import (
     _build_adamw_optimizer,
     _build_gumbel_model_and_eval,
     _validate_gumbel_resume,
+    _unpack_replay_array,
+    _pack_replay_array,
 )
 
 
@@ -161,12 +163,13 @@ def prepare_import(task, setup):
         for key, prototype in vars(layout).items():
             if isinstance(prototype, np.ndarray):
                 value = ck["buf"].get(key)
-                if (
-                    not isinstance(value, np.ndarray)
-                    or value.shape != (size, *prototype.shape[1:])
-                    or value.dtype != prototype.dtype
-                ):
-                    issues.append(f"resume.buf.{key} shape or dtype")
+                try:
+                    decoded = _unpack_replay_array(value, (size, *prototype.shape[1:]), prototype.dtype)
+                    if isinstance(value, np.ndarray):
+                        ck["buf"][key] = _pack_replay_array(decoded)
+                    del decoded
+                except (KeyError, TypeError, ValueError) as exc:
+                    issues.append(f"resume.buf.{key}: {exc}")
     model = _build_gumbel_model_and_eval(setup.game, cfg, torch.device("cpu"))[0]
     try:
         model.load_state_dict(ck["model"], strict=True)

@@ -2067,7 +2067,7 @@ def _pack_replay_array(arr: np.ndarray) -> dict[str, Any]:
             "data": zlib.compress(packed.tobytes(), level=1),
         }
     if c_arr.dtype == np.float32 and c_arr.ndim == 2:
-        nz_r, nz_c = np.nonzero(c_arr)
+        nz_r, nz_c = np.nonzero(c_arr.view(np.uint32))  # Preserve the sign bit of negative zero.
         idx_u16 = c_arr.shape[1] <= 65535
         bytes_per_nz = 6 if idx_u16 else 8
         if nz_r.size * bytes_per_nz < c_arr.nbytes // 2:
@@ -2091,35 +2091,55 @@ def _pack_replay_array(arr: np.ndarray) -> dict[str, Any]:
     }
 
 
-def _unpack_replay_array(val: Any) -> np.ndarray:
-    """Decode compact replay array payloads while accepting legacy dense ndarrays."""
+def _replay_bytes(payload: bytes, length: int) -> bytes:
+    if not isinstance(payload, bytes):
+        raise ValueError("Expected compressed replay bytes")
+    if not payload and length == 0:
+        return b""
+    stream = zlib.decompressobj()
+    try:
+        data = stream.decompress(payload, length + 1)
+    except zlib.error as error:
+        raise ValueError("Invalid replay compression") from error
+    if len(data) != length or not stream.eof or stream.unused_data:
+        raise ValueError("Compressed replay length or stream end differs from its layout")
+    return data
+
+
+def _unpack_replay_array(val: Any, shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
     if isinstance(val, np.ndarray):
+        if val.shape != shape or val.dtype != dtype:
+            raise ValueError("Dense replay shape or dtype differs from its layout")
         return val
-    if not isinstance(val, dict) or "__enc__" not in val:
-        raise ValueError(f"Unsupported replay buffer field entry: {type(val).__name__}")
-    enc = str(val["__enc__"])
-    if enc == "packbits_zlib_v1":
-        rows, cols = map(int, val["shape"])
+    if not isinstance(val, dict) or tuple(val.get("shape", ())) != shape:
+        raise ValueError("Packed replay shape differs from its layout")
+    enc = val.get("__enc__")
+    if enc == "raw_zlib_v1" and val["dtype"] == dtype.str:
+        data = _replay_bytes(val["data"], math.prod(shape) * dtype.itemsize)
+        return np.frombuffer(data, dtype=dtype).reshape(shape)
+    if enc == "packbits_zlib_v1" and dtype == np.bool_ and len(shape) == 2:
+        rows, cols = shape
         packed_cols = (cols + 7) // 8
-        packed = np.frombuffer(zlib.decompress(val["data"]), dtype=np.uint8).reshape(rows, packed_cols)
-        return np.unpackbits(packed, axis=-1)[:, :cols].astype(bool, copy=True)
-    if enc == "csr_zlib_v1":
-        rows, cols = map(int, val["shape"])
-        out = np.zeros((rows, cols), dtype=np.float32)
-        idx_dt = np.uint16 if val["idx_dtype"] == "u2" else np.uint32
-        counts = np.frombuffer(zlib.decompress(val["counts"]), dtype=idx_dt)
-        c_idx = np.frombuffer(zlib.decompress(val["cols"]), dtype=idx_dt)
-        vals = np.frombuffer(zlib.decompress(val["vals"]), dtype=np.float32)
-        if vals.size > 0:
-            r_idx = np.repeat(np.arange(rows, dtype=np.int64), counts)
-            out[r_idx, c_idx] = vals
+        data = _replay_bytes(val["data"], rows * packed_cols)
+        packed = np.frombuffer(data, dtype=np.uint8).reshape(rows, packed_cols)
+        return np.unpackbits(packed, axis=1, count=cols).view(np.bool_)
+    if enc == "csr_zlib_v1" and dtype == np.float32 and len(shape) == 2:
+        rows, cols = shape
+        index_dtype = np.dtype("u2" if cols <= 65535 else "u4")
+        if val["idx_dtype"] != index_dtype.str[1:]:
+            raise ValueError("Invalid sparse replay index dtype")
+        counts = np.frombuffer(_replay_bytes(val["counts"], rows * index_dtype.itemsize), dtype=index_dtype)
+        if np.any(counts > cols):
+            raise ValueError("Sparse replay row exceeds the action count")
+        nnz = int(counts.sum(dtype=np.uint64))
+        indices = np.frombuffer(_replay_bytes(val["cols"], nnz * index_dtype.itemsize), dtype=index_dtype)
+        values = np.frombuffer(_replay_bytes(val["vals"], nnz * dtype.itemsize), dtype=dtype)
+        if np.any(indices >= cols):
+            raise ValueError("Sparse replay index outside the action space")
+        out = np.zeros(shape, dtype=dtype)
+        out[np.repeat(np.arange(rows), counts), indices] = values
         return out
-    if enc == "raw_zlib_v1":
-        dt = np.dtype(val["dtype"])
-        shape = tuple(int(x) for x in val["shape"])
-        raw = b"" if not val["data"] else zlib.decompress(val["data"])
-        return np.frombuffer(raw, dtype=dt).reshape(shape).copy()
-    raise ValueError(f"Unknown replay buffer encoding: {enc!r}")
+    raise ValueError(f"Replay encoding {enc!r} does not match expected dtype {dtype}")
 
 
 class RootReplayBuffer:
@@ -2488,7 +2508,7 @@ class RootReplayBuffer:
                 dst = getattr(self, name, None)
                 src_raw = sd.get(name)
                 if dst is not None and src_raw is not None:
-                    src = _unpack_replay_array(src_raw)
+                    src = _unpack_replay_array(src_raw, (n_raw, *dst.shape[1:]), dst.dtype)
                     dst[:n_keep] = src[keep]
             return
         n = n_raw
@@ -2504,7 +2524,7 @@ class RootReplayBuffer:
             dst = getattr(self, name, None)
             src_raw = sd.get(name)
             if dst is not None and src_raw is not None:
-                src = _unpack_replay_array(src_raw)
+                src = _unpack_replay_array(src_raw, (n_raw, *dst.shape[1:]), dst.dtype)
                 dst[:n] = src[:n]
 
 
@@ -5605,7 +5625,7 @@ def train_gumbel_rounds(
             })
             return base
 
-        if saved_now and save_dir is not None and round_callback is not None:
+        if live_round is None and saved_now and save_dir is not None and round_callback is not None:
             round_callback(int(r + 1), model, swa_params, buf, _make_post_cb_entry(sigterm_checkpoint=bool(_stop_requested)))
 
         if _stop_requested:

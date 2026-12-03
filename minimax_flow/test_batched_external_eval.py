@@ -653,6 +653,8 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
             src.surprise_w[:n] = rng.uniform(0.5, 2.0, size=n).astype(np.float32)
             src.traj_id[:n] = rng.integers(1, 10000, size=n, dtype=np.int64)
 
+            zero_action = np.flatnonzero(src.pi_tgt[0] == 0)[0]
+            src.pi_tgt[0, zero_action] = -0.0
             dense_bytes = sum(int(getattr(src, f)[:n].nbytes) for f in fields)
             compact_sd = src.state_dict()
             self.assertIsNotNone(compact_sd.get("intra_tokens"))
@@ -671,7 +673,7 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
             self.assertEqual(dst.total_rows_added, src.total_rows_added)
             for f in fields:
                 self.assertTrue(
-                    np.array_equal(getattr(dst, f)[:n], getattr(src, f)[:n]),
+                    getattr(dst, f)[:n].tobytes() == getattr(src, f)[:n].tobytes(),
                     msg=f"Bitwise mismatch in {f}",
                 )
 

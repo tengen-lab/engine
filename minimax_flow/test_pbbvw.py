@@ -1875,9 +1875,13 @@ class LongHorizonLrSwaTests(unittest.TestCase):
             good_weights = good.read_bytes()
             self.assertFalse(stale.exists())
             stale.write_bytes(b"obsolete")
-            train_gumbel_az(GAMES["othello8"], cfg, resume=True, **args)
-            self.assertTrue(raw.exists())
-            self.assertFalse(stale.exists())
+            resumed = train_gumbel_az(GAMES["othello8"], cfg, resume=True, **args)
+            from minimax_flow.idea30_kit import select_eval_checkpoint
+            self.assertEqual(stale.read_bytes(), b"obsolete")
+            self.assertEqual(select_eval_checkpoint(sd, "othello8", "milestones", resumed, "auto", milestone=1200), (raw, "raw"))
+            with self.assertRaisesRegex(FileNotFoundError, "swa requested but unavailable"):
+                select_eval_checkpoint(sd, "othello8", "milestones", resumed, "swa", milestone=1200)
+            self.assertEqual(select_eval_checkpoint(sd, "othello8", "milestones", resumed, "swa", milestone=2400), (good, "swa"))
             self.assertEqual(good.read_bytes(), good_weights)
 
     @unittest.skipUnless(HAS_RUST, "Requires compiled pgrm_core Rust extension")
@@ -2237,7 +2241,7 @@ class LongHorizonLrSwaTests(unittest.TestCase):
             )
             self.assertAlmostEqual(res_leg_ok["final_lr"], 1.0e-3, places=12)
 
-            # Resume-time cleanup of post-checkpoint milestones and invalid SWA artifacts
+            # Milestone membership comes from the checkpoint, even with leftover files.
             ms_cfg = copy.deepcopy(base_cfg)
             ms_cfg.swa_start_round = 3
             train_gumbel_az(
@@ -2260,8 +2264,12 @@ class LongHorizonLrSwaTests(unittest.TestCase):
             )
             self.assertEqual(res_ms["swa_count"], 0)
             self.assertTrue((sd / "othello8_guard_ms_e2400.pt").exists())
-            self.assertFalse(stale_ms_raw.exists())
-            self.assertFalse(stale_ms_swa.exists())
+            self.assertEqual(stale_ms_raw.read_bytes(), b"post_ckpt_raw")
+            self.assertEqual(stale_ms_swa.read_bytes(), b"post_ckpt_swa")
+            from minimax_flow.idea30_kit import select_eval_checkpoint
+            for weights in ("raw", "swa"):
+                with self.assertRaisesRegex(FileNotFoundError, "3600 is not recorded"):
+                    select_eval_checkpoint(sd, "othello8", "guard_ms", res_ms, weights, milestone=3600)
             self.assertFalse(stale_ms_final_swa.exists())
             self.assertTrue(sibling_ms_swa.exists())
 

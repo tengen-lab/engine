@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -29,9 +30,10 @@ train_gumbel_az(GAMES['othello8'],cfg,seed=17,rounds=3,evals_per_round=1800,trai
 
 def same(a, b):
     if torch.is_tensor(a):
-        assert torch.equal(a, b)
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert torch.equal(a.contiguous().reshape(-1).view(torch.uint8), b.contiguous().reshape(-1).view(torch.uint8))
     elif isinstance(a, np.ndarray):
-        np.testing.assert_array_equal(a, b)
+        assert a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
     elif isinstance(a, dict):
         assert a.keys() == b.keys()
         for k in a:
@@ -40,8 +42,21 @@ def same(a, b):
         assert len(a) == len(b)
         for x, y in zip(a, b):
             same(x, y)
+    elif isinstance(a, float):
+        assert struct.pack("!d", a) == struct.pack("!d", b)
     else:
         assert a == b
+
+
+
+def same_training_state(a, b):
+    for key in (
+        "model", "optimizer", "scaler", "swa_params", "swa_count", "buf", "recent_games",
+        "cum_evals", "train_rows", "train_root_rows", "train_intra_rows", "n_trajs", "latest_loss",
+        "latest_policy_loss", "latest_value_loss", "gen_rng_state", "torch_rng_state",
+        "np_global_rng_state", "diag_rng_state", "loop_depth_rng_state",
+    ):
+        same(a[key], b[key])
 
 
 def main():
@@ -157,24 +172,7 @@ def main():
         )
         assert result["samples_trained"] > 0 and result["shard_verdicts"][0]["outcome"] == "ingested"
         states.append(torch.load(d / "resume.pt", map_location="cpu", weights_only=False))
-    for key in (
-        "model",
-        "optimizer",
-        "scaler",
-        "buf",
-        "recent_games",
-        "cum_evals",
-        "train_rows",
-        "train_root_rows",
-        "n_trajs",
-        "latest_loss",
-        "latest_policy_loss",
-        "latest_value_loss",
-        "gen_rng_state",
-        "torch_rng_state",
-        "np_global_rng_state",
-    ):
-        same(states[0][key], states[1][key])
+    same_training_state(*states)
     print("Legacy round 3 -> round 4: model, optimizer, replay, RNG, losses and counts match bit for bit.")
 
 

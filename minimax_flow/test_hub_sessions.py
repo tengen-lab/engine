@@ -1,4 +1,6 @@
+from dataclasses import asdict
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from scripts import run_hub_task as hub
 class HubSessions(unittest.TestCase):
     def test_resident_and_checkpoint_resume_match_bit_for_bit(self):
         run = _run_meta("othello4", "mini", samples_per_round=512)
+        run["milestone_interval"] = 2
         opts = {"n_parallel_sp": 2, "n_evals_full": 4}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -96,6 +99,86 @@ class HubSessions(unittest.TestCase):
                 "latest_loss",
             ):
                 same(cold[field], live[field])
+
+    def test_import_dense_and_packed_resume_have_identical_next_update(self):
+        from minimax_flow.pb_bvw import train_gumbel_az
+        from scripts.check_hub_import import same_training_state
+
+        cpu = torch.device("cpu")
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = dict(n_parallel_sp=4, n_evals_full=4, root_buf_cap=2048, compile_eval="off")
+        setup = hub.resolve_run_setup(run, opts, cpu)
+        source_round = setup.cfg.swa_start_round
+        dense_arrays = {}
+
+        def capture(round_done, model, swa, buf, entry):
+            if round_done == source_round and entry.get("post_checkpoint"):
+                for name, array in vars(buf).items():
+                    if isinstance(array, np.ndarray):
+                        dense_arrays[name] = array[:buf.size].copy()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            single = dict(seed=run["seed"], rounds=source_round + 1, evals_per_round=128, train_steps_per_round=1,
+                          device=cpu, arm_name=setup.save_tag, eval_every=1, checkpoint_every=source_round)
+            train_gumbel_az(setup.game, setup.cfg, **single, save_dir=root, stop_after_round=source_round, round_callback=capture)
+            compact = root / f"{setup.game.name}_{setup.save_tag}_resume.pt"
+            ck = torch.load(compact, weights_only=False)
+            self.assertGreater(ck["train_root_rows"], 0)
+            self.assertGreater(ck["swa_count"], 0)
+            self.assertEqual(ck["buf"]["masks"]["__enc__"], "packbits_zlib_v1")
+            self.assertEqual(dense_arrays["tokens"].shape[0], ck["buf"]["size"])
+            dense = root / "dense.pt"
+            torch.save({**ck, "buf": {**ck["buf"], **dense_arrays}}, dense)
+            meta = root / "meta.json"
+            meta.write_text(json.dumps({
+                **asdict(setup.cfg), "game": run["game"], "arm": setup.save_tag, "arm_short": run["arm"],
+                "seed": run["seed"], "continual": True, "train_steps": 1, "completed_rounds": source_round,
+            }))
+            run.update(total_evals=ck["cum_evals"], total_rows=ck["buf"]["total_rows_added"], total_games=ck["n_trajs"])
+            imports = []
+            for name, source in (("dense", dense), ("packed", compact)):
+                request = dict(kind="prepare_import", run=run, round=source_round, config_overrides=opts, meta=meta,
+                               source_resume=source, output_actor_model_path=root/f"{name}_actor.pt",
+                               output_resume_path=root/f"{name}_import.pt")
+                hub.execute(request)
+                imports.append(request)
+            mask = ck["buf"]["masks"]
+            damaged = {**ck, "buf": {**ck["buf"], "masks": {**mask, "data": mask["data"] + b"trailing data"}}}
+            bad = root / "damaged.pt"
+            torch.save(damaged, bad)
+            bad_actor, bad_resume = root / "bad_actor.pt", root / "bad_resume.pt"
+            with self.assertRaisesRegex(ValueError, r"resume\.buf\.masks"):
+                hub.execute(dict(imports[0], source_resume=bad, output_actor_model_path=bad_actor, output_resume_path=bad_resume))
+            self.assertFalse(bad_actor.exists() or bad_resume.exists())
+            play = _selfplay_task(root, run, imports[0]["output_actor_model_path"], "fixed-shard",
+                                  model_round=source_round, target_evals=1800, config_overrides=opts)
+            data = hub._handle_selfplay(play, cpu)
+            shard = dict(shard_id="s", path=play["output_shard_path"], model_round=source_round, target_evals=1800,
+                         producer_epoch=0, **{k: data[k] for k in ("rows_count", "model_rounds", "evals_spent")})
+            restored = []
+            for i, request in enumerate(imports):
+                target = root / f"learn-{i}"
+                task = _learn_task(target, run, from_round=source_round, target_round=source_round + 1,
+                                   resume_path=request["output_resume_path"], config_overrides=opts,
+                                   verify_models=[dict(round=source_round, path=request["output_actor_model_path"])], shards=[shard])
+                report = hub._handle_learn(task, cpu)
+                self.assertEqual(report["shard_verdicts"][0]["outcome"], "ingested")
+                self.assertEqual(report["samples_trained"], 512)
+                restored.append(torch.load(target/"resume.pt", weights_only=False))
+            same_training_state(*restored)
+
+            single_states = []
+            for label, source in (("dense", dense), ("packed", compact)):
+                directory = root / f"single-{label}"
+                directory.mkdir()
+                resume = directory / compact.name
+                shutil.copyfile(source, resume)
+                train_gumbel_az(setup.game, setup.cfg, **single, save_dir=directory, resume=True)
+                after = torch.load(resume, weights_only=False)
+                self.assertGreater(after["train_root_rows"], ck["train_root_rows"])
+                single_states.append(after)
+            same_training_state(*single_states)
 
     def test_fifty_actor_tasks_one_process(self):
         with tempfile.TemporaryDirectory() as td:
