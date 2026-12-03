@@ -18,6 +18,17 @@ use records::{Game, Step};
 
 const LIMIT: u16 = 400;
 
+#[derive(serde::Deserialize)]
+pub struct DeviceCheckRule {
+    pub sample_count: usize,
+    pub outliers_to_fail: usize,
+}
+
+pub static DEVICE_CHECK: std::sync::LazyLock<DeviceCheckRule> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../data/device_check.json"))
+        .expect("bundled device check rule")
+});
+
 pub struct Task<'a> {
     pub actor: &'a str,
     pub epoch: i64,
@@ -58,12 +69,12 @@ impl Reservoir {
     fn observe(&mut self, batch: &Batch, tau: f32, out: &Output) {
         for i in 0..batch.n {
             self.seen += 1;
-            let j = if self.seen <= 4 {
+            let j = if self.seen <= DEVICE_CHECK.sample_count {
                 self.seen - 1
             } else {
                 self.rng.usize(..self.seen)
             };
-            if j >= 4 {
+            if j >= DEVICE_CHECK.sample_count {
                 continue;
             }
             let actions = i * N_ACTIONS..(i + 1) * N_ACTIONS;

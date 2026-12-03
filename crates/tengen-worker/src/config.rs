@@ -171,8 +171,14 @@ pub struct TorchDevice {
 }
 
 pub fn probe_torch(python: &str, device: &str) -> TorchDevice {
+    probe_engine(python,device,None)
+}
+fn probe_engine(python: &str, device: &str, checkout: Option<&Path>) -> TorchDevice {
     const PROBE: &str = r#"import json, sys, torch, numpy
 device = sys.argv[1]
+if len(sys.argv) > 2:
+    import pgrm_core, safetensors
+    from scripts.run_hub_task import resolve_run_setup
 result = {"version": torch.__version__}
 if device == "auto":
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -183,7 +189,10 @@ if torch.device(device).type == "cuda" and torch.cuda.is_available():
     if uuid:
         result["uuid"] = uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid
 print(json.dumps(result))"#;
-    Command::new(python).args(["-c", PROBE, device]).output().ok()
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", PROBE, device]);
+    if let Some(root) = checkout { cmd.current_dir(root).arg("engine"); }
+    cmd.output().ok()
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice(&o.stdout).ok())
         .unwrap_or_default()
@@ -202,7 +211,7 @@ pub fn check_checkout_version(path: &Path) -> Result<()> {
 }
 
 pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, engine_dir: Option<&Path>, device: &str) -> (NodeCapabilities, Option<String>) {
-    let probe = probe_torch(python_bin, device);
+    let probe = probe_engine(python_bin, device, engine_dir);
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -234,6 +243,7 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         gpu_name: probe.name,
         gpu_vram_mb: gpu_vram_mb.or(probe.vram_mib),
         cpu_cores,
+        actor_backend: torch_version.as_ref().map(|_| "pytorch".to_owned()),
         python_available: torch_version.is_some(),
         engine_commit:commit, engine_dirty:dirty, torch_version, driver_version,
         supported_games,

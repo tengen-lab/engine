@@ -8,17 +8,16 @@
 curl -fsSL https://tengen.atoma.one/install.sh | sh
 ```
 
-首个计划公开的版本为 v2，v1 保留为草稿。安装脚本校验该版客户端的 SHA-256，再用客户端内置的 Ed25519 公钥核对版本清单。登录后第一次 join 自动准备引擎、自检并领任务。可按下列命令登录、检查安装并开始领单。`~/.local/bin` 需要在 PATH 中。
+首个计划公开的版本为 v2，v1 保留为草稿。安装脚本校验该版客户端的 SHA-256，再用客户端内置的 Ed25519 公钥核对版本清单。登录后第一次 join 自动选择可用的下棋后端并领任务。可按下列命令登录、检查安装并开始领单。`~/.local/bin` 需要在 PATH 中。
 
 ```sh
 tengen login --hub YOUR_HUB
-tengen setup
-tengen doctor
 tengen join
 ```
 
-- **NVIDIA 节点**只需主机驱动。驱动报告支持 CUDA 12.4 或更高时用 cu124，11.8 至 12.3 用 cu118。运行包固定 CPython 3.12.13、PyTorch 2.6.0 及 NumPy 2.2.6。客户端附带 uv，将 Python、依赖缓存和引擎装入 `~/.local/share/tengen`。CPU 安装预留 2 GiB，CUDA 预留 12 GiB，另计压缩包解包空间。
-- **CPU 节点**可用 `tengen setup --device cpu` 和 `tengen join --device cpu`。PyTorch 任务需要 glibc 系统。静态 musl 客户端可在 Alpine 上用 `tengen join --driver rust-rollout` 运行基础对局。外部评测程序和权重由有评测权限的节点按 README 配置。
+- **原生下棋节点**在支持的 Linux x86_64 显卡上运行象棋 XQ_b4c384 和 XQ_b6c512。用 `--driver native` 查看本机后端和驱动支持情况。
+- **学习和评测节点**运行 `tengen setup --with-learner` 安装 Python 环境。驱动报告支持 CUDA 12.4 或更高时用 cu124，11.8 至 12.3 用 cu118。运行包固定 CPython 3.12.13、PyTorch 2.6.0 及 NumPy 2.2.6。客户端附带 uv，将 Python、依赖缓存和引擎装入 `~/.local/share/tengen`。CPU 安装预留 2 GiB，CUDA 预留 12 GiB，另计压缩包解包空间。
+- **CPU 节点**可用 `tengen setup --with-learner --device cpu` 和 `tengen join --device cpu`。PyTorch 任务需要 glibc 系统。静态 musl 客户端可在 Alpine 上用 `tengen join --driver rust-rollout` 运行基础对局。外部评测程序和权重由有评测权限的节点按 README 配置。
 - **安装目录和镜像**可分别通过 `TENGEN_HOME`、`TENGEN_BIN_DIR` 和 `TENGEN_RELEASE_BASE` 指定。发布镜像使用与 GitHub Releases 相同的路径结构，提供 `latest/download/latest.json` 和 `download/v<版本>/<附件名>`。客户端、引擎、签名清单、CPython 先从天元发布站取，失败后再试对应的 GitHub Release。显式设置 TENGEN_RELEASE_BASE 时只使用该地址。网络请求支持 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY。引导脚本应来自可信发布地址。
 - **开发检出**可通过 `--engine-dir` 和 `--python` 指定代码及解释器。发布包里的 ENGINE_COMMIT 标记了引擎来源，原生规则扩展采用 Python 3.11 起的稳定 ABI，构建目标是 manylinux2014。
 - **更新与修复**在启动、每天一次的任务间隙和 Hub 返回 426 时检查发布版本。学习会话平时等续训存档发布后再切换。客户端核对签名、大小、指纹及引擎提交，在独立目录完成自检后原子切换 current，previous 指向上一版。仍有进程使用的目录保留到后续清理。更新失败时继续使用可用的安装；Hub 已拒绝该版时会报告原因及修复方法。手动执行 `tengen setup` 可重新安装。

@@ -283,7 +283,7 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
     measure(run=perf_counter()-play_started-worker.last_stats["publish"], **worker.last_stats)
     reference = _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu"))
     check_started = perf_counter()
-    check_device(samples, reference, cfg)
+    check_device(samples, reference, cfg, measure=measure)
     self_check_sec = perf_counter() - check_started
     if state:
         state.actor_history[run["id"]] = (run["epoch"], worker.rgsc_pool, cost)
@@ -525,7 +525,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     play_seconds=perf_counter()-t0-(_active.get().load_sec if _active.get() else 0)
     reference=_load_eval_model(setup, ckpt_path, torch.device("cpu"))
     check_started = perf_counter()
-    check_device(samples, reference, setup.cfg)
+    check_device(samples, reference, setup.cfg, measure=measure)
     self_check_sec = perf_counter() - check_started
     report.update(milestone=milestone, elo_estimate=elo, sample_games=sample_games)
     publishing=perf_counter()

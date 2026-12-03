@@ -132,20 +132,20 @@ pub trait RuntimeDriver: Send + Sync {
 }
 
 pub enum AnyDriver {
-    PyTorch(PyTorchEngineDriver),
+    Network(NetworkDriver),
     RustRollout(RustRolloutDriver),
 }
 
 impl AnyDriver {
     pub async fn live_sessions(&self) -> Vec<LiveSession> {
         match self {
-            Self::PyTorch(d) => d.executor.sessions().await,
+            Self::Network(d) => d.executor.sessions().await,
             Self::RustRollout(d)=>d.sessions.lock().await.values().cloned().collect(),
         }
     }
     pub async fn discard_learning_session(&self, run: &tengen_protocol::RunSummary) {
         match self {
-            Self::PyTorch(d) => {
+            Self::Network(d) => {
                 if d.executor.sessions().await.iter().any(|s| s.run_id == run.id) {
                     let (progress, _) = watch::channel(ProgressSample::default());
                     let task = json!({"kind":"discard_learning_session", "run":run, "device":"cpu"});
@@ -163,7 +163,7 @@ impl AnyDriver {
 impl RuntimeDriver for AnyDriver {
     fn driver_name(&self) -> &'static str {
         match self {
-            AnyDriver::PyTorch(d) => d.driver_name(),
+            AnyDriver::Network(d) => d.driver_name(),
             AnyDriver::RustRollout(d) => d.driver_name(),
         }
     }
@@ -179,7 +179,7 @@ impl RuntimeDriver for AnyDriver {
         progress: &watch::Sender<ProgressSample>,
     ) -> Result<CompletionReport> {
         match self {
-            AnyDriver::PyTorch(d) => {
+            AnyDriver::Network(d) => {
                 d.execute_selfplay(
                     work_dir, client, hub_url, api_token, cache_dir, lease, progress,
                 )
@@ -205,7 +205,7 @@ impl RuntimeDriver for AnyDriver {
         progress: &watch::Sender<ProgressSample>,
     ) -> Result<CompletionReport> {
         match self {
-            AnyDriver::PyTorch(d) => {
+            AnyDriver::Network(d) => {
                 d.execute_eval(
                     work_dir, client, hub_url, api_token, cache_dir, lease, progress,
                 )
@@ -231,7 +231,7 @@ impl RuntimeDriver for AnyDriver {
         progress: &watch::Sender<ProgressSample>,
     ) -> Result<CompletionReport> {
         match self {
-            AnyDriver::PyTorch(d) => {
+            AnyDriver::Network(d) => {
                 d.execute_learn(
                     work_dir, client, hub_url, api_token, cache_dir, lease, progress,
                 )
@@ -247,16 +247,18 @@ impl RuntimeDriver for AnyDriver {
     }
 }
 
-pub struct PyTorchEngineDriver {
+pub struct NetworkDriver {
+    pub native: Option<crate::native::Native>,
+    pub auto: bool,
     pub executor: Executor,
     pub python_bin: String,
     pub engines: EnginePaths,
-    pub engine_dir: PathBuf,
+    pub engine_dir: Option<PathBuf>,
     pub device: String,
     pub node_id: String,
 }
 
-impl PyTorchEngineDriver {
+impl NetworkDriver {
     pub fn resolve_engine_dir(explicit: Option<&Path>) -> Result<PathBuf> {
         if let Some(dir) = explicit {
             if dir.join("scripts/run_hub_task.py").exists() {
@@ -293,12 +295,14 @@ impl PyTorchEngineDriver {
     }
 
     pub(crate) async fn invoke_python_runner(&self,task_spec:Value,progress:&watch::Sender<ProgressSample>) -> Result<Value> {
-        self.executor.invoke(&self.python_bin,&self.engine_dir,&self.engines,task_spec,progress).await
+        crate::telemetry::actor_backend("pytorch");
+        let engine = self.engine_dir.as_deref().context("This task needs a Python engine. Run tengen setup --with-learner or provide --engine-dir")?;
+        self.executor.invoke(&self.python_bin,engine,&self.engines,task_spec,progress).await
     }
 
 }
 
-impl RuntimeDriver for PyTorchEngineDriver {
+impl RuntimeDriver for NetworkDriver {
     fn driver_name(&self) -> &'static str {
         "pytorch"
     }
@@ -347,7 +351,22 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "config_overrides": config_overrides,
         });
 
-        let res = self.invoke_python_runner(spec, progress).await?;
+        let native = if let Some(actor) = &self.native {
+            match actor.execute(lease,&self.node_id,&model_path,&shard_out,work_dir,progress).await {
+                Ok(data) => Some(data),
+                Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
+                    tracing::info!(reason=%e, "Using Python for this self-play lease");
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else { None };
+        let res = match native {
+            Some(res) => res,
+            None => {
+                self.invoke_python_runner(spec, progress).await?
+            }
+        };
         upload_artifact(
             client,
             hub_url,

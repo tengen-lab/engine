@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -13,6 +14,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+_rule = json.loads((Path(__file__).resolve().parents[1] / "data/device_check.json").read_text())
 _current = ContextVar("root_diagnostics", default=None)
 
 
@@ -84,8 +86,8 @@ def observe(game, states, out, tau, precision):
     rng, samples, seen = ctx
     for i, st in enumerate(states):
         seen += 1
-        position = int(rng.integers(seen)) if seen > 4 else seen - 1
-        if position < 4:
+        position = int(rng.integers(seen)) if seen > _rule["sample_count"] else seen - 1
+        if position < _rule["sample_count"]:
             mask = game.legal_mask(st)
             lp = out["log_pi"][i].detach().float().cpu().numpy()[mask]
             row = (
@@ -118,13 +120,13 @@ def tolerance(delta, cfg, precision=None):
     return max(2 * delta, spacing) + n * eps / (1 - n * eps)
 
 
-def check_device(samples, model, cfg):
+def check_device(samples, model, cfg, *, measure=None):
     start = perf_counter()
     threads = torch.get_num_threads()
     try:
         if threads > 4:
             torch.set_num_threads(4)
-        _check_cpu(samples, model, cfg)
+        _check_cpu(samples, model, cfg, measure)
     finally:
         if threads > 4:
             torch.set_num_threads(threads)
@@ -132,7 +134,7 @@ def check_device(samples, model, cfg):
 
 
 @torch.no_grad()
-def _check_cpu(samples, model, cfg):
+def _check_cpu(samples, model, cfg, measure=None):
     model.eval()
     groups = {}
     for sample in samples:
@@ -196,6 +198,7 @@ def _check_cpu(samples, model, cfg):
                 )
             )
     failures = []
+    nonfinite = False
     for info, values in rows:
         precision = getattr(torch, info["precision"])
         delta = measured[precision]
@@ -204,13 +207,21 @@ def _check_cpu(samples, model, cfg):
             measured=delta if np.isfinite(delta) else None,
             tolerance=float(tol) if np.isfinite(tol) else None,
         )
+        row_failures = []
         for field, diff in (
             ("log_pi", np.max(abs(values["cpu_log_pi"] - values["gpu_log_pi"]))),
             ("v", abs(values["cpu_value"] - values["gpu_value"])),
         ):
             if not np.isfinite(diff) or not np.isfinite(tol) or diff > tol:
-                failures.append(
+                nonfinite |= not np.isfinite(diff) or not np.isfinite(tol)
+                row_failures.append(
                     f"device_self_check_failed {field} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}"
                 )
-    if failures:
+        if row_failures:
+            failures.append(row_failures[0])
+    if measure is not None:
+        measure(self_check_outliers=len(failures))
+    if nonfinite or len(failures) >= _rule["outliers_to_fail"]:
         raise DeviceCheckFailed(failures[0], rows, cfg)
+    if failures:
+        logging.getLogger(__name__).warning("%d device check roots exceeded tolerance: %s", len(failures), failures[0])

@@ -9,6 +9,8 @@ mod executor;
 mod import;
 mod install_download;
 mod managed;
+mod native;
+mod native_check;
 mod telemetry;
 mod worker;
 
@@ -50,8 +52,11 @@ enum Commands {
     Setup {
         #[arg(long, default_value = "auto")]
         device: String,
-        #[arg(long,default_value="pytorch",value_parser=["pytorch","rust-rollout"])]
-        driver: String,
+        /// Install the managed Python environment for learning and evaluation.
+        #[arg(long, conflicts_with="driver")]
+        with_learner: bool,
+        #[arg(long,value_parser=["pytorch","rust-rollout"])]
+        driver: Option<String>,
     },
     /// Check driver, disk, engine and Hub availability
     Doctor {
@@ -103,8 +108,8 @@ enum Commands {
         /// Optional comma-separated game filter (e.g. go9,gomoku15_multirule,xiangqi)
         #[arg(long, default_value = "")]
         games: String,
-        /// Execution driver: 'pytorch' (PyTorch+Triton engine) or 'rust-rollout' (pure Rust CPU)
-        #[arg(long, default_value = "pytorch")]
+        /// Prefer a native GPU for Xiangqi or select an explicit driver.
+        #[arg(long, default_value = "auto", value_parser=["auto","native","pytorch","rust-rollout","rust_rollout"])]
         driver: String,
         /// Path to tengen/engine checkout containing scripts/run_hub_task.py
         #[arg(long)]
@@ -180,8 +185,9 @@ async fn main() -> Result<()> {
             println!("{} {}", managed::built(), config::client_version());
             Ok(())
         }
-        Commands::Setup { device, driver } => {
-            managed::setup(&device, driver == "pytorch", true).await?;
+        Commands::Setup { device, driver, with_learner } => {
+            managed::setup(&device, with_learner || driver.as_deref() == Some("pytorch") ||
+                (driver.is_none() && managed::root()?.join("current/run-python").is_file()), true).await?;
             Ok(())
         }
         Commands::Doctor { device } => {
@@ -268,7 +274,8 @@ async fn main() -> Result<()> {
                 .map(ToString::to_string)
                 .collect();
             let installed = managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
-            let with_engine = driver == "pytorch";
+            let with_engine = driver == "pytorch" || (installed && matches!(driver.as_str(), "auto" | "native")
+                && managed::root()?.join("current/run-python").is_file());
             let mut engine_dir = engine_dir;
             let mut interpreter = python.to_owned();
             let mut _active = None;

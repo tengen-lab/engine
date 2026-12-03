@@ -612,6 +612,11 @@ class ShardChecks(unittest.TestCase):
         check_device(second,model,self.cfg)
         corrupted = list(second)
         corrupted[0] = (*second[0][:-1], second[0][-1]+1)
+        measured = {}
+        with self.assertLogs("minimax_flow.device_check", level="WARNING"):
+            check_device(corrupted, model, self.cfg, measure=measured.update)
+        self.assertEqual(measured["self_check_outliers"], 1)
+        corrupted[1] = (*second[1][:-1], second[1][-1]+1)
         with self.assertRaisesRegex(DeviceCheckFailed,"device_self_check_failed v") as caught:
             check_device(corrupted,model,self.cfg)
         path = Path(self.tmp.name)/"model.pt"
@@ -646,7 +651,7 @@ class ShardChecks(unittest.TestCase):
         check_device(samples, model, cfg)
         row = samples[0]
         with self.assertRaisesRegex(DeviceCheckFailed, "device_self_check_failed v"):
-            check_device([(*row[:-1], row[-1] + 1)], model, cfg)
+            check_device([(*row[:-1], float("nan"))], model, cfg)
         path = self.worker().run_one_shard()
         original = path.read_bytes()
         with torch.no_grad():

@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use std::path::Path;
-use tengen_games::registered_games;
 use tengen_protocol::{
     TaskCompleteRequest, TaskCompleteResponse, TaskFailRequest, TaskHeartbeatRequest,
     TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse, WorkerRole,
@@ -48,32 +47,56 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
 
-    // Only the PyTorch driver can play external engines; rust-rollout must not attract rated evaluations.
-    let external_engines = match opts.driver_kind {
-        "pytorch" => opts.engines.available(),
-        _ => Vec::new(),
-    };
-    let checkout = if opts.driver_kind == "pytorch" || opts.engine_dir.is_some() {
-        Some(crate::driver::PyTorchEngineDriver::resolve_engine_dir(
-            opts.engine_dir,
-        )?)
+    let rollout = matches!(opts.driver_kind,"rust-rollout"|"rust_rollout");
+    let device = if rollout { "cpu" } else { opts.device };
+    let external_engines = if rollout { vec![] } else { opts.engines.available() };
+    let checkout = if opts.driver_kind=="pytorch" || opts.engine_dir.is_some() {
+        Some(crate::driver::NetworkDriver::resolve_engine_dir(opts.engine_dir)?)
     } else {
-        crate::driver::PyTorchEngineDriver::resolve_engine_dir(None).ok()
+        crate::driver::NetworkDriver::resolve_engine_dir(None).ok()
     };
-    if let Some(dir) = &checkout {
-        crate::config::check_checkout_version(dir)?;
-    }
+    if let Some(dir) = &checkout { crate::config::check_checkout_version(dir)?; }
+    let native = if matches!(opts.driver_kind,"auto"|"native") {
+        match crate::native::detect(device) {
+            Ok(native) => Some(native),
+            Err(e) if opts.driver_kind=="auto" => {
+                tracing::info!(reason=%e, "Native actor unavailable");
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else { None };
+    let describe = || {
+        let (mut caps,mut uuid) = crate::config::collect_capabilities(opts.python_bin,external_engines.clone(),checkout.as_deref(),device);
+        let python = checkout.is_some() && caps.python_available;
+        if let Some((backend,_,info)) = &native {
+            caps.actor_backend=Some(crate::native::name(*backend).into());
+            caps.gpu_name=Some(info.name.clone());
+            caps.gpu_vram_mb=Some(info.memory_bytes >> 20);
+            caps.driver_version=Some(info.driver_version.clone());
+            uuid=Some(info.uuid.clone());
+            if !python {
+                caps.supported_games=vec!["xiangqi".into()];
+                caps.external_engines.clear();
+            }
+        } else if rollout {
+            caps.actor_backend=Some("rust-rollout".into());
+        }
+        (caps,uuid,python)
+    };
+    let (mut capabilities,mut gpu_uuid,python) = describe();
+    anyhow::ensure!(rollout || native.is_some() || python,
+        "No supported native GPU or Python engine. Run tengen setup --with-learner or provide a working --engine-dir and --python");
+    let actor_only = !rollout && !python;
     let requested = if opts.roles.is_empty() {
-        vec![
-            WorkerRole::Actor,
-            WorkerRole::Evaluator,
-            WorkerRole::Learner,
-        ]
+        if actor_only { vec![WorkerRole::Actor] } else {
+            vec![WorkerRole::Actor, WorkerRole::Evaluator, WorkerRole::Learner]
+        }
     } else {
+        anyhow::ensure!(!actor_only || opts.roles.iter().all(|r|*r==WorkerRole::Actor),
+            "Learning and evaluation require tengen setup --with-learner or a Python engine");
         opts.roles.clone()
     };
-    let device = if opts.driver_kind == "rust-rollout" { "cpu" } else { opts.device };
-    let (mut capabilities, mut gpu_uuid) = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref(), device);
     let mut next_probe = Instant::now()+Duration::from_secs(600);
     let reg = register_node(
         &client,
@@ -102,19 +125,21 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     }
 
     let roles = if opts.roles.is_empty() {
-        reg.allowed_roles
+        requested.iter().copied().filter(|r|reg.allowed_roles.contains(r)).collect()
     } else {
         opts.roles.clone()
     };
+    anyhow::ensure!(!roles.is_empty(),"No permitted role can run with the installed backends");
     let node_id = reg.node_id;
     let driver = match opts.driver_kind {
-        "pytorch" => {
-            let ed = checkout.clone().expect("PyTorch checkout resolved");
-            AnyDriver::PyTorch(crate::driver::PyTorchEngineDriver {
+        "pytorch" | "auto" | "native" => {
+            AnyDriver::Network(crate::driver::NetworkDriver {
                 python_bin: opts.python_bin.to_string(),
                 engines: opts.engines.clone(),
                 executor: Default::default(),
-                engine_dir: ed,
+                engine_dir: checkout.clone().filter(|_| python),
+                native: native.as_ref().map(|(b,i,_)|crate::native::Native::new(*b,*i)).transpose()?,
+                auto: opts.driver_kind == "auto",
                 device: opts.device.to_string(),
                 node_id: node_id.clone(),
             })
@@ -133,11 +158,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     };
 
     let games_filter = if opts.games.is_empty() {
-        registered_games()
-            .into_iter()
-            .map(|g| g.game_id)
-            .collect::<Vec<_>>()
+        capabilities.supported_games.clone()
     } else {
+        anyhow::ensure!(!actor_only || opts.games.iter().all(|s|s=="xiangqi"),"Native actor supports xiangqi");
         opts.games.clone()
     };
 
@@ -184,10 +207,10 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
         if opts.managed && supplied.as_ref().is_none_or(|next|next.lease.is_none()) && crate::managed::due() &&
             driver.live_sessions().await.iter().all(|s|saved_rounds.get(&s.run_id)==Some(&(s.epoch,s.round))) {
-            crate::managed::refresh(opts.device,opts.driver_kind=="pytorch",false).await?;
+            crate::managed::refresh(opts.device,opts.engine_dir.is_some(),false).await?;
         }
         if Instant::now() >= next_probe {
-            let (current, uuid) = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref(), device);
+            let (current, uuid, _) = describe();
             gpu_uuid = uuid;
             if capabilities != current {
                 register_node(&client,&mut cfg,&requested,current.clone()).await?;

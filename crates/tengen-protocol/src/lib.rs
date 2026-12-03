@@ -43,6 +43,8 @@ pub struct NodeCapabilities {
     pub client_version: u32,
     pub engine_commit: Option<String>,
     pub engine_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_backend: Option<String>,
     pub torch_version: Option<String>,
     pub driver_version: Option<String>,
     pub os: String,

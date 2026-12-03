@@ -1,4 +1,4 @@
-use crate::driver::{AnyDriver, ProgressSample, PyTorchEngineDriver};
+use crate::driver::{AnyDriver, ProgressSample, NetworkDriver};
 use crate::engines::EnginePaths;
 use crate::worker::{report_fail, run_leased_task, TaskEnd};
 use crate::{auth, cache, config, connection, telemetry};
@@ -23,7 +23,7 @@ pub async fn command(
 ) -> Result<()> {
     let source = source.canonicalize()?;
     let meta = meta.map(Path::canonicalize).transpose()?;
-    let root = PyTorchEngineDriver::resolve_engine_dir(engine_dir)?;
+    let root = NetworkDriver::resolve_engine_dir(engine_dir)?;
     config::check_checkout_version(&root)?;
     let mut cfg = config::WorkerConfig::load_or_init(config_file, None)?;
     telemetry::configure(&cfg.work_dir, &cfg.api_token);
@@ -50,10 +50,12 @@ pub async fn command(
     let lease = response
         .lease
         .ok_or_else(|| anyhow!("Hub did not grant an import lease: {:?}", response.reason))?;
-    let driver = AnyDriver::PyTorch(PyTorchEngineDriver {
+    let driver = AnyDriver::Network(NetworkDriver {
         executor: Default::default(),
         python_bin: python.into(),
-        engine_dir: root,
+        engine_dir: Some(root),
+        native: None,
+        auto: false,
         engines: engines.clone(),
         device: "cpu".into(),
         node_id: reg.node_id.clone(),
@@ -126,7 +128,7 @@ pub async fn execute(
     progress: &watch::Sender<ProgressSample>,
 ) -> Result<CompletionReport> {
     let (
-        AnyDriver::PyTorch(driver),
+        AnyDriver::Network(driver),
         TaskPayload::Import {
             run,
             round,
