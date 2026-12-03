@@ -76,43 +76,55 @@ fn grid(n: usize, block: usize) -> [u32; 3] {
     [n.div_ceil(block) as u32, 1, 1]
 }
 
+fn load_kernels(ctx: &ContextHandle) -> Result<HashMap<&'static str, *mut c_void>> {
+    let common = ctx.module("actor", include_str!("../kernels/actor.ptx"))?;
+    let mut kernels = HashMap::new();
+    for name in [
+        "embed",
+        "rms",
+        "narrow_linear",
+        "slice_rows",
+        "residual",
+        "modulate",
+        "activation",
+        "rope",
+        "attention",
+        "depthwise",
+        "ray",
+        "pool",
+        "policy",
+    ] {
+        kernels.insert(name, ctx.kernel(common, name)?);
+    }
+    let (name, code) = if ctx.sm >= 75 {
+        ("gemm", include_str!("../kernels/gemm.ptx"))
+    } else {
+        ("simt", include_str!("../kernels/simt.ptx"))
+    };
+    let module = ctx.module(name, code)?;
+    kernels.insert(name, ctx.kernel(module, name)?);
+    if ctx.sm >= 75 {
+        kernels.insert("wide_gemm", ctx.kernel(module, "wide_gemm")?);
+        kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
+    }
+    Ok(kernels)
+}
+
+pub(crate) fn probe(index: usize) -> Result<DeviceInfo> {
+    let ctx = ContextHandle::create(index)?;
+    let _bound = ctx.enter()?;
+    load_kernels(&ctx)?;
+    Ok(ctx.info.clone())
+}
+
 impl Cuda {
     pub fn open(device: usize, path: &Path) -> Result<Self> {
         let ctx = ContextHandle::create(device)?;
         let bound = ctx.enter()?;
         // Compute weight-derived rotation angles in float32 before packing matrix operands.
-        let mut model = Model::load(path, Precision::Float32)?;
+        let mut model = Model::load(path, Precision::Float16, Precision::Float32)?;
         require_supported(&model)?;
-        let common = ctx.module(include_str!("../kernels/actor.ptx"))?;
-        let mut kernels = HashMap::new();
-        for name in [
-            "embed",
-            "rms",
-            "narrow_linear",
-            "slice_rows",
-            "residual",
-            "modulate",
-            "activation",
-            "rope",
-            "attention",
-            "depthwise",
-            "ray",
-            "pool",
-            "policy",
-        ] {
-            kernels.insert(name, ctx.kernel(common, name)?);
-        }
-        let (name, code) = if ctx.sm >= 75 {
-            ("gemm", include_str!("../kernels/gemm.ptx"))
-        } else {
-            ("simt", include_str!("../kernels/simt.ptx"))
-        };
-        let module = ctx.module(code)?;
-        kernels.insert(name, ctx.kernel(module, name)?);
-        if ctx.sm >= 75 {
-            kernels.insert("wide_gemm", ctx.kernel(module, "wide_gemm")?);
-            kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
-        }
+        let kernels = load_kernels(&ctx)?;
         let weights = DeviceWeights::new(&ctx, &model.weights)?;
         model.weights = Vec::new();
         let table = get_move_table();

@@ -51,7 +51,7 @@ pub enum Backend {
 
 pub fn probe(backend: Backend, device: usize) -> Result<DeviceInfo> {
     match backend {
-        Backend::Cuda => cuda_driver::probe(device),
+        Backend::Cuda => cuda::probe(device),
         other => bail!("{other:?} backend is not included in this build"),
     }
 }
@@ -63,7 +63,9 @@ pub fn open(backend: Backend, device: usize, weights: &Path) -> Result<Box<dyn I
 }
 
 pub fn reference(weights: &Path, precision: Precision) -> Result<Box<dyn Inference>> {
-    Ok(Box::new(cpu::Cpu(model::Model::load(weights, precision)?)))
+    Ok(Box::new(cpu::Cpu(model::Model::load(
+        weights, precision, precision,
+    )?)))
 }
 
 /// A uniform policy for search fixtures. It never loads learned weights.
