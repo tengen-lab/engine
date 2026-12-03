@@ -25,12 +25,16 @@ pub fn name(backend: Backend) -> &'static str {
     }
 }
 
+pub fn cuda_index(device: &str) -> Result<usize> {
+    match device {
+        "cuda" | "auto" => Ok(0),
+        v if v.starts_with("cuda:") => v[5..].parse().context("Invalid CUDA device index"),
+        _ => bail!("Expected auto, cuda, or cuda:<index>, found {device}"),
+    }
+}
+
 pub fn detect(device: &str) -> Result<(Backend, usize, DeviceInfo)> {
-    let index = match device {
-        "cuda" | "auto" => 0,
-        v if v.starts_with("cuda:") => v[5..].parse().context("Invalid CUDA device index")?,
-        _ => bail!("Native Xiangqi inference requires a GPU, device={device}"),
-    };
+    let index = cuda_index(device)?;
     Ok((
         Backend::Cuda,
         index,

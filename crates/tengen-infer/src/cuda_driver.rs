@@ -1,4 +1,4 @@
-use crate::DeviceInfo;
+use crate::{CudaDevice, DeviceInfo};
 use anyhow::{bail, ensure, Context, Result};
 use libloading::Library;
 use std::{
@@ -8,6 +8,7 @@ use std::{
 };
 
 type Handle = *mut c_void;
+const CUDA_ERROR_NO_DEVICE: i32 = 100;
 const DRIVER_MINIMUM: &str = "CUDA 11.8 requires an NVIDIA R520 driver or later (Linux 520.61.05+); RTX 50 series requires R570 or later";
 
 fn driver_install_hint() -> &'static str {
@@ -30,7 +31,8 @@ macro_rules! driver {
     }
 }
 driver! {
-    init:"cuInit"(c_uint), version:"cuDriverGetVersion"(*mut c_int), device:"cuDeviceGet"(*mut c_int,c_int),
+    init:"cuInit"(c_uint), version:"cuDriverGetVersion"(*mut c_int), count:"cuDeviceGetCount"(*mut c_int),
+    device:"cuDeviceGet"(*mut c_int,c_int),
     name:"cuDeviceGetName"(*mut c_char,c_int,c_int), uuid:"cuDeviceGetUuid"(*mut [u8;16],c_int),
     total:"cuDeviceTotalMem_v2"(*mut usize,c_int), attr:"cuDeviceGetAttribute"(*mut c_int,c_int,c_int),
     create:"cuCtxCreate_v2"(*mut Handle,c_uint,c_int), destroy:"cuCtxDestroy_v2"(Handle),
@@ -67,7 +69,7 @@ impl Api {
                 "{action}: NVIDIA driver is too old ({msg}). {DRIVER_MINIMUM}. {}",
                 driver_install_hint()
             ),
-            100 => bail!("{action}: no NVIDIA GPU visible ({msg}); check CUDA_VISIBLE_DEVICES and device support. {DRIVER_MINIMUM}. {}",driver_install_hint()),
+            CUDA_ERROR_NO_DEVICE => bail!("{action}: no NVIDIA GPU visible ({msg}); check CUDA_VISIBLE_DEVICES and device support. {DRIVER_MINIMUM}. {}",driver_install_hint()),
             221 => bail!(
                 "{action}: NVIDIA driver PTX JIT compiler is missing ({msg}). {}",
                 driver_install_hint()
@@ -79,9 +81,8 @@ impl Api {
             _ => bail!("{action}: {msg} (CUDA error {code})"),
         }
     }
-    fn describe(&self, ordinal: usize) -> Result<(DeviceInfo, i32, i32)> {
+    fn describe(&self, ordinal: usize) -> Result<(CudaDevice, i32)> {
         unsafe {
-            self.check((self.init)(0), "initializing NVIDIA driver")?;
             let mut version = 0;
             self.check(
                 (self.version)(&mut version),
@@ -107,10 +108,6 @@ impl Api {
                 "reading compute capability",
             )?;
             let cc = 10 * major + minor;
-            ensure!(
-                cc >= 60,
-                "CUDA device SM {cc} requires compute capability 6.0 or later"
-            );
             let mut name = [0; 256];
             let mut uuid = [0; 16];
             let mut bytes = 0;
@@ -140,17 +137,35 @@ impl Api {
                 })
                 .unwrap_or_else(|| format!("CUDA {}.{}", version / 1000, version % 1000 / 10));
             Ok((
-                DeviceInfo {
-                    name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(),
-                    uuid,
-                    memory_bytes: bytes as u64,
-                    driver_version,
+                CudaDevice {
+                    info: DeviceInfo {
+                        name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(),
+                        uuid,
+                        memory_bytes: bytes as u64,
+                        driver_version,
+                    },
+                    api_version: version,
+                    compute_capability: cc,
                 },
                 dev,
-                cc,
             ))
         }
     }
+}
+
+pub(crate) fn inspect(ordinal: usize) -> Result<Option<CudaDevice>> {
+    let api = Api::load()?;
+    let status = unsafe { (api.init)(0) };
+    if status == CUDA_ERROR_NO_DEVICE {
+        return Ok(None);
+    }
+    api.check(status, "initializing NVIDIA driver")?;
+    let mut count = 0;
+    api.check(unsafe { (api.count)(&mut count) }, "counting CUDA devices")?;
+    if count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(api.describe(ordinal)?.0))
 }
 
 pub(crate) struct ContextHandle {
@@ -166,7 +181,13 @@ unsafe impl Sync for ContextHandle {}
 impl ContextHandle {
     pub fn create(index: usize) -> Result<Arc<Self>> {
         let api = Api::load()?;
-        let (info, dev, sm) = api.describe(index)?;
+        api.check(unsafe { (api.init)(0) }, "initializing NVIDIA driver")?;
+        let (device, dev) = api.describe(index)?;
+        let sm = device.compute_capability;
+        ensure!(
+            sm >= 60,
+            "CUDA device SM {sm} requires compute capability 6.0 or later"
+        );
         let mut ctx = ptr::null_mut();
         unsafe {
             api.check((api.create)(&mut ctx, 0, dev), "creating CUDA context")?;
@@ -176,7 +197,12 @@ impl ContextHandle {
                 "releasing CUDA context from opening thread",
             )?;
         }
-        Ok(Arc::new(Self { api, ctx, info, sm }))
+        Ok(Arc::new(Self {
+            api,
+            ctx,
+            info: device.info,
+            sm,
+        }))
     }
     pub fn enter(&self) -> Result<Current<'_>> {
         self.api

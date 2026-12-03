@@ -170,9 +170,6 @@ pub struct TorchDevice {
     pub uuid: Option<String>,
 }
 
-pub fn probe_torch(python: &str, device: &str) -> TorchDevice {
-    probe_engine(python,device,None)
-}
 fn probe_engine(python: &str, device: &str, checkout: Option<&Path>) -> TorchDevice {
     const PROBE: &str = r#"import json, sys, torch, numpy
 device = sys.argv[1]
@@ -229,18 +226,27 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
             .map(|s| !s.is_empty())
     };
     let torch_version = probe.version;
-    let hardware = probe.uuid.as_deref().and_then(|uuid| output(Command::new(nvidia_smi())
-        .args(["-i", uuid, "--query-gpu=driver_version,memory.total", "--format=csv,noheader,nounits"])));
-    let (driver_version, gpu_vram_mb) = hardware.as_deref()
-        .and_then(|s| s.split_once(','))
-        .map(|(driver, mb)| (Some(driver.trim().to_owned()), mb.trim().parse().ok()))
-        .unwrap_or_default();
+    let hardware = probe
+        .name
+        .as_ref()
+        .and_then(|_| crate::native::cuda_index(device).ok())
+        .and_then(|ordinal| tengen_infer::inspect_cuda(ordinal).ok().flatten())
+        .map(|gpu| gpu.info);
+    let (gpu_name, gpu_vram_mb, gpu_uuid, driver_version) = match hardware {
+        Some(info) => (
+            Some(info.name),
+            Some(info.memory_bytes >> 20),
+            probe.uuid.or(Some(info.uuid)),
+            Some(info.driver_version),
+        ),
+        None => (probe.name, probe.vram_mib, probe.uuid, None),
+    };
     (NodeCapabilities {
         client_version: client_version(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        gpu_name: probe.name,
-        gpu_vram_mb: gpu_vram_mb.or(probe.vram_mib),
+        gpu_name,
+        gpu_vram_mb,
         cpu_cores,
         actor_backend: torch_version.as_ref().map(|_| "pytorch".to_owned()),
         python_available: torch_version.is_some(),
@@ -248,5 +254,5 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         supported_games,
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         external_engines,
-    }, probe.uuid)
+    }, gpu_uuid)
 }

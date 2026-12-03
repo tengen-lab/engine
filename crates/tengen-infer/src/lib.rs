@@ -55,6 +55,18 @@ pub struct DeviceInfo {
     pub driver_version: String,
 }
 
+#[derive(Debug)]
+pub struct CudaDevice {
+    pub info: DeviceInfo,
+    pub api_version: i32,
+    pub compute_capability: i32,
+}
+
+/// Inspect a CUDA-visible ordinal without creating a context or loading kernels.
+pub fn inspect_cuda(ordinal: usize) -> Result<Option<CudaDevice>> {
+    cuda_driver::inspect(ordinal)
+}
+
 pub trait Inference: Send {
     fn load(&mut self, weights: &Path) -> Result<()>;
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output>;

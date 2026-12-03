@@ -15,6 +15,7 @@ use std::os::unix::{
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
+use tengen_infer::CudaDevice;
 
 const KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/public-key"));
 const UV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uv.zst"));
@@ -243,39 +244,35 @@ fn nvidia_visible() -> bool {
                         .is_ok_and(|s| s.starts_with("0x03"))
             })
 }
-fn backend(device: &str) -> Result<&'static str> {
+fn cuda_device(device: &str) -> Result<Option<CudaDevice>> {
     if device == "cpu" {
-        return Ok("cpu");
+        return Ok(None);
     }
+    let ordinal = crate::native::cuda_index(device)?;
+    match tengen_infer::inspect_cuda(ordinal) {
+        Ok(None) if device != "auto" => {
+            bail!("No NVIDIA GPU visible; check CUDA_VISIBLE_DEVICES")
+        }
+        Err(_) if device == "auto" && !nvidia_visible() => Ok(None),
+        result => result,
+    }
+}
+
+fn cuda_flavor(api_version: i32, sm: i32, name: &str) -> Result<&'static str> {
     ensure!(
-        device == "auto"
-            || device == "cuda"
-            || device
-                .strip_prefix("cuda:")
-                .is_some_and(|n| n.parse::<u32>().is_ok()),
-        "Managed runtime supports auto, cpu or cuda"
+        sm < 100,
+        "{name} (sm_{sm}) can run native self-play. The bundled PyTorch 2.6.0 does not support training on this GPU. Select a supported GPU or use --device cpu."
     );
-    let probe = Command::new(crate::config::nvidia_smi()).output();
-    let out = match probe {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ if device == "auto" && !nvidia_visible() => return Ok("cpu"),
-        _ => bail!("Cannot query NVIDIA driver. Install a working driver or use --device cpu"),
+    Ok(if api_version >= 12040 { "cu124" } else { "cu118" })
+}
+
+fn backend(device: &str) -> Result<(&'static str, Option<CudaDevice>)> {
+    let gpu = cuda_device(device)?;
+    let flavor = match &gpu {
+        Some(gpu) => cuda_flavor(gpu.api_version, gpu.compute_capability, &gpu.info.name)?,
+        None => "cpu",
     };
-    let ver = out
-        .split_once("CUDA Version:")
-        .and_then(|(_, s)| s.split_whitespace().next())
-        .unwrap_or("");
-    let (major, minor) = ver
-        .split_once('.')
-        .context("nvidia-smi did not report a supported CUDA version")?;
-    let version = (major.parse::<u32>()?, minor.parse::<u32>()?);
-    if version >= (12, 4) {
-        Ok("cu124")
-    } else if version >= (11, 8) {
-        Ok("cu118")
-    } else {
-        bail!("Driver supports CUDA {ver}. Upgrade it to support CUDA 11.8 or use --device cpu")
-    }
+    Ok((flavor, gpu))
 }
 fn extract(input: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
@@ -533,7 +530,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
         .open(root.join("update.lock"))?;
     _lock.lock()?;
     prune_releases(&root)?;
-    let flavor = if engine { Some(backend(device)?) } else { None };
+    let flavor = if engine { Some(backend(device)?.0) } else { None };
     let active = fs::canonicalize(root.join("current")).ok();
     let active_ver = fs::read_to_string(root.join("current/release"))
         .ok()
@@ -640,7 +637,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
 }
 pub async fn prepare_runtime(slot: &Path, device: &str) -> Result<()> {
     let root = root()?;
-    let flavor = backend(device)?;
+    let (flavor, _) = backend(device)?;
     disk_check(available(&root)?, 0, Some(flavor))?;
     setup_python(slot, &root, flavor, device).await
 }
@@ -669,7 +666,7 @@ pub fn due() -> bool {
 }
 pub async fn refresh(device: &str, engine: bool, required: bool) -> Result<()> {
     let root = root()?;
-    let want = if engine { Some(backend(device)?) } else { None };
+    let want = if engine { Some(backend(device)?.0) } else { None };
     let reason = if required {
         UpdateReason::HubRequired
     } else {
@@ -726,7 +723,7 @@ pub async fn doctor(config_path: &Path, device: &str) -> Result<()> {
     let slot = root.join("current");
     let (runtime, flavor) = if slot.join("engine").is_dir() {
         match backend(device) {
-            Ok(flavor) => (doctor_pytorch(&slot, device, flavor), Some(flavor)),
+            Ok((flavor, gpu)) => (doctor_pytorch(&slot, device, flavor, gpu), Some(flavor)),
             Err(e) => (Err(e), None),
         }
     } else {
@@ -766,56 +763,33 @@ pub async fn doctor(config_path: &Path, device: &str) -> Result<()> {
 
 fn doctor_native(device: &str) -> Result<()> {
     eprintln!("Engine: native client");
-    if device == "cpu" {
+    if device == "cpu" || (device == "auto" && cuda_device(device)?.is_none()) {
         eprintln!("GPU memory: CPU selected");
         return Ok(());
     }
     match crate::native::detect(device) {
         Ok((backend, _, info)) => eprintln!(
-            "Driver: {} ready ({}, {} MiB, NVIDIA driver {})",
+            "Driver: {} ready ({}, {} MiB, {})",
             crate::native::name(backend),
             info.name,
             info.memory_bytes >> 20,
             info.driver_version
         ),
-        Err(_) if device == "auto" && !nvidia_visible() => eprintln!("GPU memory: CPU selected"),
         Err(e) => return Err(e.context("Native CUDA self-check")),
     }
     Ok(())
 }
 
-fn doctor_pytorch(slot: &Path, device: &str, flavor: &str) -> Result<()> {
+fn doctor_pytorch(slot: &Path, device: &str, flavor: &str, gpu: Option<CudaDevice>) -> Result<()> {
     eprintln!("Driver: {flavor} selected");
-    if flavor == "cpu" {
-        eprintln!("GPU memory: CPU selected");
+    if let Some(gpu) = gpu {
+        eprintln!(
+            "GPU memory: {}, {} MiB available to CUDA",
+            gpu.info.name,
+            gpu.info.memory_bytes >> 20
+        );
     } else {
-        let python = slot.join("venv/bin/python");
-        let probe = crate::config::probe_torch(python.to_string_lossy().as_ref(), device);
-        if let (Some(name), Some(mb)) = (probe.name, probe.vram_mib) {
-            eprintln!("GPU memory: {name}, {mb} MiB available to CUDA");
-        } else {
-            let inventory = Command::new(crate::config::nvidia_smi())
-                .args([
-                    "--query-gpu=index,name,memory.total",
-                    "--format=csv,noheader",
-                ])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                })
-                .filter(|s| !s.is_empty());
-            eprintln!(
-                "GPU inventory: {}",
-                inventory
-                    .as_deref()
-                    .unwrap_or("unavailable, check nvidia-smi or use --device cpu")
-            );
-        }
+        eprintln!("GPU memory: CPU selected");
     }
     let engine = Command::new(slot.join("run-python"))
         .current_dir(slot.join("engine"))
@@ -851,6 +825,27 @@ mod tests {
         signature::{Ed25519KeyPair, KeyPair},
     };
     use serde_json::json;
+
+    #[test]
+    fn managed_cuda_flavor_uses_driver_api_version() {
+        for (version, flavor) in [
+            (11080, "cu118"),
+            (12030, "cu118"),
+            (12040, "cu124"),
+            (13030, "cu124"),
+        ] {
+            assert_eq!(cuda_flavor(version, 89, "Ada").unwrap(), flavor);
+        }
+    }
+
+    #[test]
+    fn managed_pytorch_rejects_blackwell_before_installation() {
+        for sm in [100, 120] {
+            let error = cuda_flavor(13030, sm, "Blackwell").unwrap_err().to_string();
+            assert!(error.contains("native self-play"));
+            assert!(error.contains("PyTorch 2.6.0 does not support training"));
+        }
+    }
 
     #[test]
     fn release_signatures_bind_artifact_names_hashes_and_version() {
