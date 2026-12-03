@@ -28,7 +28,10 @@ fn main() {
         println!("cargo:rerun-if-changed={notices}");
         fs::copy(notices, out.join("notices")).unwrap();
     } else {
-        for dst in ["public-key", "uv.zst", "notices"] {
+        let cutlass = "../tengen-infer/kernels/CUTLASS-LICENSE";
+        println!("cargo:rerun-if-changed={cutlass}");
+        fs::copy(cutlass, out.join("notices")).unwrap();
+        for dst in ["public-key", "uv.zst"] {
             fs::write(out.join(dst), []).unwrap();
         }
     }

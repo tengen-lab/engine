@@ -11,6 +11,8 @@ metadata = json.loads(
 out = Path(sys.argv[2])
 with out.open("wb") as dest:
     dest.write(Path(sys.argv[1]).read_bytes())
+    dest.write(b"\nNVIDIA CUTLASS (BSD-3-Clause)\n")
+    dest.write((Path(__file__).resolve().parents[1] / "crates/tengen-infer/kernels/CUTLASS-LICENSE").read_bytes())
     for package in sorted(
         metadata["packages"], key=lambda p: (p["name"], p["version"])
     ):

@@ -25,7 +25,7 @@ git diff --exit-code -- 'crates/tengen-infer/kernels/*.ptx'
 
 `cargo run --release -p tengen-infer --example infer -- --help` 列出对照工具参数。工具按输入文件的逐行温度运行，按原序输出小端 float32 文件。基准模式另外报告冷加载和首次返回的时间、每个批量的吞吐及进程显存。
 
-选型时，`scripts/probe_native_actor_onnx.py` 在 PyTorch 2.6 导出独立于权重的完整 ONNX 图。B4 为 1,001,478 字节，有 161 个独立权重输入，B6 为 1,467,234 字节，有 235 个权重输入。ONNX Runtime CPU 在一个会话内验过两组不同权重。B4 实训权重的四个规则局面、温度 1 和 0.5 上，策略相对 PyTorch CPU float32 的最大绝对误差为 0.000021。B6 的此项测试使用初始化权重及其扰动。
+选型对照使用 PyTorch 2.6 导出独立于权重的完整 ONNX 图。B4 为 1,001,478 字节，有 161 个独立权重输入，B6 为 1,467,234 字节，有 235 个权重输入。ONNX Runtime CPU 在一个会话内验过两组不同权重。B4 实训权重的四个规则局面、温度 1 和 0.5 上，策略相对 PyTorch CPU float32 的最大绝对误差为 0.000021。B6 的此项测试使用初始化权重及其扰动。
 
 Linux x86_64 的 onnxruntime-webgpu 1.27.0 下载包为 25.2 MB。onnxruntime-gpu 1.20.2 下载包为 291.5 MB，解压后的 CUDA 执行库约 733 MiB。其动态链接表直接要求 cuBLAS、cuDNN 9、cuFFT、cuRAND 和 NVRTC。所测试的官方 CUDA 包必须提供 cuDNN。[ONNX Runtime CUDA 依赖说明](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
 

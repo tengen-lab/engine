@@ -13,3 +13,5 @@
 
 
 发布版附带上游的 CPython standalone 原始归档，保留其中的 Python 和捆绑组件许可。CUDA 环境从锁定的 ziglang 轮子安装 Zig 和随附工具链。无显卡测试提取 NVIDIA 官方开发包中的链接桩，发布包不分发该桩。[CPython 独立构建许可](https://gregoryszorc.com/docs/python-build-standalone/main/overview.html#licensing) [Zig 许可](https://github.com/ziglang/zig/blob/0.13.0/LICENSE)
+
+原生象棋推理的矩阵乘使用 NVIDIA CUTLASS 3.5.1 模板。客户端的 `tengen licenses` 和发布包的第三方许可清单均附带其 BSD-3-Clause 声明。[CUTLASS 许可](crates/tengen-infer/kernels/CUTLASS-LICENSE)
