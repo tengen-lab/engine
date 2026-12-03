@@ -1,11 +1,14 @@
-"""Replay the four-root device check with real activations and injected inference faults."""
+"""Measure device-check calibration and fault errors on the reference corpus."""
 
 import argparse
+import gzip
+import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from device_rates import calculate, groups
 from inference import FIELDS, forward, inputs, outputs, sample_groups
 from minimax_flow.device_check import tolerance
 from reference import model_for, report, setup, sha256
@@ -34,35 +37,6 @@ def row_errors(actual, high, legal, fields):
     return np.maximum.reduce(diffs)
 
 
-def groups(n, count, rng):
-    # Rejection sampling gives four distinct roots without changing their distribution.
-    g = rng.integers(n, size=(count, 4))
-    duplicate = np.any(np.diff(np.sort(g, axis=1), axis=1) == 0, axis=1)
-    while duplicate.any():
-        g[duplicate] = rng.integers(n, size=(int(duplicate.sum()), 4))
-        duplicate = np.any(np.diff(np.sort(g, axis=1), axis=1) == 0, axis=1)
-    return g
-
-
-def evaluate(actual, high, legal, g, tol):
-    # The production observation contains policy and value; CPU draw enters calibration.
-    diff = row_errors(actual, high, legal, ("log_pi", "value"))[g]
-    finite = np.isfinite(diff)
-    nonfinite = ~finite.all(axis=1)
-    over = (diff > tol[:, None]).sum(axis=1)
-    old = nonfinite | (over >= 1)
-    new = nonfinite | (over >= 2)
-    return dict(
-        groups=len(g),
-        old_rejections=int(old.sum()),
-        new_rejections=int(new.sum()),
-        old_rate=float(old.mean()),
-        new_rate=float(new.mean()),
-        single_finite_overrun=int(np.count_nonzero((over == 1) & ~nonfinite)),
-        groups_with_nonfinite=int(nonfinite.sum()),
-    )
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("fixture", "weights", "cpu-low", "cuda"):
@@ -70,6 +44,7 @@ def main():
     p.add_argument("--device", default="cuda:0", choices=["cpu", "cuda:0"])
     p.add_argument("--groups", type=int, default=100000)
     p.add_argument("--seed", type=int, default=61027)
+    p.add_argument("--profile", type=Path, required=True)
     p.add_argument("--report", type=Path)
     a = p.parse_args()
     torch.set_num_threads(min(4, torch.get_num_threads()))
@@ -93,13 +68,17 @@ def main():
     replay = np.repeat(np.maximum.reduceat(individual, np.arange(0, n, 4)), 4)[:n]
     np.testing.assert_allclose(replay, frozen, rtol=2e-6, atol=1e-7)
     rng = np.random.default_rng(a.seed)
-    g = groups(n, a.groups, rng)
-    tol = individual[g].max(axis=1)
+    # Keep the same randomly chosen embedding channel as the original four-root trial.
+    groups(n, 100000, rng, 4)
     cuda = read_outputs(a.cuda, n, actions)
-    results = {"clean": evaluate(cuda, high, legal, g, tol)}
-    results["value_sign"] = evaluate(
-        dict(cuda, value=-cuda["value"]), high, legal, g, tol
-    )
+
+    def measure(out):
+        return row_errors(out, high, legal, ("log_pi", "value"))
+
+    errors = {
+        "clean": measure(cuda),
+        "value_sign": measure(dict(cuda, value=-cuda["value"])),
+    }
     reduced = {}
     for k, v in cuda.items():
         finite = np.isfinite(v)
@@ -107,15 +86,10 @@ def main():
         frac, exp = np.frexp(v[finite])
         q[finite] = np.ldexp(np.round(frac * 16) / 16, exp)
         reduced[k] = q
-    results["three_mantissa_bits"] = evaluate(reduced, high, legal, g, tol)
+    errors["three_mantissa_bits"] = measure(reduced)
     corrupt = cuda["value"].copy()
     corrupt[0] = np.nan
-    results["one_nonfinite_row"] = evaluate(
-        dict(cuda, value=corrupt), high, legal, g, tol
-    )
-    assert results["one_nonfinite_row"]["groups_with_nonfinite"] == int(
-        np.any(g == 0, axis=1).sum()
-    )
+    errors["one_nonfinite_row"] = measure(dict(cuda, value=corrupt))
     model = model_for(setup(), a.weights, a.device)
     channel = int(rng.integers(model.token_emb.embedding_dim))
     for fault in ("zero_embedding_channel", "wrong_projection_layer"):
@@ -134,31 +108,27 @@ def main():
                 model, tokens[ix], legal[ix], t, a.device, "float16"
             ).items():
                 candidate[k][ix] = v
-        results[fault] = evaluate(candidate, high, legal, g, tol)
+        errors[fault] = measure(candidate)
         with torch.no_grad():
             param.copy_(previous)
-    report(
-        dict(
-            rows=n,
-            groups=a.groups,
-            seed=a.seed,
-            zeroed_channel=channel,
-            perturbed_model_device=a.device,
-            tests=results,
-        ),
-        a.report,
+    profile = dict(
+        weights_sha256=m["weights_sha256"],
+        rows=n,
+        zeroed_channel=channel,
+        perturbed_model_device=a.device,
+        row_tolerance=individual.tolist(),
+        errors={
+            k: [float(v) if np.isfinite(v) else None for v in arr]
+            for k, arr in errors.items()
+        },
     )
-    return int(
-        any(
-            results[k]["new_rejections"] == 0
-            for k in (
-                "value_sign",
-                "three_mantissa_bits",
-                "zero_embedding_channel",
-                "wrong_projection_layer",
-            )
+    a.profile.write_bytes(
+        gzip.compress(
+            json.dumps(profile, allow_nan=False, separators=(",", ":")).encode(),
+            mtime=0,
         )
     )
+    report(calculate(profile, a.groups, a.seed), a.report)
 
 
 if __name__ == "__main__":
