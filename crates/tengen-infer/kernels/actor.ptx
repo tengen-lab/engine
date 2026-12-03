@@ -663,8 +663,8 @@ $L__BB1_43:
 )
 {
 	.reg .pred 	%p<18>;
-	.reg .b16 	%rs<16>;
-	.reg .f32 	%f<51>;
+	.reg .b16 	%rs<14>;
+	.reg .f32 	%f<49>;
 	.reg .b32 	%r<52>;
 	.reg .b64 	%rd<38>;
 
@@ -692,7 +692,7 @@ $L__BB1_43:
 
 	mov.u32 	%r3, %tid.x;
 	setp.ge.s32 	%p5, %r3, %r15;
-	mov.f32 	%f49, 0f00000000;
+	mov.f32 	%f47, 0f00000000;
 	@%p5 bra 	$L__BB2_8;
 
 	not.b32 	%r21, %r3;
@@ -701,7 +701,7 @@ $L__BB1_43:
 	add.s32 	%r23, %r22, 1;
 	and.b32  	%r49, %r23, 3;
 	setp.eq.s32 	%p6, %r49, 0;
-	mov.f32 	%f49, 0f00000000;
+	mov.f32 	%f47, 0f00000000;
 	mov.u32 	%r50, %r3;
 	@%p6 bra 	$L__BB2_5;
 
@@ -725,7 +725,7 @@ $L__BB2_4:
 	{  cvt.f32.f16 %f16, %rs2;}
 
 	// end inline asm
-	fma.rn.f32 	%f49, %f15, %f16, %f49;
+	fma.rn.f32 	%f47, %f15, %f16, %f47;
 	add.s32 	%r50, %r50, 32;
 	add.s64 	%rd35, %rd35, 64;
 	add.s64 	%rd34, %rd34, 64;
@@ -757,7 +757,7 @@ $L__BB2_7:
 	{  cvt.f32.f16 %f18, %rs4;}
 
 	// end inline asm
-	fma.rn.f32 	%f25, %f17, %f18, %f49;
+	fma.rn.f32 	%f25, %f17, %f18, %f47;
 	ld.global.u16 	%rs5, [%rd36+-64];
 	// begin inline asm
 	{  cvt.f32.f16 %f19, %rs5;}
@@ -790,7 +790,7 @@ $L__BB2_7:
 	{  cvt.f32.f16 %f24, %rs10;}
 
 	// end inline asm
-	fma.rn.f32 	%f49, %f23, %f24, %f27;
+	fma.rn.f32 	%f47, %f23, %f24, %f27;
 	add.s64 	%rd37, %rd37, 256;
 	add.s64 	%rd36, %rd36, 256;
 	add.s32 	%r50, %r50, 128;
@@ -798,14 +798,14 @@ $L__BB2_7:
 	@%p9 bra 	$L__BB2_7;
 
 $L__BB2_8:
-	mov.b32 	%r28, %f49;
+	mov.b32 	%r28, %f47;
 	mov.u32 	%r29, 2;
 	mov.u32 	%r30, 31;
 	mov.u32 	%r31, 16;
 	mov.u32 	%r32, -1;
 	shfl.sync.down.b32 	%r33|%p10, %r28, %r31, %r30, %r32;
 	mov.b32 	%f28, %r33;
-	add.f32 	%f29, %f49, %f28;
+	add.f32 	%f29, %f47, %f28;
 	mov.b32 	%r34, %f29;
 	mov.u32 	%r35, 8;
 	shfl.sync.down.b32 	%r36|%p11, %r34, %r35, %r30, %r32;
@@ -832,7 +832,7 @@ $L__BB2_8:
 	@%p15 bra 	$L__BB2_14;
 
 	setp.eq.s64 	%p16, %rd17, 0;
-	mov.f32 	%f50, 0f00000000;
+	mov.f32 	%f48, 0f00000000;
 	@%p16 bra 	$L__BB2_11;
 
 	cvta.to.global.u64 	%rd27, %rd17;
@@ -844,39 +844,31 @@ $L__BB2_8:
 
 	// end inline asm
 	// begin inline asm
-	{  cvt.f32.f16 %f50, %rs11;}
+	{  cvt.f32.f16 %f48, %rs11;}
 
 	// end inline asm
 
 $L__BB2_11:
-	mov.b32 	%f43, %r13;
-	add.f32 	%f41, %f50, %f43;
-	// begin inline asm
-	{  cvt.rn.f16.f32 %rs13, %f41;}
-
-	// end inline asm
-	// begin inline asm
-	{  cvt.f32.f16 %f42, %rs13;}
-
-	// end inline asm
+	mov.b32 	%f41, %r13;
+	add.f32 	%f10, %f48, %f41;
 	mad.lo.s32 	%r47, %r2, %r14, %r1;
 	cvt.s64.s32 	%rd16, %r47;
 	setp.eq.s32 	%p17, %r16, 0;
 	@%p17 bra 	$L__BB2_13;
 
 	// begin inline asm
-	{  cvt.rn.f16.f32 %rs15, %f42;}
+	{  cvt.rn.f16.f32 %rs13, %f10;}
 
 	// end inline asm
 	shl.b64 	%rd30, %rd16, 1;
 	add.s64 	%rd31, %rd3, %rd30;
-	st.global.u16 	[%rd31], %rs15;
+	st.global.u16 	[%rd31], %rs13;
 	bra.uni 	$L__BB2_14;
 
 $L__BB2_13:
 	shl.b64 	%rd32, %rd16, 2;
 	add.s64 	%rd33, %rd3, %rd32;
-	st.global.f32 	[%rd33], %f42;
+	st.global.f32 	[%rd33], %f10;
 
 $L__BB2_14:
 	ret;

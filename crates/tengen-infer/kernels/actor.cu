@@ -56,7 +56,8 @@ KERNEL void narrow_linear(void *y, const half *x, const half *w, const float *bi
         v = fmaf(__half2float(x[row * k + j]), __half2float(w[col * k + j]), v);
     v = warp_sum(v);
     if (threadIdx.x == 0)
-        write_value(y, row * n + col, low(v + (bias ? low(bias[col]) : 0)), half_output);
+        // Keep the FP32 accumulator for the WDL head. Other outputs round when stored as half.
+        write_value(y, row * n + col, v + (bias ? low(bias[col]) : 0), half_output);
 }
 KERNEL void slice_rows(void *y, const void *x, int len, int inrows, int outrows, int c, int start,
                        int half_input, int half_output) {
