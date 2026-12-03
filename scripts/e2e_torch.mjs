@@ -1,6 +1,6 @@
 // 真实 PyTorch 训练循环：两台机器、多轮、里程碑评测、进程被杀后回退、暂停恢复、存储清理
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, existsSync, readdirSync, createWriteStream, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readdirSync, createWriteStream, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const HUB = process.cwd(), EC = process.env.EC, PY = process.env.PY, DIR = mkdtempSync(process.env.OUT + "/e2e-");
 const PORT = Number(process.env.PORT || 18801), B = "http://127.0.0.1:" + PORT, BIN = EC + "/target/release/tengen";
@@ -172,17 +172,21 @@ ok(noExecutors(children), "no orphan executor after kill, restart and Ctrl+C");
 await checkShards(run.id);
 const exported = (await req("/api/v1/admin/runs/"+run.id+"/telemetry?from=1&to=10&format=json",{cookie:admin.cookie})).d;
 ok(exported.rounds.length===10,"ten rounds exported");
+writeFileSync(join(DIR,"telemetry.json"),JSON.stringify(exported,null,2));
+const first=exported.rounds[0].learner.timings;
+ok(first.load_model>0 && first.self_check>0,"bootstrap measured model setup and verifier self-check");
 for (const row of exported.rounds) {
   const t=row.learner.timings;
   const v=Object.values(t.verify).reduce((a,b)=>a+(b??0),0);
   const transfer=["download","decompress","compress","upload_grant","upload"].reduce((a,k)=>a+(t[k]??0),0);
   const stages=["load_model","compile","run","train","self_check","publish"].reduce((a,k)=>a+(t[k]??0),0)+v+transfer+t.other;
   ok(Math.abs(stages-t.total)<=0.05*t.total,"timings balance for round "+row.round);
-  log("telemetry_round",JSON.stringify({round:row.round,total:t.total,verify:v,train:t.train??0,transfer,other:t.other,
-      before:row.phases?.wait??null,actor_nodes:row.actors.length,bytes:Buffer.byteLength(JSON.stringify({learner:row.learner,actors:row.actors}))}));
+  log("telemetry_round",JSON.stringify({round:row.round,total:t.total,verify:row.phases.verify,train:row.phases.train,transfer:row.phases.transfer,other:row.phases.other,
+      before:row.phases.wait,actor_nodes:row.actors.length,bytes:Buffer.byteLength(JSON.stringify({learner:row.learner,actors:row.actors}))}));
 }
 const csv=await req("/api/v1/admin/runs/"+run.id+"/telemetry?from=1&to=10&format=csv",{cookie:admin.cookie});
 ok(csv.s===200 && csv.d.split("\n").length===12,"CSV export has ten rows");
+writeFileSync(join(DIR,"telemetry.csv"),csv.d);
 const tasks=(await req("/api/v1/admin/telemetry/tasks?run="+run.id+"&kind=self_play_batch",{cookie:admin.cookie})).d.tasks;
 ok(tasks.some(t=>t.status==="completed" && t.timings?.run>0 && t.versions?.engine_commit),"actor task timings and versions exported");
 
