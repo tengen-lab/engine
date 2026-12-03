@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 from minimax_flow.games import Game, GAMES
-from minimax_flow.shard_records import encode, read_shard
+from minimax_flow.shard_records import encode, read_shard, trim_recent_games
 from minimax_flow.shard_verification import verify_games
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
@@ -416,10 +416,7 @@ def ingest_shards_for_round(
                 traj_counter += 1
                 buf.add_batch(**batch, traj_id=traj_counter)
         recent.update(dict.fromkeys(digests))
-        window_rows = buf.traj_id[: buf.size]
-        oldest = int(window_rows.min()) if buf.size else traj_counter
-        while len(recent) > max(1, traj_counter - oldest + 1):
-            del recent[next(iter(recent))]
+        trim_recent_games(recent,buf,traj_counter)
         verdict.update(
             verified,
             outcome="ingested",

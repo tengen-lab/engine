@@ -2,7 +2,6 @@
 
 from collections import Counter
 from contextvars import ContextVar
-import hashlib
 import math
 
 import numpy as np
@@ -16,7 +15,7 @@ from minimax_flow.pb_bvw import (
     finished_game_rows,
     gumbel_search_batch,
 )
-from minimax_flow.shard_records import PRECISIONS, SOURCES
+from minimax_flow.shard_records import PRECISIONS, SOURCES, game_fingerprint
 from small_exact.py_gumbel import (
     _GNode,
     _admissible_gumbel_edges,
@@ -332,13 +331,7 @@ def unpack_games(arrays, game, cfg):
             (rounds >= -1).all() and (rounds[start:] >= 0).all() and (np.diff(rounds[start:]) >= 0).all(),
             "invalid per-move model round",
         )
-        digest = hashlib.sha256(
-            game.name.encode()
-            + bytes([rule])
-            + game.encode_tokens(initial).tobytes()
-            + start.to_bytes(4, "little")
-            + moves.tobytes()
-        ).digest()
+        digest = game_fingerprint(game, rule, start, moves)
         st, steps = initial, []
         for ply, (act, r) in enumerate(zip(moves.tolist(), rounds.tolist())):
             require(
@@ -621,7 +614,8 @@ def verifier_self_test(game, cfg, model, device):
                         tau_m=1.0,
                         model_round=0,
                         rng=rng,
-                        out_records=records, emit_trajectory=lambda _:None,
+                        out_records=records,
+                        emit_trajectory=lambda _: None,
                     )
                 with TemporaryDirectory() as tmp:
                     p = Path(tmp) / "control.npz"

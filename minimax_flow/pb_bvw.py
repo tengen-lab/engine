@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from filelock import FileLock
 from minimax_flow.device_check import observe
-from minimax_flow.shard_records import pack_game
+from minimax_flow.shard_records import pack_game, game_fingerprint, trim_recent_games
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -4977,6 +4977,13 @@ def train_gumbel_rounds(
 
     def _emit_local_trajectory(traj_data: dict[str, Any]) -> None:
         nonlocal n_trajs, traj_counter
+        if spool_path is not None:
+            slot = traj_data["slot"]
+            rule = game.state_rule(slot["state"]) if game.name == "gomoku15_multirule" else 0
+            fingerprint = game_fingerprint(game,rule,slot["start_ply"],slot["moves"])
+            if fingerprint in recent_games:
+                return
+            recent_games[fingerprint] = None
         n_trajs += 1
         traj_counter += 1
         batch = traj_data.get("batch")
@@ -5130,6 +5137,8 @@ def train_gumbel_rounds(
             intra_w_sum += float(sp_st["intra_w_sum"])
             intra_elig_sum += int(sp_st["intra_elig_sum"])
 
+        if spool_path is not None:
+            trim_recent_games(recent_games,buf,traj_counter)
         cum_evals += round_evals
         round_sp_loop_sec = float(perf_counter() - t_sp_loop0)
         if cfg.arch in _LOOP_ARCHS and (cfg.adaptive_loop_root_iters is not None or cfg.adaptive_loop_leaf_iters is not None):

@@ -454,7 +454,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "session_id": session_id,
         "new_round": int(res["completed_rounds"]),
         "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),
-        "games_added": int(last["sp_trajs"]),
+        "games_added": int(_added("n_trajs")),
         "rows_added": int(_added("buf_rows_added")),
         "flops_added": float(_added("total_petaflops")) * 1e15,
         "loss_total": float(last["train_loss"]),

@@ -300,3 +300,14 @@ def _verify(report, name, run_id, milestone, ladder, model, device):
         equal(sample, sample_map[sample["game_id"]], "sample game")
     if numeric:
         raise NumericalMismatch(numeric[0])
+    print(
+        "[verified_eval_scores] "
+        + json.dumps(
+            {
+                "run_id": run_id,
+                "milestone": milestone,
+                "tiers": [{"tier": i, "score": r["score"]} for i, r in enumerate(rows)],
+            }
+        ),
+        flush=True,
+    )

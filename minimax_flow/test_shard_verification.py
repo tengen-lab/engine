@@ -128,7 +128,8 @@ class ShardChecks(unittest.TestCase):
             tau_m=1.0,
             rng=np.random.default_rng(44),
             model_round=1,
-            out_records=records, emit_trajectory=emitted.append,
+            out_records=records,
+            emit_trajectory=emitted.append,
         )
         self.assertGreater(len(emitted), 1)
         arrays = encode({}, records)
@@ -591,3 +592,102 @@ class ShardChecks(unittest.TestCase):
             print(
                 f"[partial] changed={changed_n}/{full} rate={rate:.0%} rejected={sum(stats)}/64 threshold={alarms} accepted_before_threshold={mixed}"
             )
+
+    def test_local_topup_and_shards_share_restorable_fingerprints(self):
+        from minimax_flow.pb_bvw import train_gumbel_az
+        from minimax_flow.shard_records import game_fingerprint
+        from shutil import copyfile
+
+        g, cfg = self.game, self.cfg
+        cfg.train_fast_value_field = True
+        cfg.n_parallel_sp = 1
+        rng = np.random.default_rng(145)
+        openings = []
+        while len(openings) < 2:
+            st = g.initial_state()
+            hist = []
+            while g.terminal_value(st) is None:
+                legal = g.legal_actions(st)
+                a = int(rng.choice(legal))
+                nxt = g.step(st, a)
+                if len(legal) == 1 and g.terminal_value(nxt) is not None:
+                    opens = (st, hist.copy())
+                    if opens not in openings:
+                        openings.append(opens)
+                st = nxt
+                hist.append(a)
+        a, b = openings
+        root = self.spool.root
+
+        def learn(n, op, *, solo=False):
+            return train_gumbel_az(
+                g,
+                cfg,
+                seed=31,
+                rounds=3,
+                evals_per_round=32,
+                train_steps_per_round=1,
+                device=self.device,
+                save_dir=root / ("solo" if solo else "learn"),
+                arm_name="repeat",
+                resume=n > 1,
+                stop_after_round=n,
+                actor_spool_dir=None if solo else root,
+                external_restart_states=[op],
+                external_restart_prob=1.0,
+                eval_every=1,
+                checkpoint_every=1,
+            )
+
+        solo = learn(1, a, solo=True)
+        self.assertGreater(solo["history"][-1]["n_trajs"], 1)
+        first = learn(1, a)
+        self.assertEqual(first["history"][-1]["n_trajs"], 1)
+        checkpoint = root / "learn" / "othello4_repeat_resume.pt"
+        copyfile(checkpoint, root / "r1.pt")
+
+        def fp(op):
+            state, prefix = op
+            return game_fingerprint(g, 0, len(prefix), [*prefix, g.legal_actions(state)[0]])
+
+        self.assertEqual(torch.load(checkpoint, weights_only=False)["recent_games"], [fp(a)])
+
+        def shard(op):
+            worker = SelfPlayActorWorker(
+                g,
+                cfg,
+                spool_dir=root,
+                device=self.device,
+                seed=5,
+                evals_per_shard=20,
+                external_restart_states=[op],
+                external_restart_prob=1.0,
+            )
+            return worker.run_one_shard()
+
+        shard(a)
+        second = learn(2, b)
+        (v,) = second["shard_verdicts"]
+        self.assertEqual((v["outcome"], v["games_verified"], v["evals_verified"]), ("ingested", 0, 0))
+        self.assertGreater(v["games_skipped"], 0)
+        self.assertEqual(second["history"][-1]["n_trajs"], 2)
+        self.assertEqual(torch.load(checkpoint, weights_only=False)["recent_games"], [fp(a), fp(b)])
+        self.assertGreater(second["cum_nn_evals"], first["cum_nn_evals"])
+        copyfile(root / "r1.pt", checkpoint)
+        # Recreate the actor model of the surviving epoch and replay the later game.
+        learner_state = torch.load(checkpoint, weights_only=False)
+        self.model.load_state_dict(learner_state["model"])
+        publish_actor_model(
+            root,
+            model=self.model,
+            round_idx=1,
+            cum_evals=first["cum_nn_evals"],
+            game_name=g.name,
+            arm_name="repeat",
+            cfg=cfg,
+        )
+        shard(b)
+        replay = learn(2, b)
+        self.assertEqual(replay["shard_verdicts"][0]["games_verified"], 1)
+        self.assertEqual(replay["history"][-1]["n_trajs"], 2)
+        self.assertEqual(torch.load(checkpoint, weights_only=False)["recent_games"], [fp(a), fp(b)])

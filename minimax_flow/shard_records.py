@@ -2,6 +2,7 @@
 
 import ast
 import json
+import hashlib
 import math
 import struct
 import zipfile
@@ -30,6 +31,24 @@ DTYPES = {
     "edges": np.dtype([("parent", "<u4"), ("action", "<u2"), ("child", "<u4"), ("visits", "<u4")]),
     "policies": np.dtype("<f8"),
 }
+
+
+def game_fingerprint(game, rule, start, moves):
+    initial = game.initial_state(rule) if game.name == "gomoku15_multirule" else game.initial_state()
+    return hashlib.sha256(
+        game.name.encode()
+        + bytes([rule])
+        + game.encode_tokens(initial).tobytes()
+        + int(start).to_bytes(4, "little")
+        + np.asarray(moves, dtype=DTYPES["moves"]).tobytes()
+    ).digest()
+
+
+def trim_recent_games(recent, buf, traj_counter):
+    oldest = int(buf.traj_id[: buf.size].min()) if buf.size else traj_counter
+    capacity = max(1, traj_counter - oldest + 1)
+    while len(recent) > capacity:
+        del recent[next(iter(recent))]
 
 
 def pack_game(game, sl, terminal):
