@@ -207,9 +207,12 @@ def compare(fixture, candidate, precision, destination, baseline_path):
         tol = ref[f"tol_{precision}"]
         for k in FIELDS:
             expected = ref[k]
-            actual = np.fromfile(candidate / (k + ".f32"), "<f4").reshape(
-                expected.shape
-            )
+            path = candidate / (k + ".f32")
+            if path.stat().st_size != expected.size * 4:
+                raise ValueError(
+                    f"{k}: expected {expected.size * 4} bytes, got {path.stat().st_size}"
+                )
+            actual = np.fromfile(path, "<f4").reshape(expected.shape)
             mask = legal if k == "log_pi" else np.ones(len(tol), bool)
             row = np.nonzero(mask)[0]
             diff = np.abs(actual[mask].astype(float) - expected[mask].astype(float))
