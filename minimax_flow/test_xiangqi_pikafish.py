@@ -565,7 +565,8 @@ class TestXiangqiPikafish(unittest.TestCase):
                  "--train-openings-file", str(tr_ops), "--milestones", "8"],
                 cwd=str(REPO), capture_output=True, text=True,
             )
-            self.assertNotEqual(r_xq_missing.returncode, 0)
+            self.assertEqual(r_xq_missing.returncode, 0)
+            self.assertIn("skipping completed", r_xq_missing.stdout)
 
             # 3-milestone stepping-stone ladder (e1024000 -> e2048000 -> e4096000) auto-discovery & backfill
             torch.save(m_save.state_dict(), td_p / "xiangqi_XQ_b3c320_r6b_bal_s17_e4096000.pt")

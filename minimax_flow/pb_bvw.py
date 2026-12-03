@@ -262,27 +262,37 @@ class PBBVWConfig:
     unc_w_td_jump: float = 1.5
     value_target_mode: str = "mix50"
     value_td_lambda: float = 0.8
-    allow_archived_milestones: bool = False
 
 
-CONTINUAL_MILESTONES: tuple[int, ...] = (
-    1024000,
-    2048000,
-    4096000,
-    8192000,
-    16384000,
-    32768000,
-    65536000,
-    102400000,
-    131072000,
-    262144000,
-    524288000,
-    1048576000,
-    2097152000,
-    4194304000,
-    8388608000,
-    16777216000,
-    33554432000,
+def continual_milestones_crossed(
+    prev_evals: int,
+    cur_evals: int,
+    *,
+    base: int = 1_024_000,
+) -> list[int]:
+    """Return continual self-play milestones crossed in ``(prev_evals, cur_evals]``."""
+    b = int(base)
+    if b <= 0:
+        raise ValueError(f"base must be positive, got {base}")
+    lo = max(0, int(prev_evals))
+    hi = int(cur_evals)
+    if hi <= lo:
+        return []
+    crossed: list[int] = []
+    m = b
+    while m <= hi:
+        if m > lo:
+            crossed.append(m)
+        m *= 2
+    m100 = 100 * b
+    if lo < m100 <= hi and m100 not in crossed:
+        crossed.append(m100)
+    crossed.sort()
+    return crossed
+
+
+CONTINUAL_MILESTONES: tuple[int, ...] = tuple(
+    continual_milestones_crossed(0, 33_554_432_000)
 )
 CONTINUAL_DEFAULT_ROUNDS = 1_000_000
 
@@ -344,7 +354,6 @@ def apply_continual_selfplay_preset(
     cfg.root_buf_cap = int(root_buf_cap) if int(root_buf_cap) > 0 else int(op["default_buf_cap"])
     cfg.allow_buf_resize = True
     cfg.allow_schedule_migration = bool(allow_schedule_migration)
-    cfg.allow_archived_milestones = True
     cfg.tau_play_start = 0.25
     cfg.tau_play_end = 0.25
     cfg.tau_schedule_evals = 0
@@ -4827,11 +4836,6 @@ def train_gumbel_rounds(
                         src_ms = mig_fp.parent / f"{old_prefix}_e{ms}.pt"
                         if src_ms.is_file():
                             shutil.copy2(src_ms, dst_ms)
-                    if not dst_ms.exists():
-                        saved_milestones.discard(ms)
-                        saved_swa_milestones.discard(ms)
-                        milestone_records.pop(str(int(ms)), None)
-                        continue
                     dst_swa = save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt"
                     if not dst_swa.exists() and old_prefix is not None and mig_fp is not None:
                         src_swa = mig_fp.parent / f"{old_prefix}_e{ms}_swa.pt"
@@ -4853,26 +4857,6 @@ def train_gumbel_rounds(
                 raise ValueError(
                     f"Cannot retroactively request or recover missing milestone(s) {unrecorded_ms} on resume at cum_evals={cum_evals}"
                 )
-            if save_dir is not None:
-                missing_local_ms = sorted(
-                    int(ms)
-                    for ms in milestone_evals
-                    if int(ms) > 0
-                    and int(ms) <= cum_evals
-                    and int(ms) in saved_milestones
-                    and not (save_dir / f"{game.name}_{arm_name}_e{int(ms)}.pt").exists()
-                )
-                if missing_local_ms:
-                    if bool(cfg.allow_archived_milestones):
-                        print(
-                            f"[resume:info] historical milestone file(s) {missing_local_ms} not on local disk "
-                            f"(already recorded in saved_milestones); continuing training",
-                            flush=True,
-                        )
-                    else:
-                        raise ValueError(
-                            f"Cannot retroactively request or recover missing milestone(s) {missing_local_ms} on resume at cum_evals={cum_evals}"
-                        )
         if "torch_rng_state" in ck:
             torch.set_rng_state(ck["torch_rng_state"].cpu())
             if device.type == "cuda" and "cuda_rng_state" in ck:
@@ -4942,14 +4926,12 @@ def train_gumbel_rounds(
         if not resumed:
             (save_dir / f"{prefix}.pt").unlink(missing_ok=True)
             resume_fp.unlink(missing_ok=True)
+            for path in save_dir.iterdir():
+                match = ms_file_pat.fullmatch(path.name)
+                if match and path.is_file():
+                    path.unlink()
         if swa_params is None:
             (save_dir / f"{prefix}_swa.pt").unlink(missing_ok=True)
-        for path in save_dir.iterdir():
-            match = ms_file_pat.fullmatch(path.name)
-            if match and path.is_file():
-                valid = saved_swa_milestones if match.group(2) else saved_milestones
-                if int(match.group(1)) not in valid:
-                    path.unlink()
 
     def _trunk_grad_norm(loss_t: torch.Tensor, params: list[torch.Tensor], *, retain_graph: bool) -> float:
         if not loss_t.requires_grad:
@@ -5373,8 +5355,19 @@ def train_gumbel_rounds(
 
         new_milestone_saved = False
         if save_dir is not None and milestone_evals:
-            for ms in milestone_evals:
-                if ms not in saved_milestones and cum_evals >= ms and int(ms) > migrated_at_evals:
+            prev_cum_evals = int(cum_evals) - int(round_evals)
+            use_continual_ladder = tuple(int(m) for m in milestone_evals) == CONTINUAL_MILESTONES
+            crossed_ms = (
+                continual_milestones_crossed(prev_cum_evals, cum_evals)
+                if use_continual_ladder
+                else sorted({
+                    int(ms)
+                    for ms in milestone_evals
+                    if int(ms) > 0 and prev_cum_evals < int(ms) <= cum_evals
+                })
+            )
+            for ms in crossed_ms:
+                if ms not in saved_milestones and int(ms) > migrated_at_evals:
                     saved_milestones.add(ms)
                     _save_ckpt(save_dir / f"{game.name}_{arm_name}_e{ms}.pt", model)
                     ms_swa_fp = save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt"
@@ -5587,32 +5580,39 @@ def train_gumbel_rounds(
                     sp_fh.write(round_line)
                     sp_fh.flush()
 
+        def _make_post_cb_entry(*, sigterm_checkpoint: bool) -> dict:
+            base = (
+                dict(round_entry)
+                if round_entry is not None
+                else {
+                    "round": int(r + 1),
+                    "cum_nn_evals": int(cum_evals),
+                    "train_rows": int(train_rows),
+                    "tau_play": float(cur_tau_play),
+                    "swa_count": int(swa_count),
+                    "total_petaflops": float(flop_ledger.total_petaflops()),
+                    "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
+                }
+            )
+            base.update({
+                "new_milestone": bool(new_milestone_saved),
+                "post_checkpoint": True,
+                "sigterm_checkpoint": bool(sigterm_checkpoint),
+                "migrated_at_evals": int(migrated_at_evals),
+                "milestone_records": dict(milestone_records),
+                "ext_restarts": int(ext_restarts),
+                "history": history,
+            })
+            return base
+
+        if saved_now and save_dir is not None and round_callback is not None:
+            round_callback(int(r + 1), model, swa_params, buf, _make_post_cb_entry(sigterm_checkpoint=bool(_stop_requested)))
+
         if _stop_requested:
             if save_dir is not None and not saved_now:
                 _save_round_resume(r + 1)
                 if round_callback is not None:
-                    sig_entry = {
-                        **(
-                            round_entry
-                            if round_entry is not None
-                            else {
-                                "round": int(r + 1),
-                                "cum_nn_evals": int(cum_evals),
-                                "train_rows": int(train_rows),
-                                "tau_play": float(cur_tau_play),
-                                "swa_count": int(swa_count),
-                                "total_petaflops": float(flop_ledger.total_petaflops()),
-                                "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
-                            }
-                        ),
-                        "new_milestone": bool(new_milestone_saved),
-                        "sigterm_checkpoint": True,
-                        "migrated_at_evals": int(migrated_at_evals),
-                        "milestone_records": dict(milestone_records),
-                        "ext_restarts": int(ext_restarts),
-                        "history": history,
-                    }
-                    round_callback(int(r + 1), model, swa_params, buf, sig_entry)
+                    round_callback(int(r + 1), model, swa_params, buf, _make_post_cb_entry(sigterm_checkpoint=True))
             print(
                 f"  [{game.name}|{arm_name}|s{seed}] SIGTERM graceful checkpoint at r={r+1}/{rounds} evals={cum_evals}",
                 flush=True,

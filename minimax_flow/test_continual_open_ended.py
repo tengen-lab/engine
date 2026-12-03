@@ -27,6 +27,7 @@ from minimax_flow.games import GAMES  # noqa: E402
 import minimax_flow.gomoku_multirule  # noqa: F401, E402
 from minimax_flow.pb_bvw import (  # noqa: E402
     CONTINUAL_DEFAULT_ROUNDS,
+    CONTINUAL_MILESTONES,
     CompiledEvalWrapper,
     PBBVWConfig,
     RegretStatePool,
@@ -39,6 +40,7 @@ from minimax_flow.pb_bvw import (  # noqa: E402
     _spawn_gumbel_sp_slot,
     apply_continual_selfplay_preset,
     collect_gumbel_selfplay_batch,
+    continual_milestones_crossed,
     train_gumbel_az,
 )
 
@@ -823,33 +825,13 @@ class ContinualOpenEndedTests(unittest.TestCase):
             self.assertTrue(ms_fp.exists())
             self.assertTrue(sp_fp.exists())
 
-            # Archive (delete) historical milestone file off training node and inject post-crash future/partial lines
+            # Archived historical milestone files never block resume regardless of config, and _sp_rounds.jsonl self-heals
+            self.assertFalse(hasattr(cfg, "allow_archived_milestones"))
             ms_fp.unlink()
             with sp_fp.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"round": 2, "cum_nn_evals": 999999}) + "\n")
                 fh.write('{"round": 3')
 
-            # Strict legacy behavior still rejects missing milestone files when allow_archived_milestones=False
-            cfg_strict = PBBVWConfig(**{**cfg.__dict__, "allow_archived_milestones": False})
-            with self.assertRaisesRegex(ValueError, "Cannot retroactively request"):
-                train_gumbel_az(
-                    g,
-                    cfg_strict,
-                    seed=11,
-                    rounds=3,
-                    evals_per_round=16,
-                    train_steps_per_round=1,
-                    device=dev,
-                    save_dir=td_p,
-                    arm_name=arm,
-                    milestone_evals=(8,),
-                    checkpoint_every=1,
-                    eval_every=1,
-                    resume=True,
-                    stop_after_round=2,
-                )
-
-            # Continual preset (allow_archived_milestones=True) resumes cleanly & self-heals _sp_rounds.jsonl
             stdout_buf = io.StringIO()
             with contextlib.redirect_stdout(stdout_buf):
                 res2 = train_gumbel_az(
@@ -869,12 +851,55 @@ class ContinualOpenEndedTests(unittest.TestCase):
                     stop_after_round=2,
                 )
             self.assertEqual(int(res2["completed_rounds"]), 2)
-            self.assertIn("[resume:info]", stdout_buf.getvalue())
             self.assertIn("truncated", stdout_buf.getvalue())
             self.assertFalse(ms_fp.exists(), "must not recreate already-recorded historical milestone")
             rows = [json.loads(ln) for ln in sp_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual([int(r["round"]) for r in rows], [1, 2])
             self.assertLess(int(rows[1]["cum_nn_evals"]), 999999)
+
+            # Plain default non-continual PBBVWConfig also resumes when recorded historical milestones are archived
+            plain_cfg = _mini_continual_cfg(
+                replay_window_min=8,
+                rgsc_prob=0.0,
+                balanced_opening_prob=0.0,
+                random_opening_prob=0.0,
+            )
+            plain_dir = td_p / "plain_cfg"
+            train_gumbel_az(
+                g,
+                plain_cfg,
+                seed=11,
+                rounds=3,
+                evals_per_round=16,
+                train_steps_per_round=1,
+                device=dev,
+                save_dir=plain_dir,
+                arm_name="plain_arch",
+                milestone_evals=(8,),
+                checkpoint_every=1,
+                eval_every=1,
+                resume=True,
+                stop_after_round=1,
+            )
+            (plain_dir / "othello4_plain_arch_e8.pt").unlink()
+            res_plain = train_gumbel_az(
+                g,
+                plain_cfg,
+                seed=11,
+                rounds=3,
+                evals_per_round=16,
+                train_steps_per_round=1,
+                device=dev,
+                save_dir=plain_dir,
+                arm_name="plain_arch",
+                milestone_evals=(8,),
+                checkpoint_every=1,
+                eval_every=1,
+                resume=True,
+                stop_after_round=2,
+            )
+            self.assertEqual(int(res_plain["completed_rounds"]), 2)
+            self.assertFalse((plain_dir / "othello4_plain_arch_e8.pt").exists())
 
             # Passing a genuinely unrecorded milestone still raises cleanly
             with self.assertRaisesRegex(ValueError, "Cannot retroactively request"):
@@ -1019,7 +1044,109 @@ class ContinualOpenEndedTests(unittest.TestCase):
             written_rounds = [int(c.args[1]["completed_rounds"]) for c in save_spy.call_args_list]
             self.assertEqual(written_rounds, [1, 2, 2])
             self.assertIsNone(save_spy.call_args_list[0].args[1]["base_lrs"])
+            self.assertIsNone(save_spy.call_args_list[0].args[1]["final_ckpt_rounds"])
+            self.assertIsNone(save_spy.call_args_list[1].args[1]["final_ckpt_rounds"])
             self.assertIsInstance(save_spy.call_args_list[2].args[1]["base_lrs"], list)
+            self.assertEqual(int(save_spy.call_args_list[2].args[1]["final_ckpt_rounds"]), 2)
+
+            # Staged run whose live _meta.json recorded completed_rounds=2 (final_ckpt_rounds=None) must NOT skip
+            live_meta_fp = td_p / "live_cb" / "xiangqi_XQ_b3c320_r6b_cont_s17_meta.json"
+            staged_meta = json.loads(live_meta_fp.read_text(encoding="utf-8"))
+            staged_meta["final_ckpt_rounds"] = None
+            live_meta_fp.write_text(json.dumps(staged_meta), encoding="utf-8")
+            stdout_staged = io.StringIO()
+            with contextlib.redirect_stdout(stdout_staged):
+                rc_staged = rxs.run_train(ns, torch.device("cpu"))
+            self.assertEqual(rc_staged, 0)
+            self.assertNotIn("skipping completed", stdout_staged.getvalue())
+            repaired_meta = json.loads(live_meta_fp.read_text(encoding="utf-8"))
+            self.assertEqual(int(repaired_meta["final_ckpt_rounds"]), 2)
+
+            # Legacy _meta.json (without milestone_records or final_ckpt_rounds) still skips cleanly even when e*.pt archived
+            legacy_meta = json.loads(live_meta_fp.read_text(encoding="utf-8"))
+            legacy_meta.pop("milestone_records", None)
+            legacy_meta.pop("final_ckpt_rounds", None)
+            legacy_meta["cum_nn_evals"] = 32
+            live_meta_fp.write_text(json.dumps(legacy_meta), encoding="utf-8")
+            ns_legacy = argparse.Namespace(**{**vars(ns), "milestones": "16"})
+            stdout_legacy = io.StringIO()
+            with contextlib.redirect_stdout(stdout_legacy):
+                rc_legacy = rxs.run_train(ns_legacy, torch.device("cpu"))
+            self.assertEqual(rc_legacy, 0)
+            self.assertIn("skipping completed", stdout_legacy.getvalue())
+
+    def test_continual_milestones_crossed_unbounded_and_edge_triggered(self) -> None:
+        self.assertEqual(continual_milestones_crossed(0, 33_554_432_000), list(CONTINUAL_MILESTONES))
+        self.assertEqual(len(CONTINUAL_MILESTONES), 17)
+        self.assertEqual(continual_milestones_crossed(33_554_432_000, 70_000_000_000), [67_108_864_000])
+        self.assertEqual(continual_milestones_crossed(1_024_000, 2_048_000), [2_048_000])
+        self.assertEqual(continual_milestones_crossed(1_023_999, 2_048_000), [1_024_000, 2_048_000])
+        self.assertEqual(continual_milestones_crossed(1_500_000, 1_500_000), [])
+
+    def test_save_ordering_and_non_multiple_last_round_sigterm(self) -> None:
+        g = GAMES["othello4"]
+        dev = torch.device("cpu")
+        cfg = apply_continual_selfplay_preset(
+            _mini_continual_cfg(
+                replay_window_min=8,
+                rgsc_prob=0.0,
+                balanced_opening_prob=0.0,
+                random_opening_prob=0.0,
+            ),
+            "xiangqi",
+            root_buf_cap=64,
+        )
+        arm = "post_ckpt_sigterm"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            resume_fp = td_p / f"othello4_{arm}_resume.pt"
+            sp_fp = td_p / f"othello4_{arm}_sp_rounds.jsonl"
+            events: list[tuple[int, bool, bool, int, int]] = []
+
+            def _cb_ordered(r_done: int, _m, _swa, _buf, entry: dict) -> None:
+                is_post = bool(entry.get("post_checkpoint"))
+                is_sig = bool(entry.get("sigterm_checkpoint"))
+                ck_round = int(torch.load(resume_fp, map_location="cpu", weights_only=False)["round"]) if resume_fp.exists() else 0
+                sp_last = 0
+                if sp_fp.exists():
+                    lines = [json.loads(ln) for ln in sp_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    if lines:
+                        sp_last = int(lines[-1]["round"])
+                events.append((int(r_done), is_post, is_sig, ck_round, sp_last))
+                # Inject SIGTERM on final non-multiple round (r=3 with checkpoint_every=2) before post_checkpoint runs
+                if int(r_done) == 3 and not is_post:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            with self.assertRaises(SystemExit) as cm:
+                train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=19,
+                    rounds=3,
+                    evals_per_round=16,
+                    train_steps_per_round=1,
+                    device=dev,
+                    save_dir=td_p,
+                    arm_name=arm,
+                    milestone_evals=(8,),
+                    checkpoint_every=2,
+                    eval_every=1,
+                    resume=False,
+                    stop_after_round=3,
+                    round_callback=_cb_ordered,
+                )
+            self.assertEqual(cm.exception.code, 75)
+            # Round 1: pre-cb only (ckpt not saved); Round 2: pre-cb + post-cb after r=2 resume/sp; Round 3: pre-cb + single post-cb with sigterm after r=3 resume/sp
+            self.assertEqual(
+                events,
+                [
+                    (1, False, False, 0, 0),
+                    (2, False, False, 0, 1),
+                    (2, True, False, 2, 2),
+                    (3, False, False, 2, 2),
+                    (3, True, True, 3, 3),
+                ],
+            )
 
 
 if __name__ == "__main__":

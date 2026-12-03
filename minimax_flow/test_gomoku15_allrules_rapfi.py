@@ -1140,7 +1140,7 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             self.assertNotEqual(r_tr2.returncode, 0)
             self.assertIn("retroactively", (r_tr2.stderr + r_tr2.stdout).lower())
 
-            # R3-P2-02: missing _e8.pt on completed directory raises instead of exiting 0
+            # Recorded archived/deleted _e8.pt on completed directory skips cleanly via milestone_records (retroactive unrecorded still raises above)
             (tdir / "gomoku15_multirule_GM15_b3c320_allrules_s17_e8.pt").unlink()
             r_tr3 = subprocess.run(
                 [sys.executable, str(REPO / "scripts" / "run_gomoku15_multirule_scale.py"),
@@ -1151,7 +1151,8 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
                  "--compile-eval", "off", "--compile-train", "off", "--device", "cpu"],
                 cwd=str(REPO), capture_output=True, text=True,
             )
-            self.assertNotEqual(r_tr3.returncode, 0)
+            self.assertEqual(r_tr3.returncode, 0)
+            self.assertIn("skipping completed", r_tr3.stdout)
 
             # R3-P1-01: upgrading baseline into dir containing baseline_exp preserves baseline_exp artifacts
             shared_dst = td_p / "shared_prefix"
