@@ -305,6 +305,7 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
 
 
 def _print_progress(evals_done: int, games_done: int, wall_sec: float) -> None:
+    measure(evals=evals_done, games=games_done)
     payload = {
         "evals_done": int(evals_done),
         "games_done": int(games_done),
@@ -436,7 +437,12 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     recompute = last["verify_forward_sec"] + last["verify_tree_sec"]
     research = last["verify_research_sec"]
     verify_load = executor.load_sec
+    executor.load_sec += inputs.get("load_session_sec", 0.0)
+    games_added = int(_added("n_trajs"))
     measure(
+        self_check=inputs.get("self_check_sec"),
+        avg_game_length=last["sp_len_mean"] if games_added else None,
+        avg_batch_size=cfg.node_batch_size + cfg.td_batch_size if last["samples_trained"] else None,
         verify=dict(replay=max(0.0,last["verification_sec"]-recompute-research-verify_load),recompute=recompute,research=research),
         train=last["train_seconds"],publish=last["publish_seconds"]+perf_counter()-copying,
         steps=last["samples_trained"]//(cfg.node_batch_size+cfg.td_batch_size), lr=last["lr"],
@@ -445,7 +451,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         shards_accepted=sum(v["outcome"]=="ingested" for v in res["shard_verdicts"]),
         shards_rejected=sum(v["outcome"]=="rejected" for v in res["shard_verdicts"]),
         max_deviation_ratio=max((v["max_numeric_ratio"] for v in res["shard_verdicts"] if v.get("max_numeric_ratio") is not None),default=None),
-        spotcheck_moves=last["spotcheck_moves"],evals=last["ingested_evals"], rows=last["rows_added"],games=int(_added("n_trajs")),
+        spotcheck_moves=last["spotcheck_moves"],evals=last["ingested_evals"], rows=last["rows_added"],games=games_added,
     )
     for verdict in res["shard_verdicts"]:
         print(f"[shard_verdict] {json.dumps(verdict)}", flush=True)
@@ -453,7 +459,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "session_id": session_id,
         "new_round": int(res["completed_rounds"]),
         "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),
-        "games_added": int(_added("n_trajs")),
+        "games_added": games_added,
         "rows_added": last["rows_added"],
         "samples_trained": last["samples_trained"],
         "flops_added": float(_added("total_petaflops")) * 1e15,
@@ -580,6 +586,7 @@ def _eval_vs_untrained(
                 }
             )
 
+    measure(evals=agent_cand.stats_nn_rows + agent_base.stats_nn_rows)
     win_rate = (wins + 0.5 * draws) / max(1, total_games)
     clamped = min(0.95, max(0.05, win_rate))
     elo_est = 400.0 * math.log10(clamped / (1.0 - clamped))
@@ -674,6 +681,7 @@ def main():
             request = json.loads(line)
             task = request["task"]
             _active_digest.set(task.get("model_digest"))
+            device = None
             stats={}
             _measurements.set(stats)
             state.load_sec = 0.0
@@ -711,7 +719,7 @@ def main():
                 import resource
                 unit = 1 if sys.platform == "darwin" else 1024
                 stats["rss_peak_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit)
-                if device.type == "cuda":
+                if device is not None and device.type == "cuda":
                     stats["gpu_peak_bytes"] = torch.cuda.max_memory_allocated(device)
             except (ImportError, OSError, RuntimeError):
                 pass

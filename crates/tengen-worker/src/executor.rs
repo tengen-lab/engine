@@ -134,7 +134,7 @@ impl Executor {
                 continue;
             }
             anyhow::ensure!(msg["id"] == p.seq, "unexpected executor response id");
-            crate::telemetry::python(&msg["timings"]);
+            crate::telemetry::measurements(&msg["timings"]);
             p.sessions = serde_json::from_value(msg["live_sessions"].clone())?;
             let result = match msg["event"].as_str() {
                 Some("result") => Ok(msg["data"].clone()),

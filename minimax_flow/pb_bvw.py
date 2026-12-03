@@ -4397,6 +4397,7 @@ def train_gumbel_rounds(
     d4 = maybe_d4_symmetry(game) if cfg.use_d4 else None
     tau_m = 1.0
 
+    loading_session = perf_counter()
     model, eval_model, compile_train_active = _build_gumbel_model_and_eval(game, cfg, device)
     compile_eval_active = isinstance(eval_model, CompiledEvalWrapper)
     is_iface_mode = cfg.field_balance_mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema")
@@ -4784,6 +4785,9 @@ def train_gumbel_rounds(
 
         del ck
 
+    if live_round is not None:
+        live_round["load_session_sec"] = perf_counter() - loading_session
+
     init_slot_evals_list: list[int] = []
     if live_round is None and (not resumed or not sp_slots_loaded):
         sp_slots = [
@@ -4969,7 +4973,10 @@ def train_gumbel_rounds(
     if spool_path is not None:
         from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model
         from minimax_flow.shard_verification import verifier_self_test
+        checking = perf_counter()
         verifier_self_test(game,cfg,eval_model,device)
+        if live_round is not None:
+            live_round["self_check_sec"] = perf_counter() - checking
 
         if start_round < end_round:
             if math.isclose(float(cfg.tau_play_start), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):

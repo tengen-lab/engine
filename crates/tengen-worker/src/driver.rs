@@ -669,6 +669,7 @@ impl RuntimeDriver for RustRolloutDriver {
         let model_path = input_dir.join(&model_download.filename);
         download_model(client,hub_url,cache_dir,model_download,&model_path).await?;
 
+        let compute = crate::telemetry::timer("run");
         let kind = GameKind::from_name(&run.game).map_err(|e| anyhow!(e))?;
         let desc = find_game_descriptor(&run.game).ok_or_else(|| anyhow!("Missing descriptor"))?;
         let n_cells = kind.n_cells();
@@ -727,6 +728,12 @@ impl RuntimeDriver for RustRolloutDriver {
             });
         }
 
+        drop(compute);
+        crate::telemetry::measurements(&json!({
+            "evals":evals_spent,"rows":rows_count,"games":games_count,
+            "avg_batch_size":1,"avg_game_length":rows_count as f64/games_count as f64
+        }));
+        let publish = crate::telemetry::timer("publish");
         let shard_out = output_dir.join("shard.npz");
         let sig = json!({
             "game": run.game,
@@ -750,6 +757,7 @@ impl RuntimeDriver for RustRolloutDriver {
             ],
         )?;
 
+        drop(publish);
         upload_artifact(
             client,
             hub_url,
@@ -805,6 +813,7 @@ impl RuntimeDriver for RustRolloutDriver {
         let ckpt_path = input_dir.join(&checkpoint_download.filename);
         download_model(client,hub_url,cache_dir,checkpoint_download,&ckpt_path).await?;
 
+        let compute = crate::telemetry::timer("run");
         let kind = GameKind::from_name(&run.game).map_err(|e| anyhow!(e))?;
         let desc = find_game_descriptor(&run.game).ok_or_else(|| anyhow!("Missing descriptor"))?;
         let n_acts = kind.n_actions();
@@ -872,6 +881,12 @@ impl RuntimeDriver for RustRolloutDriver {
             });
         }
 
+        drop(compute);
+        let plies: usize = games.iter().map(|g| g.moves.len()).sum();
+        crate::telemetry::measurements(&json!({
+            "games":games_played,"avg_game_length":plies as f64/games_played as f64
+        }));
+        let publish = crate::telemetry::timer("publish");
         let win_rate = ((wins as f64) + 0.5 * (draws as f64)) / (games_played as f64);
         let elo_estimate = Some(400.0 * ((win_rate.clamp(0.05, 0.95)) / (1.0 - win_rate.clamp(0.05, 0.95))).log10() + (*milestone as f64) * 35.0);
 
@@ -888,6 +903,7 @@ impl RuntimeDriver for RustRolloutDriver {
 
         let report_out = output_dir.join("eval_report.json");
         tokio::fs::write(&report_out, serde_json::to_vec_pretty(&summary_json)?).await?;
+        drop(publish);
         upload_artifact(
             client,
             hub_url,
@@ -988,6 +1004,12 @@ impl RuntimeDriver for RustRolloutDriver {
             sps: (evals_added as f64) / t0.elapsed().as_secs_f64().max(1e-4),
         });
 
+        crate::telemetry::measurements(&json!({
+            "evals":evals_added,"rows":rows_added,"games":games_added,"steps":0,
+            "shards_accepted":shard_verdicts.iter().filter(|v| v.reason_code.is_none()).count(),
+            "shards_rejected":shard_verdicts.iter().filter(|v| v.reason_code.is_some()).count()
+        }));
+        let publish = crate::telemetry::timer("publish");
         let state_payload = json!({
             "schema": "tengen_rust_rollout_ckpt_v1",
             "run_id": run.id,
@@ -1002,6 +1024,7 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::write(&actor_out, &raw_bytes).await?;
         if *upload_resume { tokio::fs::write(&resume_out, &raw_bytes).await?; }
 
+        drop(publish);
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
         if *upload_resume {
             upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&resume_out).await?;

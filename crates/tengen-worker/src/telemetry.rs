@@ -78,7 +78,7 @@ pub fn retried(seconds: f64) {
         }
     });
 }
-pub fn python(data: &Value) {
+pub fn measurements(data: &Value) {
     let _ = TASK.try_with(|m| {
         if let Ok(mut r) = m.lock() {
             if let Some(map) = data.as_object() {
@@ -104,6 +104,18 @@ pub fn python(data: &Value) {
 pub fn snapshot(m: &Shared) -> Value {
     if let Ok(mut r) = m.lock() {
         if r.values["total"].is_null() {
+            #[cfg(unix)]
+            {
+                let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+                if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+                    let peak = unsafe { usage.assume_init() }.ru_maxrss as u64;
+                    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+                    r.values["rss_peak_bytes"] = json!(r.values["rss_peak_bytes"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .max(peak * unit));
+                }
+            }
             r.values["total"] = json!(r.started.elapsed().as_secs_f64());
         }
         return r.values.clone();
@@ -237,6 +249,13 @@ pub fn clean(text: &str, secret: &str) -> String {
     }
     s
 }
+pub fn safe_diagnostic(message: &str) -> String {
+    if let Some(logs) = LOGS.get().and_then(|logs| logs.lock().ok()) {
+        clean(message, &logs.secret)
+    } else {
+        clean(message, "")
+    }
+}
 pub fn task_log(mut row: Value) {
     if let Some(l) = LOGS.get() {
         if let Ok(l) = l.lock() {
@@ -313,7 +332,7 @@ mod tests {
     async fn malformed_measurements_do_not_change_valid_fields() {
         let data = new(None);
         TASK.scope(data.clone(), async {
-            python(&json!({"run":"invalid","ignored":42,"verify":false}));
+            measurements(&json!({"run":"invalid","ignored":42,"verify":false}));
             assert!(snapshot(&data)["run"].is_null());
             add("run", 0.25);
             assert_eq!(snapshot(&data)["run"], 0.25);

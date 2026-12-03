@@ -101,6 +101,8 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *,
         with path.open(encoding="utf8") as stream:
             report = json.load(stream)
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        if timings is not None:
+            timings["verify"] = dict(replay=perf_counter()-started)
         return dict(
             outcome="rejected",
             reason_code="corrupt",
@@ -111,6 +113,8 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *,
     try:
         game, tiers, positions = _verify(report, name, run_id, milestone, ladder)
     except (ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError) as exc:
+        if timings is not None:
+            timings["verify"] = dict(replay=perf_counter()-started)
         return dict(
             outcome="rejected",
             reason_code="violation",
@@ -127,7 +131,8 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *,
         tiers[ti]["k"] += int(agent.select_action(st) != action)
     if timings is not None:
         timings.update(verify=dict(replay=research_started-started,research=perf_counter()-research_started,recompute=None),
-                       games=len(report["games"]),spotcheck_moves=len(positions))
+                       games=len(report["games"]),spotcheck_moves=len(positions),evals=agent.stats_nn_rows,
+                       avg_game_length=sum(len(g["moves"]) for g in report["games"])/len(report["games"]))
     n = sum(t["N"] for t in tiers)
     k = sum(t["k"] for t in tiers)
     cutoffs = ladder.get("eval_move_thresholds", {}).get(name)

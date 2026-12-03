@@ -98,7 +98,7 @@ async fn checked(
     let after = retry_after(&resp);
     let retryable = transient(status);
     let msg = if include_body {
-        resp.text().await.unwrap_or_default()
+        crate::telemetry::safe_diagnostic(&resp.text().await.unwrap_or_default())
     } else {
         String::new()
     };
