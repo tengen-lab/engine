@@ -321,6 +321,7 @@ def play_vs_katago(
         py_margin: float | None = None
         kg_score_str: str | None = None
         kg_margin: float | None = None
+        dead_str = ""
         dead_explained = False
         capped = False
         if state is None:
@@ -374,7 +375,7 @@ def play_vs_katago(
             "py_margin": py_margin,
             "kg_score_str": kg_score_str,
             "kg_margin": kg_margin,
-            "dead_explained": bool(dead_explained),
+            "dead_explained": bool(dead_explained), "dead": dead_str.split(),
             "capped": bool(capped),
             "plies": int(len(moves_seq)),
             "our_res": float(our_res),

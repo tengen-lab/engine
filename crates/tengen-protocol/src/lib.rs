@@ -25,13 +25,17 @@ impl WorkerRole {
             "actor" => Ok(WorkerRole::Actor),
             "evaluator" | "eval" => Ok(WorkerRole::Evaluator),
             "learner" | "train" => Ok(WorkerRole::Learner),
-            other => Err(format!("Unsupported role '{other}'; valid: actor, evaluator, learner")),
+            other => Err(format!(
+                "Unsupported role '{other}'; valid: actor, evaluator, learner"
+            )),
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeCapabilities {
+    #[serde(default)]
+    pub client_version: u32,
     pub os: String,
     pub arch: String,
     pub gpu_name: Option<String>,
@@ -93,7 +97,73 @@ pub struct ArtifactDownload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerifyModel {
+    pub round: i64,
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub filename: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuleOutcomes {
+    pub model_round: i64,
+    pub rule: String,
+    pub first_wins: u64,
+    pub draws: u64,
+    pub second_wins: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardOutcome {
+    Ingested,
+    Deferred,
+    Rejected,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    Corrupt,
+    Stale,
+    Numeric,
+    Violation,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalOutcome {
+    Accepted,
+    Rejected,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShardVerdict {
+    pub shard_id: String,
+    pub outcome: ShardOutcome,
+    pub reason_code: Option<RejectReason>,
+    pub games_skipped: u64,
+    pub reason: Option<String>,
+    pub log_e: Option<f64>,
+    pub evals_verified: u64,
+    pub games_verified: u64,
+    pub outcomes: Vec<RuleOutcomes>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckLevel {
+    Normal,
+    High,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShardInput {
+    pub node_id: String,
+    pub target_evals: i64,
+    pub model_rounds: Vec<i64>,
+    pub check_level: CheckLevel,
     pub shard_id: String,
     pub url: String,
     pub sha256: Option<String>,
@@ -123,7 +193,15 @@ pub enum TaskPayload {
         meta_download: Option<ArtifactDownload>,
         config_overrides: Value,
     },
+    VerifyEval {
+        run: RunSummary,
+        milestone: i64,
+        checkpoint_download: ArtifactDownload,
+        report_download: ArtifactDownload,
+        config_overrides: Value,
+    },
     LearnRound {
+        verify_models: Vec<VerifyModel>,
         run: RunSummary,
         from_round: i64,
         target_round: i64,
@@ -220,6 +298,8 @@ pub struct SampleGameRecord {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompletionReport {
     SelfPlayDone {
+        self_check_sec: f64,
+        model_rounds: Vec<i64>,
         model_round: i64,
         evals_spent: i64,
         games_count: i64,
@@ -228,13 +308,17 @@ pub enum CompletionReport {
         signature_json: String,
     },
     EvalDone {
+        self_check_sec: f64,
         milestone: i64,
-        elo_estimate: Option<f64>,
-        win_rate: f64,
-        games_played: i64,
         wall_sec: f64,
-        summary_json: Value,
-        sample_games: Vec<SampleGameRecord>,
+    },
+    VerifyEvalDone {
+        milestone: i64,
+        outcome: EvalOutcome,
+        reason_code: Option<RejectReason>,
+        log_e: Option<f64>,
+        reason: Option<String>,
+        wall_sec: f64,
     },
     LearnDone {
         from_round: i64,
@@ -247,8 +331,7 @@ pub enum CompletionReport {
         loss_policy: f64,
         loss_value: f64,
         wall_sec: f64,
-        ingested_shard_ids: Vec<String>,
-        rejected_shard_ids: Vec<String>,
+        shard_verdicts: Vec<ShardVerdict>,
     },
 }
 
@@ -281,7 +364,9 @@ mod tests {
         let req = TaskCompleteRequest {
             node_id: "node_1".to_string(),
             report: CompletionReport::SelfPlayDone {
+                self_check_sec: 0.0,
                 model_round: 3,
+                model_rounds: vec![2, 3],
                 evals_spent: 4096,
                 games_count: 12,
                 rows_count: 240,

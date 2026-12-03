@@ -52,7 +52,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "device": "cpu",
                         "from_round": 0,
                         "target_round": 1,
-                        "shards": [],
+                        "shards": [], "verify_models": [],
                         "resume_path": None,
                         "output_actor_model_path": str(r1_dir / "actor_r1.pt"),
                         "output_resume_path": str(r1_dir / "resume_r1.pt.gz"),
@@ -98,7 +98,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 sp_out = json.loads(sp_r.read_text(encoding="utf-8"))
                 self.assertGreater(sp_out["games_count"], 0)
                 self.assertGreater(sp_out["rows_count"], 0)
-                shard_paths.append({"shard_id": f"sh_{idx}", "path": str(sp_dir / f"shard_{idx}.npz"), "model_round": 1})
+                shard_paths.append({"shard_id": f"sh_{idx}", "path": str(sp_dir / f"shard_{idx}.npz"), "model_round": 1, "target_evals":320, "model_rounds":sp_out["model_rounds"], "evals_spent":sp_out["evals_spent"]})
 
             # 3. Learn round 1 -> 2 consuming both shards
             r2_dir = root / "learn2"
@@ -115,7 +115,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "device": "cpu",
                         "from_round": 1,
                         "target_round": 2,
-                        "shards": shard_paths,
+                        "shards": shard_paths, "verify_models": [{"round":1,"path":str(r1_dir / "actor_r1.pt")}],
                         "resume_path": str(r1_dir / "resume_r1.pt.gz"),
                         "output_actor_model_path": str(r2_dir / "actor_r2.pt"),
                         "output_resume_path": str(r2_dir / "resume_r2.pt.gz"),
@@ -129,8 +129,8 @@ class HubTaskRunnerTests(unittest.TestCase):
             subprocess.run([sys.executable, str(script), "--task-json", str(t2_json), "--result-json", str(res2_json)], check=True)
             out2 = json.loads(res2_json.read_text(encoding="utf-8"))
             self.assertEqual(out2["new_round"], 2)
-            self.assertEqual(sorted(out2["ingested_shard_ids"]), ["sh_0", "sh_1"])
-            self.assertEqual(out2["rejected_shard_ids"], [])
+            self.assertEqual(sorted(v["shard_id"] for v in out2["shard_verdicts"] if v["outcome"]=="ingested"), ["sh_0", "sh_1"])
+            self.assertTrue(all(v["outcome"]=="ingested" for v in out2["shard_verdicts"]),out2["shard_verdicts"])
 
             # 4. Eval milestone on ckpt_r2.pt
             ev_dir = root / "eval"
@@ -154,7 +154,8 @@ class HubTaskRunnerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run([sys.executable, str(script), "--task-json", str(ev_t), "--result-json", str(ev_r)], check=True)
-            ev_out = json.loads(ev_r.read_text(encoding="utf-8"))
+            self.assertEqual(set(json.loads(ev_r.read_text())), {"wall_sec", "self_check_sec"})
+            ev_out = json.loads((ev_dir / "report.json").read_text())
             self.assertEqual(ev_out["games_played"], 2)
             self.assertEqual(len(ev_out["sample_games"]), 2)
 

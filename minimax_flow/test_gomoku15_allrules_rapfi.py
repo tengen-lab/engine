@@ -413,9 +413,10 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             )
             # Pre-tactical Freestyle starts so self-play finishes games in 1..2 moves, filling buffer, AdamW state, and SWA!
             st_fs = old_game.initial_state()
-            for mv_fs in (_rc(7, 3), _rc(0, 0), _rc(7, 4), _rc(0, 1), _rc(7, 5), _rc(1, 0), _rc(7, 6), _rc(1, 1)):
+            opening = (_rc(7, 3), _rc(0, 0), _rc(7, 4), _rc(0, 1), _rc(7, 5), _rc(1, 0), _rc(7, 6), _rc(1, 1))
+            for mv_fs in opening:
                 st_fs = old_game.step(st_fs, mv_fs)
-            near_win_fs = [(st_fs, 8)]
+            near_win_fs = [(st_fs, opening)]
             train_gumbel_az(
                 old_game,
                 cfg,
@@ -475,7 +476,7 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
 
             # Resume into mixed 3-rule training for rounds 3..4!
             ext_states = [
-                (new_game.initial_state(r), 0) for r in (RULE_FREESTYLE, RULE_STANDARD, RULE_RENJU)
+                (new_game.initial_state(r), ()) for r in (RULE_FREESTYLE, RULE_STANDARD, RULE_RENJU)
             ]
             res = train_gumbel_az(
                 new_game,

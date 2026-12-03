@@ -66,17 +66,17 @@ def save_tag_for(arm: str, *, seed: int, continual: bool = False) -> str:
     return f"{arm}_{mode_tag}_s{int(seed)}"
 
 
-def load_multirule_train_restarts(path: Path) -> list[tuple[bytes, int]]:
+def load_multirule_train_restarts(path: Path) -> list[tuple[bytes, list[int]]]:
     game = GAMES["gomoku15_multirule"]
     payload = json.loads(path.read_text(encoding="utf-8"))
-    out: list[tuple[bytes, int]] = []
+    out: list[tuple[bytes, list[int]]] = []
     for rec in payload["openings"]:
         rule = int(rec["rule"])
         moves = [int(m) for m in rec["moves"]]
         st = game.state_from_moves(rule, moves) if moves else game.initial_state(rule)
         if game.terminal_value(st) is not None:
             raise ValueError(f"Terminated training opening not allowed in pool {path}: rule={rule} moves={moves}")
-        out.append((st, len(moves)))
+        out.append((st, moves))
     if not out:
         raise ValueError(f"Empty multi-rule training pool: {path}")
     return out

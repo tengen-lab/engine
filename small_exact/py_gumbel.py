@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from minimax_flow.games import Game
+from minimax_flow.device_check import observe
 
 _BOUND_EPS = 1e-6
 _MASK64 = (1 << 64) - 1
@@ -722,6 +723,7 @@ class PythonGumbelForest:
         weights = np.zeros((n_trees,), dtype=np.float32)
         visits = np.zeros((n_trees,), dtype=np.int32)
         eligible = np.zeros((n_trees,), dtype=np.int32)
+        selected = np.zeros(n_trees, dtype=np.int32)
         rng = (int(seed) & _MASK64) ^ 0x9E3779B97F4A7C15
         inv_2_53 = 1.0 / float(1 << 53)
 
@@ -753,6 +755,7 @@ class PythonGumbelForest:
                     chosen = (j, nj)
                     break
             j_star, nj_star = chosen
+            selected[t_idx] = j_star
             node = tree.nodes[j_star]
             c_visit_eff = tree.c_visit * (float(nj_star) / float(n_root)) if use_prop else tree.c_visit
             _, pi_imp, _ = _compute_v_mix_and_completed(
@@ -771,7 +774,7 @@ class PythonGumbelForest:
             "pis": pis,
             "weights": weights,
             "visits": visits,
-            "eligible": eligible,
+            "eligible": eligible, "node": selected,
         }
 
 
@@ -799,6 +802,7 @@ def python_gumbel_search_batch(
     intra_min_visits: int = 1,
     intra_scale_mode: str = "root",
     intra_seed: int | None = None,
+    out_trees: list | None = None,
     out_stats: dict | None = None,
     out_draw_probs: list[float] | None = None,
     precomputed_root_out: dict[str, torch.Tensor] | None = None,
@@ -817,6 +821,7 @@ def python_gumbel_search_batch(
             tok_t = torch.from_numpy(np.stack([game.encode_tokens(s) for s in roots], axis=0)).to(device)
             msk_t = torch.from_numpy(np.stack([game.legal_mask(s) for s in roots], axis=0)).to(device)
             out = forward_fn(model, tok_t, msk_t, tau=tau_model, amp_dtype=amp_dtype, n_iters=root_n_iters)
+        observe(game, roots, out, tau_model, amp_dtype)
         root_nn_rows = int(n_trees)
         leaf_nn_rows = 0
         nn_rows = int(n_trees)
@@ -866,6 +871,10 @@ def python_gumbel_search_batch(
             kl = np.clip(np.where(np.isfinite(kl), kl, 0.0), 0.0, 5.0)
             out_kl_surprise.extend(float(x) for x in kl)
 
+        if out_trees is not None:
+            out_trees.extend([[(p, node.acts[k], c, node.visits[k])
+                               for p, node in enumerate(tree.nodes) for k,c in enumerate(node.children) if c is not None]
+                              for tree in forest.trees])
         best_acts, pi_arr, v_mix, log_works, total_evals, dag_hits = forest.finish_with_stats()
         if out_stats is not None:
             out_stats["nn_rows"] = int(out_stats.get("nn_rows", 0)) + int(nn_rows)

@@ -935,7 +935,7 @@ class Idea29IntraTreeAndFieldSumTests(unittest.TestCase):
                 n_draws = 2000
                 mc_sum = 0.0
                 for s_draw in range(1, n_draws + 1):
-                    it_b, im_b, ip_b, iw_b, vis, _elig = forest.extract_intra_tree_samples(min_visits=min_v, seed=s_draw)
+                    it_b, im_b, ip_b, iw_b, vis, _elig, _ = forest.extract_intra_tree_samples(min_visits=min_v, seed=s_draw)
                     iw = np.frombuffer(iw_b, dtype=np.float32).copy()
                     it_arr = np.frombuffer(it_b, dtype=np.uint8).reshape(4, gm.n_cells)
                     im_arr = np.frombuffer(im_b, dtype=np.uint8).reshape(4, gm.n_actions).astype(bool)
@@ -955,7 +955,7 @@ class Idea29IntraTreeAndFieldSumTests(unittest.TestCase):
                 self.assertLess(rel_err, 0.02, f"{game_key} min_v={min_v}: mc={mc_mean} vs exact={exact_total}")
 
             # Impossible min_visits must safely produce all-zero weights
-            _, _, _, iw_zero_b, vis_zero, elig_zero = forest.extract_intra_tree_samples(min_visits=999, seed=1)
+            _, _, _, iw_zero_b, vis_zero, elig_zero, _ = forest.extract_intra_tree_samples(min_visits=999, seed=1)
             self.assertEqual(float(np.frombuffer(iw_zero_b, dtype=np.float32).max()), 0.0)
             self.assertEqual(sum(vis_zero), 0)
             self.assertEqual(sum(elig_zero), 0)
@@ -1383,8 +1383,8 @@ class Idea29IntraTreeAndFieldSumTests(unittest.TestCase):
             forest.extract_all_intra_tree_nodes(min_visits=1, scale_mode="bad")
 
         # Root outputs remain identical regardless of internal node extraction mode
-        it_r, im_r, ip_r, iw_r, iv_r, ie_r = forest.extract_intra_tree_samples(min_visits=1, seed=99, scale_mode="root")
-        it_p, im_p, ip_p, iw_p, iv_p, ie_p = forest.extract_intra_tree_samples(min_visits=1, seed=99, scale_mode="prop")
+        it_r, im_r, ip_r, iw_r, iv_r, ie_r, _ = forest.extract_intra_tree_samples(min_visits=1, seed=99, scale_mode="root")
+        it_p, im_p, ip_p, iw_p, iv_p, ie_p, _ = forest.extract_intra_tree_samples(min_visits=1, seed=99, scale_mode="prop")
         self.assertEqual(it_r, it_p)
         self.assertEqual(im_r, im_p)
         self.assertEqual(list(iv_r), list(iv_p))
@@ -1407,7 +1407,7 @@ class Idea29IntraTreeAndFieldSumTests(unittest.TestCase):
         est = np.zeros((g9.n_actions,), dtype=np.float64)
         n_mc = 800
         for sd in range(1, n_mc + 1):
-            _, _, sip, siw, _, _ = forest.extract_intra_tree_samples(min_visits=1, seed=sd, scale_mode="prop")
+            _, _, sip, siw, _, _, _ = forest.extract_intra_tree_samples(min_visits=1, seed=sd, scale_mode="prop")
             est += float(np.frombuffer(siw, dtype=np.float32)[0]) * np.frombuffer(sip, dtype=np.float32)
         est /= float(n_mc)
         self.assertLess(float(np.abs(est - target_weighted).max()), 0.03)

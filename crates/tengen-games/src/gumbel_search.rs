@@ -1287,12 +1287,26 @@ impl RustGumbelForest {
         (best_actions, pis, v_mixes, log_works, self.total_evals, total_dag_hits)
     }
 
+    pub fn tree_edges(&self) -> Vec<Vec<(usize, usize, usize, usize)>> {
+        self.trees.iter().map(|tree| {
+            let mut edges = Vec::new();
+            for (parent, node) in tree.nodes.iter().enumerate() {
+                for (k, child) in node.children.iter().enumerate() {
+                    if let Some(child) = child {
+                        edges.push((parent, node.acts[k], *child, node.visits[k]));
+                    }
+                }
+            }
+            edges
+        }).collect()
+    }
+
     pub fn extract_intra_tree_samples(
         &self,
         min_visits: usize,
         seed: u64,
         scale_mode: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>, Vec<u32>, Vec<u32>), String> {
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>, Vec<u32>, Vec<u32>, Vec<usize>), String> {
         let use_prop = match scale_mode {
             "root" => false,
             "prop" => true,
@@ -1312,6 +1326,7 @@ impl RustGumbelForest {
         let mut weights = vec![0.0f32; n_trees];
         let mut visits = vec![0u32; n_trees];
         let mut eligible = vec![0u32; n_trees];
+        let mut selected = vec![0; n_trees];
         let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
 
         for (t_idx, tree) in self.trees.iter().enumerate() {
@@ -1347,6 +1362,7 @@ impl RustGumbelForest {
                 }
             }
             let (j_star, nj_star) = chosen;
+            selected[t_idx] = j_star;
             let node = &tree.nodes[j_star];
             let c_visit_eff = if use_prop {
                 tree.c_visit * ((nj_star as f64) / (n_root as f64))
@@ -1372,7 +1388,7 @@ impl RustGumbelForest {
             weights[t_idx] = (s_sum as f32) / (n_root as f32);
             visits[t_idx] = nj_star as u32;
         }
-        Ok((tokens, masks, pis, weights, visits, eligible))
+        Ok((tokens, masks, pis, weights, visits, eligible, selected))
     }
 
     pub fn extract_all_intra_tree_nodes(

@@ -16,11 +16,17 @@ import sys
 import time
 from typing import Any
 import uuid
+import zipfile
+import zlib
+from functools import lru_cache
+from time import perf_counter
 
 import numpy as np
 import torch
 
-from minimax_flow.games import Game
+from minimax_flow.games import Game, GAMES
+from minimax_flow.shard_records import encode, pack_game, read_shard
+from minimax_flow.shard_verification import verify_games
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
     is_recorded_milestone,
@@ -38,23 +44,6 @@ from minimax_flow.pb_bvw import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-
-_REQUIRED_SHARD_KEYS: tuple[str, ...] = (
-    "meta_json",
-    "tokens",
-    "masks",
-    "pis",
-    "vs",
-    "fields",
-    "log_works",
-    "draw_probs",
-    "scores",
-    "st_vs",
-    "has_opp_pi",
-    "surprise_ws",
-    "traj_ids",
-)
-
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -209,6 +198,11 @@ def publish_actor_model(
         save_dtype=(str(save_dtype).replace("torch.", "") if save_dtype is not None else "preserve"),
         tau_play=tau_play,
     )
+    archive = spool.models_dir / f"round_{round_idx}.pt"
+    link = archive.with_suffix(".tmp")
+    link.unlink(missing_ok=True)
+    os.link(spool.model_pt_path, link)
+    os.replace(link, archive)
     save_json_atomic(spool.model_json_path, meta)
     return meta
 
@@ -217,30 +211,11 @@ def write_selfplay_shard(
     spool_dir: Path,
     *,
     meta: dict[str, Any],
-    arrays: dict[str, np.ndarray | None],
+    records: list[dict],
 ) -> Path:
-    """Atomically write a compressed `.npz` self-play shard into `spool_dir/incoming/`."""
+    """Publish the completed game records by atomic rename."""
     spool = ActorSpool(spool_dir)
-    tokens = arrays.get("tokens")
-    if tokens is None:
-        raise ValueError("Shard arrays must contain non-None 'tokens'")
-    n_rows = int(tokens.shape[0])
-
-    npz_payload: dict[str, np.ndarray] = {
-        "meta_json": np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8).copy(),
-    }
-    for key, arr in arrays.items():
-        if arr is None:
-            continue
-        np_arr = np.asarray(arr)
-        if int(np_arr.shape[0]) != n_rows:
-            raise ValueError(f"Shard array {key!r} row count {np_arr.shape[0]} != tokens row count {n_rows}")
-        npz_payload[key] = np_arr
-
-    for req in _REQUIRED_SHARD_KEYS:
-        if req not in npz_payload:
-            raise ValueError(f"Shard missing required field {req!r}")
-
+    npz_payload = encode(meta, records)
     safe_actor = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(meta.get("actor_id", "actor")))
     seq = int(meta.get("seq", 0))
     model_round = int(meta.get("model_round", 0))
@@ -323,197 +298,156 @@ def ingest_shards_for_round(
     target_evals: int,
     max_model_lag_rounds: int,
     traj_counter_start: int,
+    game=None,
+    device=None,
+    verify_models=None,
+    shard_inputs=None,
+    recent=None,
 ) -> dict[str, Any]:
-    """Validate, sort newest-first, remap trajectory IDs, and ingest up to `target_evals` into `buf`."""
+    """Verify each complete shard before changing the replay buffer."""
+    started = perf_counter()
     spool = ActorSpool(spool_dir)
+    game = game if game is not None else GAMES[game_name]
+    recent = {} if recent is None else recent
     out = _zero_ingest_stats(traj_counter_start)
-    if int(target_evals) <= 0:
-        return out
+    verdicts = {}
+    rng = np.random.default_rng()
+    traj_counter = traj_counter_start
+    device = torch.device("cpu") if device is None else device
+    if verify_models is None:
+        verify_models = {
+            int(p.stem.split("_")[1]): p
+            for p in spool.models_dir.glob("round_*.pt")
+            if 0 <= current_round - int(p.stem.split("_")[1]) <= max_model_lag_rounds
+        }
 
-    candidates = [p for p in sorted(spool.incoming_dir.glob("*.npz")) if not p.name.startswith(".")]
-    if not candidates:
-        return out
+    @lru_cache(maxsize=2)
+    def load_model(r):
+        model, _, _ = _build_gumbel_model_and_eval(game, cfg, device)
+        model.load_state_dict(torch.load(verify_models[r], map_location="cpu", weights_only=True))
+        return model.eval()
 
-    valid_items: list[tuple[Path, dict[str, Any]]] = []
-    for path in candidates:
+    def priority(path):
+        if shard_inputs is not None:
+            return -shard_inputs[path.name]["model_round"], path.name
+        match = re.match(r"shard_r([0-9]+)_", path.name)
+        return -int(match[1]) if match else 0, path.name
+
+    for path in sorted((p for p in spool.incoming_dir.glob("*.npz") if not p.name.startswith(".")), key=priority):
+        lease = shard_inputs[path.name] if shard_inputs is not None else {}
+        verdict = dict(
+            shard_id=lease.get("shard_id", path.name),
+            outcome="rejected",
+            reason_code="violation",
+            reason=None,
+            games_skipped=0,
+            log_e=None,
+            evals_verified=0,
+            games_verified=0,
+            outcomes=[],
+        )
+        verdicts[path.name] = verdict
         try:
-            with np.load(path, allow_pickle=False) as z:
-                for req in _REQUIRED_SHARD_KEYS:
-                    if req not in z.files:
-                        raise KeyError(f"missing {req}")
-                meta = json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))
-                if not isinstance(meta, dict):
-                    raise ValueError("meta_json must decode to dict")
-                tokens_shape0 = int(z["tokens"].shape[0])
-                tids_shape0 = int(z["traj_ids"].shape[0])
-                if tokens_shape0 != tids_shape0:
-                    raise ValueError(f"tokens rows {tokens_shape0} != traj_ids rows {tids_shape0}")
-        except Exception as exc:
-            _quarantine_shard(spool, path, "corrupt_shard", {"error": str(exc)})
+            meta, arrays = read_shard(path, game, cfg, lease.get("target_evals", max(1, target_evals)))
+            for k, expected in (
+                ("game_name", game_name),
+                ("arch", cfg.arch),
+                ("d_model", cfg.d_model),
+                ("depth", cfg.depth),
+                ("continual", bool(cfg.replay_window_enabled)),
+            ):
+                if meta.get(k) != expected:
+                    raise ValueError(f"{k} differs from training recipe")
+            rounds = sorted(set(arrays["rounds"].tolist()) - {-1})
+            if rounds != meta["model_rounds"] or ("model_rounds" in lease and rounds != lease["model_rounds"]):
+                raise ValueError("model round inventory differs from records or lease")
+            r = meta["model_round"]
+            if (
+                "model_round" in lease
+                and r != lease["model_round"]
+                or r > current_round
+                or any(t > r for t in rounds)
+            ):
+                raise ValueError("invalid producing round")
+            if lease and meta["evals"] != lease["evals_spent"]:
+                raise ValueError("reported evaluations differ from leased shard")
+            if current_round - r > max_model_lag_rounds or any(t not in verify_models for t in rounds):
+                verdict["reason_code"] = "stale"
+                raise ValueError(f"weights outside accepted rounds: produced={r}, used={rounds}")
+            batches, digests, verified, stats = verify_games(
+                arrays,
+                game,
+                cfg,
+                load_model,
+                recent,
+                check_level=lease.get("check_level", "normal"),
+                tau_play=cfg.tau_play_start if lease else meta["tau_play"],
+                rng=rng,
+            )
+            skips = stats.pop("duplicates")
+            numeric_error = stats.pop("numeric_error")
+            if meta["n_trajs_added"] != len(batches) + skips or meta["rows"] != stats.pop("rows_submitted"):
+                raise ValueError("declared row or game count differs from replay")
+        except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
+            verdict.update(reason_code="corrupt", reason=str(exc)[:500])
             continue
-
-        if (
-            str(meta.get("game_name")) != str(game_name)
-            or str(meta.get("arch")) != str(cfg.arch)
-            or int(meta.get("d_model", -1)) != int(cfg.d_model)
-            or int(meta.get("depth", -1)) != int(cfg.depth)
+        except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
+            verdict["reason"] = str(exc)[:500]
+            continue
+        if numeric_error:
+            verdict.update(reason_code="numeric", reason=numeric_error, log_e=verified["log_e"])
+            continue
+        if verified["games_verified"] and (
+            out["ingested_evals"] >= target_evals
+            or (
+                out["ingested_evals"]
+                and out["ingested_evals"] + verified["evals_verified"] > target_evals + max(64, target_evals // 4)
+            )
         ):
-            _quarantine_shard(
-                spool,
-                path,
-                "spec_mismatch",
-                {
-                    "expected": {"game_name": game_name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
-                    "got": {k: meta.get(k) for k in ("game_name", "arch", "d_model", "depth")},
-                },
-            )
+            verdict.update(outcome="deferred", reason_code=None, reason="Round budget already filled")
             continue
-
-        if bool(meta.get("continual", False)) != bool(cfg.replay_window_enabled):
-            _quarantine_shard(
-                spool,
-                path,
-                "continual_mode_mismatch",
-                {"expected": bool(cfg.replay_window_enabled), "got": bool(meta.get("continual", False))},
-            )
-            continue
-
-        try:
-            model_round = int(meta["model_round"])
-            shard_evals = int(meta["evals"])
-        except Exception as exc:
-            _quarantine_shard(spool, path, "corrupt_shard", {"error": f"invalid numeric header: {exc}"})
-            continue
-
-        if shard_evals < 0 or model_round < 0 or model_round > int(current_round):
-            _quarantine_shard(
-                spool,
-                path,
-                "invalid_model_round",
-                {"model_round": model_round, "current_round": int(current_round), "evals": shard_evals},
-            )
-            continue
-
-        if (int(current_round) - model_round) > int(max_model_lag_rounds):
-            _quarantine_shard(
-                spool,
-                path,
-                "stale_model_lag",
-                {
-                    "model_round": model_round,
-                    "current_round": int(current_round),
-                    "max_model_lag_rounds": int(max_model_lag_rounds),
-                },
-            )
-            continue
-
-        valid_items.append((path, meta))
-
-    # Consume freshest-policy shards first
-    valid_items.sort(key=lambda item: (-int(item[1]["model_round"]), -int(item[1].get("model_cum_evals", 0)), item[0].name))
-
-    overshoot_limit = int(target_evals) + max(64, int(target_evals) // 4)
-    traj_counter = int(traj_counter_start)
-
-    for path, meta in valid_items:
-        if out["ingested_evals"] >= int(target_evals):
-            break
-        shard_evals = int(meta["evals"])
-        if out["ingested_evals"] > 0 and shard_evals > 0 and (out["ingested_evals"] + shard_evals) > overshoot_limit:
-            continue
-
-        try:
-            with np.load(path, allow_pickle=False) as z:
-                n_rows = int(z["tokens"].shape[0])
-                has_intra = all(k in z.files for k in ("intra_tokens", "intra_masks", "intra_pis", "intra_ws"))
-                has_opp_arr = "opp_pis" in z.files
-                if n_rows > 0:
-                    if buf.store_intra and not has_intra:
-                        raise ValueError("buffer_schema_mismatch: learner requires intra arrays")
-                    if (buf.opp_pi_tgt is not None) and not has_opp_arr:
-                        raise ValueError("buffer_schema_mismatch: learner requires opp_pis")
-                    arrays = {k: np.array(z[k], copy=True) for k in z.files if k != "meta_json"}
-                else:
-                    arrays = {}
-        except ValueError as exc:
-            _quarantine_shard(spool, path, "buffer_schema_mismatch", {"error": str(exc)})
-            continue
-        except Exception as exc:
-            _quarantine_shard(spool, path, "corrupt_shard", {"error": str(exc)})
-            continue
-
-        if n_rows > 0:
-            local_tids = arrays["traj_ids"].astype(np.int64, copy=False)
-            uniq_tids, inv = np.unique(local_tids, return_inverse=True)
-            remap = np.arange(1, len(uniq_tids) + 1, dtype=np.int64) + traj_counter
-            remapped_tids = remap[inv]
-            traj_counter += int(len(uniq_tids))
-
-            buf.add_batch(
-                arrays["tokens"],
-                arrays["masks"],
-                arrays["pis"],
-                arrays["vs"],
-                arrays["fields"],
-                has_pi=arrays.get("has_pi"),
-                log_works=arrays["log_works"],
-                draw_probs=arrays["draw_probs"],
-                scores=arrays["scores"],
-                st_vs=arrays["st_vs"],
-                opp_pis=(arrays.get("opp_pis") if buf.opp_pi_tgt is not None else None),
-                has_opp_pi=arrays["has_opp_pi"],
-                surprise_ws=arrays["surprise_ws"],
-                intra_tokens=(arrays["intra_tokens"] if buf.store_intra else None),
-                intra_masks=(arrays["intra_masks"] if buf.store_intra else None),
-                intra_pis=(arrays["intra_pis"] if buf.store_intra else None),
-                intra_ws=(arrays["intra_ws"] if buf.store_intra else None),
-                traj_id=remapped_tids,
-            )
-
-        path.unlink(missing_ok=True)
+        for batch in batches:
+            if batch is not None:
+                traj_counter += 1
+                buf.add_batch(**batch, traj_id=traj_counter)
+        recent.update(dict.fromkeys(digests))
+        window_rows = buf.traj_id[: buf.size]
+        oldest = int(window_rows.min()) if buf.size else traj_counter
+        while len(recent) > max(1, traj_counter - oldest + 1):
+            del recent[next(iter(recent))]
+        verdict.update(
+            verified,
+            outcome="ingested",
+            reason_code=None,
+            games_skipped=skips,
+            reason=f"Skipped {skips} duplicate games" if skips else None,
+        )
+        out["ingested_evals"] += verified["evals_verified"]
+        out["n_trajs_added"] += len(batches)
         out["shards_consumed"] += 1
-        out["ingested_evals"] += shard_evals
-        out["root_evals"] += int(meta.get("root_evals", shard_evals))
-        out["leaf_evals"] += int(meta.get("leaf_evals", 0))
-        out["sp_steps"] += int(meta.get("sp_steps", 0))
-        out["sp_fast_steps"] += int(meta.get("sp_fast_steps", 0))
-        out["n_trajs_added"] += int(meta.get("n_trajs_added", 0))
-        out["sp_vol_term"] += int(meta.get("sp_vol_term", 0))
-        out["sp_lt60"] += int(meta.get("sp_lt60", 0))
-        out["sp_end_pieces"].extend(int(x) for x in meta.get("sp_end_pieces", ()))
-        out["sp_lengths"].extend(int(x) for x in meta.get("sp_lengths", ()))
-        out["sp_vol_promos"] += int(meta.get("sp_vol_promos", 0))
-        out["sp_vol_promo_pass_kept"] += int(meta.get("sp_vol_promo_pass_kept", 0))
-        out["sp_vol_promo_evals"] += int(meta.get("sp_vol_promo_evals", 0))
-        out["sp_vol_promo_sec"] += float(meta.get("sp_vol_promo_sec", 0.0))
-        out["unc_slots"] += float(meta.get("unc_slots", 0.0))
-        out["unc_p_sum"] += float(meta.get("unc_p_sum", 0.0))
-        out["unc_h_sum"] += float(meta.get("unc_h_sum", 0.0))
-        out["unc_var_sum"] += float(meta.get("unc_var_sum", 0.0))
-        out["unc_td_sum"] += float(meta.get("unc_td_sum", 0.0))
-        out["dag_hits"] += int(meta.get("dag_hits", 0))
-        out["rgsc_restarts"] += int(meta.get("rgsc_restarts", 0))
-        out["ext_restarts"] += int(meta.get("ext_restarts", 0))
-        out["intra_trees_seen"] += int(meta.get("intra_trees_seen", 0))
-        out["intra_valid_trees"] += int(meta.get("intra_valid_trees", 0))
-        out["intra_n1_trees"] += int(meta.get("intra_n1_trees", 0))
-        out["intra_w_sum"] += float(meta.get("intra_w_sum", 0.0))
-        out["intra_elig_sum"] += int(meta.get("intra_elig_sum", 0))
-
+        for k, v in stats.items():
+            out[k] += v
         _append_jsonl(
             spool.consumed_log,
-            {
-                "shard": path.name,
-                "round_consumed": int(current_round),
-                "model_round": int(meta["model_round"]),
-                "actor_id": str(meta.get("actor_id", "")),
-                "evals": shard_evals,
-                "rows": n_rows,
-                "consumed_at": _utc_now_iso(),
-            },
+            dict(
+                shard=path.name,
+                round_consumed=current_round,
+                model_round=meta["model_round"],
+                actor_id=meta["actor_id"],
+                evals=verified["evals_verified"],
+                rows=meta["rows"],
+                consumed_at=_utc_now_iso(),
+            ),
         )
-
-    out["new_traj_counter"] = int(traj_counter)
+        path.unlink()
+    for filename, v in verdicts.items():
+        if v["outcome"] not in ("deferred", "ingested"):
+            _quarantine_shard(spool, spool.incoming_dir / filename, v["reason_code"], {"detail": v["reason"]})
+    out.update(
+        shard_verdicts=list(verdicts.values()),
+        new_traj_counter=traj_counter,
+        verification_sec=perf_counter() - started,
+    )
     return out
 
 
@@ -669,38 +603,12 @@ class SelfPlayActorWorker:
         self.loaded_tau_play = float(meta["tau_play"]) if meta.get("tau_play") is not None else None
         return True
 
-    def _empty_shard_arrays(self) -> dict[str, np.ndarray | None]:
-        n_cells = int(self.game.n_cells)
-        n_acts = int(self.game.n_actions)
-        store_opp = bool(self.cfg.enable_aux_heads and self.cfg.opp_policy_weight > 0.0)
-        store_intra = bool(self.cfg.intra_tree_policy)
-        return {
-            "tokens": np.empty((0, n_cells), dtype=np.uint8),
-            "masks": np.empty((0, n_acts), dtype=bool),
-            "pis": np.empty((0, n_acts), dtype=np.float32),
-            "vs": np.empty((0,), dtype=np.float32),
-            "fields": np.empty((0, n_cells), dtype=np.uint8),
-            "has_pi": np.empty((0,), dtype=bool) if self.cfg.train_fast_value_field else None,
-            "log_works": np.empty((0,), dtype=np.float32),
-            "draw_probs": np.empty((0,), dtype=np.float32),
-            "scores": np.empty((0,), dtype=np.float32),
-            "st_vs": np.empty((0,), dtype=np.float32),
-            "opp_pis": np.empty((0, n_acts), dtype=np.float32) if store_opp else None,
-            "has_opp_pi": np.empty((0,), dtype=bool),
-            "surprise_ws": np.empty((0,), dtype=np.float32),
-            "intra_tokens": np.empty((0, n_cells), dtype=np.uint8) if store_intra else None,
-            "intra_masks": np.empty((0, n_acts), dtype=bool) if store_intra else None,
-            "intra_pis": np.empty((0, n_acts), dtype=np.float32) if store_intra else None,
-            "intra_ws": np.empty((0,), dtype=np.float32) if store_intra else None,
-            "traj_ids": np.empty((0,), dtype=np.int64),
-        }
-
     def save_unfinished_games(self, path: Path) -> None:
         """Persist in-flight games and the regret pool so the next process continues them instead of dropping them."""
         _save_torch_atomic(
             Path(path),
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "game_name": str(self.game.name),
                 "n_parallel_sp": int(self.cfg.n_parallel_sp),
                 "model_round": int(self.loaded_round),
@@ -717,7 +625,7 @@ class SelfPlayActorWorker:
         # Written by this machine's previous actor task; never downloaded.
         sd = torch.load(path, map_location="cpu", weights_only=False)
         if (
-            str(sd.get("game_name")) != str(self.game.name)
+            sd.get("schema_version") != 2 or str(sd.get("game_name")) != str(self.game.name)
             or int(sd.get("n_parallel_sp", -1)) != int(self.cfg.n_parallel_sp)
             or not 0 <= int(current_round) - int(sd["model_round"]) <= int(max_model_lag_rounds)
         ):
@@ -743,21 +651,14 @@ class SelfPlayActorWorker:
             return None
 
         eff_tau_play = self.resolve_tau_play(tau_play)
-        collected_batches: list[dict[str, Any]] = []
-        collected_tids: list[np.ndarray] = []
-        local_tid_seq = 0
-        total_trajs = 0
+        records = []
+        row_count = 0
 
-        def _emit_shard_trajectory(traj_data: dict[str, Any]) -> None:
-            nonlocal local_tid_seq, total_trajs
-            total_trajs += 1
-            batch = traj_data.get("batch")
-            if batch is not None:
-                local_tid_seq += 1
-                n_r = int(batch["tokens"].shape[0])
-                if n_r > 0:
-                    collected_batches.append(batch)
-                    collected_tids.append(np.full((n_r,), local_tid_seq, dtype=np.int64))
+        def _emit_shard_trajectory(traj):
+            nonlocal row_count
+            records.append(pack_game(self.game,traj["slot"],traj["terminal"]))
+            if traj["batch"] is not None:
+                row_count += len(traj["batch"]["tokens"])
 
         if not self.sp_slots:
             init_evals: list[int] = []
@@ -765,7 +666,7 @@ class SelfPlayActorWorker:
             for _ in range(self.cfg.n_parallel_sp):
                 sl_ev: list[int] = []
                 sl, _, _ = _spawn_gumbel_sp_slot(
-                    self.game,
+                    self.game, model_round=self.loaded_round,
                     external_restart_states=self.external_restart_states,
                     external_restart_prob=self.external_restart_prob,
                     rgsc_pool=self.rgsc_pool,
@@ -801,7 +702,7 @@ class SelfPlayActorWorker:
                 self.device,
                 self.amp_dtype,
                 self.sp_slots,
-                target_evals=rem_shard_evals,
+                target_evals=rem_shard_evals, model_round=self.loaded_round,
                 tau_play=eff_tau_play,
                 tau_m=float(tau_m),
                 rng=self.rng,
@@ -811,102 +712,14 @@ class SelfPlayActorWorker:
                 rgsc_pool=self.rgsc_pool,
             )
         else:
-            st = {
-                "evals": 0,
-                "root_evals": 0,
-                "leaf_evals": 0,
-                "sp_trajs": 0,
-                "sp_vol_term": 0,
-                "sp_lt60": 0,
-                "sp_end_pieces": [],
-                "sp_lengths": [],
-                "sp_steps": 0,
-                "sp_fast_steps": 0,
-                "sp_vol_promos": 0,
-                "sp_vol_promo_pass_kept": 0,
-                "sp_vol_promo_evals": 0,
-                "sp_vol_promo_sec": 0.0,
-                "unc_slots": 0.0,
-                "unc_p_sum": 0.0,
-                "unc_h_sum": 0.0,
-                "unc_var_sum": 0.0,
-                "unc_td_sum": 0.0,
-                "dag_hits": 0,
-                "rgsc_restarts": 0,
-                "ext_restarts": 0,
-                "intra_trees_seen": 0,
-                "intra_valid_trees": 0,
-                "intra_n1_trees": 0,
-                "intra_w_sum": 0.0,
-                "intra_elig_sum": 0,
-            }
-        total_shard_evals = int(st["evals"]) + init_ev
-        total_shard_root_evals = int(st["root_evals"]) + init_ev
-
-        if collected_batches:
-            arr_keys = (
-                "tokens", "masks", "pis", "vs", "fields", "log_works",
-                "draw_probs", "scores", "st_vs", "has_opp_pi", "surprise_ws",
-            )
-            opt_keys = ("has_pi", "opp_pis", "intra_tokens", "intra_masks", "intra_pis", "intra_ws")
-            arrays: dict[str, np.ndarray | None] = {
-                k: np.concatenate([b[k] for b in collected_batches], axis=0)
-                for k in arr_keys
-            }
-            for ok in opt_keys:
-                if collected_batches[0].get(ok) is not None:
-                    arrays[ok] = np.concatenate([b[ok] for b in collected_batches], axis=0)
-                else:
-                    arrays[ok] = None
-            arrays["traj_ids"] = np.concatenate(collected_tids, axis=0)
-        else:
-            arrays = self._empty_shard_arrays()
-
+            st = {"evals": 0, "root_evals": 0, "leaf_evals": 0}
         self.shard_seq += 1
-        meta = {
-            "schema_version": 1,
-            "actor_id": self.actor_id,
-            "seq": int(self.shard_seq),
-            "model_round": int(self.loaded_round),
-            "model_cum_evals": int(self.loaded_cum_evals),
-            "model_sha256": str(self.loaded_sha256),
-            "tau_play": float(eff_tau_play),
-            "continual": bool(self.cfg.replay_window_enabled),
-            "game_name": str(self.game.name),
-            "arch": str(self.cfg.arch),
-            "d_model": int(self.cfg.d_model),
-            "n_heads": int(self.cfg.n_heads),
-            "depth": int(self.cfg.depth),
-            "evals": int(total_shard_evals),
-            "root_evals": int(total_shard_root_evals),
-            "leaf_evals": int(st["leaf_evals"]),
-            "n_trajs_added": int(total_trajs),
-            "sp_vol_term": int(st["sp_vol_term"]),
-            "sp_lt60": int(st["sp_lt60"]),
-            "sp_end_pieces": list(st["sp_end_pieces"]),
-            "sp_lengths": list(st["sp_lengths"]),
-            "sp_steps": int(st["sp_steps"]),
-            "sp_fast_steps": int(st["sp_fast_steps"]),
-            "sp_vol_promos": int(st["sp_vol_promos"]),
-            "sp_vol_promo_pass_kept": int(st["sp_vol_promo_pass_kept"]),
-            "sp_vol_promo_evals": int(st["sp_vol_promo_evals"]),
-            "sp_vol_promo_sec": float(st["sp_vol_promo_sec"]),
-            "unc_slots": float(st["unc_slots"]),
-            "unc_p_sum": float(st["unc_p_sum"]),
-            "unc_h_sum": float(st["unc_h_sum"]),
-            "unc_var_sum": float(st["unc_var_sum"]),
-            "unc_td_sum": float(st["unc_td_sum"]),
-            "dag_hits": int(st["dag_hits"]),
-            "rgsc_restarts": int(st["rgsc_restarts"]),
-            "ext_restarts": int(st["ext_restarts"]),
-            "intra_trees_seen": int(st["intra_trees_seen"]),
-            "intra_valid_trees": int(st["intra_valid_trees"]),
-            "intra_n1_trees": int(st["intra_n1_trees"]),
-            "intra_w_sum": float(st["intra_w_sum"]),
-            "intra_elig_sum": int(st["intra_elig_sum"]),
-            "created_at": _utc_now_iso(),
-        }
-        return write_selfplay_shard(self.spool.root, meta=meta, arrays=arrays)
+        rounds = sorted({r for record in records for r in record["rounds"].tolist() if r >= 0})
+        meta = dict(schema_version=2, actor_id=self.actor_id, seq=self.shard_seq, model_round=self.loaded_round,
+                    model_rounds=rounds, game_name=self.game.name, arch=self.cfg.arch, d_model=self.cfg.d_model,
+                    depth=self.cfg.depth, continual=bool(self.cfg.replay_window_enabled), tau_play=eff_tau_play,
+                    evals=st["evals"]+init_ev, root_evals=st["root_evals"]+init_ev, rows=row_count, n_trajs_added=len(records))
+        return write_selfplay_shard(self.spool.root, meta=meta, records=records)
 
     def run_loop(
         self,

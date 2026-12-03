@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 from dataclasses import dataclass
@@ -31,6 +32,8 @@ if str(REPO) not in sys.path:
 import scripts.run_gomoku15_multirule_scale as gm_scale
 import scripts.run_xiangqi_scale as xq_scale
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
+from minimax_flow.shard_verification import VerifierSelfTestFailed, verifier_self_test
+from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
 from minimax_flow.games import GAMES, Game
 from minimax_flow.idea30_kit import read_ckpt_state_dict_with_sha, save_json_atomic
 from minimax_flow.pb_bvw import (
@@ -203,7 +206,11 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
             worker.load_unfinished_games(
                 games_fp, current_round=model_round, max_model_lag_rounds=int(run["max_model_lag_rounds"])
             )
-        shard_fp = worker.run_one_shard()
+        with sample_roots() as samples:
+            shard_fp = worker.run_one_shard()
+        check_started = perf_counter()
+        check_device(samples, _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu")), cfg)
+        self_check_sec = perf_counter()-check_started
         if shard_fp is None:
             raise RuntimeError("SelfPlayActorWorker did not emit a shard")
         if games_fp is not None:
@@ -212,7 +219,7 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
 
     with np.load(out_shard, allow_pickle=False) as z:
         meta = json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))
-        rows_count = int(z["tokens"].shape[0])
+        rows_count = int(meta["rows"])
 
     wall_sec = perf_counter() - t0
     evals_spent = int(meta["evals"])
@@ -220,6 +227,8 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
     _print_progress(evals_spent, games_count, wall_sec)
     sig = {k: meta[k] for k in ("game_name", "arch", "d_model", "depth", "continual", "tau_play", "model_round")}
     return {
+        "self_check_sec": self_check_sec,
+        "model_rounds": meta["model_rounds"],
         "evals_spent": evals_spent,
         "games_count": games_count,
         "rows_count": rows_count,
@@ -257,12 +266,12 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     elif from_round > 0:
         raise ValueError(f"learn_round from_round={from_round} needs a resume checkpoint; refusing to restart training from scratch")
 
-    fname_to_shard_id: dict[str, str] = {}
+    shard_inputs = {}
     for idx, sh in enumerate(task.get("shards") or []):
         src = Path(sh["path"])
         dst_name = f"shard_r{int(sh.get('model_round', 0)):05d}_hub_{idx:04d}.npz"
         shutil.copy2(src, spool.incoming_dir / dst_name)
-        fname_to_shard_id[dst_name] = str(sh["shard_id"])
+        shard_inputs[dst_name] = sh
 
     def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
         _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
@@ -282,7 +291,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         resume=from_round > 0,
         stop_after_round=target_round,
         round_callback=_on_round,
-        actor_spool_dir=spool_dir,
+        actor_spool_dir=spool_dir, shard_inputs=shard_inputs,
+        verify_models={m["round"]:Path(m["path"]) for m in task["verify_models"]},
         max_model_lag_rounds=int(run["max_model_lag_rounds"]),
     )
 
@@ -315,12 +325,6 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             },
         )
 
-    def _shard_ids(log_fp: Path, key: str) -> list[str]:
-        if not log_fp.is_file():
-            return []
-        names = [json.loads(ln)[key] for ln in log_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        return [fname_to_shard_id[n] for n in names if n in fname_to_shard_id]
-
     return {
         "new_round": int(res["completed_rounds"]),
         "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),
@@ -331,8 +335,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "loss_policy": float(last["train_policy_loss"]),
         "loss_value": float(last["train_value_loss"]),
         "wall_sec": perf_counter() - t0,
-        "ingested_shard_ids": _shard_ids(spool.consumed_log, "shard"),
-        "rejected_shard_ids": _shard_ids(spool.rejected_log, "file"),
+        "shard_verdicts": res["shard_verdicts"], "verification_sec": last["verification_sec"],
     }
 
 
@@ -357,7 +360,8 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     ladder = load_ladder()
     if setup.game.name in ladder["games"]:
         engine = resolve_engine(setup.game.name, ladder)
-        report, sample_games = run_external_ladder(
+        with sample_roots() as samples:
+            report, sample_games = run_external_ladder(
             setup.game.name,
             _load_eval_model(setup, ckpt_path, device),
             device,
@@ -369,21 +373,17 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         # Ratings are computed by the Hub from the per-tier rows; a single Elo over mixed opponents means nothing.
         elo = None
     elif setup.game.name.startswith("othello"):
-        report, sample_games = _eval_vs_untrained(setup, ckpt_path, device, overrides, game_id_prefix)
+        report, sample_games, samples = _eval_vs_untrained(setup, ckpt_path, device, overrides, game_id_prefix)
         elo = report["elo_estimate"]
     else:
         raise ValueError(f"No evaluation ladder is defined for {setup.game.name!r}")
 
-    report = {"milestone": milestone, **report}
+    check_started = perf_counter()
+    check_device(samples, _load_eval_model(setup, ckpt_path, torch.device("cpu")), setup.cfg)
+    self_check_sec = perf_counter()-check_started
+    report.update(milestone=milestone, elo_estimate=elo, sample_games=sample_games)
     save_json_atomic(out_report, report)
-    return {
-        "elo_estimate": elo,
-        "win_rate": float(report["win_rate"]),
-        "games_played": int(report["games_played"]),
-        "wall_sec": perf_counter() - t0,
-        "summary_json": report,
-        "sample_games": sample_games,
-    }
+    return {"wall_sec": perf_counter() - t0, "self_check_sec": self_check_sec}
 
 
 def _eval_vs_untrained(
@@ -407,16 +407,22 @@ def _eval_vs_untrained(
     wins = 0
     draws = 0
     total_games = 0
-    sample_games: list[dict[str, Any]] = []
+    games: list[dict[str, Any]] = []
 
-    for _ in range(n_pairs):
+    samples = []
+    for opening_id in range(n_pairs):
         for swap in (False, True):
             st = game.initial_state()
             moves: list[int] = []
             cand_is_p0 = not swap
             while (tv := game.terminal_value(st)) is None:
                 cur_agent = agent_cand if ((len(moves) % 2 == 0) == cand_is_p0) else agent_base
-                act = int(cur_agent.select_action(st))
+                if cur_agent is agent_cand and len(samples) < 4:
+                    with sample_roots() as picked:
+                        act = int(cur_agent.select_action(st))
+                    samples.extend(picked)
+                else:
+                    act = int(cur_agent.select_action(st))
                 moves.append(act)
                 st = game.step(st, act)
             res_p0 = float(tv) if len(moves) % 2 == 0 else -float(tv)
@@ -426,18 +432,18 @@ def _eval_vs_untrained(
                 wins += 1
             elif cand_score == 0.0:
                 draws += 1
-            if len(sample_games) < 2:
-                sample_games.append(
-                    {
-                        "game_id": f"{game_id_prefix}_g{total_games}",
-                        "opponent": "untrained_init",
-                        "rule": "standard",
-                        "result": "win" if cand_score > 0 else ("loss" if cand_score < 0 else "draw"),
-                        "tengen_color": "black" if cand_is_p0 else "white",
-                        "moves": moves,
-                        "moves_uci": [str(m) for m in moves],
-                    }
-                )
+            games.append(
+                {
+                    "game_id": f"{game_id_prefix}_g{total_games}",
+                    "tier": 0, "opening_id": opening_id,
+                    "opponent": "untrained_init",
+                    "rule": "standard",
+                    "result": "win" if cand_score > 0 else ("loss" if cand_score < 0 else "draw"),
+                    "tengen_color": "black" if cand_is_p0 else "white",
+                    "moves": moves,
+                    "moves_uci": [str(m) for m in moves],
+                }
+            )
 
     win_rate = (wins + 0.5 * draws) / max(1, total_games)
     clamped = min(0.95, max(0.05, win_rate))
@@ -453,7 +459,8 @@ def _eval_vs_untrained(
         "win_rate": win_rate,
         "elo_estimate": elo_est,
     }
-    return report, sample_games
+    report["games"] = games
+    return report, [{k: v for k, v in g.items() if k not in ("tier", "opening_id")} for g in games[:2]], samples
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -462,6 +469,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--result-json", type=Path, required=True)
     args = ap.parse_args(argv)
 
+    version = int((REPO / "hub_client_version").read_text())
+    if int(os.environ.get("TENGEN_BINARY_VERSION", version)) != version:
+        raise RuntimeError("Rebuild tengen to match this checkout before running tasks")
     task = json.loads(args.task_json.read_text(encoding="utf-8"))
     device = _resolve_device(str(task.get("device", "auto")))
     kind = str(task["kind"])
@@ -470,6 +480,13 @@ def main(argv: list[str] | None = None) -> int:
         res = _handle_selfplay(task, device)
     elif kind == "learn_round":
         res = _handle_learn(task, device)
+    elif kind == "verify_eval":
+        from scripts.hub_verify_eval import verify_report
+        setup = resolve_run_setup(task["run"], task["config_overrides"], device)
+        model = _load_eval_model(setup, Path(task["checkpoint_path"]), device)
+        verifier_self_test(setup.game,setup.cfg,model,device)
+        res = verify_report(Path(task["report_path"]), setup.game.name, task["run"]["id"],
+                            task["milestone"], load_ladder(), model, device)
     elif kind == "eval_milestone":
         res = _handle_eval(task, device)
     else:
@@ -480,4 +497,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (DeviceCheckFailed,VerifierSelfTestFailed) as exc:
+        sys.exit(str(exc))

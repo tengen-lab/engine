@@ -50,6 +50,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         "pytorch" => opts.engines.available(),
         _ => Vec::new(),
     };
+    let checkout = if opts.driver_kind == "pytorch" || opts.engine_dir.is_some() {
+        Some(crate::driver::PyTorchEngineDriver::resolve_engine_dir(opts.engine_dir)?)
+    } else {
+        crate::driver::PyTorchEngineDriver::resolve_engine_dir(None).ok()
+    };
+    if let Some(dir) = &checkout {
+        crate::config::check_checkout_version(dir)?;
+    }
     let reg = register_node(&client, &mut cfg, &opts.roles, opts.python_bin, external_engines).await?;
     cfg.save(opts.config_path)?;
 
@@ -73,7 +81,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let node_id = reg.node_id;
     let driver = match opts.driver_kind {
         "pytorch" => {
-            let ed = crate::driver::PyTorchEngineDriver::resolve_engine_dir(opts.engine_dir)?;
+            let ed = checkout.expect("PyTorch checkout resolved");
             AnyDriver::PyTorch(crate::driver::PyTorchEngineDriver {
                 python_bin: opts.python_bin.to_string(),
                 engines: opts.engines.clone(),
@@ -147,6 +155,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let status = resp.status();
         if !status.is_success() {
             let txt = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 426 {
+                return Err(anyhow!("Upgrade and rebuild tengen before leasing tasks: {txt}"));
+            }
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 return Err(anyhow!("Hub rejected worker lease (HTTP {status}): {txt}"));
             }
@@ -196,6 +207,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 let _ = report_fail(&client, &cfg, &node_id, &lease.lease_id, &err.to_string()).await;
                 if opts.once || opts.once_if_available {
                     return Err(err);
+                }
+                if err.to_string().starts_with("verifier_self_test_failed") {
+                    return Err(err.context("Check verifier software and device before restarting tengen"));
+                }
+                if err.to_string().starts_with("device_self_check_failed") {
+                    return Err(err.context("Check the GPU and driver before restarting tengen"));
                 }
                 // The Hub may hand the same task straight back.
                 tokio::select! {

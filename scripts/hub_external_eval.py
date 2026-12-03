@@ -134,9 +134,9 @@ def _play_katago_tier(model, device, engine, tier, our_evals: int, pairs: int) -
                 "our_is_black": bool(g["our_is_black"]),
                 "our_res": float(g["our_res"]),
                 "moves": [game.gtp_to_action(m) for m in gtp],
-                "moves_uci": gtp,
+                "moves_uci": [game.action_to_gtp(game.gtp_to_action(m)) for m in gtp],
                 "opponent": f"{label} (visits={visits})",
-                "rule": "tromp_taylor",
+                "rule": "tromp_taylor", "final_score": g["kg_score_str"], "dead": g["dead"],
             }
         )
     row = {"opponent_label": label, "opponent_visits": visits, "pairs": len(openings), **res, **paired_stats_full(res["opening_scores"])}
@@ -179,6 +179,7 @@ def run_external_ladder(
     our_evals, pairs = int(spec["our_evals"]), int(spec["pairs"])
     rows: list[dict[str, Any]] = []
     samples: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     games_done = evals_done = 0
     for idx, tier in enumerate(spec["tiers"]):
         row, games, nn_rows = _PLAY_TIER[engine["name"]](model, device, engine, tier, our_evals, pairs)
@@ -186,6 +187,12 @@ def run_external_ladder(
             raise RuntimeError(f"{game_name} tier {tier} played {row['games']} games, expected {2 * pairs}")
         wins_eq = float(row["wins"]) + 0.5 * float(row["draws"])
         rows.append({"weights": "raw", "our_evals": our_evals, "wilson_lcb95": wilson_one_sided_lcb(wins_eq, int(row["games"])), **row})
+        for i, game_record in enumerate(games):
+            sample = _sample_game_record(f"{game_id_prefix}_t{idx}_g{i}", game_record)
+            record = {**sample, "tier": idx, "opening_id": i // 2}
+            if "final_score" in game_record:
+                record.update(final_score=game_record["final_score"], dead=game_record["dead"])
+            records.append(record)
         if tier["sample"] and len(samples) < MAX_SAMPLE_GAMES:
             # Walk through openings and alternate colours so the samples show different games.
             pick = 2 * (len(samples) % pairs) + len(samples) % 2
@@ -202,7 +209,7 @@ def run_external_ladder(
 
     wins, draws, losses = (sum(int(r[k]) for r in rows) for k in ("wins", "draws", "losses"))
     report = {
-        "game": game_name,
+        "game": game_name, "games": records,
         "ladder_version": int(ladder["version"]),
         "engine": {"name": engine["name"], "binary_sha256": compute_file_sha256(engine["binary"])},
         "games_played": games_done,

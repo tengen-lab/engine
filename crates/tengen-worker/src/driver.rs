@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tengen_games::{find_game_descriptor, GameKind, GameState};
-use tengen_protocol::{ArtifactKind, CompletionReport, SampleGameRecord, ShardInput, TaskLease, TaskPayload};
+use tengen_protocol::{ArtifactKind, CompletionReport, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -33,13 +33,19 @@ async fn download_shard(
     dest: &Path,
 ) -> Result<bool> {
     match ensure_downloaded(client, hub_url, cache_dir, &shard.url, shard.sha256.as_deref(), dest).await {
-        Ok(_) => Ok(true),
+        Ok((_, size)) => Ok(shard.size_bytes == Some(size)),
         Err(err) if err.is::<ChecksumMismatch>() => {
             tracing::warn!(shard_id = %shard.shard_id, error = %err, "Rejecting shard");
             Ok(false)
         }
         Err(err) => Err(err),
     }
+}
+
+fn corrupt_shard(sh: &ShardInput) -> ShardVerdict {
+    ShardVerdict { shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Rejected, reason_code: Some(RejectReason::Corrupt), games_skipped: 0,
+        reason: Some("Shard bytes do not match the declared file".into()), log_e: None,
+        evals_verified: 0, games_verified: 0, outcomes: Vec::new() }
 }
 
 pub trait RuntimeDriver: Send + Sync {
@@ -96,7 +102,7 @@ pub trait RuntimeDriver: Send + Sync {
                     )
                     .await
                 }
-                TaskPayload::EvalMilestone { .. } => {
+                TaskPayload::EvalMilestone { .. } | TaskPayload::VerifyEval { .. } => {
                     self.execute_eval(
                         work_dir, client, hub_url, api_token, cache_dir, lease, progress,
                     )
@@ -262,6 +268,7 @@ impl PyTorchEngineDriver {
         let script = self.engine_dir.join("scripts/run_hub_task.py");
         let mut child = Command::new(&self.python_bin)
             .arg(&script)
+            .env("TENGEN_BINARY_VERSION", crate::config::client_version().to_string())
             .arg("--task-json")
             .arg(&task_json_path)
             .arg("--result-json")
@@ -319,6 +326,9 @@ impl PyTorchEngineDriver {
         let err_tail = stderr_task.await.unwrap_or_default();
 
         if !status.success() {
+            if let Some(msg) = err_tail.iter().rev().find(|line| line.starts_with("device_self_check_failed") || line.starts_with("verifier_self_test_failed")) {
+                return Err(anyhow!("{msg}"));
+            }
             return Err(anyhow!(
                 "run_hub_task.py failed (exit {:?}):\n{}",
                 status.code(),
@@ -405,6 +415,8 @@ impl RuntimeDriver for PyTorchEngineDriver {
         .await?;
 
         Ok(CompletionReport::SelfPlayDone {
+            self_check_sec: serde_json::from_value(res["self_check_sec"].clone())?,
+            model_rounds: serde_json::from_value(res["model_rounds"].clone())?,
             model_round: *model_round,
             evals_spent: res["evals_spent"].as_i64().unwrap_or(*target_evals),
             games_count: res["games_count"].as_i64().unwrap_or(0),
@@ -427,6 +439,37 @@ impl RuntimeDriver for PyTorchEngineDriver {
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
     ) -> Result<CompletionReport> {
+        if let TaskPayload::VerifyEval { run, milestone, checkpoint_download, report_download, config_overrides } = &lease.payload {
+            let start = std::time::Instant::now();
+            let dir = work_dir.join("leases").join(&lease.lease_id);
+            let checkpoint = dir.join("checkpoint.pt");
+            let report = dir.join("report.json");
+            let checksum = report_download.sha256.as_deref().context("Missing report SHA-256")?;
+            let size = report_download.size_bytes.context("Missing report size")?;
+            if size > 20 * 1024 * 1024 {
+                return Ok(CompletionReport::VerifyEvalDone {milestone:*milestone,outcome:EvalOutcome::Rejected,
+                    reason_code:Some(RejectReason::Corrupt),reason:Some("Report exceeds 20 MB".into()),log_e:None,wall_sec:start.elapsed().as_secs_f64()});
+            }
+            let downloaded = ensure_downloaded(client, hub_url, cache_dir, &report_download.url, Some(checksum), &report).await;
+            let intact = match downloaded {
+                Ok((_, actual)) => actual == size,
+                Err(err) if err.is::<ChecksumMismatch>() => false,
+                Err(err) => return Err(err),
+            };
+            let (outcome, reason_code, log_e, reason) = if intact {
+                ensure_downloaded(client, hub_url, cache_dir, &checkpoint_download.url,
+                    checkpoint_download.sha256.as_deref(), &checkpoint).await?;
+                let result = self.invoke_python_runner(&dir, json!({"kind":"verify_eval", "run":run,
+                    "milestone":milestone, "checkpoint_path":checkpoint, "report_path":report,
+                    "device":self.device, "config_overrides":config_overrides}), progress).await?;
+                (serde_json::from_value(result["outcome"].clone())?,serde_json::from_value(result["reason_code"].clone())?,
+                 serde_json::from_value(result["log_e"].clone())?,serde_json::from_value(result["reason"].clone())?)
+            } else {
+                (EvalOutcome::Rejected, Some(RejectReason::Corrupt), None, Some("Report fingerprint or size mismatch".to_string()))
+            };
+            return Ok(CompletionReport::VerifyEvalDone { milestone:*milestone, outcome, reason_code, log_e, reason, wall_sec:start.elapsed().as_secs_f64() });
+        }
+
         let TaskPayload::EvalMilestone {
             run,
             milestone,
@@ -487,17 +530,10 @@ impl RuntimeDriver for PyTorchEngineDriver {
         )
         .await?;
 
-        let sample_games: Vec<SampleGameRecord> = serde_json::from_value(res["sample_games"].clone())
-            .context("run_hub_task.py returned malformed sample_games")?;
-
         Ok(CompletionReport::EvalDone {
+            self_check_sec: serde_json::from_value(res["self_check_sec"].clone())?,
             milestone: *milestone,
-            elo_estimate: res["elo_estimate"].as_f64(),
-            win_rate: res["win_rate"].as_f64().unwrap_or(0.5),
-            games_played: res["games_played"].as_i64().unwrap_or(0),
-            wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
-            summary_json: res["summary_json"].clone(),
-            sample_games,
+            wall_sec: serde_json::from_value(res["wall_sec"].clone())?,
         })
     }
 
@@ -516,6 +552,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             from_round,
             target_round,
             shards,
+            verify_models,
             resume_download,
             is_milestone,
             config_overrides,
@@ -531,22 +568,30 @@ impl RuntimeDriver for PyTorchEngineDriver {
         tokio::fs::create_dir_all(&shards_dir).await?;
         tokio::fs::create_dir_all(&output_dir).await?;
 
-        let mut rejected_shard_ids = Vec::new();
+        let mut shard_verdicts = Vec::new();
         let mut shard_specs = Vec::with_capacity(shards.len());
         for (idx, sh) in shards.iter().enumerate() {
             let p = shards_dir.join(format!("{idx:04}_{}.npz", sh.shard_id));
             if !download_shard(client, hub_url, cache_dir, sh, &p).await? {
-                rejected_shard_ids.push(sh.shard_id.clone());
+                shard_verdicts.push(corrupt_shard(sh));
                 continue;
             }
             shard_specs.push(json!({
                 "shard_id": sh.shard_id,
                 "path": p,
                 "model_round": sh.model_round,
-                "actor_id": sh.actor_id,
+                "actor_id": sh.actor_id, "node_id": sh.node_id, "target_evals": sh.target_evals,
+                "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent,
             }));
         }
 
+        let mut models = Vec::new();
+        for model in verify_models {
+            let path = input_dir.join(format!("verify_round_{}.pt", model.round));
+            let (_, size) = ensure_downloaded(client, hub_url, cache_dir, &model.url, Some(&model.sha256), &path).await?;
+            anyhow::ensure!(size == model.size_bytes, "Verification model size mismatch at round {}", model.round);
+            models.push(json!({"round": model.round, "path": path}));
+        }
         let mut resume_path_opt = None;
         if let Some(rd) = resume_download {
             let p = input_dir.join(&rd.filename);
@@ -566,7 +611,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "device": self.device,
             "from_round": from_round,
             "target_round": target_round,
-            "shards": shard_specs,
+            "shards": shard_specs, "verify_models":models,
             "resume_path": resume_path_opt,
             "output_actor_model_path": actor_out,
             "output_resume_path": resume_out,
@@ -595,11 +640,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             .await?;
         }
 
-        let ingested_shard_ids: Vec<String> =
-            serde_json::from_value(res["ingested_shard_ids"].clone()).unwrap_or_default();
-        rejected_shard_ids.extend(
-            serde_json::from_value::<Vec<String>>(res["rejected_shard_ids"].clone()).unwrap_or_default(),
-        );
+        shard_verdicts.extend(serde_json::from_value::<Vec<ShardVerdict>>(res["shard_verdicts"].clone())?);
 
         Ok(CompletionReport::LearnDone {
             from_round: *from_round,
@@ -612,8 +653,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             loss_policy: res["loss_policy"].as_f64().unwrap_or(0.0),
             loss_value: res["loss_value"].as_f64().unwrap_or(0.0),
             wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
-            ingested_shard_ids,
-            rejected_shard_ids,
+            shard_verdicts,
         })
     }
 }
@@ -706,6 +746,7 @@ impl RuntimeDriver for RustRolloutDriver {
             return Err(anyhow!("Expected SelfPlayBatch payload"));
         };
 
+        anyhow::ensure!(run.arm == "mini", "rust-rollout requires a mini run");
         let t0 = std::time::Instant::now();
         let lease_dir = work_dir.join("leases").join(&lease.lease_id);
         let input_dir = lease_dir.join("inputs");
@@ -825,6 +866,8 @@ impl RuntimeDriver for RustRolloutDriver {
         .await?;
 
         Ok(CompletionReport::SelfPlayDone {
+            self_check_sec: 0.0,
+            model_rounds: vec![*model_round],
             model_round: *model_round,
             evals_spent,
             games_count,
@@ -854,6 +897,7 @@ impl RuntimeDriver for RustRolloutDriver {
             return Err(anyhow!("Expected EvalMilestone payload"));
         };
 
+        anyhow::ensure!(run.arm == "mini", "rust-rollout requires a mini run");
         let t0 = std::time::Instant::now();
         let lease_dir = work_dir.join("leases").join(&lease.lease_id);
         let input_dir = lease_dir.join("inputs");
@@ -881,7 +925,7 @@ impl RuntimeDriver for RustRolloutDriver {
 
         let mut wins = 0i64;
         let mut draws = 0i64;
-        let mut sample_games = Vec::new();
+        let mut games = Vec::new();
 
         for g_idx in 0..games_played {
             let mut st = GameState::initial_with_rule(kind, 0);
@@ -909,8 +953,8 @@ impl RuntimeDriver for RustRolloutDriver {
             } else if res_val == 0.0 {
                 draws += 1;
             }
-            if sample_games.len() < 2 {
-                sample_games.push(SampleGameRecord {
+            {
+                games.push(SampleGameRecord {
                     game_id: format!("{}_m{}_g{}", run.id, milestone, g_idx + 1),
                     opponent: "rust_rollout_baseline".to_string(),
                     rule: desc
@@ -944,7 +988,8 @@ impl RuntimeDriver for RustRolloutDriver {
 
         let summary_json = json!({
             "milestone": milestone,
-            "driver": "rust_rollout",
+            "driver": "rust_rollout", "game": run.game, "games_played": games_played,
+            "sample_games": &games[..games.len().min(2)], "games": games,
             "wins": wins,
             "draws": draws,
             "losses": games_played - wins - draws,
@@ -967,13 +1012,9 @@ impl RuntimeDriver for RustRolloutDriver {
         .await?;
 
         Ok(CompletionReport::EvalDone {
+            self_check_sec: 0.0,
             milestone: *milestone,
-            elo_estimate,
-            win_rate,
-            games_played,
             wall_sec: t0.elapsed().as_secs_f64(),
-            summary_json,
-            sample_games,
         })
     }
 
@@ -1000,6 +1041,7 @@ impl RuntimeDriver for RustRolloutDriver {
             return Err(anyhow!("Expected LearnRound payload"));
         };
 
+        anyhow::ensure!(run.arm == "mini", "rust-rollout requires a mini run");
         let t0 = std::time::Instant::now();
         let lease_dir = work_dir.join("leases").join(&lease.lease_id);
         let input_dir = lease_dir.join("inputs");
@@ -1020,8 +1062,7 @@ impl RuntimeDriver for RustRolloutDriver {
             .await?;
         }
 
-        let mut ingested_shard_ids = Vec::new();
-        let mut rejected_shard_ids = Vec::new();
+        let mut shard_verdicts = Vec::new();
         let mut evals_added = 0i64;
         let mut games_added = 0i64;
         let mut rows_added = 0i64;
@@ -1035,12 +1076,13 @@ impl RuntimeDriver for RustRolloutDriver {
                 .map(|ar| !ar.is_empty())
                 .unwrap_or(false);
             if is_valid_zip {
-                ingested_shard_ids.push(sh.shard_id.clone());
+                shard_verdicts.push(ShardVerdict { shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Ingested, reason_code: None, games_skipped: 0,
+                    reason: None, log_e: None, evals_verified: sh.evals_spent as u64, games_verified: sh.games_count as u64, outcomes: Vec::new() });
                 evals_added += sh.evals_spent;
                 games_added += sh.games_count;
                 rows_added += sh.rows_count;
             } else {
-                rejected_shard_ids.push(sh.shard_id.clone());
+                shard_verdicts.push(corrupt_shard(sh));
             }
         }
 
@@ -1102,8 +1144,7 @@ impl RuntimeDriver for RustRolloutDriver {
             loss_policy,
             loss_value,
             wall_sec: t0.elapsed().as_secs_f64(),
-            ingested_shard_ids,
-            rejected_shard_ids,
+            shard_verdicts,
         })
     }
 }

@@ -361,7 +361,8 @@ class LocalEndpoint(SpoolEndpoint):
         try:
             shutil.copy2(self.root / "incoming" / shard_name, tmp)
             with np.load(tmp, allow_pickle=False) as z:
-                _ = z["tokens"].shape
+                if "games" not in z.files:
+                    raise ValueError("Missing game records")
             os.replace(tmp, local_dst)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -490,7 +491,8 @@ class ColabEndpoint(SpoolEndpoint):
         try:
             tmp.write_bytes(raw)
             with np.load(tmp, allow_pickle=False) as z:
-                _ = z["tokens"].shape
+                if "games" not in z.files:
+                    raise ValueError("Missing game records")
             os.replace(tmp, local_dst)
         except BaseException:
             tmp.unlink(missing_ok=True)

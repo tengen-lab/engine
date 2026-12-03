@@ -212,6 +212,9 @@ pub async fn register_node(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 426 {
+            return Err(anyhow!("Upgrade and rebuild tengen before registering: {body}"));
+        }
         return Err(anyhow!("Node registration failed (HTTP {status}): {body}"));
     }
     let reg: RegisterNodeResponse = resp.json().await?;

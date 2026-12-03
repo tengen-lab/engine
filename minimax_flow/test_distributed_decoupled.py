@@ -60,6 +60,36 @@ def _mini_cfg(*, store_intra: bool = True, n_parallel_sp: int = 4) -> PBBVWConfi
     )
 
 
+def completed_evals(path, game, *, seen=None, row_counts=None):
+    """Count concrete nonterminal expansion positions from the wire, including promoted probes."""
+    seen = set() if seen is None else seen
+    total = 0
+    m = t = e = 0
+    with np.load(path, allow_pickle=False) as z:
+        moves, steps, edges = z["moves"], z["steps"], z["edges"]
+        for rule, _, start, length, _ in z["games"].tolist():
+            fingerprint = (rule,start,tuple(moves[m:m+length].tolist()))
+            unique = fingerprint not in seen
+            seen.add(fingerprint)
+            if row_counts is not None and unique:
+                row_counts.append(int(np.count_nonzero(steps["mode"][t:t+length-start])))
+            state = game.initial_state(rule) if game.name == "gomoku15_multirule" else game.initial_state()
+            for ply, act in enumerate(moves[m:m+length]):
+                if ply >= start:
+                    row = steps[t]
+                    count = int(row["edges"])
+                    states = {0:state}
+                    total += int(unique) * (1 + int(row["mode"] == 2))
+                    for parent, move, child, _ in sorted(edges[e:e+count].tolist(), key=lambda x:x[2]):
+                        states[child] = game.step(states[parent],move)
+                        total += int(unique and game.terminal_value(states[child]) is None)
+                    e += count
+                    t += 1
+                state = game.step(state,int(act))
+            m += length
+    return total
+
+
 class DistributedDecoupledTests(unittest.TestCase):
     def test_01_actor_learner_end_to_end_zero_local_sp_and_disjoint_trajs(self) -> None:
         g = GAMES["othello4"]
@@ -99,10 +129,10 @@ class DistributedDecoupledTests(unittest.TestCase):
 
             # Two independent Actors hot-load round=1 weights and each generate 1 shard (~320 evals, completing several games)
             actor_a = SelfPlayActorWorker(
-                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_a", evals_per_shard=320, max_pending_shards=8, seed=101,
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_a", evals_per_shard=415, max_pending_shards=8, seed=101,
             )
             actor_b = SelfPlayActorWorker(
-                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_b", evals_per_shard=320, max_pending_shards=8, seed=202,
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="actor_b", evals_per_shard=525, max_pending_shards=8, seed=202,
             )
             model_obj_id = id(actor_a.model)
             eval_model_obj_id = id(actor_a.eval_model)
@@ -117,14 +147,21 @@ class DistributedDecoupledTests(unittest.TestCase):
             self.assertEqual(actor_b.loaded_round, 1)
 
             # Compute expected shard evals & FLOPs cleanly before ingestion
-            with np.load(shard_a, allow_pickle=False) as za, np.load(shard_b, allow_pickle=False) as zb:
-                ma = json.loads(bytes(za["meta_json"].tobytes()).decode("utf-8"))
-                mb = json.loads(bytes(zb["meta_json"].tobytes()).decode("utf-8"))
-                expected_ingested_evals = int(ma["evals"]) + int(mb["evals"])
-                rows_a = int(za["tokens"].shape[0])
-                rows_b = int(zb["tokens"].shape[0])
-                self.assertGreater(rows_a, 0)
-                self.assertGreater(rows_b, 0)
+            seen, counts_a, counts_b = set(), [], []
+            expected_ingested_evals = (completed_evals(shard_a,g,seen=seen,row_counts=counts_a) +
+                                       completed_evals(shard_b,g,seen=seen,row_counts=counts_b))
+            rows_a, rows_b = sum(counts_a), sum(counts_b)
+            self.assertGreater(rows_a,0)
+            self.assertGreater(rows_b,0)
+            with np.load(shard_a) as z:
+                off = 0
+                copies = []
+                for rec in z["games"]:
+                    length = int(rec["length"])
+                    if z["moves"][off:off+length].tolist() == [1,0,11,2,4,15,14,8,16,7,3,13,12]:
+                        copies.append(length)
+                    off += length
+                self.assertEqual(copies,[13,13])
 
             captured_bufs: list[RootReplayBuffer] = []
 
@@ -151,7 +188,7 @@ class DistributedDecoupledTests(unittest.TestCase):
                     actor_spool_dir=spool_dir,
                     max_model_lag_rounds=4,
                 )
-                self.assertEqual(sp_spy.call_count, 0, "Learner ran local self-play despite full Actor shards!")
+                self.assertEqual(sp_spy.call_count, 0, (expected_ingested_evals,res_r2["shard_verdicts"]))
 
             sp_lines = (save_dir / "othello4_ot4_test_sp_rounds.jsonl").read_text(encoding="utf-8").splitlines()
             r2_rec = json.loads(sp_lines[-1])
@@ -198,35 +235,27 @@ class DistributedDecoupledTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             spool = ActorSpool(Path(td) / "spool")
-            sample_arrays = {
-                "tokens": np.zeros((3, g.n_cells), dtype=np.uint8),
-                "masks": np.ones((3, g.n_actions), dtype=bool),
-                "pis": np.full((3, g.n_actions), 1.0 / g.n_actions, dtype=np.float32),
-                "vs": np.zeros((3,), dtype=np.float32),
-                "fields": np.zeros((3, g.n_cells), dtype=np.uint8),
-                "log_works": np.zeros((3,), dtype=np.float32),
-                "draw_probs": np.zeros((3,), dtype=np.float32),
-                "scores": np.zeros((3,), dtype=np.float32),
-                "st_vs": np.zeros((3,), dtype=np.float32),
-                "has_opp_pi": np.zeros((3,), dtype=bool),
-                "surprise_ws": np.ones((3,), dtype=np.float32),
-                "traj_ids": np.array([1, 1, 2], dtype=np.int64),
-            }
-
-            base_meta = {
-                "actor_id": "test_actor",
-                "game_name": g.name,
-                "arch": cfg.arch,
-                "d_model": cfg.d_model,
-                "depth": cfg.depth,
-                "evals": 32,
-                "root_evals": 16,
-                "leaf_evals": 16,
-                "n_trajs_added": 2,
-            }
-            stale_fp = write_selfplay_shard(spool.root, meta={**base_meta, "seq": 1, "model_round": 0}, arrays=sample_arrays)
-            mismatch_fp = write_selfplay_shard(spool.root, meta={**base_meta, "seq": 2, "model_round": 4, "arch": "wrong_arch"}, arrays=sample_arrays)
-            fresh_fp = write_selfplay_shard(spool.root, meta={**base_meta, "seq": 3, "model_round": 4}, arrays=sample_arrays)
+            model, _, _ = _build_gumbel_model_and_eval(g,cfg,torch.device("cpu"))
+            publish_actor_model(spool.root,model=model,round_idx=4,cum_evals=100,game_name=g.name,arm_name="test",cfg=cfg)
+            actor = SelfPlayActorWorker(g,cfg,spool_dir=spool.root,device=torch.device("cpu"),evals_per_shard=320)
+            fresh_fp = actor.run_one_shard()
+            expected_evals = completed_evals(fresh_fp,g)
+            with np.load(fresh_fp,allow_pickle=False) as archive:
+                payload = dict(archive)
+            base_meta = json.loads(payload["meta_json"].tobytes())
+            self.assertGreater(base_meta["rows"],0)
+            def altered(name, **changes):
+                path = spool.incoming_dir / name
+                meta = np.frombuffer(json.dumps({**base_meta,**changes}).encode(),np.uint8)
+                np.savez(path, **{**payload,"meta_json":meta})
+                return path
+            old_rounds = payload["rounds"].copy()
+            old_rounds[old_rounds >= 0] = 0
+            stale_fp = altered("stale.npz",model_round=0, model_rounds=[0])
+            with np.load(stale_fp,allow_pickle=False) as archive:
+                stale = dict(archive)
+            np.savez(stale_fp, **{**stale,"rounds":old_rounds})
+            mismatch_fp = altered("mismatch.npz",arch="wrong_arch")
             corrupt_fp = spool.incoming_dir / "shard_r00004_corrupt.npz"
             corrupt_fp.write_bytes(b"NOT_A_VALID_ZIP")
 
@@ -236,13 +265,13 @@ class DistributedDecoupledTests(unittest.TestCase):
                 game_name=g.name,
                 cfg=cfg,
                 current_round=5,
-                target_evals=64,
+                target_evals=320,
                 max_model_lag_rounds=2,
                 traj_counter_start=10,
             )
             self.assertEqual(ing["shards_consumed"], 1)
-            self.assertEqual(ing["ingested_evals"], 32)
-            self.assertEqual(buf.size, 3)
+            self.assertEqual(ing["ingested_evals"], expected_evals)
+            self.assertEqual(buf.size, base_meta["rows"])
             self.assertFalse(fresh_fp.exists())
             self.assertEqual([p for p in spool.incoming_dir.glob("*.npz")], [])
 
@@ -251,9 +280,9 @@ class DistributedDecoupledTests(unittest.TestCase):
 
             rej_lines = [json.loads(ln) for ln in spool.rejected_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             reasons = {rec["file"]: rec["reason"] for rec in rej_lines}
-            self.assertEqual(reasons[stale_fp.name], "stale_model_lag")
-            self.assertEqual(reasons[mismatch_fp.name], "spec_mismatch")
-            self.assertEqual(reasons[corrupt_fp.name], "corrupt_shard")
+            self.assertEqual(reasons[stale_fp.name], "stale")
+            self.assertEqual(reasons[mismatch_fp.name], "violation")
+            self.assertEqual(reasons[corrupt_fp.name], "corrupt")
 
     def test_03_preemption_graceful_fallback_partial_shard(self) -> None:
         g = GAMES["othello4"]
@@ -274,8 +303,10 @@ class DistributedDecoupledTests(unittest.TestCase):
             shard_fp = actor.run_one_shard()
             self.assertIsNotNone(shard_fp)
             with np.load(shard_fp, allow_pickle=False) as z:
-                shard_evals = int(json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))["evals"])
+                shard_evals = completed_evals(shard_fp,g)
 
+            from minimax_flow.shard_verification import verifier_self_test
+            verifier_self_test(g,cfg,m,dev)
             with mock.patch("minimax_flow.pb_bvw.collect_gumbel_selfplay_batch", wraps=collect_gumbel_selfplay_batch) as sp_spy:
                 res = train_gumbel_az(
                     g,
@@ -431,6 +462,7 @@ class DistributedDecoupledTests(unittest.TestCase):
             root = Path(td)
             spool_dir = root / "spool_go9"
             save_dir = root / "save_go9"
+            torch.manual_seed(17)
             m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
             publish_actor_model(spool_dir, model=m, round_idx=0, cum_evals=0, game_name=g.name, arm_name="go9_rust", cfg=cfg)
 
@@ -440,13 +472,16 @@ class DistributedDecoupledTests(unittest.TestCase):
             shard_fp = worker.run_one_shard()
             self.assertIsNotNone(shard_fp)
 
+            verified_evals = completed_evals(shard_fp,g)
+            from minimax_flow.shard_verification import verifier_self_test
+            verifier_self_test(g,cfg,m,dev)
             with mock.patch("minimax_flow.pb_bvw.collect_gumbel_selfplay_batch", wraps=collect_gumbel_selfplay_batch) as sp_spy:
                 res = train_gumbel_az(
                     g,
                     cfg,
                     seed=17,
                     rounds=1,
-                    evals_per_round=384,
+                    evals_per_round=verified_evals,
                     train_steps_per_round=2,
                     device=dev,
                     save_dir=save_dir,
@@ -458,7 +493,7 @@ class DistributedDecoupledTests(unittest.TestCase):
                     max_model_lag_rounds=4,
                 )
                 self.assertEqual(sp_spy.call_count, 0)
-            self.assertGreaterEqual(int(res["cum_nn_evals"]), 384)
+            self.assertEqual(int(res["cum_nn_evals"]), verified_evals)
             self.assertGreater(int(res["train_rows"]), 0)
             self.assertTrue(math.isfinite(float(res["history"][-1]["train_loss"])))
 
@@ -677,13 +712,13 @@ class DistributedDecoupledTests(unittest.TestCase):
             self.assertEqual(len(rej_files), 1)
             rej_logs = list((spool_dir / "rejected").glob("*.jsonl"))
             self.assertGreaterEqual(len(rej_logs), 1)
-            self.assertIn("continual_mode_mismatch", rej_logs[0].read_text(encoding="utf-8"))
+            self.assertIn("continual differs", rej_logs[0].read_text(encoding="utf-8"))
 
             # Untagged shard ("continual" missing) must ALSO be quarantined as continual_mode_mismatch by continual Learner
             untagged_fp = write_selfplay_shard(
                 spool_dir,
-                meta={"schema_version": 1, "model_round": 5, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
-                arrays=worker._empty_shard_arrays(),
+                meta={"schema_version": 2, "actor_id":"untagged", "rows":0, "n_trajs_added":0, "tau_play":.25,"model_rounds":[],"model_round": 5, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
+                records=[],
             )
             ing_untagged = ingest_shards_for_round(
                 spool_dir, buf=RootReplayBuffer(128, g.n_cells, g.n_actions), game_name=g.name, cfg=cfg,
@@ -707,15 +742,15 @@ class DistributedDecoupledTests(unittest.TestCase):
             r45_name = "shard_r00045_actor_older.npz"
             sh_a = write_selfplay_shard(
                 spool_dir,
-                meta={"schema_version": 1, "model_round": 45, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
-                arrays=worker._empty_shard_arrays(),
+                meta={"schema_version": 2, "model_round": 45, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
+                records=[],
             )
             sh_a.rename(spool_dir / "incoming" / r45_name)
             r49_name = "shard_r00049_actor_b_newest.npz"
             sh_b = write_selfplay_shard(
                 actor_b_dir,
-                meta={"schema_version": 1, "model_round": 49, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
-                arrays=worker._empty_shard_arrays(),
+                meta={"schema_version": 2, "model_round": 49, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
+                records=[],
             )
             sh_b.rename(actor_b_dir / "incoming" / r49_name)
 

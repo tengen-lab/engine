@@ -177,6 +177,18 @@ pub fn check_python_available(python_bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn client_version() -> u32 {
+    include_str!("../../../hub_client_version").trim().parse().expect("invalid embedded hub_client_version")
+}
+
+pub fn check_checkout_version(path: &Path) -> Result<()> {
+    let version = std::fs::read_to_string(path.join("hub_client_version"))?;
+    if version.trim().parse::<u32>()? != client_version() {
+        anyhow::bail!("Client version {} differs from checkout {}. Rebuild tengen before starting.", client_version(), version.trim());
+    }
+    Ok(())
+}
+
 pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>) -> NodeCapabilities {
     let (gpu_name, gpu_vram_mb) = probe_gpu();
     let cpu_cores = std::thread::available_parallelism()
@@ -187,6 +199,7 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>) -> 
         .map(|g| g.game_id)
         .collect();
     NodeCapabilities {
+        client_version: client_version(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         gpu_name,

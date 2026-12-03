@@ -713,6 +713,10 @@ impl GumbelSearchForest {
         )
     }
 
+    fn tree_edges(&self) -> Vec<Vec<(usize, usize, usize, usize)>> {
+        self.inner.tree_edges()
+    }
+
     #[pyo3(signature = (min_visits=1, seed=17, scale_mode="root"))]
     fn extract_intra_tree_samples<'py>(
         &self,
@@ -727,8 +731,9 @@ impl GumbelSearchForest {
         Bound<'py, PyBytes>,
         Vec<u32>,
         Vec<u32>,
+        Vec<usize>,
     )> {
-        let (toks, msks, pis_f32, w_f32, visits, eligible) = self
+        let (toks, msks, pis_f32, w_f32, visits, eligible, selected) = self
             .inner
             .extract_intra_tree_samples(min_visits, seed, scale_mode)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
@@ -759,6 +764,7 @@ impl GumbelSearchForest {
             PyBytes::new(py, w_b),
             visits,
             eligible,
+            selected,
         ))
     }
 

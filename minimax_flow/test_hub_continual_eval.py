@@ -148,7 +148,7 @@ def _run_meta(game: str, arm: str, **kw) -> dict:
 def _learn_task(root: Path, run: dict, **kw) -> dict:
     return {
         "kind": "learn_round", "run": run, "node_id": "n", "device": "cpu", "from_round": 0, "target_round": 1,
-        "shards": [], "resume_path": None,
+        "shards": [], "verify_models": [], "resume_path": None,
         "output_actor_model_path": str(root / "actor.pt"), "output_resume_path": str(root / "resume.pt"),
         "output_milestone_ckpt_path": str(root / "ms.pt"), "output_meta_path": str(root / "meta.json"),
         "config_overrides": {}, **kw,
@@ -237,7 +237,7 @@ class HubSelfPlayLearnTests(unittest.TestCase):
 
     def _shard(self, fp: str) -> dict:
         with np.load(fp, allow_pickle=False) as z:
-            return {"tokens": z["tokens"].copy(), "meta": json.loads(bytes(z["meta_json"].tobytes()))}
+            return {"moves": z["moves"].copy(), "meta": json.loads(bytes(z["meta_json"].tobytes()))}
 
     def test_unfinished_games_continue_across_leases_and_seeds_differ(self) -> None:
         run = _run_meta("othello8", "mini")
@@ -286,20 +286,29 @@ class HubSelfPlayLearnTests(unittest.TestCase):
         resume = model = None
         shards: list[dict] = []
         total_rows = 0
+        timed_learn = timed_verify = 0.0
         # Every shard overshoots its target a little, so cumulative evaluations run ahead of round * evals_per_round.
         # Each round is also a milestone: this must keep working for a run without an endpoint.
         for r in range(1, 7):
             d = self.root / f"r{r}"
             d.mkdir()
             out = hub._handle_learn(
-                _learn_task(d, run, from_round=r - 1, target_round=r, shards=shards, resume_path=resume, config_overrides=ov), CPU
+                _learn_task(d, run, from_round=r - 1, target_round=r, shards=shards, verify_models=[{"round":n,"path":str(self.root/f"r{n}"/"actor.pt")} for n in range(1,r)], resume_path=resume, config_overrides=ov), CPU
             )
-            self.assertEqual(out["new_round"], r)
-            self.assertEqual(sorted(out["ingested_shard_ids"]), sorted(s["shard_id"] for s in shards))
-            self.assertEqual(out["rejected_shard_ids"], [])
             if shards:
-                self.assertEqual(out["rows_added"], sum(s["rows"] for s in shards))
-                self.assertEqual(out["evals_added"], sum(s["evals"] for s in shards))
+                timed_learn += out["wall_sec"]
+                timed_verify += out["verification_sec"]
+            self.assertEqual(out["new_round"], r)
+            self.assertEqual(sorted(v["shard_id"] for v in out["shard_verdicts"] if v["outcome"]=="ingested"), sorted(s["shard_id"] for s in shards))
+            self.assertTrue(all(v["outcome"] == "ingested" for v in out["shard_verdicts"]),out["shard_verdicts"])
+            if shards:
+                from minimax_flow.test_distributed_decoupled import completed_evals
+                verified = sum(completed_evals(s["path"], GAMES["othello4"]) for s in shards)
+                self.assertEqual(sum(v["evals_verified"] for v in out["shard_verdicts"]),verified)
+                last = json.loads((d/"meta.json").read_text())["history"][-1]
+                self.assertEqual(out["evals_added"],verified + last["local_sp_evals"])
+                self.assertEqual(last["ingested_evals"],verified)
+                self.assertGreaterEqual(out["rows_added"], sum(s["rows"] for s in shards))
             self.assertGreater(out["flops_added"], 0.0)
             self.assertLess(out["flops_added"], 1e12)  # one tiny round, not the running total
             if r == 6:
@@ -317,11 +326,12 @@ class HubSelfPlayLearnTests(unittest.TestCase):
                                    actor_state_dir=str(self.root / "games"))  # fmt: skip
                 sp = hub._handle_selfplay(t, CPU)
                 shards.append({"shard_id": f"r{r}_{i}", "path": t["output_shard_path"], "model_round": r,
-                               "rows": sp["rows_count"], "evals": sp["evals_spent"]})  # fmt: skip
+                               "rows": sp["rows_count"], "evals_spent": sp["evals_spent"], "model_rounds":sp["model_rounds"], "target_evals":170})  # fmt: skip
             total_rows += sum(s["rows"] for s in shards)
-            first, second = (self._shard(s["path"])["tokens"].tobytes() for s in shards)
+            first, second = (self._shard(s["path"])["moves"].tobytes() for s in shards)
             self.assertNotEqual(first, second)  # same weights, different leases -> different games
         self.assertGreater(total_rows, 0)
+        print(f"[learn timing] verified_rounds=5 verification={timed_verify:.3f}s learn={timed_learn:.3f}s share={timed_verify/timed_learn:.1%}")
 
         with self.assertRaisesRegex(ValueError, "resume"):
             hub._handle_learn(_learn_task(self.root, run, from_round=3, target_round=4, config_overrides=ov), CPU)
@@ -358,11 +368,31 @@ class HubExternalEvalTests(unittest.TestCase):
         torch.save(_build_gumbel_model_and_eval(setup.game, setup.cfg, CPU)[0].state_dict(), ckpt)
         with mock.patch.object(hub, "load_ladder", return_value=ladder):
             res = hub._handle_eval(self._eval_task(game, arm, ckpt), CPU)
-        self.assertEqual(json.loads((self.root / "out" / "report.json").read_text()), json.loads(json.dumps(res["summary_json"])))
-        return res
+        self.assertEqual(set(res), {"wall_sec", "self_check_sec"})
+        from scripts.hub_verify_eval import verify_report
+        path = self.root / "out" / "report.json"
+        report = json.loads(path.read_text())
+        model = hub._load_eval_model(setup, ckpt, CPU)
+        def verify():
+            return verify_report(path, game, _run_meta(game, arm)["id"], 8, ladder, model, CPU)
+        verdict = verify()
+        self.assertEqual(verdict["outcome"], "accepted", verdict)
+        for scope, key, value in [
+            ("game","result","invalid"), ("game","moves",[]), ("game","opening_id",99),
+            ("game","tengen_color","other"), ("top","wins",999), ("sample","moves",[]),
+            ("row","score",99.0),
+        ]:
+            altered = json.loads(json.dumps(report))
+            target = {"game": altered["games"][0], "top": altered, "sample": altered["sample_games"][0],
+                      "row": altered[ladder["games"][game]["rows_key"]][0]}[scope]
+            target[key] = value
+            path.write_text(json.dumps(altered))
+            self.assertEqual(verify()["reason_code"], "violation", (scope,key))
+        path.write_text(json.dumps(report))
+        return report
 
     def _check(self, res: dict, rows_key: str, n_tiers: int, pairs: int) -> list[dict]:
-        rows = res["summary_json"][rows_key]
+        rows = res[rows_key]
         self.assertEqual(len(rows), n_tiers)
         for row in rows:
             self.assertEqual(row["games"], 2 * pairs)
@@ -405,7 +435,7 @@ class HubExternalEvalTests(unittest.TestCase):
             res = self._evaluate("gomoku15_multirule", "GM15_b3c320", ladder)
         samples = self._check(res, "rapfi_rows", 9, 1)
         self.assertEqual(
-            {(r["rule_name"], r["rapfi_max_node"]) for r in res["summary_json"]["rapfi_rows"]},
+            {(r["rule_name"], r["rapfi_max_node"]) for r in res["rapfi_rows"]},
             {(r, n) for r in ("freestyle", "standard", "renju") for n in (64, 256, 1024)},
         )
         self.assertEqual({s["rule"] for s in samples}, {"freestyle", "standard", "renju"})
@@ -420,7 +450,7 @@ class HubExternalEvalTests(unittest.TestCase):
         with mock.patch.dict(xq_scale.XQ_SPECS, {"XQ_b3c320": _tiny_spec(xq_scale.XQ_SPECS["XQ_b3c320"])}):
             res = self._evaluate("xiangqi", "XQ_b3c320", ladder)
         samples = self._check(res, "pikafish_rows", 3, 1)
-        self.assertEqual([r["pikafish_nodes"] for r in res["summary_json"]["pikafish_rows"]], [100, 500, 2000])
+        self.assertEqual([r["pikafish_nodes"] for r in res["pikafish_rows"]], [100, 500, 2000])
         game = XiangqiGame(max_moves=0)
         for s in samples:
             self._assert_replays(s, game, game.initial_state())
@@ -445,9 +475,9 @@ class HubExternalEvalTests(unittest.TestCase):
         ladder["katago_nets"] = {name: compute_file_sha256(nets / name) for name in ladder["katago_nets"]}
         res = self._evaluate("go9", "mini", ladder)
         samples = self._check(res, "katago_rows", 4, 1)
-        for row in res["summary_json"]["katago_rows"]:
+        for row in res["katago_rows"]:
             self.assertRegex(row["opponent_label"], "(?i)katago")  # the Hub classifies external anchors by this name
-        self.assertEqual([r["opponent_visits"] for r in res["summary_json"]["katago_rows"]], [1, 16, 1, 16])
+        self.assertEqual([r["opponent_visits"] for r in res["katago_rows"]], [1, 16, 1, 16])
         game = Go9Game(max_moves=200)
         for s in samples:
             self.assertEqual(s["rule"], "tromp_taylor")

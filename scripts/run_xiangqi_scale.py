@@ -126,9 +126,20 @@ def save_tag_for(arm: str, *, seed: int, continual: bool = False) -> str:
     return f"{arm}_r6b_{mode_tag}_s{int(seed)}"
 
 
-def load_xq_train_restarts(path: Path) -> list[tuple[bytes, int]]:
+def load_xq_train_restarts(path: Path) -> list[tuple[bytes, list[int]]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    out = [(bytes.fromhex(rec["state_hex"]), int(rec["plies"])) for rec in payload["openings"]]
+    from minimax_flow.xiangqi import XiangqiGame
+    game = XiangqiGame(max_moves=0)
+    out = []
+    for rec in payload["openings"]:
+        st = game.initial_state()
+        moves = []
+        for uci in rec["moves"]:
+            moves.append(game.uci_to_action(st, uci))
+            st = game.step(st, moves[-1])
+        if st != bytes.fromhex(rec["state_hex"]):
+            raise ValueError(f"Opening history differs from state in {path}")
+        out.append((st, moves))
     if not out:
         raise ValueError(f"Empty Xiangqi balanced training pool: {path}")
     return out

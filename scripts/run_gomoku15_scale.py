@@ -107,11 +107,11 @@ def save_tag_for(arm: str, *, seed: int) -> str:
     return f"{arm}_r6b_bal_s{int(seed)}"
 
 
-def load_balanced_train_restarts(path: Path) -> list[tuple[tuple[int, int], int]]:
+def load_balanced_train_restarts(path: Path) -> list[tuple[tuple[int, int], list[int]]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    out: list[tuple[tuple[int, int], int]] = []
+    out: list[tuple[tuple[int, int], list[int]]] = []
     for rec in payload["openings"]:
-        out.append(((int(rec["me"]), int(rec["opp"])), int(rec["plies"])))
+        out.append(((int(rec["me"]), int(rec["opp"])), [int(m) for m in rec["moves"]]))
     if not out:
         raise ValueError(f"Empty balanced training pool: {path}")
     return out

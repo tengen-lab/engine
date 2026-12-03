@@ -1,0 +1,461 @@
+import json
+import math
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, ingest_shards_for_round, publish_actor_model
+from minimax_flow.games import GAMES
+from minimax_flow.go9 import Go9Game
+from minimax_flow.xiangqi import XiangqiGame
+from minimax_flow.pb_bvw import (
+    _build_gumbel_model_and_eval,
+    _new_sp_slot,
+    collect_gumbel_selfplay_batch,
+    RootReplayBuffer,
+)
+from minimax_flow.shard_records import DTYPES, encode, limits, pack_game, read_shard
+from minimax_flow.shard_verification import forward, p_to_e, rank_p, verify_games
+from minimax_flow.test_distributed_decoupled import _mini_cfg
+
+
+class ShardChecks(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(641)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.spool = ActorSpool(Path(self.tmp.name))
+        self.game = GAMES["othello4"]
+        self.cfg = _mini_cfg(n_parallel_sp=1)
+        self.device = torch.device("cpu")
+        self.model = _build_gumbel_model_and_eval(self.game, self.cfg, self.device)[0].eval()
+
+    def worker(self, game=None, cfg=None, round_idx=1, budget=200):
+        game = game or self.game
+        cfg = cfg or self.cfg
+        model = _build_gumbel_model_and_eval(game, cfg, self.device)[0].eval()
+        publish_actor_model(
+            self.spool.root,
+            model=model,
+            round_idx=round_idx,
+            cum_evals=0,
+            game_name=game.name,
+            arm_name="test",
+            cfg=cfg,
+        )
+        return SelfPlayActorWorker(
+            game,
+            cfg,
+            spool_dir=self.spool.root,
+            device=self.device,
+            seed=334,
+            evals_per_shard=budget,
+            max_pending_shards=32,
+        )
+
+    def ingest(self, game, cfg, recent=None, target=5000):
+        buf = RootReplayBuffer(
+            1024,
+            game.n_cells,
+            game.n_actions,
+            store_intra=cfg.intra_tree_policy,
+            store_opp_pi=cfg.opp_policy_weight > 0 and cfg.enable_aux_heads,
+        )
+        result = ingest_shards_for_round(
+            self.spool.root,
+            buf=buf,
+            game_name=game.name,
+            game=game,
+            cfg=cfg,
+            current_round=2,
+            target_evals=target,
+            max_model_lag_rounds=4,
+            recent=recent,
+            traj_counter_start=0,
+        )
+        return result["shard_verdicts"]
+
+    def test_real_games_replay_and_different_precision(self):
+        for game in (self.game, Go9Game(max_moves=16), XiangqiGame(max_moves=20), GAMES["gomoku15_multirule"]):
+            with self.subTest(game=game.name):
+                cfg = _mini_cfg(n_parallel_sp=1)
+                cfg.use_proof_bounds = game.name != "go9"
+                cfg.random_opening_max_plies = 2
+                cfg.balanced_opening_prob = 1
+                cfg.promote_voluntary_end_fast = True
+                actor = self.worker(game, cfg, budget=512 if game.name != "gomoku15_multirule" else 1600)
+                # CPU autocast supplies a real second inference precision on a machine without CUDA.
+                actor.amp_dtype = torch.bfloat16
+                p = actor.run_one_shard()
+                with np.load(p, allow_pickle=False) as z:
+                    self.assertGreater(len(z["games"]), 0)
+                    self.assertIn(2, z["games"]["source"])
+                    self.assertIn(1, z["steps"]["precision"])
+                    submitted = len(z["games"])
+                (v,) = self.ingest(game, cfg)
+                self.assertEqual(v["outcome"], "ingested", v)
+                self.assertGreater(v["evals_verified"], 0)
+                print(f"[replay] {game.name} submitted={submitted} duplicates={submitted - v['games_verified']}")
+                self.assertEqual(
+                    sum(o[k] for o in v["outcomes"] for k in ("first_wins", "second_wins", "draws")),
+                    v["games_verified"],
+                )
+
+    def test_every_row_field(self):
+        cfg, game = self.cfg, self.game
+        cfg.train_fast_value_field = True
+        cfg.enable_aux_heads = True
+        cfg.opp_policy_weight = 0.1
+        with torch.no_grad():
+            for parameter in self.model.parameters():
+                parameter.zero_()
+        emitted = []
+        collect_gumbel_selfplay_batch(
+            game,
+            cfg,
+            self.model,
+            self.device,
+            None,
+            [_new_sp_slot(game.initial_state(), 0)],
+            target_evals=220,
+            tau_play=cfg.tau_play_start,
+            tau_m=1.0,
+            rng=np.random.default_rng(44),
+            model_round=1,
+            emit_trajectory=emitted.append,
+        )
+        self.assertGreater(len(emitted), 1)
+        records = [pack_game(game, t["slot"], t["terminal"]) for t in emitted]
+        arrays = encode({}, records)
+        batches, _, _, _ = verify_games(
+            arrays,
+            game,
+            cfg,
+            lambda _: self.model,
+            {},
+            check_level="high",
+            tau_play=cfg.tau_play_start,
+            rng=np.random.default_rng(55),
+        )
+        for original, batch in zip(emitted, batches, strict=True):
+            for field, expected in original["batch"].items():
+                np.testing.assert_array_equal(batch[field], expected, err_msg=field)
+
+    def test_inconsistent_records_never_enter_buffer(self):
+        actor = self.worker()
+        p = actor.run_one_shard()
+        with np.load(p, allow_pickle=False) as z:
+            payload = dict(z)
+        p.unlink()
+        meta = json.loads(payload["meta_json"].tobytes())
+
+        def modify(label, field, edit, outcome="violation"):
+            with self.subTest(label=label):
+                copy = payload[field].copy()
+                if field == "meta_json":
+                    m = dict(meta)
+                    edit(m)
+                    copy = np.frombuffer(json.dumps(m).encode(), np.uint8)
+                else:
+                    edit(copy)
+                path = self.spool.incoming_dir / "changes.npz"
+                np.savez(path, **{**payload, field: copy})
+                (v,) = self.ingest(self.game, self.cfg)
+                self.assertEqual((v["outcome"], v["reason_code"]), ("rejected", outcome), v)
+                self.assertEqual((v["games_verified"], v["evals_verified"]), (0, 0))
+
+        modify("move", "moves", lambda a: a.__setitem__(0, 65535))
+        for field, value in (("rule", 2), ("start", 4), ("result", 5)):
+            modify(field, "games", lambda a: a[field].__setitem__(0, value))
+        modify("round", "rounds", lambda a: a.__setitem__(-1, 9))
+        modify("policy", "policies", lambda p: p.__setitem__(0, -0.01))
+        modify("illegal support", "steps", lambda s: s["pi_size"].__setitem__(0, self.game.n_actions))
+        fi = np.flatnonzero(payload["steps"]["mode"])[0]
+        modify("value", "steps", lambda s: s["value"].__setitem__(fi, 2.0))
+        modify("nonfinite", "policies", lambda a: a.__setitem__(0, float("nan")))
+        modify("excess spend", "meta_json", lambda m: m.update(evals=10**8))
+        modify("tree visits", "edges", lambda a: a["visits"].__setitem__(0, 123))
+        for bad in (payload["moves"].astype(float), payload["moves"].reshape(1, -1)):
+            np.savez(self.spool.incoming_dir / "shape.npz", **{**payload, "moves": bad})
+            self.assertEqual(self.ingest(self.game, self.cfg)[0]["reason_code"], "violation")
+        with zipfile.ZipFile(self.spool.incoming_dir / "oversize.npz", "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for k in DTYPES:
+                z.writestr(
+                    k + ".npy", bytes(limits(self.game, self.cfg, 8)[1][k] + 1) if k == "meta_json" else b""
+                )
+        self.assertIn("exceeds", self.ingest(self.game, self.cfg, target=8)[0]["reason"])
+        path = self.spool.incoming_dir / "repeat.npz"
+        recent = {}
+        np.savez(path, **payload)
+        self.assertEqual(self.ingest(self.game, self.cfg, recent)[0]["outcome"], "ingested")
+        np.savez(path, **payload)
+        (replay,) = self.ingest(self.game, self.cfg, recent)
+        self.assertIn("duplicate", replay["reason"])
+        self.assertEqual(
+            (replay["outcome"], replay["evals_verified"], replay["games_verified"], replay["log_e"]),
+            ("ingested", 0, 0, None),
+        )
+        doubled = {**meta, "n_trajs_added": 2 * meta["n_trajs_added"], "rows": 2 * meta["rows"]}
+        np.savez(
+            path,
+            **{
+                k: np.concatenate((v, v))
+                if k != "meta_json"
+                else np.frombuffer(json.dumps(doubled).encode(), np.uint8)
+                for k, v in payload.items()
+            },
+        )
+        self.assertIn("duplicate", self.ingest(self.game, self.cfg)[0]["reason"])
+
+    def test_exchangeable_ranks(self):
+        rng = np.random.default_rng(31)
+        p = [rank_p(rng.integers(5, size=16), rng, two_sided=True) for _ in range(1000)]
+        hist = np.histogram(p, np.arange(11) / 10)[0]
+        self.assertLess(np.sum((hist - 100) ** 2 / 100), 21.666)  # chi-squared(9), 99th percentile
+        mean = np.mean([p_to_e(x) for x in p])
+        # Finite random samples fluctuate around their expectation. The exact
+        # mean under the exchangeable null is the integral of the calibrator.
+        self.assertEqual(0.75 / (1 - 0.25), 1)
+        self.assertLess(abs(mean - 1), 3 * math.sqrt((0.75**2 / 0.5 - 1) / len(p)))
+        print(f"[verification] rank trials=1000 bins={hist.tolist()} mean_e={mean:.6f}")
+
+    def test_short_shard_sampling_and_continued_games(self):
+        cfg, g = self.cfg, self.game
+        cfg.n_evals_full = 4
+        cfg.n_parallel_sp = 2
+        cfg.p_full_search = 0.5
+        cfg.rgsc_prob = 1.0
+        cfg.random_opening_prob = 1.0
+        cfg.random_opening_max_plies = 2
+        samples, by_stream, cusum_max = [], [], 0.0
+        mixed = skips = empty = rgsc = 0
+        for seed in range(12):
+            recent = {}
+            generator = np.random.default_rng(900 + seed)
+            actor = self.worker(budget=4)
+            actor.rng = np.random.default_rng(280 + seed)
+            models = {1: actor.model}
+            statistic = 0.0
+            costs = []
+            for seq in range(60):
+                if seq == 30:
+                    file = self.spool.root / "pending.games"
+                    actor.save_unfinished_games(file)
+                    first = actor.model
+                    actor = self.worker(round_idx=2, budget=4)
+                    self.assertTrue(actor.load_unfinished_games(file, current_round=2, max_model_lag_rounds=4))
+                    models = {1: first, 2: actor.model}
+                path = actor.run_one_shard()
+                meta, arrays = read_shard(path, g, cfg, 4)
+                path.unlink()
+                if not len(arrays["games"]):
+                    empty += 1
+                    costs.append(1.0)
+                    continue
+                _, digests, verdict, stats = verify_games(
+                    arrays,
+                    g,
+                    cfg,
+                    models.__getitem__,
+                    recent,
+                    check_level="normal",
+                    tau_play=actor.resolve_tau_play(),
+                    rng=generator,
+                )
+                self.assertIsNone(stats["numeric_error"], stats)
+                recent.update(dict.fromkeys(digests))
+                mixed += int(len(meta["model_rounds"]) > 1)
+                rgsc += int((arrays["games"]["source"] == 4).sum())
+                skips += stats["duplicates"]
+                e = math.exp(verdict["log_e"] or 0.0)
+                costs.append(e)
+                samples.append(e)
+                statistic = max(0.0, statistic) + math.log(e)
+                cusum_max = max(cusum_max, statistic)
+            by_stream.append(np.mean(costs))
+        mean = np.mean(by_stream)
+        ci = 2.201 * np.std(by_stream, ddof=1) / math.sqrt(len(by_stream))
+        print(
+            f"[short shards] total=720 empty={empty} nonempty={len(samples)} cross_round={mixed} rgsc={rgsc} "
+            f"duplicates={skips} mean_e={mean:.6f} cluster95=({mean - ci:.6f},{mean + ci:.6f}) "
+            f"nonempty_mean={np.mean(samples):.6f} max_CUSUM={cusum_max:.5f}"
+        )
+        self.assertGreater(mixed, 0)
+        self.assertGreater(rgsc, 0)
+        self.assertGreater(empty, 360)
+        self.assertLessEqual(mean - ci, 1.0)
+        self.assertLess(cusum_max, math.log(1e6))
+
+    def test_numeric_and_statistical_evidence(self):
+        rng = np.random.default_rng(300)
+        p = rng.uniform(size=(500_000, 2))
+        rank_e = p_to_e(p).mean(axis=1)
+        bernoulli = np.where(rng.uniform(size=len(p)) < 0.01, 50.0, 0.5 / 0.99)
+        evidence = (2 * rank_e + bernoulli) / 3
+        c = high = stops = 0
+        for log_e in np.log(evidence):
+            c = log_e + max(0, c)
+            high = max(c, high)
+            if c >= math.log(1e6):
+                stops += 1
+                c = 0
+        self.assertLess(abs(rank_e.mean() - 1), 0.004)
+        self.assertLess(abs(evidence.mean() - 1), 0.008)
+        print(
+            f"[synthetic] n={len(p)} mean_rank_e={rank_e.mean():.6f} mean_combined={evidence.mean():.6f} "
+            f"numeric_frequency={np.mean(bernoulli == 50):.6f} alerts={stops} max_CUSUM={high:.5f}"
+        )
+        actor = self.worker(budget=250)
+        p = actor.run_one_shard()
+        _, arrays = read_shard(p, self.game, self.cfg, 250)
+        other = _build_gumbel_model_and_eval(self.game, self.cfg, self.device)[0].eval()
+        other.load_state_dict(actor.model.state_dict())
+        st = self.game.initial_state()
+        tok = torch.tensor(self.game.encode_tokens(st))[None]
+        mask = torch.tensor(self.game.legal_mask(st))[None]
+        optimizer = torch.optim.AdamW(other.parameters(), lr=0.01)
+        for _ in range(3):
+            out = other(tok, mask, tau=1.0)
+            loss = -out["log_pi"][0, self.game.legal_actions(st)[0]] + (out["v"] - 0.7).square().mean()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+        c = 0.0
+        for n in range(1, 20):
+            next_path = actor.run_one_shard()
+            _, arrays = read_shard(next_path, self.game, self.cfg, 250)
+            next_path.unlink()
+            _, _, verdict, stats = verify_games(
+                arrays, self.game, self.cfg, lambda _: other, {}, check_level="normal", tau_play=0.35, rng=rng
+            )
+            self.assertIsNotNone(stats["numeric_error"])
+            c = max(0.0, c) + verdict["log_e"]
+            if c >= math.log(1e6):
+                break
+        self.assertGreaterEqual(c, math.log(1e6))
+        self.assertGreater(n, 1)
+        print(f"[wrong weights] threshold crossed after {n} numeric rejections, CUSUM={c:.4f}")
+        # Replace one real full-search policy and mixed value with its actual network prior and raw value.
+        from minimax_flow.shard_verification import unpack_games
+
+        game_records = unpack_games(arrays, self.game, self.cfg)
+        offset = index = 0
+        for steps, *_ in game_records:
+            for _, st, _, _, mode, precision, edges, inode, pi, inner, _, _ in steps:
+                if mode and len(edges) > 0 and len(pi) > 1:
+                    lp, v, _, _ = forward(self.game, self.cfg, actor.model, [st], precision)[0]
+                    changed = {k: arr.copy() for k, arr in arrays.items()}
+                    changed["policies"][offset : offset + len(pi)] = np.exp(lp) / np.exp(lp).sum()
+                    changed["steps"]["value"][index] = v
+                    _, _, _, found = verify_games(
+                        changed,
+                        self.game,
+                        self.cfg,
+                        lambda _: actor.model,
+                        {},
+                        check_level="high",
+                        tau_play=0.35,
+                        rng=rng,
+                    )
+                    if found["numeric_error"]:
+                        return
+                offset += len(pi) + len(inner)
+                index += 1
+        self.fail("submitted prior was never distinguished from searched policy")
+
+    def test_repeated_real_search_ranks(self):
+        from minimax_flow.pb_bvw import gumbel_search_batch
+        from minimax_flow.shard_verification import search_p
+
+        rng = np.random.default_rng(591)
+        initial = self.game.initial_state()
+        roots = [initial, self.game.step(initial, self.game.legal_actions(initial)[0])]
+        p_values = []
+        evidence = 0.0
+        detected = None
+        from minimax_flow.shard_verification import fast_p
+
+        for i in range(384):
+            st = roots[i % 2]
+            actions, pi, v, _ = gumbel_search_batch(
+                self.game,
+                [st],
+                self.model,
+                self.device,
+                n_evals_per_root=self.cfg.n_evals_full,
+                max_considered_actions=self.cfg.max_considered_actions,
+                c_visit=self.cfg.c_visit,
+                c_scale=self.cfg.c_scale,
+                seed=int(rng.integers(1, 2**31)),
+            )
+            p = search_p(self.game, self.cfg, self.model, st, actions[0], pi[0], v[0], rng, "float32")
+            p_values.append(p)
+            # An intentionally biased statistical channel: on each draw submit the least likely
+            # legal fast action instead of sampling from the specified categorical distribution.
+            lp = np.log(np.array([0.9985, 0.0005, 0.0005, 0.0005]))
+            bad = fast_p(self.game, self.cfg, initial, self.game.legal_actions(initial)[1], 0, lp, 1.0, rng, 0)
+            evidence = max(0, evidence) + math.log((p_to_e(bad) + 0.5 / 0.99) / 2)
+            if detected is None and evidence >= math.log(1e6):
+                detected = i + 1
+        p = np.sort(p_values)
+        ks = max(np.max(np.arange(1, len(p) + 1) / len(p) - p), np.max(p - np.arange(len(p)) / len(p)))
+        self.assertLess(ks, 1.63 / math.sqrt(len(p)))
+        self.assertIsNotNone(detected)
+        print(
+            f"[real search] trials={len(p)} KS={ks:.6f} mean_e={np.mean(p_to_e(p)):.6f} "
+            f"biased_fast_detected={detected}"
+        )
+
+    def test_self_check_failures_are_local(self):
+        from minimax_flow.device_check import check_device, sample_roots, DeviceCheckFailed
+        from minimax_flow.shard_verification import verifier_self_test, VerifierSelfTestFailed
+        from minimax_flow.pb_bvw import GumbelSearchAgent
+        from dataclasses import replace
+
+        cfg = replace(self.cfg, d_model=36)
+        model, _, _ = _build_gumbel_model_and_eval(self.game, cfg, self.device)
+        model.eval()
+        root = self.game.initial_state()
+        with sample_roots() as samples:
+            GumbelSearchAgent(self.game, model, self.device, budget_evals=2).select_action(root)
+        self.assertEqual(len(samples), 1)
+        check_device(samples, model, cfg)
+        row = samples[0]
+        with self.assertRaisesRegex(DeviceCheckFailed, "device_self_check_failed v"):
+            check_device([(*row[:-1], row[-1] + 1)], model, cfg)
+        path = self.worker().run_one_shard()
+        original = path.read_bytes()
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.fill_(float("nan"))
+        with self.assertRaisesRegex(VerifierSelfTestFailed, "verifier_self_test_failed"):
+            verifier_self_test(self.game, cfg, model, self.device)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(self.spool.consumed_log.exists())
+        self.assertFalse(self.spool.rejected_log.exists())
+
+    def test_official_games_with_default_move_limits(self):
+        for name in ("gomoku15_multirule", "xiangqi", "go9"):
+            g = GAMES[name]
+            cfg = _mini_cfg(n_parallel_sp=2)
+            cfg.use_proof_bounds = name != "go9"
+            cfg.promote_voluntary_end_fast = True
+            actor = self.worker(g, cfg, budget=500)
+            total = duplicate = 0
+            recent = {}
+            for _ in range(12):
+                path = actor.run_one_shard()
+                _, arrays = read_shard(path, g, cfg, 500)
+                submitted = len(arrays["games"])
+                (v,) = self.ingest(g, cfg, recent)
+                self.assertEqual(v["outcome"], "ingested", v)
+                total += submitted
+                duplicate += v["games_skipped"]
+                if total >= 4:
+                    break
+            self.assertGreaterEqual(total, 4)
+            print(f"[official rules] {name} natural_duplicates={duplicate}/{total}")

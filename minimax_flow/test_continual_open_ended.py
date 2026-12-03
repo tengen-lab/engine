@@ -636,7 +636,7 @@ class ContinualOpenEndedTests(unittest.TestCase):
         rng = np.random.default_rng(101)
         picked_sharp = 0
         for _ in range(15):
-            st_picked, ply, ev = _select_wdl_balanced_opening(
+            st_picked, opening, ev = _select_wdl_balanced_opening(
                 g,
                 eval_model=eval_wrap,
                 device=dev,
@@ -649,7 +649,7 @@ class ContinualOpenEndedTests(unittest.TestCase):
                 eps=0.0,
                 rng=rng,
             )
-            self.assertEqual(ply, 1)
+            self.assertEqual(len(opening), 1)
             self.assertGreaterEqual(ev, 2)
             if np.array_equal(g.encode_tokens(st_picked), high_v_sharp_tok.numpy()):
                 picked_sharp += 1
