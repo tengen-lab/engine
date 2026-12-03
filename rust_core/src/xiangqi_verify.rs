@@ -4,7 +4,8 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 type Edge = (usize, usize, usize, usize);
-type Input = (Vec<u8>, Vec<Edge>, usize, usize);
+type Witness = (Vec<f64>, f64, Vec<f32>, Vec<f64>, f64);
+type Input = (Vec<u8>, Vec<Edge>, usize, usize, Option<Witness>);
 
 #[pyclass(get_all)]
 pub struct RootProof {
@@ -16,6 +17,7 @@ pub struct RootProof {
     nn_evals: usize,
     eligible: Vec<(usize, usize)>,
     intra_state: Vec<u8>,
+    targets: Option<(f64, Vec<f64>, f64)>,
 }
 
 struct Node {
@@ -45,11 +47,13 @@ impl Node {
 }
 
 fn replay(
-    (state, mut edges, budget, inode): Input,
+    (state, mut edges, budget, inode, witness): Input,
     max_moves: u16,
     proof: bool,
     cap: usize,
     min_visits: usize,
+    c_visit: f64,
+    c_scale: f64,
 ) -> Result<RootProof, String> {
     if edges.len() > 2 * budget {
         return Err("search exceeds expansion budget".into());
@@ -59,6 +63,11 @@ fn replay(
         return Err("terminal tree root".into());
     }
     let mut nodes = vec![root];
+    let root_actions: Vec<_> = edges
+        .iter()
+        .filter(|e| e.0 == 0 && e.3 > 0)
+        .map(|e| e.1)
+        .collect();
     edges.sort_unstable_by_key(|e| e.2);
     for (p, act, c, n) in edges {
         if c != nodes.len() || p >= c || n == 0 || n > budget {
@@ -98,6 +107,7 @@ fn replay(
         forced: false,
         eligible: Vec::new(),
         intra_state: Vec::new(),
+        targets: None,
     };
     let mut bounds = vec![(-1.0_f32, 1.0_f32); nodes.len()];
     for (j, nd) in nodes.iter().enumerate().rev() {
@@ -142,6 +152,40 @@ fn replay(
             }
         }
     }
+    if let Some((lp, raw, q, pi, vm)) = witness {
+        let size = root.acts.len();
+        if lp.len() != size || pi.len() != size || q.len() != root_actions.len() {
+            return Err("incorrect root witness size".into());
+        }
+        let mut sums = vec![0.; size];
+        for (act, v) in root_actions.into_iter().zip(q) {
+            let k = root
+                .acts
+                .iter()
+                .position(|&a| a == act)
+                .ok_or("illegal root action")?;
+            if !(result.lower[k]..=result.upper[k]).contains(&v) {
+                return Err("root Q outside proof bounds".into());
+            }
+            sums[k] = v as f64 * result.visits[k] as f64;
+        }
+        let val = if result.forced {
+            bounds[0].0 as f64
+        } else {
+            raw
+        };
+        let witness = tengen_games::gumbel_search::RootWitness {
+            state: tengen_games::fe_search::GameState::Xiangqi(Box::new(root.state.clone())),
+            acts: root.acts.clone(),
+            visits: result.visits.clone(),
+            lower: result.lower.iter().map(|&v| v as f64).collect(),
+            upper: result.upper.iter().map(|&v| v as f64).collect(),
+            q_sum: sums,
+            logits: lp,
+            raw: val,
+        };
+        result.targets = Some(witness.targets(c_visit, c_scale, proof, result.nn_evals, &pi, vm));
+    }
     Ok(result)
 }
 
@@ -153,12 +197,41 @@ pub fn xiangqi_verify_trees(
     proof: bool,
     cap: usize,
     min_visits: usize,
+    c_visit: f64,
+    c_scale: f64,
 ) -> PyResult<Vec<RootProof>> {
     py.allow_threads(|| {
         inputs
             .into_par_iter()
-            .map(|tree| replay(tree, max_moves, proof, cap, min_visits))
+            .map(|tree| replay(tree, max_moves, proof, cap, min_visits, c_visit, c_scale))
             .collect::<Result<Vec<_>, _>>()
     })
     .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+pub fn xiangqi_replay_game<'py>(
+    py: Python<'py>,
+    moves: Vec<usize>,
+    max_moves: u16,
+) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
+    let states = py
+        .allow_threads(|| {
+            let mut state = XiangqiState::initial();
+            let mut history = Vec::with_capacity(moves.len() + 1);
+            for (ply, action) in moves.into_iter().enumerate() {
+                if state.terminal_value(max_moves).is_some() || !state.is_legal_action(action) {
+                    return Err(format!("illegal move {action} at ply {ply}"));
+                }
+                history.push(state.to_bytes());
+                state.step_in_place(action);
+            }
+            history.push(state.to_bytes());
+            Ok(history)
+        })
+        .map_err(PyValueError::new_err)?;
+    Ok(states
+        .iter()
+        .map(|s| pyo3::types::PyBytes::new(py, s))
+        .collect())
 }

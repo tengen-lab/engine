@@ -1201,7 +1201,7 @@ impl RustGumbelForest {
                     root.v_raw
                 };
                 v_mixes.push(vr);
-                log_works.push(compute_root_ews_log_work(tree, &[], vr));
+                log_works.push(root_ews_log_work(root, tree.nn_evals_used, tree.use_proof_bounds, &[], vr));
                 continue;
             }
             let (v_mix, pi_imp, sigma_q) = compute_v_mix_and_completed(
@@ -1211,7 +1211,7 @@ impl RustGumbelForest {
                 tree.use_proof_bounds,
             );
             v_mixes.push(v_mix);
-            log_works.push(compute_root_ews_log_work(tree, &pi_imp, v_mix));
+            log_works.push(root_ews_log_work(root, tree.nn_evals_used, tree.use_proof_bounds, &pi_imp, v_mix));
             let row = &mut pis[i * n_acts..(i + 1) * n_acts];
             for (&a, &p) in root.acts.iter().zip(pi_imp.iter()) {
                 row[a] = p;
@@ -1464,10 +1464,9 @@ impl RustGumbelForest {
     }
 }
 
-fn compute_root_ews_log_work(tree: &GumbelTree, pi_imp: &[f64], v_mix: f64) -> f64 {
-    let root = &tree.nodes[0];
-    if root.acts.is_empty() || (tree.use_proof_bounds && root.l >= root.u - BOUND_EPS) {
-        return (tree.nn_evals_used as f64).ln_1p().clamp(0.0, 8.0);
+fn root_ews_log_work(root: &GNode, used:usize, proof:bool, pi_imp: &[f64], v_mix: f64) -> f64 {
+    if root.acts.is_empty() || (proof && root.l >= root.u - BOUND_EPS) {
+        return (used as f64).ln_1p().clamp(0.0, 8.0);
     }
     let gap = (0.5 * (root.u - root.l)).clamp(0.0, 1.0);
     let mut h = 0.0f64;
@@ -1479,12 +1478,12 @@ fn compute_root_ews_log_work(tree: &GumbelTree, pi_imp: &[f64], v_mix: f64) -> f
         let nk = root.visits[k];
         let qk = if nk > 0 {
             let qv = root.q_sum[k] / (nk as f64);
-            if tree.use_proof_bounds {
+            if proof {
                 qv.clamp(root.l_child[k], root.u_child[k])
             } else {
                 qv
             }
-        } else if tree.use_proof_bounds {
+        } else if proof {
             v_mix.clamp(root.l_child[k], root.u_child[k])
         } else {
             v_mix
@@ -1492,8 +1491,36 @@ fn compute_root_ews_log_work(tree: &GumbelTree, pi_imp: &[f64], v_mix: f64) -> f
         v_disp += p * (qk - v_mix) * (qk - v_mix);
     }
     let eff_b = h.exp();
-    let w = (tree.nn_evals_used as f64) * gap + eff_b * (0.5 + 2.0 * v_disp.max(0.0).sqrt()) * gap;
+    let w = (used as f64) * gap + eff_b * (0.5 + 2.0 * v_disp.max(0.0).sqrt()) * gap;
     w.ln_1p().clamp(0.0, 8.0)
+}
+
+pub struct RootWitness {
+    pub state: GameState,
+    pub acts: Vec<usize>,
+    pub visits: Vec<usize>,
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub q_sum: Vec<f64>,
+    pub logits: Vec<f64>,
+    pub raw: f64,
+}
+
+impl RootWitness {
+    pub fn targets(self, c_visit: f64, c_scale: f64, proof: bool, used: usize, pi: &[f64], vm: f64)
+        -> (f64, Vec<f64>, f64)
+    {
+        let node = GNode {
+            state: self.state, is_terminal: false, v_raw: self.raw, node_v_sum: 0.0, node_n: 1,
+            l: self.lower.iter().copied().fold(-1.0, f64::max),
+            u: self.upper.iter().copied().fold(-1.0, f64::max),
+            acts: self.acts, pi_prior: softmax_slice(&self.logits), logits: self.logits,
+            q_sum: self.q_sum, visits: self.visits, l_child: self.lower, u_child: self.upper, children: Vec::new(),
+        };
+        let (value, policy, _) = compute_v_mix_and_completed(&node, c_visit, c_scale, proof);
+        let work = root_ews_log_work(&node, used, proof, pi, vm);
+        (value, policy, work)
+    }
 }
 
 #[cfg(test)]

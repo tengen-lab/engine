@@ -1031,6 +1031,7 @@ fn pgrm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xiangqi_initial_state, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_from_fen, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_verify_trees, m)?)?;
+    m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_replay_game, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_legal_actions, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_step, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_terminal_value, m)?)?;
