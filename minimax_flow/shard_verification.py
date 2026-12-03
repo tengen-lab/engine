@@ -573,7 +573,7 @@ def verifier_self_test(game, cfg, model, device):
     from pathlib import Path
     from tempfile import TemporaryDirectory
     from minimax_flow.pb_bvw import collect_gumbel_selfplay_batch, select_amp_dtype
-    from minimax_flow.shard_records import encode, pack_game, read_shard
+    from minimax_flow.shard_records import encode, read_shard
 
     version = (Path(__file__).resolve().parents[1] / "hub_client_version").read_text().strip()
     key = (
@@ -602,9 +602,6 @@ def verifier_self_test(game, cfg, model, device):
         records = []
         precision, _ = select_amp_dtype(device, allow_fp16=cfg.allow_fp16)
 
-        def collect(traj):
-            records.append(pack_game(game, traj["slot"], traj["terminal"]))
-
         budget = max(32, 8 * cfg.n_evals_full)
         previous = model.training
         model.eval()
@@ -624,7 +621,7 @@ def verifier_self_test(game, cfg, model, device):
                         tau_m=1.0,
                         model_round=0,
                         rng=rng,
-                        emit_trajectory=collect,
+                        out_records=records, emit_trajectory=lambda _:None,
                     )
                 with TemporaryDirectory() as tmp:
                     p = Path(tmp) / "control.npz"

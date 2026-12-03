@@ -19,7 +19,7 @@ from minimax_flow.pb_bvw import (
     _build_gumbel_model_and_eval,
     collect_gumbel_selfplay_batch,
 )
-from minimax_flow.shard_records import encode, pack_game, read_shard
+from minimax_flow.shard_records import encode, read_shard
 from minimax_flow.shard_verification import verify_games
 
 
@@ -82,7 +82,7 @@ def run(n_shards, producer, consumer, dtype, seed):
                     tau_m=1.0,
                     model_round=0,
                     rng=rng,
-                    emit_trajectory=lambda t: records.append(pack_game(g, t["slot"], t["terminal"])),
+                    out_records=records, emit_trajectory=lambda _:None,
                 )
                 spent += result["evals"]
             meta = dict(

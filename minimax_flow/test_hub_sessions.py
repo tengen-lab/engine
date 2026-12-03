@@ -48,6 +48,8 @@ class HubSessions(unittest.TestCase):
                     hub._active.reset(token)
 
             cold, live = train(False), train(True)
+            for slot in live["sp_slots"]:
+                self.assertTrue(all(n >= 0 for n in slot["rounds"][slot["start_ply"]:] ))
 
             def same(a, b):
                 if torch.is_tensor(a):

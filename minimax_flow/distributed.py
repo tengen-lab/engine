@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 from minimax_flow.games import Game, GAMES
-from minimax_flow.shard_records import encode, pack_game, read_shard
+from minimax_flow.shard_records import encode, read_shard
 from minimax_flow.shard_verification import verify_games
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
@@ -664,7 +664,6 @@ class SelfPlayActorWorker:
 
         def _emit_shard_trajectory(traj):
             nonlocal row_count
-            records.append(pack_game(self.game,traj["slot"],traj["terminal"]))
             if traj["batch"] is not None:
                 row_count += len(traj["batch"]["tokens"])
 
@@ -710,7 +709,7 @@ class SelfPlayActorWorker:
                 self.device,
                 self.amp_dtype,
                 self.sp_slots,
-                target_evals=rem_shard_evals, model_round=self.loaded_round,
+                target_evals=rem_shard_evals, model_round=self.loaded_round, out_records=records,
                 tau_play=eff_tau_play,
                 tau_m=float(tau_m),
                 rng=self.rng,

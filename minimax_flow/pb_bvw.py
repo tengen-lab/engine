@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 from filelock import FileLock
 from minimax_flow.device_check import observe
+from minimax_flow.shard_records import pack_game
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -3805,7 +3806,8 @@ def collect_gumbel_selfplay_batch(
     tau_play: float,
     tau_m: float,
     rng: np.random.Generator,
-    model_round: int | None = None,
+    model_round: int = 0,
+    out_records: list | None = None,
     emit_trajectory: Callable[[dict[str, Any]], None],
     external_restart_states: list[tuple] | None = None,
     external_restart_prob: float = 0.0,
@@ -3909,7 +3911,7 @@ def collect_gumbel_selfplay_batch(
                 return_stats=True,
                 seed=int(rng.integers(1, 2**31 - 1)),
                 amp_dtype=amp_dtype,
-                out_trees=trees if model_round is not None else None,
+                out_trees=trees if out_records is not None else None,
                 out_kl_surprise=t_kls,
                 out_intra=t_intra if store_intra else None,
                 intra_min_visits=cfg.intra_tree_min_visits,
@@ -3933,7 +3935,7 @@ def collect_gumbel_selfplay_batch(
                 intra_w_sum += float(ws_f.sum())
                 intra_elig_sum += int(el_f.sum())
             for row_k, i in enumerate(target_idxs):
-                if model_round is not None:
+                if out_records is not None:
                     evidence[i] = dict(edges=trees[row_k], policy=t_pis[row_k][game.legal_mask(t_states[row_k])],
                                        intra=int(t_intra["node"][row_k]) if store_intra else 0,
                                        promoted=reuse_tok_mask and precomputed_root_out is None)
@@ -4032,7 +4034,7 @@ def collect_gumbel_selfplay_batch(
                     [cur_states[i] for i in fast_idxs],
                     eval_model,
                     device,
-                    out_trees=fast_trees if model_round is not None else None,
+                    out_trees=fast_trees if out_records is not None else None,
                     n_evals_per_root=int(cfg.n_evals_fast),
                     max_considered_actions=cfg.max_considered_actions,
                     tau_model=1.0,
@@ -4078,7 +4080,7 @@ def collect_gumbel_selfplay_batch(
                             act_i = int(kf_best[row_k])
                     else:
                         act_i = int(kf_best[row_k])
-                    if model_round is not None:
+                    if out_records is not None:
                         evidence[i] = dict(edges=fast_trees[row_k])
                     chosen_acts[i] = act_i
                     tok_map[i] = game.encode_tokens(cur_states[i])
@@ -4170,8 +4172,8 @@ def collect_gumbel_selfplay_batch(
         for i, sl in enumerate(batch_slots):
             act = chosen_acts[i]
             sl["moves"].append(act)
-            sl["rounds"].append(-1 if model_round is None else model_round)
-            if model_round is not None:
+            sl["rounds"].append(model_round)
+            if out_records is not None:
                 evidence[i]["precision"] = str(amp_dtype).removeprefix("torch.") if amp_dtype else "float32"
                 sl["searches"].append(evidence[i])
             if rgsc_pool is not None:
@@ -4214,6 +4216,8 @@ def collect_gumbel_selfplay_batch(
                             if reg >= 0.35:
                                 rgsc_pool.add((sl["states"][t], tuple(sl["moves"][:abs_ply]), tuple(sl["rounds"][:abs_ply])), abs_ply, reg)
                 batch_dict = finished_game_rows(game, cfg, sl, nxt)
+                if out_records is not None:
+                    out_records.append(pack_game(game,sl,term))
                 emit_trajectory({
                     "batch": batch_dict, "slot": sl, "terminal": term,
                     "abs_len": abs_len_sp,
@@ -4227,7 +4231,7 @@ def collect_gumbel_selfplay_batch(
                 )
                 new_slot, used_ext, used_rgsc = _spawn_gumbel_sp_slot(
                     game,
-                    model_round=model_round if model_round is not None else -1,
+                    model_round=model_round,
                     external_restart_states=external_restart_states,
                     external_restart_prob=external_restart_prob,
                     rgsc_pool=rgsc_pool,
@@ -4493,7 +4497,7 @@ def train_gumbel_rounds(
     ) -> dict:
         nonlocal ext_restarts, rgsc_restarts
         sl, used_ext, used_rgsc = _spawn_gumbel_sp_slot(
-            game,
+            game, model_round=start_round,
             external_restart_states=external_restart_states,
             external_restart_prob=external_restart_prob,
             rgsc_pool=rgsc_pool,
@@ -5087,7 +5091,7 @@ def train_gumbel_rounds(
                 device,
                 amp_dtype,
                 sp_slots,
-                target_evals=rem_evals,
+                target_evals=rem_evals, model_round=r,
                 tau_play=tau_play,
                 tau_m=tau_m,
                 rng=rng,

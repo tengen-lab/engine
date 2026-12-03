@@ -19,7 +19,7 @@ from minimax_flow.pb_bvw import (
     collect_gumbel_selfplay_batch,
     RootReplayBuffer,
 )
-from minimax_flow.shard_records import DTYPES, encode, limits, pack_game, read_shard
+from minimax_flow.shard_records import DTYPES, encode, limits, read_shard
 from minimax_flow.shard_verification import forward, p_to_e, rank_p, verify_games
 from minimax_flow.test_distributed_decoupled import _mini_cfg
 
@@ -115,6 +115,7 @@ class ShardChecks(unittest.TestCase):
             for parameter in self.model.parameters():
                 parameter.zero_()
         emitted = []
+        records = []
         collect_gumbel_selfplay_batch(
             game,
             cfg,
@@ -127,10 +128,9 @@ class ShardChecks(unittest.TestCase):
             tau_m=1.0,
             rng=np.random.default_rng(44),
             model_round=1,
-            emit_trajectory=emitted.append,
+            out_records=records, emit_trajectory=emitted.append,
         )
         self.assertGreater(len(emitted), 1)
-        records = [pack_game(game, t["slot"], t["terminal"]) for t in emitted]
         arrays = encode({}, records)
         batches, _, _, _ = verify_games(
             arrays,
