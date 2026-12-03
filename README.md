@@ -61,3 +61,19 @@ tengen join
 管理员按存档中的累计数建立带 `import` 的暂停训练线。创建者使用有学习权限的工作密钥登录，然后运行 `tengen import --run <id> --resume <原始名称_resume.pt>`。同目录应有对应的 `*_meta.json`，文件改名时可用 `--meta <路径>`。客户端在本地核对身份、配方、模型、步数、优化器和回放缓冲后才上传。导入完成后训练线仍暂停，管理员确认后启用，从原轮次的下一轮开始按 Hub 的训练额度学习。
 
 天元自有代码采用 MIT 许可证。第三方引擎、依赖和数据来源另列。[LICENSE](LICENSE) · [第三方材料](THIRD_PARTY.md)
+
+## 从源码运行测试
+
+在 Linux x86_64 或 Apple Silicon Mac 上安装 Rust 1.96 和 Python 3.12，再从仓库根目录运行。编译开发用的 Rust 扩展需要系统链接器。
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+case "$(uname -s)" in
+  Linux) python -m pip install --require-hashes --only-binary=:all: --extra-index-url https://download.pytorch.org/whl/cpu -r release/locks/cpu.txt ;;
+  Darwin) python -m pip install --only-binary=:all: 'torch==2.6.0' 'numpy==2.2.6' 'filelock==4.3.2' ;;
+esac
+bash scripts/test.sh
+```
+
+脚本编译当前源码的棋规扩展，运行整个 Rust 工作区和 Python 的 unittest，Python 警告按错误处理。普通 CPU 环境可运行全部内置棋规和训练测试。设置 `TENGEN_RAPFI_BIN` 后会同时运行 Rapfi 对照，有 CUDA 时会运行 GPU 数值对照。推送到 main 和提交 PR 都会触发独立的 CPU 回归。[测试覆盖及历史失败原因](docs/testing.md)

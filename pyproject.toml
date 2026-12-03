@@ -4,7 +4,7 @@ version = "0.1.0"
 license = "MIT"
 description = "Unified multi-game board AI training, MCTS search, and distributed Actor-Learner-Evaluator engine"
 requires-python = ">=3.12,<3.14"
-dependencies = ["numpy>=2.0", "torch>=2.6", "safetensors>=0.5"]
+dependencies = ["numpy>=2.0", "torch>=2.6", "filelock", "safetensors>=0.5"]
 
 [tool.uv]
 package = false

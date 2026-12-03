@@ -12,8 +12,5 @@ docker run --rm -i --platform linux/amd64 -v "$scratch:/source:ro" "$image" bash
   export PATH=/root/.cargo/bin:$PATH PYO3_PYTHON=$(command -v python) OMP_NUM_THREADS=1
   python -m pip install --only-binary :all: --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r release/locks/cpu.txt
   cargo fetch --locked
-  cargo build --locked --offline -p pgrm_core --features pyo3/extension-module
-  cp target/debug/libpgrm_core.so pgrm_core/pgrm_core.so
-  cargo test --locked --offline --workspace
-  python -W error -m unittest minimax_flow.test_hub_continual_eval minimax_flow.test_hub_sessions minimax_flow.test_shard_verification minimax_flow.test_batched_external_eval minimax_flow.test_route3_ray2
+  CARGO_NET_OFFLINE=true bash scripts/test.sh
 TEST
