@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -11,6 +12,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
@@ -73,6 +76,46 @@ class Hub(storage_flow.Hub):
             self.send_json(dict(ok=True))
         else:
             self.send_error(404)
+
+
+def validate_delivery(details, raw):
+    complete = details["report"]
+    if (
+        details["registered_backend"] != "native-cuda"
+        or complete["timings"].get("actor_backend") != "native-cuda"
+    ):
+        raise ValueError("registered and delivered backend must both be native-cuda")
+    with np.load(io.BytesIO(raw), allow_pickle=False) as w:
+        meta = json.loads(w["meta_json"].tobytes())
+        delivered = complete["report"]
+        expected = dict(
+            kind="self_play_done",
+            epoch=meta["epoch"],
+            model_round=meta["model_round"],
+            model_rounds=meta["model_rounds"],
+            evals_spent=meta["evals"],
+            games_count=len(w["games"]),
+            rows_count=meta["rows"],
+        )
+        for k, v in expected.items():
+            if delivered.get(k) != v:
+                raise ValueError(
+                    f"Hub {k}={delivered.get(k)!r}, uploaded shard expects {v!r}"
+                )
+        signature = json.loads(delivered["signature_json"])
+        for k in (
+            "game_name",
+            "arch",
+            "depth",
+            "d_model",
+            "continual",
+            "tau_play",
+            "model_round",
+        ):
+            if signature.get(k) != meta[k]:
+                raise ValueError(f"Hub signature {k} differs from uploaded shard")
+        if signature.get("n_evals_full") != 32:
+            raise ValueError("Hub signature differs from the leased full-search budget")
 
 
 def main():
@@ -204,6 +247,7 @@ def main():
             capture_output=True,
             check=True,
         ).stdout
+        validate_delivery(details, upload)
         a.out.write_bytes(upload)
 
 
