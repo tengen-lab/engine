@@ -80,7 +80,8 @@ impl Cuda {
     pub fn open(device: usize, path: &Path) -> Result<Self> {
         let ctx = ContextHandle::create(device)?;
         let bound = ctx.enter()?;
-        let mut model = Model::load(path, Precision::Float16)?;
+        // Compute weight-derived rotation angles in float32 before packing matrix operands.
+        let mut model = Model::load(path, Precision::Float32)?;
         require_supported(&model)?;
         let common = ctx.module(include_str!("../kernels/actor.ptx"))?;
         let mut kernels = HashMap::new();
@@ -109,6 +110,7 @@ impl Cuda {
         let module = ctx.module(code)?;
         kernels.insert(name, ctx.kernel(module, name)?);
         if ctx.sm >= 75 {
+            kernels.insert("wide_gemm", ctx.kernel(module, "wide_gemm")?);
             kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
         }
         let weights = DeviceWeights::new(&ctx, &model.weights)?;
@@ -194,7 +196,9 @@ impl Cuda {
                     if c % 8 != 0 || k % 8 != 0 {
                         launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k,self.half[i]);
                     } else {
-                        if ctx.sm >= 75 {
+                        if ctx.sm >= 75 && c >= 512 {
+                            launch!("wide_gemm",[rows.div_ceil(64) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
+                        } else if ctx.sm >= 75 {
                             launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         } else {
                             launch!("simt",[rows.div_ceil(16) as u32,c.div_ceil(16) as u32,1],[16,16,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
@@ -211,9 +215,11 @@ impl Cuda {
                 } => {
                     launch!("residual",g,THREADS,0;out,inp(0),inp(1),if modulated{inp(2)}else{0},len,r,c,start,src(1).rows,low)
                 }
-                Op::Modulate => launch!("modulate",g,THREADS,0;out,inp(0),inp(1),len,r,c),
+                Op::Modulate { gain } => {
+                    launch!("modulate",grid(rows,4),WARPS,0;out,inp(0),inp(1),f(gain),rows,r,c)
+                }
                 Op::Silu | Op::SwiGlu => {
-                    launch!("activation",g,THREADS,0;out,inp(0),len,c,matches!(node.op,Op::SwiGlu))
+                    launch!("activation",[c.div_ceil(256) as u32,rows as u32,1],[128,1,1],0;out,inp(0),rows,c,matches!(node.op,Op::SwiGlu))
                 }
                 Op::Rope {
                     q,
@@ -224,7 +230,7 @@ impl Cuda {
                     launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads)
                 }
                 Op::Attention { heads } if ctx.sm >= 75 => {
-                    launch!("tiled_attention",[n as u32,heads as u32,r.div_ceil(16) as u32],[128,1,1],0;out,inp(0),n,r,c,heads)
+                    launch!("tiled_attention",[n as u32,heads as u32,r.div_ceil(32) as u32],[256,1,1],0;out,inp(0),n,r,c,heads)
                 }
                 Op::Attention { heads } => {
                     launch!("attention",[n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),n,r,c,heads)
@@ -271,11 +277,7 @@ impl Inference for Cuda {
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
         validate(batch, tau)?;
         let _bound = self.ctx.enter()?;
-        let mut all = Output {
-            log_pi: Vec::with_capacity(batch.legal.len()),
-            value: Vec::with_capacity(batch.n),
-            draw: Vec::with_capacity(batch.n),
-        };
+        let mut all = Output::default();
         for start in (0..batch.n).step_by(256) {
             let n = (batch.n - start).min(256);
             if self.scratch.as_ref().is_none_or(|s| s.capacity < n) {
@@ -295,9 +297,13 @@ impl Inference for Cuda {
                 &batch.legal[start * N_ACTIONS..end * N_ACTIONS],
                 tau,
             )?;
-            all.log_pi.extend(out.log_pi);
-            all.value.extend(out.value);
-            all.draw.extend(out.draw);
+            if start == 0 {
+                all = out;
+            } else {
+                all.log_pi.extend(out.log_pi);
+                all.value.extend(out.value);
+                all.draw.extend(out.draw);
+            }
         }
         Ok(all)
     }
