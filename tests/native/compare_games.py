@@ -195,8 +195,11 @@ def test_metrics(ref, candidate, iterations, alpha, seed):
     adjusted = holm({k: v["p"] for k, v in result.items()})
     for k, row in result.items():
         row.update(holm_p=adjusted[k], reject=adjusted[k] <= alpha)
+    minimum_p = (2 if nx == ny else 1) / len(perms) if exact else 1 / (len(perms) + 1)
     return dict(
         metrics=result,
+        minimum_attainable_p=minimum_p,
+        can_reject_at_this_resolution=minimum_p * len(result) <= alpha,
         exact=exact,
         permutations=len(perms),
         alpha=alpha,
