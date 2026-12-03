@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from safetensors.torch import load, load_file, save_file
+from safetensors.torch import load, load_file, save
 import torch
 
 
@@ -41,10 +41,19 @@ def save_actor_weights(path, model, game, arm, cfg):
         dtype = torch.bfloat16 if tensor.is_floating_point() else tensor.dtype
         tensors[name] = tensor.detach().to(device="cpu", dtype=dtype, copy=True).contiguous()
     metadata = dict(format="tengen-actor-1", game=game, arm=arm, config=json.dumps(asdict(cfg), allow_nan=False))
+    # The library serializes metadata from a hash map. Canonicalize the small header
+    # so publishing identical weights twice preserves the Hub artifact fingerprint.
+    encoded = memoryview(save(tensors, metadata=metadata))
+    payload = 8 + int.from_bytes(encoded[:8], "little")
+    header = json.dumps(json.loads(bytes(encoded[8:payload])), sort_keys=True, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 8)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp:
         temp = Path(tmp.name)
-    try:
-        save_file(tensors, temp, metadata=metadata)
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
+        try:
+            tmp.write(len(header).to_bytes(8, "little"))
+            tmp.write(header)
+            tmp.write(encoded[payload:])
+            tmp.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
