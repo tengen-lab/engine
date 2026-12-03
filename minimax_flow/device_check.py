@@ -43,18 +43,22 @@ def observe(game, states, out, tau, precision):
     ctx[2] = seen
 
 
-def tolerance(delta, cfg):
+def tolerance(delta, cfg, precision=None):
     # Forward differences can occur at both endpoints; gamma_n covers a float32
     # dot product of the widest layer followed by residual additions across depth.
     eps = np.finfo(np.float32).eps
     n = max(cfg.d_model * 4, cfg.depth) + cfg.depth
-    return 2 * delta + n * eps / (1 - n * eps)
+    # Two devices on opposite sides of a rounding midpoint can select adjacent values.
+    # For a signed network value in [-1, 1] their spacing is at most eps(dtype)/2.
+    spacing = torch.finfo(precision).eps / 2 if precision in (torch.float16, torch.bfloat16) else 0.0
+    return max(2 * delta, spacing) + n * eps / (1 - n * eps)
 
 
 @torch.no_grad()
 def check_device(samples, model, cfg):
     start = perf_counter()
     model.eval()
+    measured, comparisons = {}, []
     for tok, mask, tau, precision, log_pi, value in samples:
         inputs = torch.from_numpy(tok)[None], torch.from_numpy(mask)[None]
         kw = dict(tau=tau)
@@ -72,9 +76,13 @@ def check_device(samples, model, cfg):
                 ref, calibrated = ref[mask], calibrated[mask]
             delta = float(np.max(np.abs(ref - calibrated)))
             diff = float(np.max(np.abs(ref - actual)))
-            tol = tolerance(delta, cfg)
-            if not np.isfinite(diff) or not np.isfinite(tol) or diff > tol:
-                raise DeviceCheckFailed(
-                    f"device_self_check_failed {key} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}"
-                )
+            measured[precision] = max(measured.get(precision, 0.0), delta)
+            comparisons.append((key, precision, diff))
+    for key, precision, diff in comparisons:
+        delta = measured[precision]
+        tol = tolerance(delta, cfg, precision)
+        if not np.isfinite(diff) or not np.isfinite(tol) or diff > tol:
+            raise DeviceCheckFailed(
+                f"device_self_check_failed {key} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}"
+            )
     return perf_counter() - start

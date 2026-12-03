@@ -1,6 +1,9 @@
 """Typed wire representation of completed self-play games."""
 
+import ast
 import json
+import math
+import struct
 import zipfile
 
 import numpy as np
@@ -98,7 +101,41 @@ def limits(game, cfg, target):
 
 
 def read_shard(path, game, cfg, target):
+    try:
+        return _read_shard(path, game, cfg, target)
+    except (struct.error, NotImplementedError, EOFError) as exc:
+        raise zipfile.BadZipFile(f"unreadable shard directory: {exc}") from exc
+    except (KeyError, RecursionError, UnicodeError, OverflowError, TypeError) as exc:
+        raise ValueError(f"invalid schema-2 record: {exc}") from exc
+
+
+def _read_shard(path, game, cfg, target):
     spent, caps = limits(game, cfg, target)
+    # NumPy writes a comment-free single-disk archive. Bound the central directory
+    # before ZipFile constructs one ZipInfo object per member, including ZIP64.
+    with open(path, "rb") as raw:
+        end = raw.seek(0, 2)
+        if end < 22:
+            raise zipfile.BadZipFile("truncated zip directory")
+        raw.seek(-22, 2)
+        marker, disk, cd_disk, _, entries, cd_size, offset, comment = struct.unpack("<4s4H2IH", raw.read(22))
+        if marker != b"PK\x05\x06" or comment or disk or cd_disk:
+            raise zipfile.BadZipFile("invalid end of zip directory")
+        directory_end = end - 22
+        if offset == 0xFFFFFFFF or entries == 0xFFFF or cd_size == 0xFFFFFFFF:
+            if end < 98:
+                raise zipfile.BadZipFile("truncated ZIP64 directory")
+            raw.seek(-42, 2)
+            marker, _, pos, _ = struct.unpack("<4sIQI", raw.read(20))
+            if marker != b"PK\x06\x07" or pos > end - 98:
+                raise zipfile.BadZipFile("invalid ZIP64 locator")
+            directory_end = pos
+            raw.seek(pos)
+            marker, _, _, _, _, _, _, entries, cd_size, offset = struct.unpack("<4sQ2H2I4Q", raw.read(56))
+            if marker != b"PK\x06\x06":
+                raise zipfile.BadZipFile("invalid ZIP64 directory")
+        if entries != len(DTYPES) or cd_size > len(DTYPES) * 256 or offset + cd_size != directory_end:
+            raise ValueError("central directory exceeds schema bounds")
     with zipfile.ZipFile(path) as z:
         names = [k + ".npy" for k in DTYPES]
         infos = z.infolist()
@@ -107,21 +144,42 @@ def read_shard(path, game, cfg, target):
         if sum(i.file_size for i in infos) > sum(caps.values()):
             raise ValueError("archive total exceeds task limit")
         for i in infos:
+            if not 0 <= i.header_offset < offset:
+                raise zipfile.BadZipFile("invalid member offset")
             if i.file_size > caps[i.filename[:-4]]:
                 raise ValueError(f"{i.filename} exceeds task limit ({i.file_size} bytes)")
+            if i.compress_type != zipfile.ZIP_STORED or i.flag_bits & ~0x808:
+                raise ValueError("unexpected member compression or ZIP flags")
         arrays = {}
         for k, dt in DTYPES.items():
             with z.open(k + ".npy") as member:
-                if np.lib.format.read_magic(member) != (1, 0):
+                prefix = member.read(10)
+                if len(prefix) != 10 or prefix[:8] != b"\x93NUMPY\x01\x00":
                     raise ValueError(f"invalid NPY version for {k}")
-                shape, fortran, actual = np.lib.format.read_array_header_1_0(member, max_header_size=1024)
-                if actual != dt or len(shape) != 1 or shape[0] < 0 or fortran:
-                    raise ValueError(f"invalid dtype or dimensions for {k}")
+                header_size = int.from_bytes(prefix[8:], "little")
+                if header_size > 1024:
+                    raise ValueError(f"oversized NPY header for {k}")
+                try:
+                    desc = ast.literal_eval(member.read(header_size).decode("ascii").strip())
+                except (SyntaxError, RecursionError) as exc:
+                    raise ValueError(f"invalid NPY header for {k}") from exc
+                if (
+                    not isinstance(desc, dict)
+                    or desc.get("descr") != np.lib.format.dtype_to_descr(dt)
+                    or desc.get("fortran_order") is not False
+                ):
+                    raise ValueError(f"invalid dtype or storage order for {k}")
+                shape = desc.get("shape")
+                if type(shape) is not tuple or len(shape) != 1 or type(shape[0]) is not int or shape[0] < 0:
+                    raise ValueError(f"invalid dimensions for {k}")
                 size = shape[0] * dt.itemsize
                 if size != z.getinfo(k + ".npy").file_size - member.tell():
                     raise ValueError(f"invalid byte count for {k}")
                 arrays[k] = np.frombuffer(member.read(), dtype=dt)
-    meta = json.loads(arrays.pop("meta_json").tobytes())
+    try:
+        meta = json.loads(arrays.pop("meta_json").tobytes())
+    except RecursionError as exc:
+        raise ValueError("nested shard metadata") from exc
     if type(meta) is not dict or meta.get("schema_version") != 2:
         raise ValueError("expected schema_version 2")
     for arr in (arrays["policies"], arrays["steps"]["value"], arrays["steps"]["weight"]):
@@ -130,7 +188,11 @@ def read_shard(path, game, cfg, target):
     for k in ("actor_id", "game_name", "arch"):
         if type(meta[k]) is not str:
             raise ValueError(f"invalid {k}")
-    if type(meta["tau_play"]) not in (int, float) or not np.isfinite(meta["tau_play"]) or meta["tau_play"] < 0:
+    if (
+        type(meta["tau_play"]) not in (int, float)
+        or not 0 <= meta["tau_play"] <= np.finfo(float).max
+        or not math.isfinite(meta["tau_play"])
+    ):
         raise ValueError("invalid tau_play")
     if type(meta["model_rounds"]) is not list or any(type(r) is not int for r in meta["model_rounds"]):
         raise ValueError("invalid round inventory")

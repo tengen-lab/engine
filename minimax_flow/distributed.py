@@ -386,6 +386,7 @@ def ingest_shards_for_round(
                 tau_play=cfg.tau_play_start if lease else meta["tau_play"],
                 rng=rng,
             )
+            verdict["max_numeric_ratio"] = stats.pop("max_numeric_ratio")
             skips = stats.pop("duplicates")
             numeric_error = stats.pop("numeric_error")
             if meta["n_trajs_added"] != len(batches) + skips or meta["rows"] != stats.pop("rows_submitted"):
@@ -432,6 +433,7 @@ def ingest_shards_for_round(
         _append_jsonl(
             spool.consumed_log,
             dict(
+                max_numeric_ratio=verdict.get("max_numeric_ratio"),
                 shard=path.name,
                 round_consumed=current_round,
                 model_round=meta["model_round"],
@@ -444,7 +446,7 @@ def ingest_shards_for_round(
         path.unlink()
     for filename, v in verdicts.items():
         if v["outcome"] not in ("deferred", "ingested"):
-            _quarantine_shard(spool, spool.incoming_dir / filename, v["reason_code"], {"detail": v["reason"]})
+            _quarantine_shard(spool, spool.incoming_dir / filename, v["reason_code"], {"detail": v["reason"], "max_numeric_ratio":v.get("max_numeric_ratio")})
     out.update(
         shard_verdicts=list(verdicts.values()),
         new_traj_counter=traj_counter,

@@ -1,5 +1,6 @@
 import json
 import math
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -459,3 +460,134 @@ class ShardChecks(unittest.TestCase):
                     break
             self.assertGreaterEqual(total, 4)
             print(f"[official rules] {name} natural_duplicates={duplicate}/{total}")
+
+    def test_random_record_damage_is_bounded(self):
+        import resource
+        from time import perf_counter
+
+        actor = self.worker(budget=72)
+        path = actor.run_one_shard()
+        while True:
+            with np.load(path, allow_pickle=False) as z:
+                source = dict(z)
+            if len(source["games"]):
+                break
+            path.unlink()
+            path = actor.run_one_shard()
+        original = path.read_bytes()
+        buf = np.random.default_rng(1341)
+        start = perf_counter()
+        base_mem = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        longest = 0.0
+        counts = []
+        for kind in ("file", "array"):
+            rejected = accepted = 0
+            for _ in range(2048):
+                t = perf_counter()
+                try:
+                    if kind == "file":
+                        changed = bytearray(original)
+                        idx = int(buf.integers(len(changed)))
+                        changed[idx] ^= int(buf.integers(1, 256))
+                        path.write_bytes(changed)
+                    else:
+                        key = str(buf.choice(list(source)))
+                        array = source[key].copy()
+                        if not array.size:
+                            continue
+                        view = array.view(np.uint8)
+                        idx = int(buf.integers(len(view)))
+                        view[idx] ^= int(buf.integers(1, 256))
+                        np.savez(path, **{**source, key: array})
+                    _, arrays = read_shard(path, self.game, self.cfg, 72)
+                    rounds = arrays["rounds"]
+                    if np.any((rounds != -1) & (rounds != 1)):
+                        raise ValueError("round absent from lease")
+                    _, _, _, st = verify_games(
+                        arrays,
+                        self.game,
+                        self.cfg,
+                        lambda _: actor.model,
+                        {},
+                        check_level="normal",
+                        tau_play=0.35,
+                        rng=buf,
+                    )
+                    if st["numeric_error"]:
+                        rejected += 1
+                    else:
+                        accepted += 1
+                except (ValueError, zipfile.BadZipFile):
+                    rejected += 1
+                longest = max(longest, perf_counter() - t)
+            self.assertGreater(rejected, 0)
+            counts.append((kind, rejected, accepted))
+        peak_delta = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base_mem
+        unit = 1024 * 1024 if sys.platform == "darwin" else 1024
+        print(
+            f"[damage] {counts} elapsed={perf_counter() - start:.3f}s max_case={longest:.4f}s peak_RSS_change={peak_delta / unit:.2f}MiB"
+        )
+        for payload in (
+            b"{}",
+            b'{"schema_version":2,"tau_play":' + b"9" * 1500 + b"}",
+            b"[" * 1500 + b"0" + b"]" * 1500,
+        ):
+            np.savez(path, **{**source, "meta_json": np.frombuffer(payload, np.uint8)})
+            with self.assertRaises(ValueError):
+                read_shard(path, self.game, self.cfg, 72)
+
+    def test_partially_inconsistent_searches(self):
+        from minimax_flow.shard_verification import unpack_games, SearchTree
+        from small_exact.py_gumbel import _compute_v_mix_and_completed, _softmax_list
+
+        rng = np.random.default_rng(821)
+        cfg = self.cfg
+        cfg.n_evals_full = 4
+        cfg.p_full_search = 1.0
+        actor = self.worker(budget=680)
+        path = actor.run_one_shard()
+        _, base = read_shard(path, self.game, cfg, 680)
+        candidates = []
+        index = offset = full = 0
+        seen = set()
+        for steps, *_, digest in unpack_games(base, self.game, cfg):
+            unique = digest not in seen
+            seen.add(digest)
+            for _, st, _, _, mode, precision, edges, _, pi, inner, value, _ in steps:
+                if mode and unique:
+                    full += 1
+                    tree = SearchTree(self.game, cfg, st, edges, cfg.n_evals_full)
+                    root = tree.nodes[0]
+                    if any(root.visits) and not all(root.visits):
+                        lp, raw, _, _ = forward(self.game, cfg, actor.model, [st], precision)[0]
+                        root.logits, root.pi_prior, root.v_raw = lp.tolist(), _softmax_list(lp.tolist()), raw
+                        root.q_sum = [n * (0.45 if k % 2 else -0.45) for k, n in enumerate(root.visits)]
+                        vm, predicted, _ = _compute_v_mix_and_completed(root, cfg.c_visit, cfg.c_scale, False)
+                        if abs(vm - value) > 0.05:
+                            candidates.append((index, offset, np.array(predicted), vm))
+                index += 1
+                offset += len(pi) + len(inner)
+        for rate in (0.05, 0.10):
+            changed_n = math.ceil(rate * full)
+            stats = []
+            mixed = alarms = None
+            c = 0.0
+            for trial in range(64):
+                arr = {**base, "steps": base["steps"].copy(), "policies": base["policies"].copy()}
+                for n in rng.choice(len(candidates), changed_n, replace=False):
+                    idx, pos, pi, v = candidates[n]
+                    arr["steps"]["value"][idx] = v
+                    arr["policies"][pos : pos + len(pi)] = pi
+                _, _, verdict, s = verify_games(
+                    arr, self.game, cfg, lambda _: actor.model, {}, check_level="normal", tau_play=0.35, rng=rng
+                )
+                stats.append(s["numeric_error"] is not None)
+                c = max(c, 0.0) + verdict["log_e"]
+                if c >= math.log(1e6) and alarms is None:
+                    alarms = trial + 1
+                    mixed = alarms - sum(stats)
+            self.assertGreater(sum(stats), 0)
+            self.assertIsNotNone(alarms)
+            print(
+                f"[partial] changed={changed_n}/{full} rate={rate:.0%} rejected={sum(stats)}/64 threshold={alarms} accepted_before_threshold={mixed}"
+            )

@@ -304,6 +304,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     def _added(key: str) -> float:
         return last[key] - prev.get(key, 0)
 
+    for verdict in res["shard_verdicts"]:
+        print(f"[shard_verdict] {json.dumps(verdict)}",flush=True)
     return {
         "new_round": int(res["completed_rounds"]),
         "evals_added": int(last["ingested_evals"]) + int(last["local_sp_evals"]),

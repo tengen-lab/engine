@@ -36,11 +36,13 @@ _numeric = ContextVar("shard_numeric_discrepancies")
 
 def close(actual, expected, measured, cfg, field, *, factor=1.0):
     d = float(np.max(np.abs(np.asarray(actual) - np.asarray(expected))))
-    tol = tolerance(measured, cfg) * factor
-    if not d <= tol:
-        errors = _numeric.get()
-        if not errors:
-            errors.append(f"{field}: difference={d:.8g}, measured={measured:.8g}, tolerance={tol:.8g}")
+    measurement = _numeric.get()
+    tol = tolerance(measured, cfg, measurement["precision"]) * factor
+    ratio = float(d / tol)
+    if ratio > measurement["max_ratio"] or not np.isfinite(ratio):
+        measurement["max_ratio"] = ratio
+        if not d <= tol:
+            measurement["reason"] = f"{field}: difference={d:.8g}, measured={measured:.8g}, tolerance={tol:.8g}"
 
 
 @torch.no_grad()
@@ -85,7 +87,7 @@ def p_to_e(p):
 def checked_policy(values, mask):
     require(
         len(values) == int(mask.sum())
-        and np.all(values >= 0)
+        and np.all((values >= 0) & (values <= 1))
         and abs(float(values.sum(dtype=np.float64)) - 1) <= 2 * np.finfo(np.float32).eps,
         "policy has incorrect legal support or mass",
     )
@@ -375,7 +377,7 @@ def unpack_games(arrays, game, cfg):
 
 
 def verify_games(arrays, game, cfg, load_model, recent, *, check_level, tau_play, rng):
-    errors = []
+    errors = {"max_ratio": 0.0, "reason": None}
     token = _numeric.set(errors)
     try:
         return _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, rng, errors)
@@ -395,6 +397,10 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
             root_outputs.update(
                 zip([i for i, _ in chunk], forward(game, cfg, model, [st for _, st in chunk], precision))
             )
+    shard_delta = {}
+    for i, (_, _, _, delta) in root_outputs.items():
+        precision = all_steps[i][5]
+        shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
     new_steps = set()
     seen = set()
     offset = 0
@@ -403,11 +409,14 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
             new_steps.update(range(offset, offset + len(steps)))
             seen.add(digest)
         offset += len(steps)
-    selected = set()
-    for full in (True, False):
-        candidates = [i for i, s in enumerate(all_steps) if i in new_steps and bool(s[4]) == full]
-        count = min(len(candidates), 4 if check_level == "high" else 1)
-        selected.update(rng.choice(candidates, count, replace=False).tolist())
+    full_steps = sorted(i for i in new_steps if all_steps[i][4])
+    fast_steps = sorted(i for i in new_steps if not all_steps[i][4])
+    multiplier = 4 if check_level == "high" else 1
+    research = set(rng.choice(full_steps, min(multiplier, len(full_steps)), replace=False).tolist())
+    fast_sample = set(rng.choice(fast_steps, min(multiplier, len(fast_steps)), replace=False).tolist())
+    audit_count = min(len(full_steps), multiplier * max(4, math.ceil(len(full_steps) / 16)))
+    remainder = sorted(set(full_steps) - research)
+    audited = research | set(rng.choice(remainder, audit_count - len(research), replace=False).tolist())
     batches, p_values, outcomes, digests = [], [], Counter(), []
     verified = roots = index = 0
     lengths, ends = [], []
@@ -416,7 +425,9 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
         include = index in new_steps
         sl = _new_sp_slot(steps[0][1], steps[0][3])
         for r, st, act, ply, mode, precision, edges, inode, sparse, inner, value, weight in steps:
-            lp, raw, draw, delta = root_outputs[index]
+            lp, raw, draw, _ = root_outputs[index]
+            delta = shard_delta[precision]
+            errors["precision"] = getattr(torch, precision)
             mask = game.legal_mask(st)
             model = load_model(r)
             work = kl = 0.0
@@ -453,7 +464,7 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
                         ipi = checked_policy(inner, imask)
                     subset = sparse.astype(float)
                     identifiable = tree.root_estimate(subset, value, (lp, raw, draw, delta))
-                    if index in selected or not identifiable:
+                    if index in audited or not identifiable:
                         delta = tree.complete(model, (lp, raw, draw, delta), precision)
                         predicted, pred_pi, _ = _compute_v_mix_and_completed(
                             root, cfg.c_visit, cfg.c_scale, cfg.use_proof_bounds
@@ -472,12 +483,12 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
                     work = _compute_root_ews_log_work(tree, subset, value)
                     pos = subset > 1e-8
                     kl = np.clip(np.sum(subset[pos] * (np.log(subset[pos]) - lp[pos])), 0, 5)
-                    if index in selected:
+                    if index in research:
                         p_values.append(search_p(game, cfg, model, st, act, pi, value, rng, precision))
             else:
                 require(len(edges) == 0, "fast move contains search tree")
                 verified += int(include)
-                if index in selected:
+                if index in fast_sample:
                     p = fast_p(game, cfg, st, act, ply, lp, tau_play, rng, delta)
                     if p is not None:
                         p_values.append(p)
@@ -527,7 +538,7 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
     ]
     evidence = [p_to_e(p) for p in p_values]
     if new_steps:
-        evidence.append(50.0 if errors else 0.5 / 0.99)
+        evidence.append(50.0 if errors["reason"] else 0.5 / 0.99)
     log_e = math.log(sum(evidence) / len(evidence)) if evidence else None
     return (
         batches,
@@ -540,7 +551,8 @@ def _verify_games(arrays, game, cfg, load_model, recent, check_level, tau_play, 
             sp_fast_steps=fast_steps,
             rows_submitted=rows_submitted,
             duplicates=skips,
-            numeric_error=errors[0] if errors else None,
+            numeric_error=errors["reason"],
+            max_numeric_ratio=errors["max_ratio"],
             sp_lengths=lengths,
             sp_end_pieces=ends,
             sp_lt60=sum(n < 60 for n in lengths),

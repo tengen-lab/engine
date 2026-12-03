@@ -51,7 +51,7 @@ async fn download_shard(
 }
 
 fn corrupt_shard(sh: &ShardInput) -> ShardVerdict {
-    ShardVerdict { shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Rejected, reason_code: Some(RejectReason::Corrupt), games_skipped: 0,
+    ShardVerdict { max_numeric_ratio: None, shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Rejected, reason_code: Some(RejectReason::Corrupt), games_skipped: 0,
         reason: Some("Shard bytes do not match the declared file".into()), log_e: None,
         evals_verified: 0, games_verified: 0, outcomes: Vec::new() }
 }
@@ -1023,7 +1023,7 @@ impl RuntimeDriver for RustRolloutDriver {
                 .map(|ar| !ar.is_empty())
                 .unwrap_or(false);
             if is_valid_zip {
-                shard_verdicts.push(ShardVerdict { shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Ingested, reason_code: None, games_skipped: 0,
+                shard_verdicts.push(ShardVerdict { max_numeric_ratio: None, shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Ingested, reason_code: None, games_skipped: 0,
                     reason: None, log_e: None, evals_verified: sh.evals_spent as u64, games_verified: sh.games_count as u64, outcomes: Vec::new() });
                 evals_added += sh.evals_spent;
                 games_added += sh.games_count;

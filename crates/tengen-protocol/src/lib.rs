@@ -141,6 +141,7 @@ pub enum EvalOutcome {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShardVerdict {
+    pub max_numeric_ratio: Option<f64>,
     pub shard_id: String,
     pub outcome: ShardOutcome,
     pub reason_code: Option<RejectReason>,
