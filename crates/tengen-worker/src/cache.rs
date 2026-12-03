@@ -61,6 +61,24 @@ fn cache_blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     cache_dir.join("blobs").join(prefix).join(clean)
 }
 
+async fn cache_wire(source: &Path, blob: &Path) -> Result<()> {
+    let parent = blob.parent().context("missing blob directory")?;
+    tokio::fs::create_dir_all(parent).await?;
+    match tokio::fs::hard_link(source, blob).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => {
+            let temp = tempfile::NamedTempFile::new_in(parent)?;
+            tokio::fs::copy(source, temp.path()).await?;
+            match temp.persist_noclobber(blob) {
+                Ok(_) => Ok(()),
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e.error.into()),
+            }
+        }
+    }
+}
+
 pub async fn ensure_downloaded(
     client: &Client,
     hub_url: &str,
@@ -70,7 +88,6 @@ pub async fn ensure_downloaded(
     expected_size: Option<u64>,
     dest_path: &Path,
 ) -> Result<(String, u64)> {
-    let _clock = crate::telemetry::timer("download");
     let size_limit = expected_size.context("missing artifact size")?;
     let digest = expected_sha256.context("missing artifact SHA-256")?;
     anyhow::ensure!(
@@ -80,27 +97,37 @@ pub async fn ensure_downloaded(
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    if let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) {
-        let blob = cache_blob_path(cache_dir, expected);
-        if blob.exists() {
-            let (got_sha, size) = sha256_file(&blob).await?;
-            if got_sha.eq_ignore_ascii_case(expected.trim()) {
-                if size != size_limit {
-                    return Err(
-                        crate::artifacts::Corrupt("cached size differs from lease".into()).into(),
-                    );
-                }
-                tokio::fs::copy(&blob, dest_path).await?;
-                crate::telemetry::bytes("download_bytes",0);
-                return Ok((got_sha, size));
-            }
-            let _ = tokio::fs::remove_file(&blob).await;
+    let blob = cache_blob_path(cache_dir, digest);
+    if blob.exists() {
+        let _cache_clock = crate::telemetry::timer("cache_read");
+        let temp =
+            tempfile::tempdir_in(dest_path.parent().context("missing task input directory")?)?;
+        let input = temp.path().join("wire");
+        if tokio::fs::hard_link(&blob, &input).await.is_err() {
+            tokio::fs::copy(&blob, &input).await?;
         }
+        let (got_sha, size) = sha256_file(&input).await?;
+        if got_sha.eq_ignore_ascii_case(digest) {
+            if size != size_limit {
+                return Err(
+                    crate::artifacts::Corrupt("cached size differs from lease".into()).into(),
+                );
+            }
+            tokio::fs::rename(input, dest_path).await?;
+            crate::telemetry::bytes("cache_hit_bytes", size);
+            crate::telemetry::bytes("download_bytes", 0);
+            crate::telemetry::add("download", 0.);
+            return Ok((got_sha, size));
+        }
+        let _ = tokio::fs::remove_file(&blob).await;
     }
 
     let url = resolve_hub_or_signed_url(hub_url, raw_url);
     let tmp_path = dest_path.with_added_extension("download.partial");
-    let result = connection::retry(|| download_once(client, &url, &tmp_path, size_limit)).await;
+    let result = {
+        let _network_clock = crate::telemetry::timer("download");
+        connection::retry(|| download_once(client, &url, &tmp_path, size_limit)).await
+    };
     let (got_sha, size) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -116,24 +143,8 @@ pub async fn ensure_downloaded(
         }
         .into());
     }
-    crate::telemetry::bytes("download_bytes",size);
-    let blob = cache_blob_path(cache_dir, &got_sha);
-    if let Some(p) = blob.parent() {
-        tokio::fs::create_dir_all(p).await?;
-    }
-    match tokio::fs::hard_link(&tmp_path, &blob).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => {
-            let temp = tempfile::NamedTempFile::new_in(blob.parent().unwrap())?;
-            tokio::fs::copy(&tmp_path, temp.path()).await?;
-            match temp.persist_noclobber(&blob) {
-                Ok(_) => {}
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.error.into()),
-            }
-        }
-    }
+    crate::telemetry::bytes("download_bytes", size);
+    cache_wire(&tmp_path, &blob).await?;
     tokio::fs::rename(&tmp_path, dest_path).await?;
     Ok((got_sha, size))
 }
@@ -190,7 +201,9 @@ pub async fn upload_artifact(
     kind: ArtifactKind,
     local_path: &Path,
 ) -> Result<()> {
-    if let Ok(m)=local_path.metadata(){crate::telemetry::bytes("upload_raw_bytes",m.len());}
+    if let Ok(m) = local_path.metadata() {
+        crate::telemetry::bytes("upload_raw_bytes", m.len());
+    }
     let wire = if kind == ArtifactKind::Report {
         anyhow::ensure!(
             local_path.metadata()?.len() <= 20 * 1024 * 1024,
@@ -217,8 +230,15 @@ pub async fn upload_wire(
     local_path: &Path,
 ) -> Result<()> {
     let (sha256, size_bytes) = sha256_file(local_path).await?;
-    if kind == ArtifactKind::Shard { anyhow::ensure!(size_bytes <= crate::artifacts::SHARD_WIRE_LIMIT, "shard exceeds 256 MiB"); }
-    if kind == ArtifactKind::Resume { anyhow::ensure!(size_bytes <= 4 << 30, "resume exceeds 4 GiB"); }
+    if kind == ArtifactKind::Shard {
+        anyhow::ensure!(
+            size_bytes <= crate::artifacts::SHARD_WIRE_LIMIT,
+            "shard exceeds 256 MiB"
+        );
+    }
+    if kind == ArtifactKind::Resume {
+        anyhow::ensure!(size_bytes <= 4 << 30, "resume exceeds 4 GiB");
+    }
     let grant_url = format!(
         "{}/api/v1/tasks/{lease_id}/uploads",
         hub_url.trim_end_matches('/')
@@ -232,10 +252,9 @@ pub async fn upload_wire(
     connection::retry(|| upload_once(client, hub_url, api_token, &grant_url, &req, local_path))
         .await?;
     let blob = cache_blob_path(cache_dir, &req.sha256);
-    if let Some(parent) = blob.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    if let Err(error) = cache_wire(local_path, &blob).await {
+        tracing::warn!(%error, "Uploaded artifact could not be cached");
     }
-    let _ = tokio::fs::hard_link(local_path, blob).await;
     Ok(())
 }
 
@@ -271,7 +290,7 @@ async fn upload_once(
     let resp = put.send().await.map_err(retry)?;
     // 412: the object is already there, i.e. an earlier attempt arrived but its response was lost.
     if resp.status().is_success() || resp.status().as_u16() == 412 {
-        crate::telemetry::bytes("upload_bytes",req.size_bytes);
+        crate::telemetry::bytes("upload_bytes", req.size_bytes);
         crate::telemetry::retry_stage(None);
         return Ok(());
     }
@@ -313,6 +332,44 @@ pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn locally_produced_artifact_is_verified_without_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("produced");
+        tokio::fs::write(&source, b"local shard bytes")
+            .await
+            .unwrap();
+        let (digest, size) = sha256_file(&source).await.unwrap();
+        cache_wire(&source, &cache_blob_path(dir.path(), &digest))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(source).await.unwrap();
+        let dest = dir.path().join("input");
+        let m = crate::telemetry::new(None);
+        let result = crate::telemetry::TASK
+            .scope(
+                m.clone(),
+                ensure_downloaded(
+                    &Client::new(),
+                    "http://127.0.0.1:1",
+                    dir.path(),
+                    "/never-requested",
+                    Some(&digest),
+                    Some(size),
+                    &dest,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, (digest, size));
+        assert_eq!(tokio::fs::read(dest).await.unwrap(), b"local shard bytes");
+        let measurement = crate::telemetry::snapshot(&m);
+        assert_eq!(measurement["cache_hit_bytes"], size);
+        assert!(measurement["cache_read"].as_f64().unwrap() > 0.);
+        assert_eq!(measurement["download"], 0.);
+        assert_eq!(measurement["download_bytes"], 0);
+    }
 
     #[test]
     fn test_prune_cache_drops_oldest_first() {

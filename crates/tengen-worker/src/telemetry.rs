@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FIELDS: &str = "wait_before download decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+const FIELDS: &str = "wait_before download cache_read cache_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
 pub type Shared = Arc<Mutex<Record>>;
 pub struct Record {
     started: Instant,
