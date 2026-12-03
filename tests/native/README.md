@@ -40,9 +40,13 @@ python tests/native/fixture.py pack new-fixture new-fixture/cuda-fp16.json new-s
 
 ```sh
 python tests/native/baseline.py "$W" baseline/python-01.npz --lease 1
+python tests/native/client.py --binary target/release/tengen --weights "$W" --lease 1 \
+  --out native/lease-01.npz --report native/delivery-01.json
 python tests/native/compare_games.py --python baseline/*.npz --candidate native/*.npz --report games.json
 python tests/native/verify.py --weights "$W" --device cuda:0 --shards native/*.npz --repeats 2 --report learner.json
 ```
+
+真实客户端用 `join --driver native --roles actor --device cuda:0 --once` 对接本进程的环回 Hub。工具按正式传输格式准备权重，保存客户端实际上传的分片，核对注册与交付的后端名称、轮次、评估数、行数、盘数和签名。CPU 小样本可设 `OMP_NUM_THREADS=1` 运行校验。
 
 默认轮次为 1。若实际租约不同，用 `--round` 和 `--target` 指定租约值。对照默认要求两组提交的每手精度标记均为 float16。`--reference-precision` 和 `--precision` 可指定实际使用的精度。输入为解压后的 schema 3 NPZ。每次运行均读取原件，不消费分片。
 
@@ -60,7 +64,7 @@ python tests/native/verify.py --weights "$W" --device cuda:0 --shards native/*.n
 python -W error tests/native/controls.py --report controls.json
 ```
 
-Mac CPU 上，固定种子短训一张 32 通道的小网络，使用仓库开局库的真实着法和评分。每组生成 16 份单盘棋谱，上限 32 手，每个完整手预算 8。两组独立 Python 对照检查误报。另生成三种完整对局，分别让快步偏向最小合法动作、将完整搜索预算减半、将快步温度从 0.25 提到 20。另三种修改作用在提交文件上，分别翻转搜索值符号、删除树内样本、提前一手结束。删减时同步更新数组长度和偏移，工具要求出现对应的数值或规则拒收原因。默认进程返回码同时覆盖对照通过和六种错误的检出。用 `--out` 可以保留原始棋谱。
+Mac CPU 上，固定种子短训一张 32 通道的小网络，使用仓库开局库的真实着法和评分。每组生成 16 份单盘棋谱，上限 32 手，每个完整手预算 8。两组独立 Python 对照检查误报。另生成三种完整对局，分别让快步偏向最小合法动作、将完整搜索预算减半、将快步温度从 0.25 提到 20。另三种修改作用在提交文件上，分别翻转搜索值符号、删除树内样本、提前一手结束。删减时同步更新数组长度和偏移，工具要求出现对应的数值或规则拒收原因。默认进程返回码同时覆盖对照通过和六种错误的检出。用 `--out` 可以保留原始棋谱。对已上传的原生棋谱运行 `controls.py --mutate-shard native/lease-01.npz --out faults`，可得到符号翻转、缺失树内样本和提前终止三份文件，交给同一学习机复验。
 
 该种子的 Mac CPU 实测中，正常对照 16/16 份通过学习机校验，棋谱指标最小校正 p 为 1。偏置着法和半预算的对应指标校正 p 均为 0.0012，错误温度的 `fast_p` 均匀性校正 p 为 0.00320。价值符号翻转达到容差的 595 倍，另两种坏谱分别因缺少树内样本和未到终局而被拒收。
 
@@ -71,3 +75,5 @@ python tests/native/device_trials.py --fixture new-fixture --cuda cuda-output \
   --weights "$W" --device cuda:0 --profile device-errors.json.gz --report device-trials.json
 python tests/native/device_rates.py device-errors.json.gz --report replay.json
 ```
+
+已发布的逐局面容差及四种故障误差保存在 `data/device-errors.json.gz`。直接运行 `python tests/native/device_rates.py tests/native/data/device-errors.json.gz --report replay.json` 可在 CPU 上复算十万组和精确概率。
