@@ -203,7 +203,7 @@ def container_test(root, official, os_name, image, driver):
         assert played["model_round"] == learned["new_round"] and played["model_rounds"] == [2]
         inside(cli + " doctor --device cpu")
         no_driver = inside(cli + " doctor --device cuda", ok=False)
-        assert "NVIDIA driver" in no_driver and "--device cpu" in no_driver
+        assert "NVIDIA driver not found" in no_driver and "Install or update" in no_driver
         print(
             f"PASS {os_name} signature rejection, damaged package and low-disk rollback, HTTP 426 update and next task",
             flush=True,
