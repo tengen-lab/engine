@@ -107,6 +107,7 @@ pub trait RuntimeDriver: Send + Sync {
     ) -> impl Future<Output = Result<CompletionReport>> + Send {
         async move {
             match &lease.payload {
+                TaskPayload::Import {..} => Err(anyhow!("Use tengen import to supply the source checkpoint")),
                 TaskPayload::SelfPlayBatch { .. } => {
                     self.execute_selfplay(
                         work_dir, client, hub_url, api_token, cache_dir, lease, progress,
@@ -291,7 +292,7 @@ impl PyTorchEngineDriver {
         ))
     }
 
-    async fn invoke_python_runner(&self,task_spec:Value,progress:&watch::Sender<ProgressSample>) -> Result<Value> {
+    pub(crate) async fn invoke_python_runner(&self,task_spec:Value,progress:&watch::Sender<ProgressSample>) -> Result<Value> {
         self.executor.invoke(&self.python_bin,&self.engine_dir,&self.engines,task_spec,progress).await
     }
 

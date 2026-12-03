@@ -251,6 +251,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             &lease,
             shutdown_rx.clone(),
             if one { None } else { Some(&request) },
+            None,
         )).await;
         previous_end=Some(Instant::now());
         if let Some(h)=sampler { h.abort(); }
@@ -260,6 +261,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             Ok(TaskEnd::Failed(e))|Err(e)=>("failed",Some(e.to_string())),
         };
         let (kind,round)=match &lease.payload {
+            tengen_protocol::TaskPayload::Import{round,..}=>("import",round),
             tengen_protocol::TaskPayload::SelfPlayBatch{model_round,..}=>("self_play_batch",model_round),
             tengen_protocol::TaskPayload::LearnRound{target_round,..}=>("learn_round",target_round),
             tengen_protocol::TaskPayload::EvalMilestone{milestone,..}=>("eval_milestone",milestone),
@@ -313,13 +315,13 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     Ok(())
 }
 
-enum TaskEnd {
+pub(crate) enum TaskEnd {
     Completed(Option<TaskLeaseResponse>),
     Failed(anyhow::Error),
     Cancelled(String),
 }
 
-async fn run_leased_task(
+pub(crate) async fn run_leased_task(
     client: &Client,
     cfg: &WorkerConfig,
     node_id: &str,
@@ -327,12 +329,20 @@ async fn run_leased_task(
     lease: &TaskLease,
     mut shutdown: watch::Receiver<bool>,
     next: Option<&TaskLeaseRequest>,
+    import_files: Option<(&Path,Option<&Path>)>,
 ) -> Result<TaskEnd> {
     let (tx, rx) = watch::channel(ProgressSample::default());
     let delivering = AtomicBool::new(false);
     let work = async {
+        let execute=async {
+            if let Some((source,meta))=import_files {
+                crate::import::execute(driver,cfg,client,node_id,lease,source,meta,&tx).await
+            } else {
+                driver.execute_lease(&cfg.work_dir,client,&cfg.hub_url,&cfg.api_token,&cfg.cache_dir,lease,&tx).await
+            }
+        };
         let report = tokio::select! {
-            res=driver.execute_lease(&cfg.work_dir,client,&cfg.hub_url,&cfg.api_token,&cfg.cache_dir,lease,&tx)=>match res {
+            res=execute=>match res {
                 Ok(r)=>r,Err(e)=>return Ok(TaskEnd::Failed(e)),
             },
             _=shutdown.changed()=>return Ok(TaskEnd::Failed(anyhow!("Client stopped while executing task"))),
@@ -426,7 +436,7 @@ async fn heartbeat(
     }
 }
 
-async fn report_fail(
+pub(crate) async fn report_fail(
     client: &Client,
     cfg: &WorkerConfig,
     node_id: &str,

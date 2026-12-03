@@ -39,3 +39,6 @@
 | `--pikafish-bin` | `TENGEN_PIKAFISH_BIN` | Pikafish 可执行文件，`pikafish.nnue` 放在旁边 |
 | `--katago-bin` | `TENGEN_KATAGO_BIN` | KataGo 可执行文件 |
 | `--katago-nets-dir` | `TENGEN_KATAGO_NETS_DIR` | 存放档位表里列出的 KataGo 网络文件，按 SHA-256 校验 |
+### 从现有训练存档继续
+
+管理员按存档中的累计数建立带 `import` 的暂停训练线。创建者使用有学习权限的工作密钥登录，然后运行 `tengen import --run <id> --resume <原始名称_resume.pt>`。同目录应有对应的 `*_meta.json`，文件改名时可用 `--meta <路径>`。客户端在本地核对身份、配方、模型、步数、优化器和回放缓冲后才上传。导入完成后训练线仍暂停，管理员确认后启用，从原轮次的下一轮开始按 Hub 的训练额度学习。

@@ -602,6 +602,9 @@ def execute(task):
     device = _resolve_device(str(task.get("device", "auto")))
     kind = str(task["kind"])
 
+    if kind == "prepare_import":
+        from scripts.hub_import import prepare_import
+        return prepare_import(task,resolve_run_setup(task["run"],task["config_overrides"],torch.device("cpu")))
     if kind == "discard_learning_session":
         session = _active.get().sessions.pop(task["run"]["id"], None)
         if session:

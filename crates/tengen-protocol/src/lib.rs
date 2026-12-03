@@ -191,6 +191,7 @@ pub struct ShardInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskPayload {
+    Import {run: RunSummary, config_overrides: Value, round:i64},
     SelfPlayBatch {
         run: RunSummary,
         model_round: i64,
@@ -315,6 +316,7 @@ pub struct SampleGameRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompletionReport {
+    ImportDone { round:i64, arm:String, seed:i64, samples_per_round:i64, config_overrides:Value },
     SelfPlayDone {
         epoch: i64,
         self_check_sec: f64,

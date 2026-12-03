@@ -1,6 +1,7 @@
 mod artifacts;
 mod telemetry;
 mod executor;
+mod import;
 mod auth;
 mod cache;
 mod config;
@@ -44,6 +45,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Attach a validated continual checkpoint to a paused Hub training line
+    Import {
+        #[arg(long)] run: String,
+        #[arg(long)] resume: PathBuf,
+        #[arg(long)] meta: Option<PathBuf>,
+        #[arg(long)] engine_dir: Option<PathBuf>,
+    },
     /// Register & authorize this machine with a Tengen Hub server
     Login {
         /// Central Hub base URL (e.g. https://tengen-hub.example.com or http://127.0.0.1:8787)
@@ -123,6 +131,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(WorkerConfig::default_config_path);
 
     match cli.command {
+        Commands::Import{run,resume,meta,engine_dir} => import::command(&cfg_path,&cli.python,&cli.engines,engine_dir.as_deref(),&run,&resume,meta.as_deref()).await,
         Commands::Login {
             hub,
             token,
