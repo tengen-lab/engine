@@ -99,14 +99,23 @@ def outputs(n, actions):
 
 def generate(a):
     recipe = setup()
-    tok, legal, origins = positions(
-        a.shards, recipe, a.positions, a.seed, a.target, a.round
-    )
+    if a.from_fixture:
+        old, tok, legal, tau = inputs(a.from_fixture)
+        origins = json.loads((a.from_fixture / "positions.json").read_text())
+        seed = old["seed"]
+    else:
+        tok, legal, origins = positions(
+            a.shards, recipe, a.positions, a.seed, a.target, a.round
+        )
+        tau = np.resize(
+            np.array(
+                [1, 1, recipe.cfg.tau_play_start, recipe.cfg.tau_play_start], "<f4"
+            ),
+            len(tok),
+        )
+        seed = a.seed
     model = model_for(recipe, a.weights, "cpu")
     n = len(tok)
-    tau = np.resize(
-        np.array([1, 1, recipe.cfg.tau_play_start, recipe.cfg.tau_play_start], "<f4"), n
-    )
     high, low = outputs(n, legal.shape[1]), outputs(n, legal.shape[1])
     for ix, temp in sample_groups(tau, 4):
         for precision, dest in [("float32", high), ("float16", low)]:
@@ -140,7 +149,7 @@ def generate(a):
             n_cells=tok.shape[1],
             n_actions=legal.shape[1],
             weights_sha256=sha256(a.weights),
-            seed=a.seed,
+            seed=seed,
             torch_version=str(torch.__version__),
             categories={
                 s: sum(s in r["categories"] for r in origins)
@@ -282,7 +291,13 @@ def main():
     s = p.add_subparsers(dest="cmd", required=True)
     gen = s.add_parser("generate")
     gen.add_argument("--weights", required=True, type=Path)
-    gen.add_argument("--shards", required=True, nargs="+", type=Path)
+    source = gen.add_mutually_exclusive_group(required=True)
+    source.add_argument("--shards", nargs="+", type=Path)
+    source.add_argument(
+        "--from-fixture",
+        type=Path,
+        help="reuse the same inputs, temperatures and provenance with new weights",
+    )
     gen.add_argument("--out", required=True, type=Path)
     gen.add_argument("--positions", type=int, default=512)
     gen.add_argument("--seed", type=int, default=9137)
