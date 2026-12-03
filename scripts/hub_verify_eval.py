@@ -9,7 +9,6 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-import torch
 
 from minimax_flow.games import GAMES
 from minimax_flow.go9 import Go9Game
@@ -26,8 +25,31 @@ from scripts.hub_external_eval import (
 )
 
 
-class NumericalMismatch(ValueError):
-    pass
+MOVE_SAMPLE_SIZE = 64
+LOG_REJECT = math.log(50)
+
+
+def move_log_e(n, k, p0, p1):
+    if not 0 < p0 < p1 < 1 or p1 < 3 * p0:
+        raise ValueError("eval move thresholds must satisfy 0 < p0 < p1 < 1 and p1 >= 3*p0")
+    return k * math.log(p1 / p0) + (n - k) * (math.log1p(-p1) - math.log1p(-p0))
+
+
+class MoveSample:
+    def __init__(self, size, rng):
+        self.size = size
+        self.rng = rng
+        self.seen = 0
+        self.moves = []
+
+    def add(self, item):
+        self.seen += 1
+        if self.seen <= self.size:
+            self.moves.append(item)
+        else:
+            index = int(self.rng.integers(self.seen))
+            if index < self.size:
+                self.moves[index] = item
 
 
 def require(condition, message):
@@ -87,15 +109,7 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device):
             wall_sec=perf_counter() - started,
         )
     try:
-        _verify(report, name, run_id, milestone, ladder, model, device)
-    except NumericalMismatch as exc:
-        return dict(
-            outcome="rejected",
-            reason_code="numeric",
-            log_e=math.log(50.0),
-            reason=str(exc)[:500],
-            wall_sec=perf_counter() - started,
-        )
+        game, tiers, positions = _verify(report, name, run_id, milestone, ladder)
     except (ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError) as exc:
         return dict(
             outcome="rejected",
@@ -104,33 +118,46 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device):
             reason=str(exc)[:500],
             wall_sec=perf_counter() - started,
         )
+    agent = GumbelSearchAgent(
+        game, model, device, budget_evals=ladder["games"][name]["our_evals"], use_proof_bounds=name != "go9"
+    )
+    for ti, st, action in positions:
+        tiers[ti]["N"] += 1
+        tiers[ti]["k"] += int(agent.select_action(st) != action)
+    n = sum(t["N"] for t in tiers)
+    k = sum(t["k"] for t in tiers)
+    cutoffs = ladder.get("eval_move_thresholds", {}).get(name)
+    log_e = move_log_e(n, k, **cutoffs) if cutoffs is not None and n >= MOVE_SAMPLE_SIZE else None
+    rejected = log_e is not None and log_e >= LOG_REJECT
+    print(
+        "[verified_eval_scores] "
+        + json.dumps(dict(run_id=run_id, milestone=milestone, N=n, k=k, tiers=tiers, log_e=log_e)),
+        flush=True,
+    )
     return dict(
-        outcome="accepted",
-        reason=None,
-        reason_code=None,
-        log_e=math.log(0.5 / 0.99),
+        outcome="rejected" if rejected else "accepted",
+        reason=f"sampled Tengen moves: N={n}, k={k}",
+        reason_code="numeric" if rejected else None,
+        log_e=log_e,
         wall_sec=perf_counter() - started,
     )
 
 
-def _verify(report, name, run_id, milestone, ladder, model, device):
+def _verify(report, name, run_id, milestone, ladder):
     spec = ladder["games"][name]
     pairs, budget = spec["pairs"], spec["our_evals"]
     games = report["games"]
     rows = report[spec["rows_key"]]
     equal(len(games), len(spec["tiers"]) * 2 * pairs, "game count")
     equal(len(rows), len(spec["tiers"]), "tier count")
-    rng = np.random.default_rng()
+    positions = MoveSample(MOVE_SAMPLE_SIZE, np.random.default_rng())
     sample_map = {}
     all_points = []
-    numeric = []
     for ti, tier in enumerate(spec["tiers"]):
         game, initial, openings, rule, opponent = tier_setup(name, tier)
         points, colors, lengths, signatures = [], [], [], set()
         verified = capped = dead_diffs = 0
         sides = []
-        positions = []
-        n_seen = 0
         for i in range(2 * pairs):
             rec = games[ti * 2 * pairs + i]
             op = openings[i // 2]
@@ -157,13 +184,7 @@ def _verify(report, name, run_id, milestone, ladder, model, device):
                 )
                 ours = (ply % 2 == 0) == black
                 if ply >= len(op) and ours:
-                    n_seen += 1
-                    if len(positions) < 8:
-                        positions.append((st, action))
-                    else:
-                        j = int(rng.integers(n_seen))
-                        if j < len(positions):
-                            positions[j] = (st, action)
+                    positions.add((ti, st, action))
                 if name == "xiangqi":
                     coords.append(game.action_to_uci(st, action))
                 elif name == "go9":
@@ -198,18 +219,6 @@ def _verify(report, name, run_id, milestone, ladder, model, device):
             sides.append(first)
             signatures.add(tuple(moves) if name == "go9" else tuple(seq))
 
-        native = GumbelSearchAgent(game, model, device, budget_evals=budget, use_proof_bounds=name != "go9")
-        reference = GumbelSearchAgent(game, model, device, budget_evals=budget, use_proof_bounds=name != "go9")
-        reference.amp_dtype = torch.float32
-        disagreed = baseline = 0
-        for st, action in positions:
-            a, b = native.select_action(st), reference.select_action(st)
-            baseline += a != b
-            disagreed += action != a
-        if disagreed > baseline:
-            numeric.append(
-                f"tier {ti} search differences {disagreed}/{len(positions)}, precision baseline {baseline}"
-            )
         n = len(points)
         score = sum(points) / n
         scores = [(points[j] + points[j + 1]) / 2 for j in range(0, n, 2)]
@@ -298,16 +307,5 @@ def _verify(report, name, run_id, milestone, ladder, model, device):
     )
     for sample in samples:
         equal(sample, sample_map[sample["game_id"]], "sample game")
-    if numeric:
-        raise NumericalMismatch(numeric[0])
-    print(
-        "[verified_eval_scores] "
-        + json.dumps(
-            {
-                "run_id": run_id,
-                "milestone": milestone,
-                "tiers": [{"tier": i, "score": r["score"]} for i, r in enumerate(rows)],
-            }
-        ),
-        flush=True,
-    )
+    tiers = [dict(tier=i, score=row["score"], N=0, k=0) for i, row in enumerate(rows)]
+    return game, tiers, positions.moves

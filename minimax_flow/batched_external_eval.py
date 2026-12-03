@@ -65,6 +65,7 @@ class _XQSlot:
     agent_is_red: bool
     st: bytes
     hist_uci: list[str]
+    hist_acts: list[int]
     plies: int
     turn_is_agent: bool
 
@@ -99,6 +100,7 @@ def play_paired_pikafish_openings_batched(
     eval_max_moves: int = 0,
     max_workers: int = 16,
     max_batch: int = 64,
+    games_out: list[dict] | None = None,
 ) -> dict:
     """Concurrent batched equivalent of `play_paired_pikafish_openings` with 1-to-1 engine slot pinning."""
     del opening_seed
@@ -129,17 +131,20 @@ def play_paired_pikafish_openings_batched(
     has_agent_game_mm = hasattr(agent, "game") and hasattr(agent.game, "max_moves")
     orig_agent_mm = int(agent.game.max_moves) if has_agent_game_mm else None
 
-    prepared: list[tuple[bytes, int, list[str]]] = []
+    prepared: list[tuple[bytes, int, list[str], list[int]]] = []
     for op_uci in openings_moves:
         base_state = eval_game.initial_state()
+        base_actions = []
         for mv_str in op_uci:
             act = eval_game.uci_to_action(base_state, mv_str)
+            base_actions.append(act)
             base_state = eval_game.step(base_state, act)
             if eval_game.terminal_value(base_state) is not None:
                 raise ValueError(f"Opening {op_uci!r} is already terminal")
         base_stm = int(eval_game.state_info(base_state)[0])  # 0=Red, 1=Black
-        prepared.append((base_state, base_stm, [str(m) for m in op_uci]))
+        prepared.append((base_state, base_stm, [str(m) for m in op_uci], base_actions))
 
+    records = {}
     pair_results: list[list[tuple[float, int, bool, bool] | None]] = [[None, None] for _ in prepared]
 
     try:
@@ -192,6 +197,13 @@ def play_paired_pikafish_openings_batched(
                         bool(slot.agent_is_first),
                         bool(slot.agent_is_red),
                     )
+                    if games_out is not None:
+                        records[slot.op_idx, slot.side_idx] = {
+                            "our_is_black": slot.agent_is_red,
+                            "our_res": 2.0 * agent_score - 1.0,
+                            "moves": slot.hist_acts,
+                            "moves_uci": slot.hist_uci,
+                        }
                     return True
 
                 def _assign_free_slots(free_ids: list[int]) -> None:
@@ -201,7 +213,7 @@ def play_paired_pikafish_openings_batched(
                         while idle_ids and queue:
                             sid = idle_ids.popleft()
                             op_idx, side_idx = queue.popleft()
-                            base_state, base_stm, base_uci = prepared[op_idx]
+                            base_state, base_stm, base_uci, base_actions = prepared[op_idx]
                             agent_is_first = (side_idx == 0)
                             agent_is_red = (agent_is_first and base_stm == 0) or ((not agent_is_first) and base_stm == 1)
                             slot = _XQSlot(
@@ -212,6 +224,7 @@ def play_paired_pikafish_openings_batched(
                                 agent_is_red=agent_is_red,
                                 st=base_state,
                                 hist_uci=list(base_uci),
+                                hist_acts=list(base_actions),
                                 plies=0,
                                 turn_is_agent=agent_is_first,
                             )
@@ -234,6 +247,7 @@ def play_paired_pikafish_openings_batched(
                                 act_pf = eval_game.uci_to_action(sl.st, bm)
                                 sl.st = eval_game.step(sl.st, act_pf)
                                 sl.hist_uci.append(bm)
+                                sl.hist_acts.append(act_pf)
                                 sl.plies += 1
                                 sl.turn_is_agent = True
                             if _record_if_terminal(sl):
@@ -255,6 +269,7 @@ def play_paired_pikafish_openings_batched(
                         uci_mv = eval_game.action_to_uci(sl.st, act)
                         sl.st = eval_game.step(sl.st, act)
                         sl.hist_uci.append(uci_mv)
+                        sl.hist_acts.append(act)
                         sl.plies += 1
                         sl.turn_is_agent = False
                         if _record_if_terminal(sl):
@@ -271,6 +286,7 @@ def play_paired_pikafish_openings_batched(
                             act_pf = eval_game.uci_to_action(sl.st, bm)
                             sl.st = eval_game.step(sl.st, act_pf)
                             sl.hist_uci.append(bm)
+                            sl.hist_acts.append(act_pf)
                             sl.plies += 1
                             sl.turn_is_agent = True
                             if _record_if_terminal(sl):
@@ -286,6 +302,8 @@ def play_paired_pikafish_openings_batched(
             if int(orig_agent_mm) != int(eval_max_moves) and hasattr(agent, "_cache") and isinstance(agent._cache, dict):
                 agent._cache.clear()
 
+    if games_out is not None:
+        games_out.extend(records[key] for key in sorted(records))
     wins = draws = losses = 0
     pts_first = pts_second = 0.0
     n_first = n_second = 0
@@ -360,6 +378,7 @@ def play_paired_rapfi_multirule_batched(
     cmd_timeout: float = 30.0,
     max_workers: int = 16,
     max_batch: int = 64,
+    games_out: list[dict] | None = None,
 ) -> dict:
     """Concurrent batched equivalent of `play_paired_rapfi_multirule` across Freestyle/Standard/Renju."""
     rule_i = int(rule)
@@ -418,6 +437,7 @@ def play_paired_rapfi_multirule_batched(
             "paired_lcb95_conservative": p_empty["paired_lcb95_conservative"],
         }
 
+    records = {}
     pair_results: list[list[tuple[float, int, str] | None]] = [[None, None] for _ in prepared]
     queue: deque[tuple[int, bool]] = deque(
         (op_idx, our_first)
@@ -443,6 +463,12 @@ def play_paired_rapfi_multirule_batched(
                 our_res = float(term) if slot.our_turn else -float(term)
                 fp_hash = hashlib.sha1(";".join(slot.seq).encode()).hexdigest()[:12]
                 pair_results[slot.op_idx][0 if slot.our_first else 1] = (our_res, len(slot.seq), fp_hash)
+                if games_out is not None:
+                    records[slot.op_idx, slot.side_idx] = {
+                        "our_is_black": slot.our_first == (len(openings_moves[slot.op_idx]) % 2 == 0),
+                        "our_res": our_res,
+                        "moves": slot.hist,
+                    }
                 return True
 
             def _assign_free_slots(free_ids: list[int]) -> None:
@@ -541,6 +567,8 @@ def play_paired_rapfi_multirule_batched(
                 if freed_ids and queue:
                     _assign_free_slots(freed_ids)
 
+    if games_out is not None:
+        games_out.extend(records[key] for key in sorted(records))
     wins = draws = losses = total_plies = 0
     fingerprints: set[str] = set()
     opening_scores: list[float] = []

@@ -1916,6 +1916,7 @@ class GumbelSearchAgent:
                             msk = torch.from_numpy(np.stack([self.game.legal_mask(s) for s in chunk], axis=0)).to(self.device)
                             r_it = getattr(self.model, "adaptive_loop_root_iters", None)
                             out = _forward_model(self.model, tok, msk, tau=self.tau, amp_dtype=self.amp_dtype, n_iters=r_it)
+                            observe(self.game, chunk, out, self.tau, self.amp_dtype)
                             best_acts = out["log_pi"].argmax(dim=-1).tolist()
                             if self.use_proof_bounds and hasattr(self.game, "immediate_win"):
                                 lp_mat = out["log_pi"].float().cpu().numpy()

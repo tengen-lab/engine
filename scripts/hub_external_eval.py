@@ -15,13 +15,12 @@ if str(REPO) not in sys.path:
 
 from minimax_flow.games import GAMES
 from minimax_flow.go9 import Go9Game
-from minimax_flow.gomoku_external import RapfiGomocupPlayer, play_paired_rapfi_multirule
+from minimax_flow.batched_external_eval import play_paired_pikafish_openings_batched, play_paired_rapfi_multirule_batched
 from minimax_flow.gomoku_multirule import RULE_FREESTYLE, RULE_RENJU, RULE_STANDARD
 from minimax_flow.idea30_kit import compute_file_sha256, paired_stats_full, wilson_one_sided_lcb
 from minimax_flow.katago_gtp import KataGoGTPPlayer, play_vs_katago
 from minimax_flow.pb_bvw import GumbelSearchAgent
 from minimax_flow.xiangqi import XiangqiGame
-from minimax_flow.xiangqi_external import PikafishUCIPlayer, play_paired_pikafish_openings
 from scripts.run_gomoku15_multirule_scale import load_rule_eval_moves
 from scripts.run_xiangqi_scale import load_xq_eval_openings
 
@@ -79,36 +78,43 @@ def _physical_gpu(device: torch.device) -> int | str:
     return visible[idx] if idx < len(visible) else idx
 
 
-def _play_rapfi_tier(model, device, engine, tier, our_evals: int, pairs: int) -> tuple[dict, list[dict], int]:
+def _play_rapfi_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict], int]:
+    our_evals, pairs = spec["our_evals"], spec["pairs"]
     game = GAMES["gomoku15_multirule"]
     rule_name = str(tier["rule_name"])
-    rule_id, rapfi_rule = _GOMOKU_RULES[rule_name]
+    rule_id = _GOMOKU_RULES[rule_name][0]
     nodes = int(tier["rapfi_max_node"])
     openings = load_rule_eval_moves(REPO / "data" / f"gomoku15_eval_{rule_name}_50.json", expected_rule=rule_id)[:pairs]
     agent = GumbelSearchAgent(game, model, device, budget_evals=our_evals, max_considered_actions=16, use_proof_bounds=True)
     games: list[dict] = []
-    with RapfiGomocupPlayer(binary_path=engine["binary"], max_node=nodes, threads=1, rule=rapfi_rule) as player:
-        res = play_paired_rapfi_multirule(agent, player, rule=rule_id, openings_moves=openings, games_out=games)
+    res = play_paired_rapfi_multirule_batched(
+        agent, rule=rule_id, openings_moves=openings, binary_path=engine["binary"], max_node=nodes,
+        max_workers=spec["batch_size"], max_batch=spec["batch_size"], games_out=games,
+    )
     for g in games:
         g["moves_uci"] = [f"{chr(ord('A') + m % 15)}{m // 15 + 1}" for m in g["moves"]]
         g["opponent"], g["rule"] = f"Rapfi (nodes={nodes})", rule_name
     return {"rule_name": rule_name, "rapfi_max_node": nodes, **res}, games, agent.stats_nn_rows
 
 
-def _play_pikafish_tier(model, device, engine, tier, our_evals: int, pairs: int) -> tuple[dict, list[dict], int]:
+def _play_pikafish_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict], int]:
+    our_evals, pairs = spec["our_evals"], spec["pairs"]
     game = XiangqiGame(max_moves=0)
     nodes = int(tier["pikafish_nodes"])
     _, op_moves = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
     agent = GumbelSearchAgent(game, model, device, budget_evals=our_evals, max_considered_actions=16, use_proof_bounds=True)
     games: list[dict] = []
-    with PikafishUCIPlayer(binary_path=engine["binary"], nodes=nodes, threads=1) as player:
-        res = play_paired_pikafish_openings(agent, player, game, op_moves[:pairs], eval_max_moves=0, games_out=games)
+    res = play_paired_pikafish_openings_batched(
+        agent, op_moves[:pairs], binary_path=engine["binary"], nodes=nodes,
+        max_workers=spec["batch_size"], max_batch=spec["batch_size"], games_out=games,
+    )
     for g in games:
         g["opponent"], g["rule"] = f"Pikafish (nodes={nodes})", "standard"
     return {"pikafish_nodes": nodes, **res}, games, agent.stats_nn_rows
 
 
-def _play_katago_tier(model, device, engine, tier, our_evals: int, pairs: int) -> tuple[dict, list[dict], int]:
+def _play_katago_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict], int]:
+    our_evals, pairs = spec["our_evals"], spec["pairs"]
     game = Go9Game(max_moves=200)
     label, visits = str(tier["opponent_label"]), int(tier["opponent_visits"])
     payload = json.loads((REPO / "data" / "go9_eval_50.json").read_text(encoding="utf-8"))
@@ -182,7 +188,7 @@ def run_external_ladder(
     records: list[dict[str, Any]] = []
     games_done = evals_done = 0
     for idx, tier in enumerate(spec["tiers"]):
-        row, games, nn_rows = _PLAY_TIER[engine["name"]](model, device, engine, tier, our_evals, pairs)
+        row, games, nn_rows = _PLAY_TIER[engine["name"]](model, device, engine, tier, spec)
         if int(row["games"]) != 2 * pairs or len(games) != 2 * pairs:
             raise RuntimeError(f"{game_name} tier {tier} played {row['games']} games, expected {2 * pairs}")
         wins_eq = float(row["wins"]) + 0.5 * float(row["draws"])

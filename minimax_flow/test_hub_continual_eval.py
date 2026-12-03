@@ -1,8 +1,10 @@
 """Hub tasks share the `--continual` recipe, keep unfinished games, and rate networks on the fixed external ladder."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 import dataclasses
+import io
+import math
 import json
 import os
 from pathlib import Path
@@ -378,8 +380,37 @@ class HubExternalEvalTests(unittest.TestCase):
         model = hub._load_eval_model(setup, ckpt, CPU)
         def verify():
             return verify_report(path, game, _run_meta(game, arm)["id"], 8, ladder, model, CPU)
-        verdict = verify()
+        with redirect_stdout(io.StringIO()) as log:
+            verdict = verify()
         self.assertEqual(verdict["outcome"], "accepted", verdict)
+        self.assertIsNone(verdict["log_e"])
+        audit = json.loads(log.getvalue().split("[verified_eval_scores] ")[-1])
+        self.assertEqual(len(audit["tiers"]), len(ladder["games"][game]["tiers"]))
+        self.assertEqual(sum(t["k"] for t in audit["tiers"]), audit["k"])
+        self.assertEqual(sum(t["N"] for t in audit["tiers"]), audit["N"])
+        self.assertGreater(audit["N"], 0)
+        self.assertLessEqual(audit["N"], 64)
+        self.assertEqual(verdict["reason"], f"sampled Tengen moves: N={audit['N']}, k={audit['k']}")
+        if game == "xiangqi":
+            self.assertEqual(audit["N"], 64)
+            torch.manual_seed(32)
+            other = _build_gumbel_model_and_eval(setup.game, setup.cfg, CPU)[0].eval()
+            def verify_other():
+                return verify_report(path, game, _run_meta(game, arm)["id"], 8, ladder, other, CPU)
+            observed = verify_other()
+            self.assertEqual(observed["outcome"], "accepted")
+            self.assertIsNone(observed["log_e"])
+            self.assertNotIn("k=0", observed["reason"])
+            ladder["eval_move_thresholds"][game] = dict(p0=0.05, p1=0.4)
+            try:
+                clean = verify()
+                self.assertEqual(clean["outcome"], "accepted", clean)
+                self.assertLess(clean["log_e"], math.log(50))
+                flagged = verify_other()
+                self.assertEqual(flagged["reason_code"], "numeric", flagged)
+                self.assertGreaterEqual(flagged["log_e"], math.log(50))
+            finally:
+                del ladder["eval_move_thresholds"][game]
         for scope, key, value in [
             ("game","result","invalid"), ("game","moves",[]), ("game","opening_id",99),
             ("game","tengen_color","other"), ("top","wins",999), ("sample","moves",[]),
@@ -428,6 +459,36 @@ class HubExternalEvalTests(unittest.TestCase):
         to_move_is_black = len(sample["moves"]) % 2 == 0
         ours = tv if to_move_is_black == (sample["tengen_color"] == "black") else -tv
         self.assertEqual(sample["result"], "win" if ours > 0 else ("loss" if ours < 0 else "draw"))
+
+    def test_move_calibration_requires_separated_controls(self):
+        from scripts.calibrate_eval_moves import rates
+        from scripts.hub_verify_eval import LOG_REJECT, move_log_e
+
+        traces = {
+            "cpu/full/1": {"moves": [0] * 128},
+            "gpu/full/16": {"moves": [0] * 128},
+            "cpu/previous/1": {"moves": [0] * 64 + [1] * 64},
+            "cpu/half/1": {"moves": [0] * 128},
+            "control/random/1": {"moves": [1] * 128},
+        }
+        result = rates(traces)
+        self.assertEqual(result["conclusion"], "不可分")
+        self.assertEqual(result["p1"], 0)
+        self.assertAlmostEqual(result["worst_normal_upper95"], 1 - 0.05 ** (1 / 128))
+        self.assertEqual(result["simulated_1000_reports"]["half"]["rejected"], 0)
+        traces["cpu/half/1"] = {"moves": [1] * 64 + [0] * 64}
+        separated = rates(traces)
+        self.assertEqual(separated["conclusion"], "可分")
+        self.assertEqual(separated["p0"], 0.05)
+        self.assertEqual(separated["p1"], 0.5)
+        self.assertEqual(separated["simulated_1000_reports"]["normal"]["rejected"], 0)
+        self.assertEqual(separated["simulated_1000_reports"]["random"]["rejected"], 1000)
+        evidence = [move_log_e(64, k, 0.05, 0.5) for k in range(65)]
+        cutoff = next(k for k, log_e in enumerate(evidence) if log_e >= LOG_REJECT)
+        self.assertEqual(cutoff, 16)
+        self.assertLess(evidence[cutoff - 1], LOG_REJECT)
+        with self.assertRaises(ValueError):
+            move_log_e(64, 16, 0.1, 0.2)
 
     def test_gomoku_rapfi_rows_and_samples(self) -> None:
         self._fake_engine("rapfi", FAKE_RAPFI)

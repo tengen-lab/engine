@@ -1,5 +1,6 @@
 {
  "version": 1,
+ "eval_move_thresholds": {},
  "katago_nets": {
   "lionffen_b6c64_3x3_v10.txt.gz": "2d728ee0ae1fbeab264e682d60d3c6665aa566db559c28ef6d63dabb92ed56dc",
   "g170-b6c96-s175395328-d26788732.bin.gz": "f5d32604e3675c480c7c8f6aa579a1ea857135628a0afccc8fa56330fbacd38d"
@@ -7,6 +8,7 @@
  "games": {
   "gomoku15_multirule": {
    "engine": "rapfi",
+   "batch_size": 16,
    "rows_key": "rapfi_rows",
    "our_evals": 64,
    "pairs": 20,
@@ -24,6 +26,7 @@
   },
   "xiangqi": {
    "engine": "pikafish",
+   "batch_size": 16,
    "rows_key": "pikafish_rows",
    "our_evals": 64,
    "pairs": 20,

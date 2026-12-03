@@ -202,12 +202,14 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
         ag_serial = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=2, max_considered_actions=8, use_proof_bounds=True)
         serial_pf = _MockPikafishPlayer()
         try:
-            res_serial = play_paired_pikafish_openings(ag_serial, serial_pf, game, openings, eval_max_moves=10)
+            serial_games = []
+            res_serial = play_paired_pikafish_openings(ag_serial, serial_pf, game, openings, eval_max_moves=10, games_out=serial_games)
         finally:
             serial_pf.close()
 
         closed_log: list[bool] = []
         ag_batch1 = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=2, max_considered_actions=8, use_proof_bounds=True)
+        batch_games = []
         res_batch1 = play_paired_pikafish_openings_batched(
             ag_batch1,
             openings,
@@ -215,7 +217,9 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
             eval_max_moves=10,
             max_workers=4,
             max_batch=1,
+            games_out=batch_games,
         )
+        self.assertEqual(batch_games, serial_games)
         self.assertEqual(len(closed_log), 4)
         self.assertEqual(game.max_moves, 10)
         for k in (
@@ -345,12 +349,14 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
             ag_s = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=1, max_considered_actions=8, use_proof_bounds=True)
             rp_s = _NearWinMockRapfi(rule=rp_rule)
             try:
-                res_s = play_paired_rapfi_multirule(ag_s, rp_s, rule=rule_id, openings_moves=openings)
+                serial_games = []
+                res_s = play_paired_rapfi_multirule(ag_s, rp_s, rule=rule_id, openings_moves=openings, games_out=serial_games)
             finally:
                 rp_s.close()
 
             closed_log: list[bool] = []
             ag_b = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=1, max_considered_actions=8, use_proof_bounds=True)
+            batch_games = []
             res_b = play_paired_rapfi_multirule_batched(
                 ag_b,
                 rule=rule_id,
@@ -358,7 +364,9 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
                 player_factory=lambda r=rp_rule: _NearWinMockRapfi(rule=r, closed_log=closed_log),
                 max_workers=4,
                 max_batch=1,
+                games_out=batch_games,
             )
+            self.assertEqual(batch_games, serial_games)
             self.assertEqual(len(closed_log), 4)
             for k in ("rule", "games", "pairs", "wins", "draws", "losses", "distinct_games", "opening_scores"):
                 self.assertEqual(res_b[k], res_s[k], f"Mismatch on rule={rule_id} key={k}")
