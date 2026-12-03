@@ -7,7 +7,7 @@ use tengen_games::xiangqi::{COLS, N_ACTIONS, N_CELLS, ROWS};
 
 use crate::{Batch, Output, Precision};
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq)]
 pub(crate) struct Config {
     arch: String,
     d_model: usize,
@@ -34,7 +34,6 @@ pub(crate) fn rounded(x: f32, p: Precision) -> f32 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     Embed {
         token: usize,
@@ -56,7 +55,9 @@ pub(crate) enum Op {
         low: bool,
         modulated: bool,
     },
-    Modulate,
+    Modulate {
+        gain: usize,
+    },
     Silu,
     SwiGlu,
     Rope {
@@ -78,7 +79,6 @@ pub(crate) enum Op {
     Policy,
 }
 
-#[derive(PartialEq)]
 pub(crate) struct Node {
     pub op: Op,
     pub inputs: Vec<usize>,
@@ -321,17 +321,19 @@ impl Builder<'_> {
         let hidden = self.model.config.ffn_hidden_override;
         for i in 0..self.model.config.n_outer_override {
             let block = format!("outer_blocks.{i}");
-            let mut norm = self.norm(x, &format!("{block}.pre_norm"), false)?;
             let mut conditioning = None;
-            if i >= self.model.config.cond_start_layer {
+            let norm = if i >= self.model.config.cond_start_layer {
                 let cls = self.slice(x, 0, 1);
                 let h = (d / 2).clamp(32, 128);
                 let fc = self.linear(cls, &format!("{block}.cond_mod.fc1"), h, true)?;
                 let fc = self.op(Op::Silu, &[fc], 1, h);
                 let ctl = self.linear(fc, &format!("{block}.cond_mod.fc2"), 3 * d, true)?;
-                norm = self.op(Op::Modulate, &[norm, ctl], s, d);
                 conditioning = Some(ctl);
-            }
+                let gain = self.weight(&format!("{block}.pre_norm.weight"), &[d])?;
+                self.op(Op::Modulate { gain }, &[x, ctl], s, d)
+            } else {
+                self.norm(x, &format!("{block}.pre_norm"), false)?
+            };
             let mut u = self.linear(norm, &format!("{block}.down_proj"), inner, false)?;
             for j in 0..3 {
                 let key = format!("{block}.inner{j}");

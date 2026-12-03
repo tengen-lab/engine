@@ -12,7 +12,7 @@ pub struct Batch<'a> {
     pub legal: &'a [u8],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Output {
     pub log_pi: Vec<f32>,
     pub value: Vec<f32>,

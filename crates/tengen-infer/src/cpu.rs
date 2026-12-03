@@ -100,10 +100,15 @@ impl Cpu {
                         *x = if low { cast(*x + delta) } else { *x + delta };
                     }
                 }
-                Op::Modulate => {
+                Op::Modulate { gain } => {
                     let ctl = input(1);
-                    for (j, v) in out.iter_mut().enumerate() {
-                        *v = input(0)[j] * cast(1. + ctl[j % c]) + ctl[c + j % c];
+                    for (row, dst) in input(0).chunks_exact(c).zip(out.chunks_exact_mut(c)) {
+                        let inv = (row.iter().map(|x| x * x).sum::<f32>() / c as f32 + 1e-6)
+                            .sqrt()
+                            .recip();
+                        for j in 0..c {
+                            dst[j] = row[j] * inv * w[gain + j] * cast(1. + ctl[j]) + ctl[c + j];
+                        }
                     }
                 }
                 Op::Silu => {
