@@ -18,6 +18,7 @@ from minimax_flow.pb_bvw import (
     _build_gumbel_model_and_eval,
     _new_sp_slot,
     collect_gumbel_selfplay_batch,
+    gumbel_search_batch,
     RootReplayBuffer,
 )
 from minimax_flow.shard_records import DTYPES, encode, limits, read_shard
@@ -436,7 +437,6 @@ class ShardChecks(unittest.TestCase):
         self.fail("submitted prior was never distinguished from searched policy")
 
     def test_repeated_real_search_ranks(self):
-        from minimax_flow.pb_bvw import gumbel_search_batch
         from minimax_flow.shard_verification import search_p
 
         rng = np.random.default_rng(591)
@@ -460,22 +460,122 @@ class ShardChecks(unittest.TestCase):
                 c_scale=self.cfg.c_scale,
                 seed=int(rng.integers(1, 2**31)),
             )
-            p = search_p(self.game, self.cfg, self.model, st, actions[0], pi[0], v[0], rng, "float32")
+            p = search_p(
+                self.game,
+                self.cfg,
+                self.model,
+                st,
+                actions[0],
+                pi[0],
+                v[0],
+                rng,
+                "float32",
+                delta=0.0,
+                policy_factor=1.0,
+            )
             p_values.append(p)
             # An intentionally biased statistical channel: on each draw submit the least likely
             # legal fast action instead of sampling from the specified categorical distribution.
             lp = np.log(np.array([0.9985, 0.0005, 0.0005, 0.0005]))
-            bad = fast_p(self.game, self.cfg, initial, self.game.legal_actions(initial)[1], 0, lp, 1.0, rng, 0)
+            bad = fast_p(
+                self.game,
+                self.cfg,
+                initial,
+                self.game.legal_actions(initial)[1],
+                0,
+                lp,
+                1.0,
+                rng,
+                0,
+            )
             evidence = max(0, evidence) + math.log((p_to_e(bad) + 0.5 / 0.99) / 2)
             if detected is None and evidence >= math.log(1e6):
                 detected = i + 1
         p = np.sort(p_values)
-        ks = max(np.max(np.arange(1, len(p) + 1) / len(p) - p), np.max(p - np.arange(len(p)) / len(p)))
+        ks = max(
+            np.max(np.arange(1, len(p) + 1) / len(p) - p),
+            np.max(p - np.arange(len(p)) / len(p)),
+        )
         self.assertLess(ks, 1.63 / math.sqrt(len(p)))
         self.assertIsNotNone(detected)
         print(
             f"[real search] trials={len(p)} KS={ks:.6f} mean_e={np.mean(p_to_e(p)):.6f} "
             f"biased_fast_detected={detected}"
+        )
+
+    def test_constant_value_search_ranks_numerical_ties_uniformly(self):
+        from minimax_flow.shard_verification import search_p, tolerance
+
+        rng = np.random.default_rng(4229)
+        with torch.no_grad():
+            for param in self.model.parameters():
+                param.zero_()
+        state = self.game.initial_state()
+        legal = self.game.legal_actions(state)
+        resolution = tolerance(0.0, self.cfg, torch.float32)
+        pvals = []
+        wrong = []
+        for _ in range(320):
+            actions, pi, values, _ = gumbel_search_batch(
+                self.game,
+                [state],
+                self.model,
+                self.device,
+                n_evals_per_root=self.cfg.n_evals_full,
+                max_considered_actions=self.cfg.max_considered_actions,
+                c_visit=self.cfg.c_visit,
+                c_scale=self.cfg.c_scale,
+                seed=int(rng.integers(2**31 - 1)),
+            )
+            near = pi[0].copy()
+            near[legal[0]] += resolution / 4
+            near[legal[1]] -= resolution / 4
+            pvals.append(
+                search_p(
+                    self.game,
+                    self.cfg,
+                    self.model,
+                    state,
+                    actions[0],
+                    near,
+                    values[0],
+                    rng,
+                    "float32",
+                    delta=0.0,
+                    policy_factor=1.0,
+                )
+            )
+            changed = np.zeros_like(near)
+            changed[legal[0]] = 1
+            wrong.append(
+                search_p(
+                    self.game,
+                    self.cfg,
+                    self.model,
+                    state,
+                    actions[0],
+                    changed,
+                    values[0],
+                    rng,
+                    "float32",
+                    delta=0.0,
+                    policy_factor=1.0,
+                )
+            )
+        ordered = np.sort(pvals)
+        ks = max(
+            np.max(np.arange(1, len(ordered) + 1) / len(ordered) - ordered),
+            np.max(ordered - np.arange(len(ordered)) / len(ordered)),
+        )
+        self.assertLess(ks, 1.63 / np.sqrt(len(ordered)))
+        self.assertLessEqual(max(wrong), 1 / 16)
+        print(
+            "[tied search]",
+            np.histogram(pvals, bins=np.linspace(0, 1, 11))[0].tolist(),
+            "KS",
+            float(ks),
+            "wrong <= 1/16",
+            len(wrong),
         )
 
     def test_self_check_recalibrates_current_weights_and_keeps_five_failure_records(self):

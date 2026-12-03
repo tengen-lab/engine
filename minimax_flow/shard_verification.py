@@ -313,7 +313,7 @@ class SearchTree:
         solved = cfg.use_proof_bounds and nd.l == nd.u
         close(vm, value, 0.0 if solved else delta, cfg, "mixed value")
         scale = 1 + abs((cfg.c_visit + max(nd.visits)) * cfg.c_scale)
-        close(pi, predicted, delta, cfg, "root policy", factor=1.0 if solved else scale)
+        close(pi, predicted, delta, cfg, "root policy", factor=self.policy_factor())
         visible = (pi >= np.finfo(np.float32).tiny) & (
             np.asarray(predicted) >= np.finfo(np.float32).tiny
         )
@@ -327,8 +327,32 @@ class SearchTree:
                 factor=scale,
             )
 
+    def policy_factor(self):
+        root = self.nodes[0]
+        if self.cfg.use_proof_bounds and root.l == root.u:
+            return 1.0
+        return 1 + abs((self.cfg.c_visit + max(root.visits)) * self.cfg.c_scale)
 
-def search_p(game, cfg, model, state, action, pi, value, rng, precision):
+
+def numerical_ties(distances, resolution):
+    # Group symmetrically, including the submitted search. Each group's diameter fits the measured resolution.
+    order = np.argsort(distances)
+    grouped = np.empty_like(distances)
+    start = 0
+    while start < len(order):
+        low = distances[order[start]]
+        end = start + 1
+        while end < len(order) and distances[order[end]] - low <= resolution:
+            end += 1
+        group = order[start:end]
+        grouped[group] = distances[group].mean()
+        start = end
+    return grouped
+
+
+def search_p(
+    game, cfg, model, state, action, pi, value, rng, precision, *, delta, policy_factor
+):
     device = next(model.parameters()).device
     # Include the submitted row in the centre so the score treats all K+1 searches symmetrically.
     actions, policies, values, _ = gumbel_search_batch(
@@ -345,12 +369,17 @@ def search_p(game, cfg, model, state, action, pi, value, rng, precision):
         amp_dtype=getattr(torch, precision),
         seed=int(rng.integers(1, 2**31)),
     )
-    obs = np.column_stack((np.vstack([pi, *policies]), np.array([value, *values])))
+    policies = np.vstack([pi, *policies])
+    values = np.array([value, *values])
+    policy_distance = np.abs(policies - np.median(policies, axis=0)).sum(axis=1)
+    value_distance = np.abs(values - np.median(values))
+    tol = tolerance(delta, cfg, getattr(torch, precision))
     choices = np.array([action, *actions])
     counts = Counter(choices)
-    scores = np.abs(obs - np.median(obs, axis=0)).sum(axis=1) + [
-        1 - counts[a] / len(choices) for a in choices
-    ]
+    scores = numerical_ties(policy_distance, tol * policy_factor) + numerical_ties(
+        value_distance, tol
+    )
+    scores += [1 - counts[a] / len(choices) for a in choices]
     return rank_p(scores, rng)
 
 
@@ -863,6 +892,8 @@ def _verify_games(
                                 value,
                                 rng,
                                 precision,
+                                delta=delta,
+                                policy_factor=tree.policy_factor(),
                             )
                         )
                         research_seconds += perf_counter() - started
