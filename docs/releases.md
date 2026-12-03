@@ -36,7 +36,7 @@ CPython 3.12.13 的 Linux x86_64 压缩包与客户端同版发布。uv 从安�
 
 CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链接器，下载 80,896,325 字节。0.14.1 也通过了真实 Triton 启动器链接检查。0.14.1 和 0.15.2 的同平台轮子分别为 83,184,072、93,508,126 字节。TinyCC 只编译 C，无法提供这里同时配置的 C++ 编译器和完整目标工具链。CPU 环境省去 Zig、Triton 和 NVIDIA 依赖，三个环境均未包含 torchvision。
 
-安装版通过自身的 Python 启动脚本设置 CC、CXX，将 Zig、Triton、TorchInductor 和临时文件放在安装目录内。开发检出沿用用户环境。CUDA 安装及 `tengen doctor` 都在新编译缓存中执行一个 Triton 核和一次 `torch.compile`，比对实际输出。运行需要 NVIDIA 驱动提供的 `libcuda.so.1`；安装器将其链接到私有驱动目录，Triton 可直接定位它。PyTorch 的本地扩展还需要兼容的 glibc、libstdc++ 和 libgcc，libgomp 位于 PyTorch 轮子内，ptxas 位于 Triton 轮子内。安装路径必须允许执行文件。系统 /tmp 可以挂载为 noexec。命令行引导需要 POSIX shell、curl 或 wget 和 sha256sum，驱动探测使用 nvidia-smi；发布包通过 ENGINE_COMMIT 识别引擎版本。需用外部评测引擎的节点另按 README 安装对应引擎。
+安装版通过自身的 Python 启动脚本设置 CC、CXX，将 Zig、Triton、TorchInductor 和临时文件放在安装目录内。开发检出沿用用户环境。安装或诊断 CUDA 版 PyTorch 环境会在新编译缓存中执行一个 Triton 核和一次 `torch.compile`，比对实际输出。纯原生客户端的 `tengen doctor` 直接检查 NVIDIA 驱动和原生 CUDA 内核。首次登录前，`doctor` 会提示配置 Hub。运行需要 NVIDIA 驱动提供的 `libcuda.so.1`；安装器将其链接到私有驱动目录，Triton 可直接定位它。PyTorch 的本地扩展还需要兼容的 glibc、libstdc++ 和 libgcc，libgomp 位于 PyTorch 轮子内，ptxas 位于 Triton 轮子内。安装路径必须允许执行文件。系统 /tmp 可以挂载为 noexec。命令行引导需要 POSIX shell、curl 或 wget 和 sha256sum；PyTorch 环境使用 nvidia-smi 选择 CUDA 运行时。发布包通过 ENGINE_COMMIT 识别引擎版本。需用外部评测引擎的节点另按 README 安装对应引擎。
 
 无显卡 Ubuntu 验收先确认 PATH 中没有 cc、gcc、clang、ld。Triton 3.2.0 的轮子含头文件和 libdevice，没有 libcuda 链接桩。测试从固定 SHA-256 的 NVIDIA cuda-driver-dev 包提取真实链接桩，用随附的 Zig 编译 Triton 实际生成的 C 启动器，并检查生成共享库的 CUDA 链接依赖。桩只用于测试，工作节点始终加载真实驱动。
 

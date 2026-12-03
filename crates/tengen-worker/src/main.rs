@@ -190,9 +190,7 @@ async fn main() -> Result<()> {
                 (driver.is_none() && managed::root()?.join("current/run-python").is_file()), managed::UpdateReason::Repair).await?;
             Ok(())
         }
-        Commands::Doctor { device } => {
-            managed::doctor(&WorkerConfig::load_or_init(&cfg_path, None)?, &device).await
-        }
+        Commands::Doctor { device } => managed::doctor(&cfg_path, &device).await,
         Commands::Import {
             run,
             resume,

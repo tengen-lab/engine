@@ -230,6 +230,19 @@ fn available(path: &Path) -> Result<u64> {
     let stat = unsafe { stat.assume_init() };
     Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
+fn nvidia_visible() -> bool {
+    Path::new("/dev/nvidiactl").exists()
+        || Path::new("/dev/dxg").exists()
+        || fs::read_dir("/sys/bus/pci/devices")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|d| {
+                fs::read_to_string(d.path().join("vendor")).is_ok_and(|s| s.trim() == "0x10de")
+                    && fs::read_to_string(d.path().join("class"))
+                        .is_ok_and(|s| s.starts_with("0x03"))
+            })
+}
 fn backend(device: &str) -> Result<&'static str> {
     if device == "cpu" {
         return Ok("cpu");
@@ -242,21 +255,10 @@ fn backend(device: &str) -> Result<&'static str> {
                 .is_some_and(|n| n.parse::<u32>().is_ok()),
         "Managed runtime supports auto, cpu or cuda"
     );
-    let visible = Path::new("/dev/nvidiactl").exists()
-        || Path::new("/dev/dxg").exists()
-        || fs::read_dir("/sys/bus/pci/devices")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|d| {
-                fs::read_to_string(d.path().join("vendor")).is_ok_and(|s| s.trim() == "0x10de")
-                    && fs::read_to_string(d.path().join("class"))
-                        .is_ok_and(|s| s.starts_with("0x03"))
-            });
     let probe = Command::new(crate::config::nvidia_smi()).output();
     let out = match probe {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ if device == "auto" && !visible => return Ok("cpu"),
+        _ if device == "auto" && !nvidia_visible() => return Ok("cpu"),
         _ => bail!("Cannot query NVIDIA driver. Install a working driver or use --device cpu"),
     };
     let ver = out
@@ -710,22 +712,84 @@ pub async fn handle_required_update(
     result
 }
 
-pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<()> {
+pub async fn doctor(config_path: &Path, device: &str) -> Result<()> {
+    let cfg = config_path
+        .try_exists()?
+        .then(|| crate::config::WorkerConfig::load_or_init(config_path, None))
+        .transpose()?;
     let root = root()?;
     fs::create_dir_all(&root)?;
     check_exec_dir(&root)?;
     eprintln!(
         "Filesystem: executable install directory, kernel temporary files stay in the managed slot"
     );
-    let driver = backend(device);
-    match &driver {
-        Ok(flavor) => eprintln!("Driver: {flavor} selected"),
-        Err(e) => eprintln!("Driver: {e}"),
+    let slot = root.join("current");
+    let (runtime, flavor) = if slot.join("engine").is_dir() {
+        match backend(device) {
+            Ok(flavor) => (doctor_pytorch(&slot, device, flavor), Some(flavor)),
+            Err(e) => (Err(e), None),
+        }
+    } else {
+        (doctor_native(device), None)
+    };
+    let free = available(&root)?;
+    match disk_check(free, 0, flavor) {
+        Ok(()) => eprintln!(
+            "Disk: {:.2} GiB available in {}",
+            free as f64 / (1u64 << 30) as f64,
+            root.display()
+        ),
+        Err(e) => eprintln!("Disk: {e}"),
     }
-    if device == "cpu" || matches!(driver, Ok("cpu")) {
+    if let Some(cfg) = cfg {
+        let c = Client::builder().timeout(Duration::from_secs(8)).build()?;
+        match c.get(format!("{}/", cfg.hub_url)).send().await {
+            Ok(response) if response.status().is_success() => {
+                eprintln!("Hub: {} reachable", cfg.hub_url);
+            }
+            Ok(response) => eprintln!(
+                "Hub: {} responded with HTTP {}",
+                cfg.hub_url,
+                response.status()
+            ),
+            Err(e) => eprintln!(
+                "Hub: {} unreachable ({:#})",
+                cfg.hub_url,
+                anyhow!(e.without_url())
+            ),
+        }
+    } else {
+        eprintln!("Hub: not configured; run tengen login --hub <URL>");
+    }
+    runtime
+}
+
+fn doctor_native(device: &str) -> Result<()> {
+    eprintln!("Engine: native client");
+    if device == "cpu" {
+        eprintln!("GPU memory: CPU selected");
+        return Ok(());
+    }
+    match crate::native::detect(device) {
+        Ok((backend, _, info)) => eprintln!(
+            "Driver: {} ready ({}, {} MiB, NVIDIA driver {})",
+            crate::native::name(backend),
+            info.name,
+            info.memory_bytes >> 20,
+            info.driver_version
+        ),
+        Err(_) if device == "auto" && !nvidia_visible() => eprintln!("GPU memory: CPU selected"),
+        Err(e) => return Err(e.context("Native CUDA self-check")),
+    }
+    Ok(())
+}
+
+fn doctor_pytorch(slot: &Path, device: &str, flavor: &str) -> Result<()> {
+    eprintln!("Driver: {flavor} selected");
+    if flavor == "cpu" {
         eprintln!("GPU memory: CPU selected");
     } else {
-        let python = root.join("current/venv/bin/python");
+        let python = slot.join("venv/bin/python");
         let probe = crate::config::probe_torch(python.to_string_lossy().as_ref(), device);
         if let (Some(name), Some(mb)) = (probe.name, probe.vram_mib) {
             eprintln!("GPU memory: {name}, {mb} MiB available to CUDA");
@@ -753,62 +817,29 @@ pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<(
             );
         }
     }
-    let free = available(&root)?;
-    match disk_check(free, 0, Some(driver.as_ref().copied().unwrap_or("cpu"))) {
-        Ok(()) => eprintln!(
-            "Disk: {:.2} GiB available in {}",
-            free as f64 / (1u64 << 30) as f64,
-            root.display()
-        ),
-        Err(e) => eprintln!("Disk: {e}"),
-    }
-    let slot = root.join("current");
-    let engine_ok = Command::new(slot.join("venv/bin/python"))
+    let engine = Command::new(slot.join("run-python"))
         .current_dir(slot.join("engine"))
         .args([
             "-c",
             "import torch,pgrm_core; from scripts import run_hub_task; print(torch.__version__)",
         ])
-        .output();
-    let broken_engine =
-        slot.join("engine").is_dir() && !engine_ok.as_ref().is_ok_and(|o| o.status.success());
-    match engine_ok {
-        Ok(o) if o.status.success() => eprintln!(
-            "Engine: PyTorch {} and native rules loaded",
-            String::from_utf8_lossy(&o.stdout).trim()
-        ),
-        Ok(o) => eprintln!(
-            "Engine: {}. Check required shared libraries or run tengen setup",
-            String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .last()
-                .unwrap_or("import failed")
-        ),
-        Err(e) => eprintln!("Engine: {e}. Run tengen setup"),
-    }
-    let gpu_result = match driver {
-        Ok("cpu") => Ok(()),
-        Ok(_) => gpu_check(&slot, device),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = &gpu_result {
-        eprintln!("CUDA: {e:#}");
-    }
-    let c = Client::builder().timeout(Duration::from_secs(8)).build()?;
-    let response = c.get(format!("{}/", cfg.hub_url)).send().await;
-    eprintln!(
-        "Hub: {}",
-        if response.is_ok_and(|r| r.status().is_success()) {
-            "reachable"
-        } else {
-            "unreachable; check the Hub URL and proxy"
-        }
-    );
-    gpu_result?;
+        .output()
+        .context("Start the installed PyTorch runtime; run tengen setup to repair it")?;
     ensure!(
-        !broken_engine,
-        "Installed engine failed to load; see the shared-library diagnostic above"
+        engine.status.success(),
+        "Engine: {}. Check required shared libraries or run tengen setup",
+        String::from_utf8_lossy(&engine.stderr)
+            .lines()
+            .last()
+            .unwrap_or("import failed")
     );
+    eprintln!(
+        "Engine: PyTorch {} and native rules loaded",
+        String::from_utf8_lossy(&engine.stdout).trim()
+    );
+    if flavor != "cpu" {
+        gpu_check(slot, device)?;
+    }
     Ok(())
 }
 
