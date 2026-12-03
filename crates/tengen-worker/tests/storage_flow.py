@@ -1,5 +1,6 @@
 """Wire-level client acceptance with a loopback Hub and an in-memory object store."""
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -10,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import signal
+import socket
+import time
 import queue
 
 REPO = Path(__file__).resolve().parents[3]
@@ -26,9 +30,37 @@ class Hub(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def grant_task(self, node, request):
+        task = self.server.jobs[node].get(timeout=90)
+        if task is None:
+            return None
+        assert set(request["roles"]) == {"learner", "actor", "evaluator"}
+        self.server.inventory = request["live_sessions"]
+        self.server.sequence += 1
+        return dict(
+            lease=dict(
+                lease_id=f"job{self.server.sequence}",
+                run_id="run",
+                expires_at=(
+                    datetime.now(timezone.utc) + timedelta(seconds=6 if node in ("renew", "cancel") else 600)
+                ).isoformat(),
+                heartbeat_interval_sec=120,
+                payload=task,
+            ),
+            retry_after_sec=15,
+            reason=None,
+        )
+
+    def drop_connection(self):
+        self.connection.shutdown(socket.SHUT_RDWR)
+        self.connection.close()
+        self.close_connection = True
+
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         store = self.server
+        node = self.headers["Authorization"].split()[-1]
+        store.counts[(node, self.path.split("/")[-1])] += 1
         if self.path.endswith("/register"):
             assert data["capabilities"]["client_version"] == int((REPO / "hub_client_version").read_text())
             self.send_json(
@@ -42,25 +74,11 @@ class Hub(BaseHTTPRequestHandler):
                 )
             )
         elif self.path.endswith("/lease"):
-            node = self.headers["Authorization"].split()[-1]
-            task = store.jobs[node].get(timeout=90)
-            if task is None:
+            result = self.grant_task(node, data)
+            if result is None:
                 self.send_json({"error": "client_outdated", "min_client_version": 99}, 426)
-                return
-            store.inventory = data["live_sessions"]
-            self.send_json(
-                dict(
-                    lease=dict(
-                        lease_id="job",
-                        run_id="run",
-                        expires_at="2099-01-01T00:00:00Z",
-                        heartbeat_interval_sec=120,
-                        payload=task,
-                    ),
-                    retry_after_sec=15,
-                    reason=None,
-                )
-            )
+            else:
+                self.send_json(result)
         elif self.path.endswith("/uploads"):
             key = "/objects/" + data["sha256"]
             store.declarations[key] = data
@@ -68,13 +86,79 @@ class Hub(BaseHTTPRequestHandler):
                 dict(url=store.url + key, headers={"Content-Length": str(data["size_bytes"])}, expires_in=60)
             )
         elif self.path.endswith("/complete"):
+            task_id = self.path.split("/")[-2]
+            if node in ("cancel", "renew") and store.counts[node, "complete"] == 1:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.send_header("Retry-After", "8")
+                self.end_headers()
+                return
+            if store.faults and node == "net":
+                action = store.faults.pop(0)
+                if action == "drop":
+                    self.drop_connection()
+                    return
+                if action in (429, 503):
+                    store.responses.append((action, time.monotonic()))
+                    self.send_response(action)
+                    self.send_header("Retry-After", "2")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if action == "lost_ack":
+                    store.applied[task_id] = data["report"]
+                    self.drop_connection()
+                    return
+                if action == "stop_next":
+                    assert data["next"] is not None
+                    store.processes[node].send_signal(signal.SIGINT)
+                    time.sleep(0.12)
+                    self.send_json(
+                        dict(
+                            ok=True,
+                            quarantined_shards=[],
+                            next=dict(
+                                lease=dict(
+                                    lease_id="not-started",
+                                    run_id="run",
+                                    expires_at="2099-01-01T00:00:00Z",
+                                    heartbeat_interval_sec=120,
+                                    payload=store.after_shutdown,
+                                ),
+                                retry_after_sec=120,
+                                reason=None,
+                            ),
+                        )
+                    )
+                    store.done.put(data["report"])
+                    return
+            if task_id in store.applied:
+                assert store.applied[task_id] == data["report"]
+                store.done.put(data["report"])
+                store.repeated += 1
+                self.send_json(dict(ok=True, quarantined_shards=[], next=None))
+                return
+            store.applied[task_id] = data["report"]
             store.done.put(data["report"])
-            self.send_json(dict(ok=True, quarantined_shards=[]))
+            nxt = self.grant_task(node, data["next"]) if data["next"] is not None else None
+            if nxt is None and data["next"] is not None:
+                store.jobs[node].put(None)
+            self.send_json(dict(ok=True, quarantined_shards=[], next=nxt))
         elif self.path.endswith("/fail"):
-            store.done.put({"error": data["error"]})
+            store.failed.append(self.path.split("/")[-2])
+            if self.path.split("/")[-2] != "not-started":
+                store.done.put({"error": data["error"]})
             self.send_json(dict(ok=True))
         elif self.path.endswith("/heartbeat"):
-            self.send_json(dict(ok=True, cancel=False))
+            if node == "cancel":
+                store.done.put({"cancelled": True})
+            self.send_json(
+                dict(
+                    ok=True,
+                    cancel=node == "cancel",
+                    expires_at=(datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
+                )
+            )
         else:
             self.send_error(404)
 
@@ -98,7 +182,8 @@ class Hub(BaseHTTPRequestHandler):
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
-    driver = sys.argv[2] if len(sys.argv) > 2 else "rust-rollout"
+    mode = sys.argv[2] if len(sys.argv) > 2 else "rust-rollout"
+    driver = "rust-rollout" if mode == "connections" else mode
     with tempfile.TemporaryDirectory() as td, ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
         hub.url = f"http://127.0.0.1:{hub.server_port}"
         hub.objects, hub.declarations, hub.puts, hub.gets = {}, {}, [], []
@@ -131,6 +216,9 @@ def main():
         logs = {}
         hub.jobs = {}
         hub.done = queue.Queue()
+        hub.faults, hub.failed, hub.responses = [], [], []
+        hub.applied, hub.counts, hub.sequence, hub.repeated = {}, Counter(), 0, 0
+        hub.processes = procs
 
         def command(payload, node):
             root = base / node
@@ -210,7 +298,38 @@ def main():
             )
 
         last = None
-        if driver == "rust-rollout":
+        if mode == "connections":
+            learn(1, None)
+            task = dict(
+                kind="self_play_batch", model_round=1, target_evals=64, model_download=artifact("actor_model")
+            )
+            for _ in range(50):
+                command(task, "actor50")
+            counts = {k: v for (node, k), v in hub.counts.items() if node == "actor50"}
+            assert counts == dict(register=1, lease=1, uploads=50, complete=50), counts
+            print(f"[connected actor] Hub requests={sum(counts.values())} {counts}; object PUT=50 GET=1")
+            start = time.monotonic()
+            hub.faults = ["drop", "drop", 503, 429, "lost_ack"]
+            uploads_before = len(hub.puts)
+            command(task, "net")
+            assert len(hub.puts) == uploads_before + 1 and hub.repeated == 1 and not hub.failed
+            assert time.monotonic() - hub.responses[-1][1] >= 2
+            print(
+                f"[delivery retry] two disconnects, 503, 429 and lost ack; one contribution and one upload; elapsed={time.monotonic() - start:.2f}s"
+            )
+            command(task, "renew")
+            assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2
+            print("[renewal] delivery succeeded after original expiry; heartbeat renewed during retry")
+            assert command(task, "cancel") == {"cancelled": True}
+            assert hub.counts["cancel", "complete"] == 1 and hub.counts["cancel", "fail"] == 0
+            print("[cancellation] heartbeat stopped pending delivery")
+            hub.faults = ["stop_next"]
+            hub.after_shutdown = dict(**task, run=run.copy(), config_overrides=overrides)
+            command(task, "net")
+            procs["net"].wait(timeout=15)
+            assert hub.failed == ["not-started"], hub.failed
+            print("[shutdown] acquired next task explicitly failed exactly once")
+        elif driver == "rust-rollout":
             uploaded = {}
             for r in range(1, 41):
                 report = learn(r, last)

@@ -3,17 +3,20 @@ use reqwest::Client;
 use std::path::Path;
 use tengen_games::registered_games;
 use tengen_protocol::{
-    CompletionReport, TaskCompleteRequest, TaskCompleteResponse, TaskFailRequest,
-    TaskHeartbeatRequest, TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse,
-    WorkerRole,
+    TaskCompleteRequest, TaskCompleteResponse, TaskFailRequest, TaskHeartbeatRequest,
+    TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse, WorkerRole,
 };
 use tokio::sync::watch;
 
 use crate::auth::register_node;
 use crate::cache::{prune_cache, CACHE_MAX_BYTES};
 use crate::config::WorkerConfig;
+use crate::connection;
 use crate::driver::{AnyDriver, ProgressSample, RuntimeDriver};
 use crate::engines::EnginePaths;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::time::{sleep_until, Instant};
 
 pub struct JoinOptions<'a> {
     pub config_path: &'a Path,
@@ -25,7 +28,6 @@ pub struct JoinOptions<'a> {
     pub engines: &'a EnginePaths,
     pub engine_dir: Option<&'a Path>,
     pub device: &'a str,
-    pub poll_sec: u64,
     pub once: bool,
     pub once_if_available: bool,
 }
@@ -51,15 +53,32 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         _ => Vec::new(),
     };
     let checkout = if opts.driver_kind == "pytorch" || opts.engine_dir.is_some() {
-        Some(crate::driver::PyTorchEngineDriver::resolve_engine_dir(opts.engine_dir)?)
+        Some(crate::driver::PyTorchEngineDriver::resolve_engine_dir(
+            opts.engine_dir,
+        )?)
     } else {
         crate::driver::PyTorchEngineDriver::resolve_engine_dir(None).ok()
     };
     if let Some(dir) = &checkout {
         crate::config::check_checkout_version(dir)?;
     }
-    let requested = if opts.roles.is_empty() {vec![WorkerRole::Actor,WorkerRole::Evaluator,WorkerRole::Learner]} else {opts.roles.clone()};
-    let reg = register_node(&client, &mut cfg, &requested, opts.python_bin, external_engines).await?;
+    let requested = if opts.roles.is_empty() {
+        vec![
+            WorkerRole::Actor,
+            WorkerRole::Evaluator,
+            WorkerRole::Learner,
+        ]
+    } else {
+        opts.roles.clone()
+    };
+    let reg = register_node(
+        &client,
+        &mut cfg,
+        &requested,
+        opts.python_bin,
+        external_engines,
+    )
+    .await?;
     cfg.save(opts.config_path)?;
 
     if reg.approval_status != "approved" {
@@ -79,7 +98,11 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
     }
 
-    let roles = if opts.roles.is_empty() {reg.allowed_roles} else {opts.roles.clone()};
+    let roles = if opts.roles.is_empty() {
+        reg.allowed_roles
+    } else {
+        opts.roles.clone()
+    };
     let node_id = reg.node_id;
     let driver = match opts.driver_kind {
         "pytorch" => {
@@ -87,14 +110,18 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             AnyDriver::PyTorch(crate::driver::PyTorchEngineDriver {
                 python_bin: opts.python_bin.to_string(),
                 engines: opts.engines.clone(),
-                executor:Default::default(), engine_dir: ed,
+                executor: Default::default(),
+                engine_dir: ed,
                 device: opts.device.to_string(),
                 node_id: node_id.clone(),
             })
         }
-        "rust-rollout" | "rust_rollout" => AnyDriver::RustRollout(crate::driver::RustRolloutDriver {
-            sessions:Default::default(), node_id: node_id.clone(),
-        }),
+        "rust-rollout" | "rust_rollout" => {
+            AnyDriver::RustRollout(crate::driver::RustRolloutDriver {
+                sessions: Default::default(),
+                node_id: node_id.clone(),
+            })
+        }
         other => {
             return Err(anyhow!(
                 "Unknown driver '{other}'; expected 'pytorch' or 'rust-rollout'"
@@ -126,106 +153,111 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
+    let request = TaskLeaseRequest {
+        node_id: node_id.clone(),
+        roles,
+        games: games_filter,
+        run_id: opts.run_id.clone(),
+        driver: driver.driver_name().to_owned(),
+        live_sessions: vec![],
+    };
+    let mut supplied: Option<TaskLeaseResponse> = None;
     loop {
         if *shutdown_rx.borrow() {
+            if let Some(lease) = supplied.take().and_then(|r| r.lease) {
+                report_fail(
+                    &client,
+                    &cfg,
+                    &node_id,
+                    &lease.lease_id,
+                    "Client stopped before starting the next task",
+                )
+                .await?;
+            }
             break;
         }
-        let lease_url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
-        let req = TaskLeaseRequest {
-            node_id: node_id.clone(),
-            live_sessions: driver.live_sessions().await,
-            roles: roles.clone(),
-            games: games_filter.clone(),
-            run_id: opts.run_id.clone(),
-            driver: driver.driver_name().to_string(),
-        };
-
-        let resp = match client
-            .post(&lease_url)
-            .bearer_auth(&cfg.api_token)
-            .json(&req)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::warn!("Failed to poll lease: {err}");
-                tokio::time::sleep(std::time::Duration::from_secs(opts.poll_sec)).await;
-                continue;
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            if status.as_u16() == 426 {
-                return Err(anyhow!("Upgrade and rebuild tengen before leasing tasks: {txt}"));
-            }
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(anyhow!("Hub rejected worker lease (HTTP {status}): {txt}"));
-            }
-            tracing::warn!("Lease endpoint returned HTTP {status}: {txt}");
-            tokio::time::sleep(std::time::Duration::from_secs(opts.poll_sec)).await;
-            continue;
-        }
-
-        let lease_resp: TaskLeaseResponse = resp.json().await?;
-        let Some(lease) = lease_resp.lease else {
-            tracing::debug!(reason = ?lease_resp.reason, "No runnable task yet");
-            if opts.once_if_available {
-                return Ok(());
-            }
-            let wait_s = lease_resp.retry_after_sec.max(1).min(opts.poll_sec.max(1));
+        let response = if let Some(r) = supplied.take() {
+            r
+        } else {
+            let url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(wait_s)) => {},
-                _ = shutdown_rx.changed() => break,
+                res=connection::retry(||async {
+                    let mut live=request.clone();
+                    live.live_sessions=driver.live_sessions().await;
+                    connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&live)).await
+                })=>res?,
+                _=shutdown_rx.changed()=>break,
+            }
+        };
+        let Some(lease) = response.lease else {
+            if opts.once_if_available {
+                break;
+            }
+            tokio::select! {
+                _=tokio::time::sleep(connection::idle_wait(response.retry_after_sec))=>{},
+                _=shutdown_rx.changed()=>break,
             }
             continue;
         };
-
-        tracing::info!(
-            lease_id = %lease.lease_id,
-            run_id = %lease.run_id,
-            "Leased task"
-        );
-
-        let res = match run_leased_task(&client, &cfg, &node_id, &driver, &lease,shutdown_rx.clone()).await {
-            Ok(report) => complete_lease(&client,&cfg,&node_id,&lease.lease_id,report).await,
-            Err(err) => Err(err),
-        };
-        // Inputs and outputs of a round can be gigabytes; everything worth keeping is in the cache or on the Hub.
-        let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
-        if let Err(err) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
-            tracing::warn!("Failed to prune {}: {err}", cfg.cache_dir.display());
+        if *shutdown_rx.borrow() {
+            report_fail(
+                &client,
+                &cfg,
+                &node_id,
+                &lease.lease_id,
+                "Client stopped before starting the task",
+            )
+            .await?;
+            break;
         }
-        match res {
-            Ok(()) => {
-                tracing::info!(lease_id = %lease.lease_id, "Task completed and accepted by Hub");
-                if opts.once || opts.once_if_available {
-                    return Ok(());
-                }
+        let one = opts.once || opts.once_if_available;
+        let result = run_leased_task(
+            &client,
+            &cfg,
+            &node_id,
+            &driver,
+            &lease,
+            shutdown_rx.clone(),
+            if one { None } else { Some(&request) },
+        )
+        .await;
+        let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
+        if let Err(e) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
+            tracing::warn!("Cannot prune cache: {e}");
+        }
+        match result? {
+            TaskEnd::Completed(next) => supplied = next,
+            TaskEnd::Cancelled(reason) => {
+                driver.cancel().await;
+                tracing::warn!(%reason,lease_id=%lease.lease_id,"Lease ended");
             }
-            Err(err) => {
-                tracing::error!(lease_id = %lease.lease_id, error = %err, "Task execution failed");
-                let _ = report_fail(&client, &cfg, &node_id, &lease.lease_id, &err.to_string()).await;
-                if opts.once || opts.once_if_available {
-                    return Err(err);
+            TaskEnd::Failed(e) => {
+                let msg = e.to_string();
+                report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg).await?;
+                if msg.starts_with("verifier_self_test_failed")
+                    || msg.starts_with("device_self_check_failed")
+                {
+                    return Err(e.context(
+                        "Check verifier software, GPU and driver before restarting tengen",
+                    ));
                 }
-                if err.to_string().starts_with("verifier_self_test_failed") {
-                    return Err(err.context("Check verifier software and device before restarting tengen"));
+                if one {
+                    return Err(e);
                 }
-                if err.to_string().starts_with("device_self_check_failed") {
-                    return Err(err.context("Check the GPU and driver before restarting tengen"));
-                }
-                // The Hub may hand the same task straight back.
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(opts.poll_sec.max(1))) => {},
-                    _ = shutdown_rx.changed() => break,
-                }
+                tracing::error!(error=%e,"Task execution failed");
             }
+        }
+        if one {
+            break;
         }
     }
     Ok(())
+}
+
+enum TaskEnd {
+    Completed(Option<TaskLeaseResponse>),
+    Failed(anyhow::Error),
+    Cancelled(String),
 }
 
 async fn run_leased_task(
@@ -235,104 +267,102 @@ async fn run_leased_task(
     driver: &AnyDriver,
     lease: &TaskLease,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<CompletionReport> {
-    let (prog_tx, prog_rx) = watch::channel(ProgressSample::default());
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
-
-    let hb_client = client.clone();
-    let hb_url = format!("{}/api/v1/tasks/{}/heartbeat", cfg.hub_url, lease.lease_id);
-    let hb_token = cfg.api_token.clone();
-    let hb_node = node_id.to_string();
-    let hb_interval = lease.heartbeat_interval_sec.max(5);
-
-    let hb_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(hb_interval));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let sample = prog_rx.borrow().clone();
-            let req = TaskHeartbeatRequest {
-                node_id: hb_node.clone(),
-                evals_done: sample.evals_done,
-                games_done: sample.games_done,
-                sps: sample.sps,
-                message: sample.message,
+    next: Option<&TaskLeaseRequest>,
+) -> Result<TaskEnd> {
+    let (tx, rx) = watch::channel(ProgressSample::default());
+    let delivering = AtomicBool::new(false);
+    let work = async {
+        let report = tokio::select! {
+            res=driver.execute_lease(&cfg.work_dir,client,&cfg.hub_url,&cfg.api_token,&cfg.cache_dir,lease,&tx)=>match res {
+                Ok(r)=>r,Err(e)=>return Ok(TaskEnd::Failed(e)),
+            },
+            _=shutdown.changed()=>return Ok(TaskEnd::Failed(anyhow!("Client stopped while executing task"))),
+        };
+        let url = format!("{}/api/v1/tasks/{}/complete", cfg.hub_url, lease.lease_id);
+        delivering.store(true, Ordering::Relaxed);
+        let res: TaskCompleteResponse = connection::retry(|| async {
+            let mut next = next.cloned();
+            if let Some(req) = &mut next {
+                req.live_sessions = driver.live_sessions().await;
+            }
+            // Refresh this field on every retry; a signal may arrive after a failed exchange.
+            let request = TaskCompleteRequest {
+                node_id: node_id.to_owned(),
+                report: report.clone(),
+                next: if *shutdown.borrow() {
+                    None
+                } else {
+                    next.clone()
+                },
             };
-            if let Ok(resp) = hb_client
-                .post(&hb_url)
-                .bearer_auth(&hb_token)
-                .json(&req)
-                .send()
+            connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&request))
                 .await
-            {
-                if let Ok(parsed) = resp.json::<TaskHeartbeatResponse>().await {
-                    if parsed.cancel || !parsed.ok {
-                        let _ = cancel_tx.send(true);
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let exec_fut = driver.execute_lease(
-        &cfg.work_dir,
-        client,
-        &cfg.hub_url,
-        &cfg.api_token,
-        &cfg.cache_dir,
-        lease,
-        &prog_tx,
-    );
-
-    let outcome = tokio::select! {
-        _ = shutdown.changed() => Err(anyhow!("Client shutting down")),
-        res = exec_fut => res,
-        _ = async {
-            loop {
-                if *cancel_rx.borrow() {
-                    break;
-                }
-                if cancel_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        } => Err(anyhow!("Lease cancelled by Hub during heartbeat")),
+        })
+        .await?;
+        anyhow::ensure!(res.ok, "Hub did not accept completed task");
+        Ok(TaskEnd::Completed(res.next))
     };
-
-    hb_handle.abort();
-    if *shutdown.borrow() || *cancel_rx.borrow() {driver.cancel().await;}
-    outcome
+    tokio::select! {
+        res=work=>res,
+        ended=heartbeat(client,cfg,node_id,lease,rx,&delivering)=>{
+            Ok(TaskEnd::Cancelled(ended?))
+        }
+    }
 }
 
-async fn complete_lease(
+async fn heartbeat(
     client: &Client,
     cfg: &WorkerConfig,
-    node_id: &str,
-    lease_id: &str,
-    report: CompletionReport,
-) -> Result<()> {
-    let url = format!("{}/api/v1/tasks/{}/complete", cfg.hub_url, lease_id);
-    let req = TaskCompleteRequest {
-        node_id: node_id.to_string(),
-        report,
-    };
-    let resp = client
-        .post(&url)
-        .bearer_auth(&cfg.api_token)
-        .json(&req)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Hub /complete returned HTTP {status}: {body}"));
+    node: &str,
+    lease: &TaskLease,
+    rx: watch::Receiver<ProgressSample>,
+    delivering: &AtomicBool,
+) -> Result<String> {
+    let url = format!("{}/api/v1/tasks/{}/heartbeat", cfg.hub_url, lease.lease_id);
+    let mut deadline = connection::expiry(&lease.expires_at)?;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok("Lease expired".into());
+        }
+        let wait = Duration::from_secs(tengen_protocol::HEARTBEAT_SECS).min((deadline - now) / 2);
+        sleep_until(now + wait).await;
+        let request = || {
+            let p = rx.borrow().clone();
+            client
+                .post(&url)
+                .bearer_auth(&cfg.api_token)
+                .json(&TaskHeartbeatRequest {
+                    node_id: node.into(),
+                    evals_done: p.evals_done,
+                    games_done: p.games_done,
+                    sps: p.sps,
+                    message: p.message,
+                })
+        };
+        let renewal = tokio::time::timeout_at(
+            deadline,
+            connection::json::<TaskHeartbeatResponse, _>(request),
+        )
+        .await;
+        match renewal {
+            Ok(Ok(r)) if r.cancel || !r.ok => return Ok("Hub cancelled lease".into()),
+            Ok(Ok(r)) => {
+                deadline = match r.expires_at {
+                    Some(t) => connection::expiry(&t)?,
+                    None => Instant::now() + Duration::from_secs(tengen_protocol::LEASE_TTL_SECS),
+                }
+            }
+            Ok(Err(e)) if delivering.load(Ordering::Relaxed) => {
+                // A committed /complete response may have been lost. Let the idempotent retry finish.
+                tracing::info!("Lease no longer renewable during delivery: {e}");
+                sleep_until(deadline).await;
+                return Ok("Lease expired during delivery".into());
+            }
+            Ok(Err(e)) => return Ok(format!("Heartbeat refused: {e}")),
+            Err(_) => return Ok("Lease expired before renewal".into()),
+        }
     }
-    let parsed: TaskCompleteResponse = resp.json().await?;
-    if !parsed.quarantined_shards.is_empty() {
-        tracing::warn!(quarantined = ?parsed.quarantined_shards, "Some shards were quarantined by Hub");
-    }
-    Ok(())
 }
 
 async fn report_fail(
@@ -348,11 +378,10 @@ async fn report_fail(
         error: error.chars().take(2000).collect(),
         retryable: true,
     };
-    let _ = client
-        .post(&url)
-        .bearer_auth(&cfg.api_token)
-        .json(&req)
-        .send()
-        .await?;
+    let _: serde_json::Value = tokio::time::timeout(
+        Duration::from_secs(tengen_protocol::LEASE_TTL_SECS),
+        connection::json(|| client.post(&url).bearer_auth(&cfg.api_token).json(&req)),
+    )
+    .await??;
     Ok(())
 }

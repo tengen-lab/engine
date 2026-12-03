@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::config::resolve_hub_or_signed_url;
+use crate::connection::{self, Failure};
 
 /// A transfer fails when no data arrives for this long, or when it is slower than `MIN_BYTES_PER_SEC` overall.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -26,7 +27,11 @@ pub struct ChecksumMismatch {
 
 impl std::fmt::Display for ChecksumMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SHA-256 mismatch: expected {}, got {}", self.expected, self.got)
+        write!(
+            f,
+            "SHA-256 mismatch: expected {}, got {}",
+            self.expected, self.got
+        )
     }
 }
 
@@ -67,7 +72,10 @@ pub async fn ensure_downloaded(
 ) -> Result<(String, u64)> {
     let size_limit = expected_size.context("missing artifact size")?;
     let digest = expected_sha256.context("missing artifact SHA-256")?;
-    anyhow::ensure!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "invalid artifact digest");
+    anyhow::ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid artifact digest"
+    );
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -77,7 +85,9 @@ pub async fn ensure_downloaded(
             let (got_sha, size) = sha256_file(&blob).await?;
             if got_sha.eq_ignore_ascii_case(expected.trim()) {
                 if size != size_limit {
-                    return Err(crate::artifacts::Corrupt("cached size differs from lease".into()).into());
+                    return Err(
+                        crate::artifacts::Corrupt("cached size differs from lease".into()).into(),
+                    );
                 }
                 tokio::fs::copy(&blob, dest_path).await?;
                 return Ok((got_sha, size));
@@ -87,76 +97,76 @@ pub async fn ensure_downloaded(
     }
 
     let url = resolve_hub_or_signed_url(hub_url, raw_url);
-    let mut last_err = None;
-    for attempt in 0..3 {
-        let tmp_path = dest_path.with_extension(format!("dl.{attempt}.tmp"));
-        match download_once(client, &url, &tmp_path, size_limit).await {
-            Ok((got_sha, size)) => {
-                if let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) {
-                    if !got_sha.eq_ignore_ascii_case(expected.trim()) {
-                        let _ = tokio::fs::remove_file(&tmp_path).await;
-                        return Err(ChecksumMismatch {
-                            expected: expected.trim().to_string(),
-                            got: got_sha,
-                        }
-                        .into());
-                    }
-                }
-                let blob = cache_blob_path(cache_dir, &got_sha);
-                if let Some(p) = blob.parent() {
-                    tokio::fs::create_dir_all(p).await?;
-                }
-                match tokio::fs::hard_link(&tmp_path,&blob).await {
-                    Ok(_) => {},
-                    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {},
-                    Err(_) => {
-                        let temp = tempfile::NamedTempFile::new_in(blob.parent().unwrap())?;
-                        tokio::fs::copy(&tmp_path,temp.path()).await?;
-                        match temp.persist_noclobber(&blob) {
-                            Ok(_) => {},
-                            Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists => {},
-                            Err(e) => return Err(e.error.into()),
-                        }
-                    },
-                }
-                tokio::fs::rename(&tmp_path, dest_path).await?;
-                return Ok((got_sha, size));
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                if err.is::<crate::artifacts::Corrupt>() { return Err(err); }
-                last_err = Some(err);
-                tokio::time::sleep(std::time::Duration::from_millis(500 * (1 << attempt))).await;
+    let tmp_path = dest_path.with_added_extension("download.partial");
+    let result = connection::retry(|| download_once(client, &url, &tmp_path, size_limit)).await;
+    let (got_sha, size) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.context(format!("download {}", without_query(&url))));
+        }
+    };
+    if !got_sha.eq_ignore_ascii_case(digest) {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(ChecksumMismatch {
+            expected: digest.to_owned(),
+            got: got_sha,
+        }
+        .into());
+    }
+    let blob = cache_blob_path(cache_dir, &got_sha);
+    if let Some(p) = blob.parent() {
+        tokio::fs::create_dir_all(p).await?;
+    }
+    match tokio::fs::hard_link(&tmp_path, &blob).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => {
+            let temp = tempfile::NamedTempFile::new_in(blob.parent().unwrap())?;
+            tokio::fs::copy(&tmp_path, temp.path()).await?;
+            match temp.persist_noclobber(&blob) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.error.into()),
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("Download failed for {}", without_query(&url))))
+    tokio::fs::rename(&tmp_path, dest_path).await?;
+    Ok((got_sha, size))
 }
 
-async fn download_once(client: &Client, url: &str, tmp_path: &Path, limit: u64) -> Result<(String, u64)> {
-    let resp = client
-        .get(url)
-        .timeout(MAX_DOWNLOAD_TIME)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.without_url())?;
+async fn download_once(
+    client: &Client,
+    url: &str,
+    tmp_path: &Path,
+    limit: u64,
+) -> std::result::Result<(String, u64), Failure> {
+    let resp = connection::send_file(client.get(url).timeout(MAX_DOWNLOAD_TIME)).await?;
     let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(tmp_path).await?;
+    let stop = |e: std::io::Error| Failure::Stop(e.into());
+    let mut file = tokio::fs::File::create(tmp_path).await.map_err(stop)?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     while let Some(chunk) = tokio::time::timeout(STALL_TIMEOUT, stream.next())
         .await
-        .context("Download stalled")?
+        .map_err(|_| Failure::Retry(anyhow!("download stalled"), Duration::ZERO))?
     {
-        let bytes = chunk.map_err(|e| e.without_url())?;
-        if total+bytes.len() as u64 > limit {return Err(crate::artifacts::Corrupt("transfer exceeds declared size".into()).into());}
-        file.write_all(&bytes).await?;
-        hasher.update(&bytes);
+        let bytes = chunk.map_err(|e| Failure::Retry(e.without_url().into(), Duration::ZERO))?;
         total += bytes.len() as u64;
+        if total > limit {
+            return Err(Failure::Stop(
+                crate::artifacts::Corrupt("transfer exceeds declared size".into()).into(),
+            ));
+        }
+        file.write_all(&bytes).await.map_err(stop)?;
+        hasher.update(&bytes);
     }
-    file.flush().await?;
-    if total != limit { return Err(crate::artifacts::Corrupt("transfer size mismatch".into()).into()); }
+    file.flush().await.map_err(stop)?;
+    if total != limit {
+        return Err(Failure::Stop(
+            crate::artifacts::Corrupt("transfer size mismatch".into()).into(),
+        ));
+    }
     Ok((hex::encode(hasher.finalize()), total))
 }
 
@@ -178,12 +188,18 @@ pub async fn upload_artifact(
     local_path: &Path,
 ) -> Result<()> {
     let wire = if kind == ArtifactKind::Report {
-        anyhow::ensure!(local_path.metadata()?.len() <= 20*1024*1024, "report exceeds 20 MB");
+        anyhow::ensure!(
+            local_path.metadata()?.len() <= 20 * 1024 * 1024,
+            "report exceeds 20 MB"
+        );
         local_path.to_path_buf()
     } else {
         crate::artifacts::pack(local_path, kind).await?
     };
-    upload_wire(client,hub_url,api_token,cache_dir,node_id,lease_id,kind,&wire).await
+    upload_wire(
+        client, hub_url, api_token, cache_dir, node_id, lease_id, kind, &wire,
+    )
+    .await
 }
 
 pub async fn upload_wire(
@@ -197,38 +213,24 @@ pub async fn upload_wire(
     local_path: &Path,
 ) -> Result<()> {
     let (sha256, size_bytes) = sha256_file(local_path).await?;
-    let grant_url = format!("{}/api/v1/tasks/{lease_id}/uploads", hub_url.trim_end_matches('/'));
+    let grant_url = format!(
+        "{}/api/v1/tasks/{lease_id}/uploads",
+        hub_url.trim_end_matches('/')
+    );
     let req = UploadRequest {
         node_id: node_id.to_string(),
         kind,
         size_bytes,
         sha256,
     };
-    let mut last_err = None;
-    for attempt in 0..3 {
-        // Links are short-lived, so every attempt asks for a new one.
-        match upload_once(client, hub_url, api_token, &grant_url, &req, local_path).await {
-            Ok(()) => {
-                // The next task often needs this file again (a learner resumes from its own checkpoint).
-                let blob = cache_blob_path(cache_dir, &req.sha256);
-                if let Some(p) = blob.parent() {
-                    let _ = tokio::fs::create_dir_all(p).await;
-                }
-                let _ = tokio::fs::hard_link(local_path, &blob).await;
-                return Ok(());
-            }
-            Err(UploadError::Refused(err)) => return Err(err),
-            Err(UploadError::Retry(err)) => last_err = Some(err),
-        }
-        tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+    connection::retry(|| upload_once(client, hub_url, api_token, &grant_url, &req, local_path))
+        .await?;
+    let blob = cache_blob_path(cache_dir, &req.sha256);
+    if let Some(parent) = blob.parent() {
+        tokio::fs::create_dir_all(parent).await?;
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("Upload failed")).context(format!("Uploading {kind:?}")))
-}
-
-enum UploadError {
-    /// The Hub will not accept this file however often it is sent (too large, over quota, lease gone).
-    Refused(anyhow::Error),
-    Retry(anyhow::Error),
+    let _ = tokio::fs::hard_link(local_path, blob).await;
+    Ok(())
 }
 
 async fn upload_once(
@@ -238,34 +240,20 @@ async fn upload_once(
     grant_url: &str,
     req: &UploadRequest,
     local_path: &Path,
-) -> std::result::Result<(), UploadError> {
-    let retry = |e: reqwest::Error| UploadError::Retry(e.without_url().into());
-    let resp = client
-        .post(grant_url)
-        .bearer_auth(api_token)
-        .json(req)
-        .send()
-        .await
-        .map_err(retry)?;
-    let status = resp.status();
-    if !status.is_success() {
-        let err = anyhow!(
-            "Hub refused to accept {:?} ({} bytes): HTTP {status}: {}",
-            req.kind,
-            req.size_bytes,
-            resp.text().await.unwrap_or_default()
-        );
-        return Err(if status.is_client_error() { UploadError::Refused(err) } else { UploadError::Retry(err) });
-    }
-    let grant: UploadGrant = resp.json().await.map_err(retry)?;
-
+) -> std::result::Result<(), Failure> {
+    let retry = |e: reqwest::Error| Failure::Retry(e.without_url().into(), Duration::ZERO);
+    let grant: UploadGrant =
+        connection::json_once(client.post(grant_url).bearer_auth(api_token).json(req)).await?;
     let file = tokio::fs::File::open(local_path)
         .await
-        .map_err(|e| UploadError::Refused(e.into()))?;
+        .map_err(|e| Failure::Stop(e.into()))?;
     let mut put = client
         .put(resolve_hub_or_signed_url(hub_url, &grant.url))
         .timeout(STALL_TIMEOUT + Duration::from_secs(req.size_bytes / MIN_BYTES_PER_SEC))
-        .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(file, 256 * 1024)));
+        .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+            file,
+            256 * 1024,
+        )));
     for (name, value) in &grant.headers {
         put = put.header(name, value);
     }
@@ -275,8 +263,13 @@ async fn upload_once(
         return Ok(());
     }
     let status = resp.status();
-    let body: String = resp.text().await.unwrap_or_default().chars().take(500).collect();
-    Err(UploadError::Retry(anyhow!("Upload failed with HTTP {status}: {body}")))
+    let delay = connection::retry_after(&resp);
+    let err = anyhow!("Object store refused upload (HTTP {status})");
+    Err(if connection::transient(status) {
+        Failure::Retry(err, delay)
+    } else {
+        Failure::Stop(err)
+    })
 }
 
 /// Delete the oldest cached files until at most `max_bytes` remain.
@@ -317,7 +310,12 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, vec![0u8; 10]).unwrap();
             let t = std::time::UNIX_EPOCH + Duration::from_secs(1000 + i as u64);
-            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
         }
         prune_cache(dir.path(), 20).unwrap();
         assert!(!blobs.join("aa/aa1").exists());
@@ -327,6 +325,9 @@ mod tests {
 
     #[test]
     fn test_signed_query_is_not_reported() {
-        assert_eq!(without_query("https://h/a/b?X-Amz-Signature=s"), "https://h/a/b");
+        assert_eq!(
+            without_query("https://h/a/b?X-Amz-Signature=s"),
+            "https://h/a/b"
+        );
     }
 }

@@ -202,22 +202,7 @@ pub async fn register_node(
         roles: roles.to_vec(),
         capabilities: collect_capabilities(python_bin, external_engines),
     };
-    let resp = client
-        .post(&url)
-        .bearer_auth(&cfg.api_token)
-        .json(&req)
-        .send()
-        .await
-        .with_context(|| format!("Failed to reach {url}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 426 {
-            return Err(anyhow!("Upgrade and rebuild tengen before registering: {body}"));
-        }
-        return Err(anyhow!("Node registration failed (HTTP {status}): {body}"));
-    }
-    let reg: RegisterNodeResponse = resp.json().await?;
+    let reg:RegisterNodeResponse=crate::connection::json(||client.post(&url).bearer_auth(&cfg.api_token).json(&req)).await?;
     cfg.node_id = Some(reg.node_id.clone());
     Ok(reg)
 }

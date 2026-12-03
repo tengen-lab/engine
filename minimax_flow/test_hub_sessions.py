@@ -130,3 +130,84 @@ class HubSessions(unittest.TestCase):
                 process.stdin.close()
                 process.wait(timeout=10)
                 process.stdout.close()
+
+    def test_process_loss_drops_learner_but_continues_actor_history(self):
+        run = _run_meta("othello4", "mini", evals_per_round=96)
+        opts = {"n_parallel_sp": 1, "n_evals_full": 4, "train_steps_per_round": 1}
+
+        def start():
+            proc = subprocess.Popen(
+                [sys.executable, "-u", hub.__file__],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+            return proc
+
+        def request(p, t):
+            p.stdin.write(json.dumps({"id": 1, "task": t}) + "\n")
+            p.stdin.flush()
+            while True:
+                res = json.loads(p.stdout.readline())
+                if res["event"] != "progress":
+                    return res
+
+        def stop(p):
+            p.kill()
+            p.wait(timeout=5)
+            p.stdin.close()
+            p.stdout.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = start()
+            try:
+                first = request(p, _learn_task(root / "r1", run, config_overrides=opts))
+                self.assertEqual(first["event"], "result", first)
+                sid = first["data"]["session_id"]
+                path = root / "r1" / "actor.pt"
+
+                def play(r, n, tag):
+                    return _selfplay_task(
+                        root,
+                        run,
+                        path,
+                        tag,
+                        target_evals=n,
+                        model_round=r,
+                        config_overrides=opts,
+                        actor_state_dir=str(root / "games"),
+                    )
+
+                self.assertEqual(request(p, play(1, 2, "a"))["data"]["games_count"], 0)
+            finally:
+                stop(p)
+            p = start()
+            try:
+                bad = request(
+                    p,
+                    _learn_task(
+                        root / "lost", run, from_round=1, target_round=2, session_id=sid, config_overrides=opts
+                    ),
+                )
+                self.assertEqual((bad["event"], bad["live_sessions"]), ("error", []))
+                restored = request(
+                    p,
+                    _learn_task(
+                        root / "r2",
+                        run,
+                        from_round=1,
+                        target_round=2,
+                        resume_path=str(root / "r1" / "resume.pt"),
+                        config_overrides=opts,
+                    ),
+                )
+                self.assertEqual(restored["event"], "result", restored)
+                self.assertNotEqual(restored["data"]["session_id"], sid)
+                path = root / "r2" / "actor.pt"
+                result = request(p, play(2, 80, "b"))
+                self.assertEqual(result["data"]["model_rounds"], [1, 2])
+            finally:
+                stop(p)

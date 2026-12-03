@@ -35,6 +35,9 @@ async fn download_shard(
     dest: &Path,
     raw_limit: u64,
 ) -> Result<bool> {
+    if !shard.sha256.as_deref().is_some_and(|s| s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit())) || shard.size_bytes.is_none() {
+        return Ok(false);
+    }
     let wire = dest.with_added_extension("zst");
     match ensure_downloaded(client, hub_url, cache_dir, &shard.url, shard.sha256.as_deref(), shard.size_bytes, &wire).await {
         Ok((_, size)) if Some(size) == shard.size_bytes => match unpack(&wire,dest,ArtifactKind::Shard,raw_limit).await {
@@ -380,12 +383,11 @@ impl RuntimeDriver for PyTorchEngineDriver {
             let dir = work_dir.join("leases").join(&lease.lease_id);
             let checkpoint = dir.join("checkpoint.pt");
             let report = dir.join("report.json");
-            let checksum = report_download.sha256.as_deref().context("Missing report SHA-256")?;
-            let size = report_download.size_bytes.context("Missing report size")?;
-            if size > 20 * 1024 * 1024 {
+            let Some((checksum,size))=report_download.sha256.as_deref().zip(report_download.size_bytes)
+                .filter(|(s,n)| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && *n<=20*1024*1024) else {
                 return Ok(CompletionReport::VerifyEvalDone {milestone:*milestone,outcome:EvalOutcome::Rejected,
-                    reason_code:Some(RejectReason::Corrupt),reason:Some("Report exceeds 20 MB".into()),log_e:None,wall_sec:start.elapsed().as_secs_f64()});
-            }
+                    reason_code:Some(RejectReason::Corrupt),reason:Some("Invalid report fingerprint or size".into()),log_e:None,wall_sec:start.elapsed().as_secs_f64()});
+            };
             let downloaded = ensure_downloaded(client, hub_url, cache_dir, &report_download.url, Some(checksum), Some(size), &report).await;
             let intact = match downloaded {
                 Ok((_, actual)) => actual == size,

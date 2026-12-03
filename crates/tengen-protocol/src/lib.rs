@@ -3,6 +3,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const LEASE_TTL_SECS: u64 = 10 * 60;
+pub const HEARTBEAT_SECS: u64 = 120;
+pub const IDLE_MIN_SECS: u64 = 15;
+pub const IDLE_MAX_SECS: u64 = 120;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRole {
@@ -348,12 +353,14 @@ pub enum CompletionReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskCompleteRequest {
+    pub next: Option<TaskLeaseRequest>,
     pub node_id: String,
     pub report: CompletionReport,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskCompleteResponse {
+    pub next: Option<TaskLeaseResponse>,
     pub ok: bool,
     pub quarantined_shards: Vec<String>,
 }
@@ -373,6 +380,7 @@ mod tests {
     #[test]
     fn test_protocol_roundtrip_snake_case() {
         let req = TaskCompleteRequest {
+            next: None,
             node_id: "node_1".to_string(),
             report: CompletionReport::SelfPlayDone {
                 self_check_sec: 0.0,

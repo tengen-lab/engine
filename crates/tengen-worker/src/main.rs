@@ -3,6 +3,7 @@ mod executor;
 mod auth;
 mod cache;
 mod config;
+mod connection;
 mod driver;
 mod engines;
 mod npy_npz;
@@ -77,9 +78,6 @@ enum Commands {
         /// Compute device passed to driver (cuda:0 / cpu / auto)
         #[arg(long, default_value = "auto")]
         device: String,
-        /// Lease poll interval seconds when idle
-        #[arg(long, default_value_t = 5)]
-        poll_sec: u64,
         /// Run at most one leased task and exit 0 (waits if queue empty)
         #[arg(long)]
         once: bool,
@@ -149,7 +147,6 @@ async fn main() -> Result<()> {
             driver,
             engine_dir,
             device,
-            poll_sec,
             once,
             once_if_available,
         } => {
@@ -170,8 +167,7 @@ async fn main() -> Result<()> {
                 engines: &cli.engines,
                 engine_dir: engine_dir.as_deref(),
                 device: &device,
-                poll_sec,
-                once,
+                    once,
                 once_if_available,
             })
             .await
