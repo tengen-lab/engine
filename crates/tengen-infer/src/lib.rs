@@ -1,4 +1,6 @@
 mod cpu;
+mod cuda;
+mod cuda_driver;
 mod model;
 
 use anyhow::{bail, ensure, Result};
@@ -47,8 +49,17 @@ pub enum Backend {
     OrtCuda,
 }
 
-pub fn open(backend: Backend, _device: usize, _weights: &Path) -> Result<Box<dyn Inference>> {
-    bail!("{backend:?} backend is not included in this build")
+pub fn probe(backend: Backend, device: usize) -> Result<DeviceInfo> {
+    match backend {
+        Backend::Cuda => cuda_driver::probe(device),
+        other => bail!("{other:?} backend is not included in this build"),
+    }
+}
+pub fn open(backend: Backend, device: usize, weights: &Path) -> Result<Box<dyn Inference>> {
+    match backend {
+        Backend::Cuda => Ok(Box::new(cuda::Cuda::open(device, weights)?)),
+        other => bail!("{other:?} backend is not included in this build"),
+    }
 }
 
 pub fn reference(weights: &Path, precision: Precision) -> Result<Box<dyn Inference>> {
