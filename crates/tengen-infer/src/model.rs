@@ -90,6 +90,7 @@ pub(crate) struct Model {
     pub config: Config,
     pub precision: Precision,
     pub weights: Vec<f32>,
+    parameters: Vec<Parameter>,
     pub nodes: Vec<Node>,
     pub wdl: usize,
     pub logits: usize,
@@ -102,37 +103,110 @@ struct Builder<'a> {
     model: Model,
 }
 
+enum Parameter {
+    Tensor {
+        key: String,
+        shape: Vec<usize>,
+        linear: bool,
+    },
+    Position {
+        d: usize,
+        max: usize,
+        registers: usize,
+    },
+    Angles {
+        key: String,
+        heads: usize,
+        dh: usize,
+    },
+}
+fn read(tensors: &SafeTensors, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let t = tensors
+        .tensor(key)
+        .with_context(|| format!("missing weight {key}"))?;
+    ensure!(
+        t.shape() == shape && t.dtype() == Dtype::BF16,
+        "{key}: expected BF16 {shape:?}, got {:?} {:?}",
+        t.dtype(),
+        t.shape()
+    );
+    Ok(t.data()
+        .chunks_exact(2)
+        .map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16))
+        .collect())
+}
+impl Parameter {
+    fn append(&self, tensors: &SafeTensors, p: Precision, buffer: &mut Vec<f32>) -> Result<usize> {
+        let data = match self {
+            Self::Tensor { key, shape, linear } => {
+                let mut data = read(tensors, key, shape)?;
+                if *linear && p == Precision::Float16 {
+                    for v in &mut data {
+                        *v = rounded(*v, p);
+                    }
+                }
+                data
+            }
+            &Self::Position { d, max, registers } => {
+                let mut pos = read(tensors, "cls_token", &[1, 1, d])?;
+                let edges = ["top", "bot", "left", "right"]
+                    .map(|s| read(tensors, &format!("pos_emb.e_{s}.weight"), &[max + 1, d]))
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()?;
+                for i in 0..N_CELLS {
+                    let r = i / COLS;
+                    let c = i % COLS;
+                    let idx = [r, ROWS - 1 - r, c, COLS - 1 - c].map(|v| v.min(max) * d);
+                    pos.extend((0..d).map(|j| {
+                        edges[0][idx[0] + j]
+                            + edges[1][idx[1] + j]
+                            + edges[2][idx[2] + j]
+                            + edges[3][idx[3] + j]
+                    }));
+                }
+                pos.extend(read(tensors, "registers", &[1, registers, d])?);
+                pos
+            }
+            Self::Angles { key, heads, dh } => {
+                let (heads, dh) = (*heads, *dh);
+                let d = heads * dh;
+                let freqs = read(tensors, key, &[heads, dh / 2, 2])?;
+                let mut angles = Vec::with_capacity(N_CELLS * d);
+
+                for cell in 0..N_CELLS {
+                    let r = cell as i32 / COLS as i32;
+                    let c = cell % COLS;
+                    for pair in freqs.chunks_exact(2) {
+                        let a = rounded(
+                            (r as f32 - 4.5) * rounded(pair[0], p)
+                                + (c as f32 - 4.0) * rounded(pair[1], p),
+                            p,
+                        );
+                        angles.extend([rounded(a.cos(), p), rounded(a.sin(), p)]);
+                    }
+                }
+                angles
+            }
+        };
+        buffer.resize(buffer.len().next_multiple_of(8), 0.);
+        let start = buffer.len();
+        buffer.extend(data);
+        Ok(start)
+    }
+}
 impl Builder<'_> {
-    fn read(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        let t = self
-            .tensors
-            .tensor(key)
-            .with_context(|| format!("missing weight {key}"))?;
-        ensure!(
-            t.shape() == shape && t.dtype() == Dtype::BF16,
-            "{key}: expected BF16 {shape:?}, got {:?} {:?}",
-            t.dtype(),
-            t.shape()
-        );
-        Ok(t.data()
-            .chunks_exact(2)
-            .map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16))
-            .collect())
+    fn parameter(&mut self, source: Parameter) -> Result<usize> {
+        let offset = source.append(&self.tensors, self.model.precision, &mut self.model.weights)?;
+        self.model.parameters.push(source);
+        Ok(offset)
     }
-
-    fn store(&mut self, data: Vec<f32>) -> usize {
-        let buf = &mut self.model.weights;
-        buf.resize(buf.len().next_multiple_of(8), 0.0);
-        let offset = buf.len();
-        buf.extend(data);
-        offset
-    }
-
     fn weight(&mut self, key: &str, shape: &[usize]) -> Result<usize> {
-        let data = self.read(key, shape)?;
-        Ok(self.store(data))
+        self.parameter(Parameter::Tensor {
+            key: key.into(),
+            shape: shape.into(),
+            linear: false,
+        })
     }
-
     fn op(&mut self, op: Op, inputs: &[usize], rows: usize, cols: usize) -> usize {
         self.model.nodes.push(Node {
             op,
@@ -156,7 +230,11 @@ impl Builder<'_> {
 
     fn linear(&mut self, x: usize, key: &str, out: usize, with_bias: bool) -> Result<usize> {
         let (r, k) = self.shape(x);
-        let w = self.weight(&format!("{key}.weight"), &[out, k])?;
+        let w = self.parameter(Parameter::Tensor {
+            key: format!("{key}.weight"),
+            shape: vec![out, k],
+            linear: true,
+        })?;
         let bias = if with_bias {
             Some(self.weight(&format!("{key}.bias"), &[out])?)
         } else {
@@ -178,25 +256,12 @@ impl Builder<'_> {
             regs.len() == 3 && regs[1] <= 16,
             "invalid register shape {regs:?}"
         );
-        let mut pos = self.read("cls_token", &[1, 1, d])?;
-        let edges = ["top", "bot", "left", "right"]
-            .map(|s| self.read(&format!("pos_emb.e_{s}.weight"), &[max + 1, d]))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        for i in 0..N_CELLS {
-            let r = i / COLS;
-            let c = i % COLS;
-            let idx = [r, ROWS - 1 - r, c, COLS - 1 - c].map(|v| v.min(max) * d);
-            pos.extend((0..d).map(|j| {
-                edges[0][idx[0] + j]
-                    + edges[1][idx[1] + j]
-                    + edges[2][idx[2] + j]
-                    + edges[3][idx[3] + j]
-            }));
-        }
-        pos.extend(self.read("registers", &[1, regs[1], d])?);
-        let rows = pos.len() / d;
-        let pos = self.store(pos);
+        let rows = 1 + N_CELLS + regs[1];
+        let pos = self.parameter(Parameter::Position {
+            d,
+            max,
+            registers: regs[1],
+        })?;
         Ok(self.op(Op::Embed { token, pos }, &[], rows, d))
     }
 
@@ -207,21 +272,11 @@ impl Builder<'_> {
         let qkv = self.linear(x, &format!("{key}.qkv"), 3 * d, false)?;
         let q = self.weight(&format!("{key}.q_norm.weight"), &[dh])?;
         let k = self.weight(&format!("{key}.k_norm.weight"), &[dh])?;
-        let freqs = self.read(&format!("{key}.freqs"), &[heads, dh / 2, 2])?;
-        let mut angles = Vec::with_capacity(N_CELLS * d);
-        let p = self.model.precision;
-        for cell in 0..N_CELLS {
-            let r = cell as i32 / COLS as i32;
-            let c = cell % COLS;
-            for pair in freqs.chunks_exact(2) {
-                let a = rounded(
-                    (r as f32 - 4.5) * rounded(pair[0], p) + (c as f32 - 4.0) * rounded(pair[1], p),
-                    p,
-                );
-                angles.extend([rounded(a.cos(), p), rounded(a.sin(), p)]);
-            }
-        }
-        let angles = self.store(angles);
+        let angles = self.parameter(Parameter::Angles {
+            key: format!("{key}.freqs"),
+            heads,
+            dh,
+        })?;
         let rot = self.op(
             Op::Rope {
                 q,
@@ -355,21 +410,43 @@ impl Builder<'_> {
     }
 }
 
+fn read_config(bytes: &[u8]) -> Result<Config> {
+    let (_, meta) = SafeTensors::read_metadata(bytes)?;
+    let meta = meta.metadata().as_ref().context("missing actor metadata")?;
+    ensure!(
+        meta.get("format").is_some_and(|s| s == "tengen-actor-1"),
+        "unsupported weight format"
+    );
+    ensure!(
+        meta.get("game").is_some_and(|s| s == "xiangqi"),
+        "expected game=xiangqi"
+    );
+    let cfg: Config = serde_json::from_str(meta.get("config").context("missing config")?)?;
+    ensure!(
+        meta.get("arm").is_some_and(|s| !s.is_empty()),
+        "missing arm"
+    );
+    Ok(cfg)
+}
 impl Model {
+    pub fn replacement_weights(&self, path: &Path) -> Result<Vec<f32>> {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
+        ensure!(
+            read_config(&bytes)? == self.config,
+            "new weights use a different network specification"
+        );
+        let tensors = SafeTensors::deserialize(&bytes)?;
+        let mut weights = Vec::new();
+        for param in &self.parameters {
+            param.append(&tensors, self.precision, &mut weights)?;
+        }
+        Ok(weights)
+    }
     pub fn load(path: &Path, precision: Precision) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
-        let (_, meta) = SafeTensors::read_metadata(&bytes)?;
-        let meta = meta.metadata().as_ref().context("missing actor metadata")?;
-        ensure!(
-            meta.get("format").is_some_and(|s| s == "tengen-actor-1"),
-            "unsupported weight format"
-        );
-        ensure!(
-            meta.get("game").is_some_and(|s| s == "xiangqi"),
-            "expected game=xiangqi"
-        );
-        let cfg: Config = serde_json::from_str(meta.get("config").context("missing config")?)?;
+        let cfg = read_config(&bytes)?;
         ensure!(cfg.arch == "u_dw_ray", "unsupported arch {}", cfg.arch);
         ensure!(
             cfg.stem_mode == "none" && cfg.pos_mode == "edge_dist",
@@ -404,6 +481,7 @@ impl Model {
                 config: cfg,
                 precision,
                 weights: vec![],
+                parameters: vec![],
                 nodes: vec![],
                 wdl: 0,
                 logits: 0,

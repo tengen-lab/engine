@@ -14,11 +14,11 @@ struct DeviceWeights {
     half: Buffer,
 }
 impl DeviceWeights {
-    fn new(ctx: &Arc<ContextHandle>, m: &Model) -> Result<Self> {
-        let float = ctx.allocate(4 * m.weights.len())?;
-        let half = ctx.allocate(2 * m.weights.len())?;
-        ctx.upload(float.ptr, &m.weights)?;
-        let packed: Vec<_> = m.weights.iter().copied().map(f16::from_f32).collect();
+    fn new(ctx: &Arc<ContextHandle>, weights: &[f32]) -> Result<Self> {
+        let float = ctx.allocate(4 * weights.len())?;
+        let half = ctx.allocate(2 * weights.len())?;
+        ctx.upload(float.ptr, weights)?;
+        let packed: Vec<_> = weights.iter().copied().map(f16::from_f32).collect();
         ctx.upload(half.ptr, &packed)?;
         Ok(Self { float, half })
     }
@@ -111,7 +111,7 @@ impl Cuda {
         if ctx.sm >= 75 {
             kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
         }
-        let weights = DeviceWeights::new(&ctx, &model)?;
+        let weights = DeviceWeights::new(&ctx, &model.weights)?;
         model.weights = Vec::new();
         let table = get_move_table();
         let indices: Vec<_> = table
@@ -261,11 +261,7 @@ fn require_supported(m: &Model) -> Result<()> {
 }
 impl Inference for Cuda {
     fn load(&mut self, weights: &Path) -> Result<()> {
-        let next = Model::load(weights, Precision::Float16)?;
-        ensure!(
-            next.config == self.model.config && next.nodes == self.model.nodes,
-            "new weights use a different network specification"
-        );
+        let next = self.model.replacement_weights(weights)?;
         let _bound = self.ctx.enter()?;
         let packed = DeviceWeights::new(&self.ctx, &next)?;
         self.weights = packed;
