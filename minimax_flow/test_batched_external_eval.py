@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
 import torch
 
 REPO = Path(__file__).resolve().parents[1]
@@ -592,6 +593,135 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
             doc_gm = json.loads((gm_dir / f"eval_{tag_gm}_m4096000.json").read_text(encoding="utf-8"))
             self.assertEqual(doc_gm["exp"], "gomoku15_multirule_eval")
             self.assertEqual(len(doc_gm["opening_probes"]), 2)
+
+    def test_root_replay_buffer_compact_state_dict_lossless_and_legacy_compat(self) -> None:
+        from minimax_flow.pb_bvw import RootReplayBuffer
+
+        fields = (
+            "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
+            "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
+            "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
+        )
+        rng = np.random.default_rng(2026)
+
+        with tempfile.TemporaryDirectory(prefix="compact_replay_test_") as td:
+            td_p = Path(td)
+            # 1. Empty buffer roundtrip (size=0)
+            empty_buf = RootReplayBuffer(64, 90, 2086, store_opp_pi=True, store_intra=True)
+            empty_fp = td_p / "empty.pt"
+            torch.save(empty_buf.state_dict(), empty_fp)
+            empty_loaded = torch.load(empty_fp, map_location="cpu", weights_only=False)
+            empty_dst = RootReplayBuffer(64, 90, 2086, store_opp_pi=True, store_intra=True)
+            empty_dst.load_state_dict(empty_loaded)
+            self.assertEqual(empty_dst.size, 0)
+            self.assertEqual(empty_dst.cursor, 0)
+
+            # 2. Xiangqi-shaped sparse policies + bool masks + fast non-search rows + circular wrap
+            src = RootReplayBuffer(256, 90, 2086, store_opp_pi=True, store_intra=True)
+            n = 200
+            src.size = n
+            src.cursor = 73
+            src.total_rows_added = 456
+            src.tokens[:n] = rng.integers(0, 15, size=(n, 90), dtype=np.uint8)
+            src.masks[:n] = rng.random((n, 2086)) < 0.025
+            src.pi_tgt[:n].fill(0.0)
+            src.opp_pi_tgt[:n].fill(0.0)
+            src.intra_pi_tgt[:n].fill(0.0)
+            src.has_pi[:n] = (rng.random(n) < 0.25)
+            src.has_opp_pi[:n] = (rng.random(n) < 0.20)
+            for row in range(n):
+                if src.has_pi[row]:
+                    cols = rng.choice(2086, size=16, replace=False)
+                    vals = rng.dirichlet(np.ones(16)).astype(np.float32)
+                    src.pi_tgt[row, cols] = vals
+                    src.masks[row, cols] = True
+                if src.has_opp_pi[row]:
+                    ocols = rng.choice(2086, size=8, replace=False)
+                    src.opp_pi_tgt[row, ocols] = rng.dirichlet(np.ones(8)).astype(np.float32)
+                if row % 2 == 0:
+                    icols = rng.choice(2086, size=12, replace=False)
+                    src.intra_pi_tgt[row, icols] = rng.dirichlet(np.ones(12)).astype(np.float32)
+            src.intra_tokens[:n] = rng.integers(0, 15, size=(n, 90), dtype=np.uint8)
+            src.intra_masks[:n] = rng.random((n, 2086)) < 0.025
+            src.intra_w[:n] = rng.uniform(0.0, 2.0, size=n).astype(np.float32)
+            src.v_tgt[:n] = rng.uniform(-1.0, 1.0, size=n).astype(np.float32)
+            src.field_tgt[:n] = rng.integers(0, 3, size=(n, 90), dtype=np.uint8)
+            src.log_work_tgt[:n] = rng.uniform(0.0, 5.0, size=n).astype(np.float32)
+            src.draw_prob[:n] = rng.uniform(0.0, 1.0, size=n).astype(np.float32)
+            src.score_tgt[:n] = rng.uniform(-1.0, 1.0, size=n).astype(np.float32)
+            src.st_v_tgt[:n] = rng.uniform(-1.0, 1.0, size=n).astype(np.float32)
+            src.surprise_w[:n] = rng.uniform(0.5, 2.0, size=n).astype(np.float32)
+            src.traj_id[:n] = rng.integers(1, 10000, size=n, dtype=np.int64)
+
+            dense_bytes = sum(int(getattr(src, f)[:n].nbytes) for f in fields)
+            compact_sd = src.state_dict()
+            self.assertIsNotNone(compact_sd.get("intra_tokens"))
+            self.assertEqual(compact_sd["masks"]["__enc__"], "packbits_zlib_v1")
+            self.assertEqual(compact_sd["pi_tgt"]["__enc__"], "csr_zlib_v1")
+            compact_fp = td_p / "compact.pt"
+            torch.save(compact_sd, compact_fp)
+            compact_bytes = compact_fp.stat().st_size
+            self.assertLess(compact_bytes, 0.12 * dense_bytes)
+
+            loaded_sd = torch.load(compact_fp, map_location="cpu", weights_only=False)
+            dst = RootReplayBuffer(256, 90, 2086, store_opp_pi=True, store_intra=True)
+            dst.load_state_dict(loaded_sd)
+            self.assertEqual(dst.size, src.size)
+            self.assertEqual(dst.cursor, src.cursor)
+            self.assertEqual(dst.total_rows_added, src.total_rows_added)
+            for f in fields:
+                self.assertTrue(
+                    np.array_equal(getattr(dst, f)[:n], getattr(src, f)[:n]),
+                    msg=f"Bitwise mismatch in {f}",
+                )
+
+            # allow_resize=True shrink & grow
+            shrunk = RootReplayBuffer(128, 90, 2086, store_opp_pi=True, store_intra=True)
+            shrunk.load_state_dict(loaded_sd, allow_resize=True)
+            self.assertEqual(shrunk.size, 128)
+            chrono = np.arange(n, dtype=np.int64)
+            keep_shrink = chrono[-128:]
+            for f in fields:
+                self.assertTrue(np.array_equal(getattr(shrunk, f)[:128], getattr(src, f)[keep_shrink]))
+
+            grown = RootReplayBuffer(512, 90, 2086, store_opp_pi=True, store_intra=True)
+            grown.load_state_dict(loaded_sd, allow_resize=True)
+            self.assertEqual(grown.size, n)
+            for f in fields:
+                self.assertTrue(np.array_equal(getattr(grown, f)[:n], getattr(src, f)[:n]))
+
+            # 3. Small-board dense fallback (n_actions=9 -> raw_zlib_v1)
+            small = RootReplayBuffer(32, 9, 9, store_opp_pi=False, store_intra=False)
+            small.size = 24
+            small.tokens[:24] = rng.integers(0, 3, size=(24, 9), dtype=np.uint8)
+            small.masks[:24] = rng.random((24, 9)) > 0.2
+            small.pi_tgt[:24] = rng.uniform(0.05, 1.0, size=(24, 9)).astype(np.float32)
+            small_sd = small.state_dict()
+            self.assertEqual(small_sd["pi_tgt"]["__enc__"], "raw_zlib_v1")
+            small_fp = td_p / "small.pt"
+            torch.save(small_sd, small_fp)
+            small_dst = RootReplayBuffer(32, 9, 9, store_opp_pi=False, store_intra=False)
+            small_dst.load_state_dict(torch.load(small_fp, map_location="cpu", weights_only=False))
+            self.assertTrue(np.array_equal(small_dst.pi_tgt[:24], small.pi_tgt[:24]))
+            self.assertTrue(np.array_equal(small_dst.masks[:24], small.masks[:24]))
+
+            # 4. Legacy dense numpy ndarray backward compatibility (normal + allow_resize=True)
+            legacy_sd = {
+                "size": n,
+                "cursor": src.cursor,
+                "maxlen": src.maxlen,
+                "total_rows_added": src.total_rows_added,
+                **{f: getattr(src, f)[:n].copy() for f in fields},
+            }
+            leg_normal = RootReplayBuffer(256, 90, 2086, store_opp_pi=True, store_intra=True)
+            leg_normal.load_state_dict(legacy_sd)
+            for f in fields:
+                self.assertTrue(np.array_equal(getattr(leg_normal, f)[:n], getattr(src, f)[:n]))
+
+            leg_shrink = RootReplayBuffer(100, 90, 2086, store_opp_pi=True, store_intra=True)
+            leg_shrink.load_state_dict(legacy_sd, allow_resize=True)
+            for f in fields:
+                self.assertTrue(np.array_equal(getattr(leg_shrink, f)[:100], getattr(src, f)[chrono[-100:]]))
 
 
 if __name__ == "__main__":

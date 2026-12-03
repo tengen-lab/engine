@@ -19,6 +19,7 @@ import threading
 import time
 from time import perf_counter
 from typing import Any, Callable
+import zlib
 
 from filelock import FileLock
 from minimax_flow.device_check import observe
@@ -2037,6 +2038,79 @@ class RegretStatePool:
         self._seq = int(sd.get("seq", max((e[3] for e in norm_entries), default=0)))
 
 
+def _pack_replay_array(arr: np.ndarray) -> dict[str, Any]:
+    """Losslessly pack replay buffer arrays (packbits masks, CSR sparse policies, zlib raw)."""
+    c_arr = np.ascontiguousarray(arr)
+    if c_arr.size == 0:
+        return {
+            "__enc__": "raw_zlib_v1",
+            "shape": tuple(int(x) for x in c_arr.shape),
+            "dtype": c_arr.dtype.str,
+            "data": b"",
+        }
+    if c_arr.dtype == np.bool_ and c_arr.ndim == 2:
+        packed = np.packbits(c_arr, axis=-1)
+        return {
+            "__enc__": "packbits_zlib_v1",
+            "shape": (int(c_arr.shape[0]), int(c_arr.shape[1])),
+            "data": zlib.compress(packed.tobytes(), level=1),
+        }
+    if c_arr.dtype == np.float32 and c_arr.ndim == 2:
+        nz_r, nz_c = np.nonzero(c_arr)
+        idx_u16 = c_arr.shape[1] <= 65535
+        bytes_per_nz = 6 if idx_u16 else 8
+        if nz_r.size * bytes_per_nz < c_arr.nbytes // 2:
+            idx_dt = np.uint16 if idx_u16 else np.uint32
+            counts = np.bincount(nz_r, minlength=c_arr.shape[0]).astype(idx_dt)
+            cols = nz_c.astype(idx_dt)
+            vals = np.ascontiguousarray(c_arr[nz_r, nz_c], dtype=np.float32)
+            return {
+                "__enc__": "csr_zlib_v1",
+                "shape": (int(c_arr.shape[0]), int(c_arr.shape[1])),
+                "idx_dtype": ("u2" if idx_u16 else "u4"),
+                "counts": zlib.compress(counts.tobytes(), level=1),
+                "cols": zlib.compress(cols.tobytes(), level=1),
+                "vals": zlib.compress(vals.tobytes(), level=1),
+            }
+    return {
+        "__enc__": "raw_zlib_v1",
+        "shape": tuple(int(x) for x in c_arr.shape),
+        "dtype": c_arr.dtype.str,
+        "data": zlib.compress(c_arr.tobytes(), level=1),
+    }
+
+
+def _unpack_replay_array(val: Any) -> np.ndarray:
+    """Decode compact replay array payloads while accepting legacy dense ndarrays."""
+    if isinstance(val, np.ndarray):
+        return val
+    if not isinstance(val, dict) or "__enc__" not in val:
+        raise ValueError(f"Unsupported replay buffer field entry: {type(val).__name__}")
+    enc = str(val["__enc__"])
+    if enc == "packbits_zlib_v1":
+        rows, cols = map(int, val["shape"])
+        packed_cols = (cols + 7) // 8
+        packed = np.frombuffer(zlib.decompress(val["data"]), dtype=np.uint8).reshape(rows, packed_cols)
+        return np.unpackbits(packed, axis=-1)[:, :cols].astype(bool, copy=True)
+    if enc == "csr_zlib_v1":
+        rows, cols = map(int, val["shape"])
+        out = np.zeros((rows, cols), dtype=np.float32)
+        idx_dt = np.uint16 if val["idx_dtype"] == "u2" else np.uint32
+        counts = np.frombuffer(zlib.decompress(val["counts"]), dtype=idx_dt)
+        c_idx = np.frombuffer(zlib.decompress(val["cols"]), dtype=idx_dt)
+        vals = np.frombuffer(zlib.decompress(val["vals"]), dtype=np.float32)
+        if vals.size > 0:
+            r_idx = np.repeat(np.arange(rows, dtype=np.int64), counts)
+            out[r_idx, c_idx] = vals
+        return out
+    if enc == "raw_zlib_v1":
+        dt = np.dtype(val["dtype"])
+        shape = tuple(int(x) for x in val["shape"])
+        raw = b"" if not val["data"] else zlib.decompress(val["data"])
+        return np.frombuffer(raw, dtype=dt).reshape(shape).copy()
+    raise ValueError(f"Unknown replay buffer encoding: {enc!r}")
+
+
 class RootReplayBuffer:
     """Fixed-capacity replay buffer for KataGo/Gumbel-AZ root, fast value/field, UOS aux & EWS work targets."""
 
@@ -2365,7 +2439,7 @@ class RootReplayBuffer:
         ):
             arr = getattr(self, name, None)
             if arr is not None:
-                sd[name] = arr[:n].copy()
+                sd[name] = _pack_replay_array(arr[:n])
         return sd
 
     def load_state_dict(self, sd: dict, *, allow_resize: bool = False) -> None:
@@ -2401,8 +2475,9 @@ class RootReplayBuffer:
                 "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
             ):
                 dst = getattr(self, name, None)
-                src = sd.get(name)
-                if dst is not None and src is not None:
+                src_raw = sd.get(name)
+                if dst is not None and src_raw is not None:
+                    src = _unpack_replay_array(src_raw)
                     dst[:n_keep] = src[keep]
             return
         n = n_raw
@@ -2416,8 +2491,9 @@ class RootReplayBuffer:
             "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
         ):
             dst = getattr(self, name, None)
-            src = sd.get(name)
-            if dst is not None and src is not None:
+            src_raw = sd.get(name)
+            if dst is not None and src_raw is not None:
+                src = _unpack_replay_array(src_raw)
                 dst[:n] = src[:n]
 
 
