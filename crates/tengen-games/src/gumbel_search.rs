@@ -794,6 +794,12 @@ impl RustGumbelForest {
     }
 
     pub fn next_pending_batch(&mut self) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+        let (mut tokens, mut legal) = (Vec::new(), Vec::new());
+        let n = self.next_pending_into(&mut tokens, &mut legal)?;
+        Some((n, tokens, legal))
+    }
+
+    pub fn next_pending_into(&mut self, toks: &mut Vec<u8>, msks: &mut Vec<u8>) -> Option<usize> {
         self.pending.clear();
         let max_moves = self.max_moves;
         let komi = self.komi;
@@ -1015,8 +1021,8 @@ impl RustGumbelForest {
                 let n = self.pending.len();
                 let n_cells = self.kind.n_cells();
                 let n_acts = self.kind.n_actions();
-                let mut toks = vec![0u8; n * n_cells];
-                let mut msks = vec![0u8; n * n_acts];
+                toks.resize(n * n_cells, 0);
+                msks.resize(n * n_acts, 0);
                 self.pending
                     .par_iter()
                     .zip(toks.par_chunks_mut(n_cells))
@@ -1025,7 +1031,7 @@ impl RustGumbelForest {
                         pick.state.encode_tokens_into(t_dst);
                         pick.state.legal_mask_into(max_moves, m_dst);
                     });
-                return Some((n, toks, msks));
+                return Some(n);
             }
         }
         None
@@ -1177,17 +1183,21 @@ impl RustGumbelForest {
     }
 
     pub fn finish(&self) -> (Vec<usize>, Vec<f64>, Vec<f64>, usize) {
-        let (best, pis, v_mix, _, evals, _) = self.finish_with_stats();
+        let (best, pis, v_mix, _, evals, _) = self.finish_targets(false);
         (best, pis, v_mix, evals)
     }
 
     pub fn finish_with_stats(&self) -> (Vec<usize>, Vec<f64>, Vec<f64>, Vec<f64>, usize, usize) {
+        self.finish_targets(true)
+    }
+
+    fn finish_targets(&self, with_work: bool) -> (Vec<usize>, Vec<f64>, Vec<f64>, Vec<f64>, usize, usize) {
         let n_trees = self.trees.len();
         let n_acts = self.kind.n_actions();
         let mut best_actions = Vec::with_capacity(n_trees);
         let mut pis = vec![0.0f64; n_trees * n_acts];
         let mut v_mixes = Vec::with_capacity(n_trees);
-        let mut log_works = Vec::with_capacity(n_trees);
+        let mut log_works = if with_work { Vec::with_capacity(n_trees) } else { Vec::new() };
         let mut total_dag_hits = 0usize;
 
         for (i, tree) in self.trees.iter().enumerate() {
@@ -1201,7 +1211,7 @@ impl RustGumbelForest {
                     root.v_raw
                 };
                 v_mixes.push(vr);
-                log_works.push(root_ews_log_work(root, tree.nn_evals_used, tree.use_proof_bounds, &[], vr));
+                if with_work { log_works.push(root_ews_log_work(root, tree.nn_evals_used, tree.use_proof_bounds, &[], vr)); }
                 continue;
             }
             let (v_mix, pi_imp, sigma_q) = compute_v_mix_and_completed(
@@ -1211,7 +1221,7 @@ impl RustGumbelForest {
                 tree.use_proof_bounds,
             );
             v_mixes.push(v_mix);
-            log_works.push(root_ews_log_work(root, tree.nn_evals_used, tree.use_proof_bounds, &pi_imp, v_mix));
+            if with_work { log_works.push(root_ews_log_work(root, tree.nn_evals_used, tree.use_proof_bounds, &pi_imp, v_mix)); }
             let row = &mut pis[i * n_acts..(i + 1) * n_acts];
             for (&a, &p) in root.acts.iter().zip(pi_imp.iter()) {
                 row[a] = p;
@@ -1334,6 +1344,38 @@ impl RustGumbelForest {
         let mut visits = vec![0u32; n_trees];
         let mut eligible = vec![0u32; n_trees];
         let mut selected = vec![0; n_trees];
+        self.sample_intra(min_v, seed, use_prop, |t_idx, node, j_star, pi_imp, weight, nj_star, count| {
+            node.state
+                .encode_tokens_into(&mut tokens[t_idx * n_cells..(t_idx + 1) * n_cells]);
+            node.state.legal_mask_into(
+                self.max_moves,
+                &mut masks[t_idx * n_acts..(t_idx + 1) * n_acts],
+            );
+            let pi_dst = &mut pis[t_idx * n_acts..(t_idx + 1) * n_acts];
+            for (&a, &p) in node.acts.iter().zip(pi_imp.iter()) {
+                pi_dst[a] = p as f32;
+            }
+            selected[t_idx] = j_star;
+            eligible[t_idx] = count as u32;
+            weights[t_idx] = weight;
+            visits[t_idx] = nj_star as u32;
+        });
+        Ok((tokens, masks, pis, weights, visits, eligible, selected))
+    }
+
+    /// Sparse policy in ascending legal-action order, matching the shard record.
+    pub fn intra_for_shard(&self, seed: u64) -> Vec<(usize, f32, Vec<f32>)> {
+        let mut out = vec![(0, 0.0, Vec::new()); self.trees.len()];
+        self.sample_intra(2, seed, true, |i, node, selected, pi, weight, _, _| {
+            let mut policy: Vec<_> = node.acts.iter().copied().zip(pi).collect();
+            policy.sort_unstable_by_key(|&(action, _)| action);
+            out[i] = (selected, weight, policy.into_iter().map(|(_,p)|p as f32).collect());
+        });
+        out
+    }
+
+    fn sample_intra(&self, min_v: usize, seed: u64, use_prop: bool,
+        mut emit: impl FnMut(usize, &GNode, usize, Vec<f64>, f32, usize, usize)) {
         let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
 
         for (t_idx, tree) in self.trees.iter().enumerate() {
@@ -1356,7 +1398,7 @@ impl RustGumbelForest {
             if elig.is_empty() || s_sum == 0 {
                 continue;
             }
-            eligible[t_idx] = elig.len() as u32;
+
             let u = ((splitmix64(&mut rng) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
             let target = u * (s_sum as f64);
             let mut acc = 0.0f64;
@@ -1369,7 +1411,7 @@ impl RustGumbelForest {
                 }
             }
             let (j_star, nj_star) = chosen;
-            selected[t_idx] = j_star;
+
             let node = &tree.nodes[j_star];
             let c_visit_eff = if use_prop {
                 tree.c_visit * ((nj_star as f64) / (n_root as f64))
@@ -1382,20 +1424,8 @@ impl RustGumbelForest {
                 tree.c_scale,
                 tree.use_proof_bounds,
             );
-            node.state
-                .encode_tokens_into(&mut tokens[t_idx * n_cells..(t_idx + 1) * n_cells]);
-            node.state.legal_mask_into(
-                self.max_moves,
-                &mut masks[t_idx * n_acts..(t_idx + 1) * n_acts],
-            );
-            let pi_dst = &mut pis[t_idx * n_acts..(t_idx + 1) * n_acts];
-            for (&a, &p) in node.acts.iter().zip(pi_imp.iter()) {
-                pi_dst[a] = p as f32;
-            }
-            weights[t_idx] = (s_sum as f32) / (n_root as f32);
-            visits[t_idx] = nj_star as u32;
+            emit(t_idx, node, j_star, pi_imp, s_sum as f32 / n_root as f32, nj_star, elig.len());
         }
-        Ok((tokens, masks, pis, weights, visits, eligible, selected))
     }
 
     pub fn extract_all_intra_tree_nodes(

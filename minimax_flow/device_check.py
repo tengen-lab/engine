@@ -70,20 +70,27 @@ class DeviceCheckFailed(ValueError):
 
 
 @contextmanager
-def sample_roots():
+def sample_roots(*, inference_counts=None):
     samples = []
-    token = _current.set([np.random.default_rng(), samples, 0])
+    token = _current.set([np.random.default_rng(), samples, 0, inference_counts])
     try:
         yield samples
     finally:
         _current.reset(token)
 
 
+def count_inference(n):
+    ctx = _current.get()
+    if ctx is not None and ctx[3] is not None:
+        ctx[3][0] += int(n)
+        ctx[3][1] += 1
+
+
 def observe(game, states, out, tau, precision):
     ctx = _current.get()
     if ctx is None:
         return
-    rng, samples, seen = ctx
+    rng, samples, seen, _ = ctx
     for i, st in enumerate(states):
         seen += 1
         position = int(rng.integers(seen)) if seen > _rule["sample_count"] else seen - 1

@@ -76,7 +76,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             caps.driver_version=Some(info.driver_version.clone());
             uuid=Some(info.uuid.clone());
             if !python || opts.driver_kind == "native" {
-                caps.supported_games=vec!["xiangqi".into()];
+                caps.supported_games=vec![crate::native::GAME.into()];
             }
             if !python {
                 caps.external_engines.clear();
@@ -162,7 +162,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let games_filter = if opts.games.is_empty() {
         capabilities.supported_games.clone()
     } else {
-        anyhow::ensure!(!(actor_only || opts.driver_kind == "native") || opts.games.iter().all(|s|s=="xiangqi"),
+        anyhow::ensure!(!(actor_only || opts.driver_kind == "native") || opts.games.iter().all(|s|s==crate::native::GAME),
             "Native actor supports xiangqi");
         opts.games.clone()
     };

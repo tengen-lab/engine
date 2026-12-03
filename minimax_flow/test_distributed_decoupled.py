@@ -521,7 +521,6 @@ class DistributedDecoupledTests(unittest.TestCase):
                 arm_name="ot4_bf16",
                 cfg=cfg,
                 tau_play=0.285,
-                save_dtype=torch.bfloat16,
             )
             self.assertEqual(meta["save_dtype"], "bfloat16")
             self.assertAlmostEqual(float(meta["tau_play"]), 0.285, places=6)
@@ -560,7 +559,6 @@ class DistributedDecoupledTests(unittest.TestCase):
                 arm_name="ot4_bf16",
                 cfg=cfg,
                 tau_play=0.242,
-                save_dtype=torch.bfloat16,
             )
             pt_bytes = (ActorSpool(src_tmp).model_path).read_bytes()
             self.assertEqual(compute_file_sha256(ActorSpool(src_tmp).model_path), meta2["sha256"])

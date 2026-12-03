@@ -130,14 +130,21 @@ def publish_actor_model_file(
 ) -> dict[str, Any]:
     """Publish an already serialized Learner snapshot (as downloaded from the Hub) to a local Actor spool."""
     spool = ActorSpool(spool_dir)
-    fmt = actor_file_format(model_path)
-    destination = spool.model_path.with_suffix("." + fmt)
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
-        with model_path.open("rb") as source:
-            shutil.copyfileobj(source, temp)
-    os.replace(temp.name, destination)
+    digest = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=spool.models_dir, delete=False) as temp:
+        try:
+            with model_path.open("rb") as source:
+                while block := source.read(1024 * 1024):
+                    digest.update(block)
+                    temp.write(block)
+            temp.flush()
+            fmt = actor_file_format(temp.name)
+            destination = spool.model_path.with_suffix("." + fmt)
+            os.replace(temp.name, destination)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
     meta = _actor_model_meta(
-        sha256=compute_file_sha256(destination),
+        sha256=digest.hexdigest(),
         round_idx=round_idx,
         cum_evals=cum_evals,
         game_name=game.name,
@@ -162,12 +169,9 @@ def publish_actor_model(
     arm_name: str,
     cfg: PBBVWConfig,
     tau_play: float | None = None,
-    save_dtype: torch.dtype | None = torch.bfloat16,
 ) -> dict[str, Any]:
     """Atomically publish Learner's current weights (safetensors first, then JSON with SHA-256) for Actors."""
     spool = ActorSpool(spool_dir)
-    if save_dtype != torch.bfloat16:
-        raise ValueError("actor weights must use bfloat16")
     save_actor_weights(spool.model_path, model, game_name, arm_name, cfg)
     raw = getattr(model, "_orig_mod", model)
     meta = _actor_model_meta(
@@ -178,7 +182,7 @@ def publish_actor_model(
         arm_name=arm_name,
         cfg=cfg,
         rule_cond_modes=int(getattr(raw, "rule_cond_modes", 0)),
-        save_dtype=(str(save_dtype).replace("torch.", "") if save_dtype is not None else "preserve"),
+        save_dtype="bfloat16",
         tau_play=tau_play,
     )
     meta["weights_format"] = "safetensors"

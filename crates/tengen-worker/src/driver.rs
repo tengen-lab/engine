@@ -333,6 +333,7 @@ impl RuntimeDriver for NetworkDriver {
         let output_dir = lease_dir.join("outputs");
         tokio::fs::create_dir_all(&output_dir).await?;
 
+        crate::telemetry::actor_backend(self.native.as_ref().map_or("pytorch", crate::native::Native::backend_name));
         let model_path = input_dir.join(&model_download.filename);
         download_model(client,hub_url,cache_dir,model_download,&model_path).await?;
 

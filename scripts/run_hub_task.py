@@ -278,8 +278,13 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
             state.load_sec += perf_counter() - began
     worker.loaded_round = model_round
     play_started = perf_counter()
-    with sample_roots() as samples:
-        shard_fp, cost = worker.run_complete_shard(estimated_cost)
+    inference_counts = [0, 0]
+    try:
+        with sample_roots(inference_counts=inference_counts) as samples:
+            shard_fp, cost = worker.run_complete_shard(estimated_cost)
+    finally:
+        rows, calls = inference_counts
+        measure(run=perf_counter()-play_started, avg_inference_batch=rows/calls if calls else None)
     measure(run=perf_counter()-play_started-worker.last_stats["publish"], **worker.last_stats)
     reference = _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu"))
     check_started = perf_counter()

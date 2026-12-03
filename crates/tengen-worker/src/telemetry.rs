@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FIELDS: &str = "actor_backend self_check_outliers wait_before download cache_read cache_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
 pub type Shared = Arc<Mutex<Record>>;
 pub struct Record {
     started: Instant,
@@ -132,11 +132,25 @@ pub async fn sample_gpu(record: Shared, index: String) {
     let mut power = 0.;
     let mut powers = 0.;
     loop {
+        let native = record.lock().is_ok_and(|r| r.values["actor_backend"].as_str().is_some_and(|s| matches!(s,"native-cuda"|"ort-cuda"|"ort-webgpu")));
+        if native {
+            if let Ok(output) = tokio::process::Command::new(crate::config::nvidia_smi())
+                .args(["-i",&index,"--query-compute-apps=pid,used_gpu_memory","--format=csv,noheader,nounits"])
+                .kill_on_drop(true).output().await {
+                let peak=String::from_utf8_lossy(&output.stdout).lines().filter_map(|line|{
+                    let (pid,mib)=line.split_once(',')?;
+                    (pid.trim().parse::<u32>().ok()?==std::process::id()).then(||mib.trim().parse::<u64>().ok()).flatten()
+                }).max();
+                if let (Some(mib),Ok(mut r))=(peak,record.lock()) {
+                    r.values["gpu_peak_bytes"]=json!(r.values["gpu_peak_bytes"].as_u64().unwrap_or(0).max(mib<<20));
+                }
+            }
+        }
         let result = tokio::process::Command::new(crate::config::nvidia_smi())
             .args([
                 "-i",
                 &index,
-                "--query-gpu=name,utilization.gpu,power.draw,memory.used",
+                "--query-gpu=name,utilization.gpu,power.draw",
                 "--format=csv,noheader,nounits",
             ])
             .kill_on_drop(true)
@@ -148,7 +162,7 @@ pub async fn sample_gpu(record: Shared, index: String) {
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let cols: Vec<_> = text.trim().split(',').map(str::trim).collect();
-        if cols.len() == 4 {
+        if cols.len() == 3 {
             if let Ok(mut r) = record.lock() {
                 if !r.values["total"].is_null() {
                     return;
@@ -168,15 +182,10 @@ pub async fn sample_gpu(record: Shared, index: String) {
                         r.values["gpu_power_w"] = json!(power / powers);
                     }
                 }
-                if let Ok(mb) = cols[3].parse::<u64>() {
-                    r.values["gpu_peak_bytes"] = json!(r.values["gpu_peak_bytes"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .max(mb << 20));
-                }
+
             }
         }
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

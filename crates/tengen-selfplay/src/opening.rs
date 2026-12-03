@@ -1,8 +1,8 @@
-use super::{encode, sample, Game, Slot, LIMIT};
-use anyhow::Result;
+use super::{encode, sample, Evaluator, Game, Slot, LIMIT};
+use anyhow::{Context, Result};
 use fastrand::Rng;
 use tengen_games::{GameKind, GameState};
-use tengen_infer::{Batch, Inference};
+use tengen_infer::Batch;
 
 struct Entry {
     prefix: Vec<u16>,
@@ -96,15 +96,12 @@ impl RegretPool {
     }
 }
 
-pub(super) fn open(
-    pool: &mut RegretPool,
-    model: &mut dyn Inference,
-    round: i64,
-    rng: &mut Rng,
-) -> Result<(Slot, usize)> {
+type Candidate = (usize, GameState);
+
+fn prepare(pool: &mut RegretPool, rng: &mut Rng) -> (Slot, Vec<Candidate>) {
     let mut state = GameState::initial(GameKind::Xiangqi);
     let mut moves = Vec::new();
-    let mut cost = 0;
+    let mut candidates = Vec::new();
     let source = if let Some(prefix) = pool.restart(rng) {
         for &action in &prefix {
             state.step_in_place(action as usize);
@@ -113,9 +110,7 @@ pub(super) fn open(
         4
     } else {
         let u = rng.f64();
-        if u >= 0.5 {
-            0
-        } else {
+        if u < 0.5 {
             let balanced = u < 0.35;
             let length = rng.usize(1..=2);
             for _ in 0..length - usize::from(balanced) {
@@ -125,74 +120,96 @@ pub(super) fn open(
                 if next.terminal_value(LIMIT, 7.).is_some() {
                     break;
                 }
-                state = next;
                 moves.push(a as u16);
+                state = next;
             }
             if balanced {
                 let mut legal = state.legal_actions(LIMIT);
-                let take = 8.min(legal.len());
                 rng.shuffle(&mut legal);
-                let candidates: Vec<_> = legal[..take]
-                    .iter()
-                    .map(|&a| (a, state.step_tree(a)))
+                candidates = legal
+                    .into_iter()
+                    .take(8)
+                    .map(|a| (a, state.step_tree(a)))
                     .filter(|(_, s)| s.terminal_value(LIMIT, 7.).is_none())
                     .collect();
-                let idx = if candidates.len() >= 2 {
-                    let roots: Vec<_> = candidates.iter().map(|(_, s)| s).collect();
-                    let (tokens, legal) = encode(&roots);
-                    let output = model.run(
-                        &Batch {
-                            n: roots.len(),
-                            tokens: &tokens,
-                            legal: &legal,
-                        },
-                        1.,
-                    )?;
-                    cost = roots.len();
-                    let weights: Vec<_> = output
-                        .value
-                        .iter()
-                        .zip(output.draw)
-                        .map(|(v, d)| (-(v.abs() + 0.30 * d) / 0.15).exp() as f64)
-                        .collect();
-                    let total: f64 = weights.iter().sum();
-                    sample(
-                        weights
-                            .iter()
-                            .map(|w| 0.85 * w / total + 0.15 / cost as f64),
-                        rng,
-                    )
-                    .unwrap()
-                } else {
-                    0
-                };
-                if let Some((a, next)) = candidates.into_iter().nth(idx) {
-                    moves.push(a as u16);
-                    state = next;
-                }
                 2
             } else {
                 u8::from(!moves.is_empty())
             }
+        } else {
+            0
         }
     };
     let start = moves.len();
-    let mut rounds = vec![-1; start];
-    if cost > 0 {
-        rounds[start - 1] = round;
-    }
-    Ok((
+    (
         Slot {
             state,
             game: Game {
                 source,
                 start,
                 moves,
-                rounds,
-                steps: vec![],
+                rounds: vec![-1; start],
+                steps: Vec::new(),
                 result: 0,
             },
         },
-        cost,
-    ))
+        candidates,
+    )
+}
+
+pub(super) fn cohort(
+    count: usize,
+    pool: &mut RegretPool,
+    model: &mut Evaluator,
+    round: i64,
+    rng: &mut Rng,
+) -> Result<(Vec<Slot>, usize)> {
+    let openings: Vec<_> = (0..count).map(|_| prepare(pool, rng)).collect();
+    let candidates: Vec<_> = openings
+        .iter()
+        .filter(|(_, c)| c.len() > 1)
+        .flat_map(|(_, c)| c.iter().map(|(_, s)| s))
+        .collect();
+    let cost = candidates.len();
+    let mut weights = Vec::with_capacity(cost);
+    for chunk in candidates.chunks(super::MAX_INFERENCE_BATCH) {
+        let (tokens, legal) = encode(chunk);
+        let out = model.run(
+            &Batch {
+                n: chunk.len(),
+                tokens: &tokens,
+                legal: &legal,
+            },
+            1.,
+            "opening",
+        )?;
+        weights.extend(
+            out.value
+                .iter()
+                .zip(out.draw)
+                .map(|(v, d)| (-(v.abs() + 0.30 * d) / 0.15).exp() as f64),
+        );
+    }
+    let mut offset = 0;
+    let mut slots = Vec::with_capacity(count);
+    for (mut slot, candidates) in openings {
+        let n = candidates.len();
+        let index = if n > 1 {
+            let w = &weights[offset..offset + n];
+            offset += n;
+            let total: f64 = w.iter().sum();
+            sample(w.iter().map(|w| 0.85 * w / total + 0.15 / n as f64), rng)
+                .context("device_self_check_failed invalid opening probabilities")?
+        } else {
+            0
+        };
+        if let Some((action, state)) = candidates.into_iter().nth(index) {
+            slot.state = state;
+            slot.game.moves.push(action as u16);
+            slot.game.rounds.push(if n > 1 { round } else { -1 });
+            slot.game.start += 1;
+        }
+        slots.push(slot);
+    }
+    Ok((slots, cost))
 }

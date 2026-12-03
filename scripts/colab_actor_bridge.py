@@ -335,7 +335,9 @@ class LocalEndpoint(SpoolEndpoint):
         tmp_js = dst_json.parent / f".{dst_json.name}.tmp.{os.getpid()}"
         try:
             shutil.copy2(self.model_file(meta), tmp_pt)
-            shutil.copy2(self.model_json, tmp_js)
+            if _sha256_file(tmp_pt) != meta["sha256"]:
+                raise RuntimeError("Model changed while copying from learner spool")
+            tmp_js.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp_pt, dst_pt)
             os.replace(tmp_js, dst_json)
         except BaseException:
@@ -347,11 +349,12 @@ class LocalEndpoint(SpoolEndpoint):
     def push_model_from_local(self, src_pt: Path, src_json: Path, meta: dict[str, Any]) -> None:
         target = self.model_file(meta)
         tmp_pt = target.parent / f".{target.name}.tmp.{os.getpid()}"
-        tmp_js = self.model_json.parent / f".{self.model_json.name}.tmp.{os.getpid()}"
-        shutil.copy2(src_pt, tmp_pt)
-        os.replace(tmp_pt, target)
-        shutil.copy2(src_json, tmp_js)
-        os.replace(tmp_js, self.model_json)
+        try:
+            shutil.copy2(src_pt, tmp_pt)
+            os.replace(tmp_pt, target)
+            _save_json_atomic(self.model_json, meta)
+        finally:
+            tmp_pt.unlink(missing_ok=True)
 
     def push_model_meta_only(self, meta: dict[str, Any], *, existing_meta: dict[str, Any] | None = None) -> None:
         meta_out = _prepare_meta_only_payload(meta, existing_meta=existing_meta)

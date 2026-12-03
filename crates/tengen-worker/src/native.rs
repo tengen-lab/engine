@@ -46,8 +46,18 @@ pub fn detect(device: &str) -> Result<(Backend, usize, DeviceInfo)> {
 #[derive(Default)]
 struct Session {
     model: Option<(String, String, Box<dyn Inference>)>,
-    history: HashMap<String, (i64, RegretPool, f64, u64)>,
+    history: HashMap<String, History>,
 }
+
+#[derive(Default)]
+struct History {
+    epoch: i64,
+    regrets: RegretPool,
+    cost: Option<f64>,
+    sequence: u64,
+}
+
+pub const GAME: &str = "xiangqi";
 
 pub struct Native {
     backend: Backend,
@@ -64,7 +74,7 @@ struct Recipe {
 }
 
 fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<Recipe> {
-    if game != "xiangqi" || !matches!(arm, "XQ_b4c384" | "XQ_b6c512") {
+    if game != GAME {
         return Err(Unsupported(format!(
             "Native actor does not support game={game}, arm={arm}"
         ))
@@ -165,6 +175,10 @@ impl Native {
         })
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        name(self.backend)
+    }
+
     pub async fn execute(
         &self,
         lease: &TaskLease,
@@ -176,7 +190,6 @@ impl Native {
     ) -> Result<Value> {
         let actor = actor.to_owned();
         let lease = lease.clone();
-        let weights = weights.to_owned();
         let logs = work_dir.join("logs");
         let (backend, index) = (self.backend, self.index);
         let pool = self.pool.clone();
@@ -189,11 +202,21 @@ impl Native {
         let dir = tempfile::Builder::new()
             .prefix(".native-")
             .tempdir_in(work_dir.join("leases"))?;
+        let owned_weights = dir.path().join("actor");
+        tokio::fs::hard_link(weights, &owned_weights).await?;
         let raw = dir.path().join("shard.npz");
         let computed = tokio::task::spawn_blocking(move || {
             let work = || -> Result<_, anyhow::Error> {
                 let result = session.play(
-                    backend, index, &lease, &actor, &weights, &raw, &logs, &progress, &cancel,
+                    backend,
+                    index,
+                    &lease,
+                    &actor,
+                    &owned_weights,
+                    &raw,
+                    &logs,
+                    &progress,
+                    &cancel,
                 )?;
                 Ok((dir, result))
             };
@@ -232,6 +255,7 @@ impl Session {
         else {
             bail!("Expected self-play lease");
         };
+        ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
         let started = Instant::now();
         let recipe = read_recipe(weights, &run.game, &run.arm, config_overrides)?;
         let digest = model_download
@@ -242,30 +266,35 @@ impl Session {
         if let Some((_, current, model)) = self.model.as_mut().filter(|(arm, _, _)| arm == &run.arm)
         {
             if current != digest {
-                model.load(weights)?;
+                if let Err(error) = model.load(weights) {
+                    self.model = None;
+                    return Err(error);
+                }
                 *current = digest.to_owned();
             }
         } else {
+            self.model = None;
             let model = tengen_infer::open(backend, index, weights)
                 .map_err(|e| Unsupported(format!("Cannot initialize {}: {e:#}", name(backend))))?;
             self.model = Some((run.arm.clone(), digest.to_owned(), model));
         }
         drop(load);
-        crate::telemetry::actor_backend(name(backend));
-        let mut old = self.history.remove(&run.id).filter(|v| v.0 == run.epoch);
-        let mut history = old
-            .as_mut()
-            .map(|v| std::mem::take(&mut v.1))
-            .unwrap_or_default();
-        let seq = old.as_ref().map_or(1, |v| v.3 + 1);
-        let estimate = old.as_ref().map(|v| v.2).or_else(|| {
+        let history = self.history.entry(run.id.clone()).or_default();
+        if history.epoch != run.epoch {
+            *history = History {
+                epoch: run.epoch,
+                ..Default::default()
+            };
+        }
+        let estimate = history.cost.or_else(|| {
             (run.total_games > 0).then(|| run.total_evals as f64 / run.total_games as f64)
         });
+        let seq = history.sequence + 1;
         let model = &mut self.model.as_mut().unwrap().2;
         let key = format!("{}|{}|{}|{}", run.id, run.seed, model_round, lease.lease_id);
         let seed = u64::from_be_bytes(Sha256::digest(key.as_bytes())[..8].try_into().unwrap());
         let task = Task {
-            actor: &actor,
+            actor,
             epoch: run.epoch,
             round: *model_round,
             seq,
@@ -279,10 +308,12 @@ impl Session {
         };
         let running = Instant::now();
         let mut last = None;
-        let shard = play(raw, &task, &mut **model, &mut history, |n, g| {
+        let result = play(raw, &task, &mut **model, &mut history.regrets, |n, g| {
             ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
             if last.is_none_or(|t: Instant| t.elapsed().as_secs() >= 1) {
-                let sps = n as f64 / running.elapsed().as_secs_f64().max(1e-6);
+                let seconds = running.elapsed().as_secs_f64();
+                crate::telemetry::measurements(&json!({"run":seconds}));
+                let sps = n as f64 / seconds.max(1e-6);
                 progress.send_replace(ProgressSample {
                     evals_done: n as u64,
                     games_done: g as u64,
@@ -291,8 +322,20 @@ impl Session {
                 last = Some(Instant::now());
             }
             Ok(())
-        })?;
-        crate::telemetry::add("run", running.elapsed().as_secs_f64() - shard.publish_sec);
+        });
+        let spent = running.elapsed().as_secs_f64();
+        let shard = match result {
+            Ok(shard) => shard,
+            Err(e) => {
+                crate::telemetry::measurements(&json!({"run":spent}));
+                self.model = None;
+                return Err(e);
+            }
+        };
+        crate::telemetry::measurements(&json!({"run":spent - shard.publish_sec}));
+        crate::telemetry::measurements(
+            &json!({"inference":shard.inference_sec, "avg_inference_batch":shard.average_inference_batch}),
+        );
         crate::telemetry::add("publish", shard.publish_sec);
         ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
         let load_reference = crate::telemetry::timer("load_model");
@@ -305,6 +348,7 @@ impl Session {
         };
         drop(load_reference);
         let checking = Instant::now();
+        let clock = crate::telemetry::timer("self_check");
         crate::native_check::check(
             &shard.samples,
             &mut *high,
@@ -317,15 +361,14 @@ impl Session {
             json!({"lease_id":lease.lease_id,"run_id":run.id,
                     "round":model_round,"kind":"self_play_batch","game":run.game,"arm":run.arm,"model_artifact_sha256":digest}),
         )?;
+        drop(clock);
         let self_check = checking.elapsed().as_secs_f64();
         ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
         let m = shard.meta;
         let evals = m["evals"].as_u64().unwrap();
         let games = m["n_trajs_added"].as_u64().unwrap();
-        self.history.insert(
-            run.id.clone(),
-            (run.epoch, history, evals as f64 / games as f64, seq),
-        );
+        history.cost = Some(evals as f64 / games as f64);
+        history.sequence = seq;
         let elapsed = started.elapsed().as_secs_f64();
         progress.send_replace(ProgressSample {
             evals_done: evals,

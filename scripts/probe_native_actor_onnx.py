@@ -51,7 +51,8 @@ def main():
     cfg = build_xq_cfg(XQ_SPECS[args.arm], lr_total_rounds=512, continual=True)
     raw, _, _ = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))
     if args.weights:
-        raw.load_state_dict(torch.load(args.weights, map_location="cpu", weights_only=True))
+        from minimax_flow.actor_weights import load_actor_weights
+        raw.load_state_dict(load_actor_weights(args.weights))
     model = ActorOutputs(raw).eval()
     tokens, masks = positions(game, 4)
     tau = torch.tensor(1.0)

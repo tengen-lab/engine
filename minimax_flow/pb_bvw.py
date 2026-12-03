@@ -22,7 +22,7 @@ from typing import Any, Callable
 import zlib
 
 from filelock import FileLock
-from minimax_flow.device_check import observe
+from minimax_flow.device_check import count_inference, observe
 from minimax_flow.shard_records import pack_game, game_fingerprint, trim_recent_games
 import numpy as np
 import torch
@@ -723,6 +723,7 @@ def _forward_model(
     return_interface: bool = False,
     n_iters: int | None = None,
 ) -> dict[str, torch.Tensor]:
+    count_inference(tok.shape[0])
     kw: dict = {"tau": tau}
     if return_interface:
         kw["return_interface"] = True
