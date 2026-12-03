@@ -383,7 +383,6 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
 
     inputs = dict(
-        actor_arm=run["arm"],
         verification_model=verification_model,
         auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
         from_round=from_round,
@@ -407,6 +406,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             device=device,
             save_dir=save_dir,
             arm_name=save_tag,
+            actor_arm=run["arm"],
             eval_every=1,
             resume=from_round > 0,
             actor_spool_dir=spool_dir,

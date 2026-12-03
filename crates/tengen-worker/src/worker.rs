@@ -152,7 +152,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
         other => {
             return Err(anyhow!(
-                "Unknown driver '{other}'; expected 'pytorch' or 'rust-rollout'"
+                "Unknown driver '{other}'; expected auto, native, pytorch or rust-rollout"
             ));
         }
     };
@@ -168,6 +168,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         node_id = %node_id,
         hub = %cfg.hub_url,
         driver = %driver.driver_name(),
+        actor_backend = ?capabilities.actor_backend,
         roles = ?roles,
         "Worker online and polling for tasks"
     );

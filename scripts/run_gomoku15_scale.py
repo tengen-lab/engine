@@ -320,6 +320,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             device=device,
             save_dir=save_dir,
             arm_name=save_tag,
+            actor_arm=args.arm,
             milestone_evals=milestones,
             eval_every=int(args.eval_every),
             checkpoint_every=int(args.checkpoint_every),
