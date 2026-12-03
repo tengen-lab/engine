@@ -220,6 +220,20 @@ class HubContinualConfigTests(unittest.TestCase):
                 self.assertLessEqual(diff, network, f"{game}/{arm}")
                 self.assertEqual(cfg.pass_token_mode, "cls")
 
+    def test_cuda_training_defaults_and_explicit_overrides(self):
+        run = _run_meta("xiangqi", "XQ_b4c384")
+        cuda = torch.device("cuda:0")
+        cfg = hub.resolve_run_setup(run, {}, cuda).cfg
+        self.assertTrue(cfg.compile_train)
+        self.assertEqual(cfg.compile_train_mode, "default")
+        self.assertTrue(cfg.compile_eval)
+        self.assertFalse(cfg.use_grad_checkpoint)
+        self.assertEqual(cfg.node_batch_size + cfg.td_batch_size, 512)
+        cfg = hub.resolve_run_setup(run, {"grad_checkpoint": "on", "compile_train": "off"}, cuda).cfg
+        self.assertTrue(cfg.use_grad_checkpoint)
+        self.assertFalse(cfg.compile_train)
+        self.assertFalse(hub.resolve_run_setup(run, {}, CPU).cfg.compile_train)
+
     def test_train_steps_follow_samples_per_round_and_overrides_are_strict(self) -> None:
         self.assertEqual(hub.resolve_run_setup(_run_meta("xiangqi", "XQ_b3c320"), {}, CPU).train_steps, 128)
         half = _run_meta("xiangqi", "XQ_b3c320", samples_per_round=32768)

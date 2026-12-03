@@ -2651,7 +2651,9 @@ class _GumbelStepRunner:
         field_head_params: list[torch.Tensor],
         iface_tracker: InterfaceGradTracker,
         flop_ledger: FlopLedger,
+        auto_grad_checkpoint: bool = False,
     ) -> None:
+        self.auto_grad_checkpoint = auto_grad_checkpoint
         self.model = model
         self.optimizer = optimizer
         self.scaler = scaler
@@ -2836,14 +2838,28 @@ class _GumbelStepRunner:
         )
         if eff_step_iter is not None:
             self.attempted_steps_by_iters[eff_step_iter] = self.attempted_steps_by_iters.get(eff_step_iter, 0) + 1
-        hook_metrics: dict[str, float] = {}
-        pending_ema: dict[str, float] = {}
-        pending_fold_dirs: dict[str, torch.Tensor] = {}
-
-        root_bsz, root_loss_val, priv_ce_val = self._backward_root(
-            b, step_n_iters, tau_m, hook_metrics, pending_ema, pending_fold_dirs,
-        )
-        intra_loss_val, intra_rows = self._backward_intra(b, intra_n_iters, tau_m, root_bsz)
+        balance_state = self.field_eff_weight, self.field_balance_step
+        while True:
+            hook_metrics = {}
+            pending_ema = {}
+            pending_fold_dirs = {}
+            try:
+                root_bsz, root_loss_val, priv_ce_val = self._backward_root(
+                    b, step_n_iters, tau_m, hook_metrics, pending_ema, pending_fold_dirs,
+                )
+                intra_loss_val, intra_rows = self._backward_intra(b, intra_n_iters, tau_m, root_bsz)
+                break
+            except torch.cuda.OutOfMemoryError:
+                if not self.auto_grad_checkpoint or self.model.use_grad_checkpoint:
+                    raise
+            # Leave the exception scope to release its graph. No optimizer or statistics update has run.
+            self.optimizer.zero_grad(set_to_none=True)
+            self.field_eff_weight, self.field_balance_step = balance_state
+            self.model._compiled_train_outer = None
+            self.model.use_grad_checkpoint = True
+            pending_fold_dirs.clear()
+            torch.cuda.empty_cache()
+            print("[training] CUDA activation memory exhausted, retrying the same batch with gradient checkpointing", flush=True)
         self.train_root_rows += int(root_bsz)
         self.train_intra_rows += int(intra_rows)
         step_rows = root_bsz + intra_rows
@@ -4402,7 +4418,7 @@ def train_gumbel_rounds(
     tau_m = 1.0
 
     loading_session = perf_counter()
-    model, eval_model, compile_train_active = _build_gumbel_model_and_eval(game, cfg, device)
+    model, eval_model, _ = _build_gumbel_model_and_eval(game, cfg, device)
     compile_eval_active = isinstance(eval_model, CompiledEvalWrapper)
     is_iface_mode = cfg.field_balance_mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema")
     if cfg.field_balance_mode in ("rmsnorm_cos", "rmsnorm_cos_ema") and not isinstance(getattr(model, "final_norm", None), RMSNorm):
@@ -4497,6 +4513,7 @@ def train_gumbel_rounds(
         field_head_params=field_head_params,
         iface_tracker=iface_tracker,
         flop_ledger=flop_ledger,
+        auto_grad_checkpoint=bool(live_round and live_round.get("auto_grad_checkpoint")),
     )
     start_round = 0
     wall_offset = 0.0
@@ -5268,6 +5285,10 @@ def train_gumbel_rounds(
             "sp_len_p90": float(np.percentile(round_sp_lengths, 90)) if round_sp_lengths else 0.0,
             "sp_early_end_frac": float(sum(1 for ln in round_sp_lengths if ln < early_thresh) / len(round_sp_lengths)) if round_sp_lengths else 0.0,
         }
+        if live_round is not None and round_steps_applied:
+            print(f"[training] round={r+1} checkpoint={model.use_grad_checkpoint} "
+                  f"compiled_outer={model._compiled_train_outer is not None} batch={gumbel_batch_size} "
+                  f"precision={amp_dtype} steps={round_steps_applied} seconds={train_seconds:.3f}", flush=True)
         if spool_path is not None:
             sp_round_stats.update({
                 "ingested_shards": int(ingested_shards),
@@ -5504,7 +5525,7 @@ def train_gumbel_rounds(
         "eval_root_n_iters": getattr(model, "adaptive_loop_root_iters", None),
         "eval_leaf_n_iters": getattr(model, "adaptive_loop_leaf_iters", None),
         "fwd_flops_by_iters": {str(k): float(v) for k, v in flop_ledger.fwd_flops_by_iters.items()} if flop_ledger.fwd_flops_by_iters else None,
-        "compile_train_active": bool(compile_train_active),
+        "compile_train_active": model._compiled_train_outer is not None,
         "compile_eval_active": bool(compile_eval_active),
         "eval_wrapper_telemetry": (eval_model.telemetry_summary() if isinstance(eval_model, CompiledEvalWrapper) else None),
         **flop_ledger.state_dict(),

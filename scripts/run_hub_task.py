@@ -151,6 +151,7 @@ _TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
     "root_buf_cap": "--root-buf-cap",
     "lr_decay_rounds": "--lr-decay-rounds",
     "compile_eval": "--compile-eval",
+    "compile_train": "--compile-train",
     "grad_checkpoint": "--grad-checkpoint",
 }
 _SMOKE_EVAL_OVERRIDES = frozenset({"eval_mcts_evals", "eval_pairs"})
@@ -180,6 +181,8 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
             f"Unsupported config_overrides {unknown}; valid: {sorted({*_TRAIN_OVERRIDE_FLAGS, *_SMOKE_EVAL_OVERRIDES})}"
         )
     argv = ["--mode", "train", "--continual", "--seed", str(seed)]
+    if device.type == "cuda":
+        argv += ["--compile-train", "default"]
     for key, flag in _TRAIN_OVERRIDE_FLAGS.items():
         if key in overrides:
             argv += [flag, str(overrides[key])]
@@ -205,6 +208,8 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
     else:
         raise ValueError(f"Unsupported game {game_name!r}; known: {sorted(GAMES)}")
 
+    if device.type == "cuda" and args.grad_checkpoint == "auto":
+        cfg.use_grad_checkpoint = False
     rounds, _ = scale.resolve_round_horizon(args)
     train_steps = run["samples_per_round"] // (cfg.node_batch_size + cfg.td_batch_size)
     return RunSetup(game=GAMES[game_name], cfg=cfg, save_tag=save_tag, rounds=rounds, train_steps=train_steps)
@@ -320,7 +325,8 @@ def _print_progress(evals_done: int, games_done: int, wall_sec: float) -> None:
 def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
-    setup = resolve_run_setup(run, dict(task.get("config_overrides") or {}), device)
+    overrides = dict(task.get("config_overrides") or {})
+    setup = resolve_run_setup(run, overrides, device)
     game, cfg, save_tag = setup.game, setup.cfg, setup.save_tag
     out_actor = Path(task["output_actor_model_path"])
     out_resume = Path(task["output_resume_path"]) if task["upload_resume"] else None
@@ -377,6 +383,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     inputs = dict(
         verification_model=verification_model,
+        auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
         from_round=from_round,
         save_dir=save_dir,
         spool=spool_dir,
