@@ -1,0 +1,313 @@
+use anyhow::{ensure, Result};
+use std::path::Path;
+use tengen_games::xiangqi::{get_move_table, COLS, N_ACTIONS, N_CELLS, ROWS};
+
+use crate::model::{finish, rounded, validate, Model, Op};
+use crate::{Batch, DeviceInfo, Inference, Output, Precision};
+
+pub(crate) struct Cpu(pub Model);
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+impl Cpu {
+    // Evaluate one position at a time. The device check samples at most four roots.
+    fn position(&self, tokens: &[u8], legal: &[u8], scratch: &mut [Vec<f32>]) {
+        let m = &self.0;
+        let p = m.precision;
+        let cast = |x| rounded(x, p);
+        let w = &m.weights;
+        for (i, node) in m.nodes.iter().enumerate() {
+            let slot = m.slots[i];
+            let mut buffer = std::mem::take(&mut scratch[slot]);
+            let (r, c) = (node.rows, node.cols);
+            let out = &mut buffer[..r * c];
+            let input = |j: usize| {
+                let n = node.inputs[j];
+                &scratch[m.slots[n]][..m.nodes[n].rows * m.nodes[n].cols]
+            };
+            match node.op {
+                Op::Embed { token, pos } => {
+                    out.copy_from_slice(&w[pos..pos + r * c]);
+                    for (row, &t) in tokens.iter().enumerate() {
+                        for j in 0..c {
+                            out[(row + 1) * c + j] += w[token + t as usize * c + j];
+                        }
+                    }
+                }
+                Op::Norm { gain, low } => {
+                    for (row, dst) in input(0).chunks_exact(c).zip(out.chunks_exact_mut(c)) {
+                        let inv = (row.iter().map(|x| x * x).sum::<f32>() / c as f32 + 1e-6)
+                            .sqrt()
+                            .recip();
+                        for j in 0..c {
+                            dst[j] = if low {
+                                cast(cast(row[j] * inv) * cast(w[gain + j]))
+                            } else {
+                                row[j] * inv * w[gain + j]
+                            };
+                        }
+                    }
+                }
+                Op::Linear { w: offset, bias } => {
+                    let k = m.nodes[node.inputs[0]].cols;
+                    let a = input(0);
+                    let temp;
+                    let a = if p == Precision::Float32 {
+                        a
+                    } else {
+                        temp = a.iter().map(|&v| cast(v)).collect::<Vec<_>>();
+                        &temp
+                    };
+                    // Rows of both matrices are contiguous. The state dict stores W as [out, in].
+                    unsafe {
+                        matrixmultiply::sgemm(
+                            r,
+                            k,
+                            c,
+                            1.0,
+                            a.as_ptr(),
+                            k as isize,
+                            1,
+                            w[offset..].as_ptr(),
+                            1,
+                            k as isize,
+                            0.,
+                            out.as_mut_ptr(),
+                            c as isize,
+                            1,
+                        );
+                    }
+                    for row in out.chunks_exact_mut(c) {
+                        for (j, v) in row.iter_mut().enumerate() {
+                            let b = bias.map_or(0., |idx| cast(w[idx + j]));
+                            *v = cast(*v + b);
+                        }
+                    }
+                }
+                Op::Slice { start } => out.copy_from_slice(&input(0)[start * c..(start + r) * c]),
+                Op::Residual {
+                    start,
+                    low,
+                    modulated,
+                } => {
+                    out.copy_from_slice(input(0));
+                    let ctl = if modulated { Some(input(2)) } else { None };
+                    for (j, &v) in input(1).iter().enumerate() {
+                        let delta = ctl.map_or(v, |ctl| cast(cast(1. + ctl[2 * c + j % c]) * v));
+                        let x = &mut out[start * c + j];
+                        *x = if low { cast(*x + delta) } else { *x + delta };
+                    }
+                }
+                Op::Modulate => {
+                    let ctl = input(1);
+                    for (j, v) in out.iter_mut().enumerate() {
+                        *v = input(0)[j] * cast(1. + ctl[j % c]) + ctl[c + j % c];
+                    }
+                }
+                Op::Silu => {
+                    for (y, &x) in out.iter_mut().zip(input(0)) {
+                        *y = cast(silu(x));
+                    }
+                }
+                Op::SwiGlu => {
+                    for (uv, dst) in input(0).chunks_exact(2 * c).zip(out.chunks_exact_mut(c)) {
+                        for j in 0..c {
+                            dst[j] = cast(cast(silu(uv[j])) * uv[c + j]);
+                        }
+                    }
+                }
+                Op::Rope {
+                    q,
+                    k,
+                    angles,
+                    heads,
+                } => {
+                    let d = c / 3;
+                    let dh = d / heads;
+                    out.copy_from_slice(input(0));
+                    for row in 0..r {
+                        for (part, gain) in [q, k].into_iter().enumerate() {
+                            for h in 0..heads {
+                                let idx = row * c + part * d + h * dh;
+                                let v = &mut out[idx..idx + dh];
+                                let inv = (v.iter().map(|x| x * x).sum::<f32>() / dh as f32 + 1e-6)
+                                    .sqrt()
+                                    .recip();
+                                for (j, y) in v.iter_mut().enumerate() {
+                                    *y = cast(cast(*y * inv) * cast(w[gain + j]));
+                                }
+                                if (1..=N_CELLS).contains(&row) {
+                                    for j in 0..dh / 2 {
+                                        let t = angles + (row - 1) * d + h * dh + 2 * j;
+                                        let (a, b) = (v[j], v[j + dh / 2]);
+                                        v[j] = cast(cast(a * w[t]) - cast(b * w[t + 1]));
+                                        v[j + dh / 2] = cast(cast(a * w[t + 1]) + cast(b * w[t]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Op::Attention { heads } => {
+                    let qkv = input(0);
+                    let dh = c / heads;
+                    let scale = (dh as f32).sqrt().recip();
+                    let mut scores = vec![0.; r];
+                    for row in 0..r {
+                        for h in 0..heads {
+                            let query = &qkv[row * 3 * c + h * dh..][..dh];
+                            for (j, s) in scores.iter_mut().enumerate() {
+                                let key = &qkv[j * 3 * c + c + h * dh..][..dh];
+                                *s = query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale;
+                            }
+                            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let mut denom = 0.;
+                            for v in &mut scores {
+                                *v = (*v - max).exp();
+                                denom += *v;
+                            }
+                            let dst = &mut out[row * c + h * dh..][..dh];
+                            dst.fill(0.);
+                            for (j, &s) in scores.iter().enumerate() {
+                                let values = &qkv[j * 3 * c + 2 * c + h * dh..][..dh];
+                                for (y, &v) in dst.iter_mut().zip(values) {
+                                    *y += (s / denom) * v;
+                                }
+                            }
+                            for v in dst {
+                                *v = cast(*v);
+                            }
+                        }
+                    }
+                }
+                Op::Depthwise { w: offset } => {
+                    out.copy_from_slice(input(0));
+                    let qkv = input(1);
+                    for cell in 0..N_CELLS {
+                        for ch in 0..c {
+                            let mut sum = 0.;
+                            for kr in 0..3 {
+                                for kc in 0..3 {
+                                    let rr = (cell / COLS + kr).wrapping_sub(1);
+                                    let cc = (cell % COLS + kc).wrapping_sub(1);
+                                    if rr < ROWS && cc < COLS {
+                                        sum += qkv[((rr * COLS + cc + 1) * 3 + 2) * c + ch]
+                                            * w[offset + ch * 9 + kr * 3 + kc];
+                                    }
+                                }
+                            }
+                            let y = &mut out[(cell + 1) * c + ch];
+                            *y = cast(*y + cast(sum));
+                        }
+                    }
+                }
+                Op::Ray { groups } => {
+                    let (v, gate, decay) = (input(0), input(1), input(2));
+                    let width = groups * 8;
+                    let dirs = [
+                        (0, 1),
+                        (0, -1),
+                        (1, 0),
+                        (-1, 0),
+                        (1, 1),
+                        (-1, -1),
+                        (1, -1),
+                        (-1, 1),
+                    ];
+                    for cell in 0..N_CELLS {
+                        for ch in 0..c {
+                            let group = ch / (c / width);
+                            let (dr, dc) = dirs[group / groups];
+                            let (mut rr, mut cc) =
+                                ((cell / COLS) as i32 - dr, (cell % COLS) as i32 - dc);
+                            let (mut sum, mut factor) = (0., 1.);
+                            while (0..ROWS as i32).contains(&rr) && (0..COLS as i32).contains(&cc) {
+                                let prev = rr as usize * COLS + cc as usize;
+                                sum += factor * v[prev * c + ch];
+                                factor /= 1. + (-decay[prev * width + group]).exp();
+                                rr -= dr;
+                                cc -= dc;
+                            }
+                            let j = cell * c + ch;
+                            out[j] = cast(cast(sum) * cast(silu(gate[j])));
+                        }
+                    }
+                }
+                Op::Pool => {
+                    let d = c / 2;
+                    let a = input(0);
+                    for j in 0..d {
+                        let col = a[j..].iter().step_by(d);
+                        out[j] = col.clone().sum::<f32>() / N_CELLS as f32;
+                        out[d + j] = col.copied().fold(f32::NEG_INFINITY, f32::max);
+                    }
+                }
+                Op::Policy => {
+                    let d = m.nodes[node.inputs[0]].cols;
+                    let (q, k) = (input(0), input(1));
+                    let table = get_move_table();
+                    let scale = (d as f32).sqrt().recip();
+                    for (j, y) in out.iter_mut().enumerate() {
+                        if legal[j] == 0 {
+                            *y = f32::NEG_INFINITY;
+                            continue;
+                        }
+                        let a = table.src[j] as usize * d;
+                        let b = table.dst[j] as usize * d;
+                        *y = q[a..a + d]
+                            .iter()
+                            .zip(&k[b..b + d])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                            * scale;
+                    }
+                }
+            }
+            scratch[slot] = buffer;
+        }
+    }
+}
+
+impl Inference for Cpu {
+    fn load(&mut self, path: &Path) -> Result<()> {
+        let next = Model::load(path, self.0.precision)?;
+        ensure!(
+            next.config == self.0.config,
+            "new weights use a different network specification"
+        );
+        self.0 = next;
+        Ok(())
+    }
+
+    fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
+        validate(batch, tau)?;
+        let m = &self.0;
+        let mut scratch = m.sizes.iter().map(|&n| vec![0.; n]).collect::<Vec<_>>();
+        let mut logits = Vec::with_capacity(batch.legal.len());
+        let mut wdl = Vec::with_capacity(3 * batch.n);
+        for (t, mask) in batch
+            .tokens
+            .chunks_exact(N_CELLS)
+            .zip(batch.legal.chunks_exact(N_ACTIONS))
+        {
+            self.position(t, mask, &mut scratch);
+            logits.extend_from_slice(&scratch[m.slots[m.logits]][..N_ACTIONS]);
+            wdl.extend_from_slice(&scratch[m.slots[m.wdl]][..3]);
+        }
+        Ok(finish(logits, &wdl, batch.legal, tau))
+    }
+
+    fn precision(&self) -> Precision {
+        self.0.precision
+    }
+    fn device(&self) -> DeviceInfo {
+        DeviceInfo {
+            name: "CPU".into(),
+            memory_bytes: 0,
+            uuid: String::new(),
+            driver_version: String::new(),
+        }
+    }
+}
