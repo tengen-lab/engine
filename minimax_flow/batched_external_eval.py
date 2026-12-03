@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 import minimax_flow.games  # noqa: F401
-from minimax_flow.gomoku_external import RapfiGomocupPlayer
+from minimax_flow.rapfi import RapfiGomocupPlayer
 from minimax_flow.gomoku_multirule import Gomoku15MultiRuleGame
 from minimax_flow.idea30_kit import paired_stats_full
 from minimax_flow.xiangqi import XiangqiGame

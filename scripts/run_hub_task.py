@@ -37,8 +37,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-import scripts.run_gomoku15_multirule_scale as gm_scale
-import scripts.run_xiangqi_scale as xq_scale
+import minimax_flow.gomoku_recipe as gm_scale
+import minimax_flow.xiangqi_recipe as xq_scale
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
 from minimax_flow.shard_verification import verifier_self_test
 from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots

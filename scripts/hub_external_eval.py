@@ -21,8 +21,8 @@ from minimax_flow.idea30_kit import compute_file_sha256, paired_stats_full, wils
 from minimax_flow.katago_gtp import KataGoGTPPlayer, play_vs_katago
 from minimax_flow.pb_bvw import GumbelSearchAgent
 from minimax_flow.xiangqi import XiangqiGame
-from scripts.run_gomoku15_multirule_scale import load_rule_eval_moves
-from scripts.run_xiangqi_scale import load_xq_eval_openings
+from minimax_flow.gomoku_recipe import load_rule_eval_moves
+from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 
 # The only definition of what Hub runs are rated against. Changing an existing tier breaks comparability with
 # every rating already published, so only append new tiers. `tengen-worker` embeds the same file to know which

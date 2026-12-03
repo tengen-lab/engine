@@ -13,71 +13,13 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.gomoku_recipe import ARM_SPECS
 from minimax_flow.games import GAMES
 from minimax_flow.idea30_kit import build_idea30_model, save_json_atomic
 from minimax_flow.muon import build_hybrid_muon_adamw
 from minimax_flow.pb_bvw import _build_adamw_optimizer, _build_swa_state_dict
 
 
-ARM_SPECS: dict[str, dict] = {
-    "GM15_b3c320": {
-        "arch": "u_dw_ray",
-        "d_model": 320,
-        "n_heads": 5,
-        "depth": 9,
-        "n_outer_override": 3,
-        "d_outer_override": 320,
-        "d_inner_override": 160,
-        "n_heads_override": 5,
-        "ffn_hidden_override": 320,
-        "pos_mode": "edge_dist",
-        "edge_dist_k": 8,
-        "loop_mid_iters": 1,
-        "loop_train_iters": (),
-        "cond_mode": "sc_ada",
-        "cond_start_layer": 1,
-        "cond_norm": False,
-        "lr": 5.0e-4,
-    },
-    "GM15_b4c384": {
-        "arch": "u_dw_ray",
-        "d_model": 384,
-        "n_heads": 6,
-        "depth": 12,
-        "n_outer_override": 4,
-        "d_outer_override": 384,
-        "d_inner_override": 192,
-        "n_heads_override": 6,
-        "ffn_hidden_override": 512,
-        "pos_mode": "edge_dist",
-        "edge_dist_k": 8,
-        "loop_mid_iters": 1,
-        "loop_train_iters": (),
-        "cond_mode": "sc_ada",
-        "cond_start_layer": 1,
-        "cond_norm": False,
-        "lr": 5.0e-4,
-    },
-    "GM15_b6c512": {
-        "arch": "u_dw_ray",
-        "d_model": 512,
-        "n_heads": 8,
-        "depth": 18,
-        "n_outer_override": 6,
-        "d_outer_override": 512,
-        "d_inner_override": 256,
-        "n_heads_override": 8,
-        "ffn_hidden_override": 768,
-        "pos_mode": "edge_dist",
-        "edge_dist_k": 8,
-        "loop_mid_iters": 1,
-        "loop_train_iters": (),
-        "cond_mode": "sc_ada",
-        "cond_start_layer": 1,
-        "cond_norm": False,
-        "lr": 4.0e-4,
-    },
-}
 
 
 def _infer_spec(meta: dict | None, arm_name: str | None) -> dict:
