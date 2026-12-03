@@ -199,9 +199,21 @@ def run(root, n):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--leases", type=int, default=16)
+    p.add_argument(
+        "--mutate-shard",
+        type=Path,
+        help="write three deliberately corrupt copies of an actual submission",
+    )
     p.add_argument("--out", type=Path)
     p.add_argument("--report", type=Path)
     a = p.parse_args()
+    if a.mutate_shard:
+        if not a.out:
+            p.error("--mutate-shard needs --out")
+        a.out.mkdir(parents=True, exist_ok=False)
+        for fault in ("value_sign", "missing_intra", "early_end"):
+            edit_file(a.mutate_shard, a.out / (fault + ".npz"), fault)
+        return 0
     if a.leases < 2:
         p.error("need at least two independent leases per arm")
     torch.set_num_threads(2)
