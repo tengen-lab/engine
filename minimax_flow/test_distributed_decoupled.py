@@ -717,7 +717,7 @@ class DistributedDecoupledTests(unittest.TestCase):
             # Untagged shard ("continual" missing) must ALSO be quarantined as continual_mode_mismatch by continual Learner
             untagged_fp = write_selfplay_shard(
                 spool_dir,
-                meta={"schema_version": 2, "actor_id":"untagged", "rows":0, "n_trajs_added":0, "tau_play":.25,"model_rounds":[],"model_round": 5, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
+                meta={"schema_version": 3, "actor_id":"untagged", "rows":0, "n_trajs_added":0, "tau_play":.25,"model_rounds":[],"model_round": 5, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
                 records=[],
             )
             ing_untagged = ingest_shards_for_round(
@@ -742,14 +742,14 @@ class DistributedDecoupledTests(unittest.TestCase):
             r45_name = "shard_r00045_actor_older.npz"
             sh_a = write_selfplay_shard(
                 spool_dir,
-                meta={"schema_version": 2, "model_round": 45, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
+                meta={"schema_version": 3, "model_round": 45, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
                 records=[],
             )
             sh_a.rename(spool_dir / "incoming" / r45_name)
             r49_name = "shard_r00049_actor_b_newest.npz"
             sh_b = write_selfplay_shard(
                 actor_b_dir,
-                meta={"schema_version": 2, "model_round": 49, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
+                meta={"schema_version": 3, "model_round": 49, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
                 records=[],
             )
             sh_b.rename(actor_b_dir / "incoming" / r49_name)

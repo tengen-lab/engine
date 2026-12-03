@@ -1287,17 +1287,24 @@ impl RustGumbelForest {
         (best_actions, pis, v_mixes, log_works, self.total_evals, total_dag_hits)
     }
 
-    pub fn tree_edges(&self) -> Vec<Vec<(usize, usize, usize, usize)>> {
+    pub fn tree_edges(&self) -> Vec<(Vec<(usize, usize, usize, usize)>, Vec<f32>)> {
         self.trees.iter().map(|tree| {
             let mut edges = Vec::new();
+            let mut root_q = Vec::new();
             for (parent, node) in tree.nodes.iter().enumerate() {
                 for (k, child) in node.children.iter().enumerate() {
                     if let Some(child) = child {
-                        edges.push((parent, node.acts[k], *child, node.visits[k]));
+                        let visits = node.visits[k];
+                        edges.push((parent, node.acts[k], *child, visits));
+                        if parent == 0 && visits > 0 {
+                            let q = node.q_sum[k] / visits as f64;
+                            let value = if tree.use_proof_bounds { q.clamp(node.l_child[k], node.u_child[k]) } else { q };
+                            root_q.push(value as f32);
+                        }
                     }
                 }
             }
-            edges
+            (edges, root_q)
         }).collect()
     }
 

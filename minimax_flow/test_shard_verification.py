@@ -411,7 +411,7 @@ class ShardChecks(unittest.TestCase):
         game_records = unpack_games(arrays, self.game, self.cfg)
         offset = index = 0
         for steps, *_ in game_records:
-            for _, st, _, _, mode, precision, edges, inode, pi, inner, _, _ in steps:
+            for _, st, _, _, mode, precision, edges, inode, pi, inner, _, _, _ in steps:
                 if mode and len(edges) > 0 and len(pi) > 1:
                     lp, v, _, _ = forward(self.game, self.cfg, actor.model, [st], precision)[0]
                     changed = {k: arr.copy() for k, arr in arrays.items()}
@@ -594,7 +594,7 @@ class ShardChecks(unittest.TestCase):
         )
         for payload in (
             b"{}",
-            b'{"schema_version":2,"tau_play":' + b"9" * 1500 + b"}",
+            b'{"schema_version":3,"tau_play":' + b"9" * 1500 + b"}",
             b"[" * 1500 + b"0" + b"]" * 1500,
         ):
             np.savez(path, **{**source, "meta_json": np.frombuffer(payload, np.uint8)})
@@ -618,7 +618,7 @@ class ShardChecks(unittest.TestCase):
         for steps, *_, digest in unpack_games(base, self.game, cfg):
             unique = digest not in seen
             seen.add(digest)
-            for _, st, _, _, mode, precision, edges, _, pi, inner, value, _ in steps:
+            for _, st, _, _, mode, precision, edges, _, pi, inner, value, _, supplied_q in steps:
                 if mode and unique:
                     full += 1
                     tree = SearchTree(self.game, cfg, st, edges, cfg.n_evals_full)

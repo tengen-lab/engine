@@ -872,9 +872,16 @@ def python_gumbel_search_batch(
             out_kl_surprise.extend(float(x) for x in kl)
 
         if out_trees is not None:
-            out_trees.extend([[(p, node.acts[k], c, node.visits[k])
-                               for p, node in enumerate(tree.nodes) for k,c in enumerate(node.children) if c is not None]
-                              for tree in forest.trees])
+            for tree in forest.trees:
+                edges = [(p, node.acts[k], c, node.visits[k]) for p, node in enumerate(tree.nodes)
+                         for k, c in enumerate(node.children) if c is not None]
+                root = tree.nodes[0]
+                root_q = []
+                for k, n in enumerate(root.visits):
+                    if n:
+                        q = root.q_sum[k] / n
+                        root_q.append(max(root.l_child[k], min(root.u_child[k], q)) if use_proof_bounds else q)
+                out_trees.append((edges, root_q))
         best_acts, pi_arr, v_mix, log_works, total_evals, dag_hits = forest.finish_with_stats()
         if out_stats is not None:
             out_stats["nn_rows"] = int(out_stats.get("nn_rows", 0)) + int(nn_rows)

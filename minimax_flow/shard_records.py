@@ -36,6 +36,7 @@ DTYPES = {
         ]
     ),
     "edges": np.dtype([("parent", "<u4"), ("action", "<u2"), ("child", "<u4"), ("visits", "<u4")]),
+    "root_q": np.dtype("<f4"),
     "policies": np.dtype("<f8"),
 }
 
@@ -66,6 +67,7 @@ def pack_game(game, sl, terminal):
         "rounds": sl["rounds"],
         "steps": [],
         "edges": [],
+        "root_q": [],
         "policies": [],
     }
     for i, search in enumerate(sl["searches"]):
@@ -88,6 +90,7 @@ def pack_game(game, sl, terminal):
             )
         )
         record["edges"].extend(edges)
+        record["root_q"].extend(search.get("root_q", []))
         record["policies"].extend(pi)
         record["policies"].extend(intra)
     return {k: np.asarray(v, dtype=DTYPES[k]) for k, v in record.items()}
@@ -126,6 +129,7 @@ def limits(game, cfg, target, *, complete=False):
         rounds=moves,
         steps=steps,
         edges=2 * search * steps,
+        root_q=search * steps,
         policies=2 * game.n_actions * (min(steps, MAX_HUB_ROOTS) if complete else steps),
     )
     return spent, {k: n * DTYPES[k].itemsize + 1024 for k, n in counts.items()}
@@ -137,7 +141,7 @@ def read_shard(path, game, cfg, target, *, complete=False):
     except (struct.error, NotImplementedError, EOFError) as exc:
         raise zipfile.BadZipFile(f"unreadable shard directory: {exc}") from exc
     except (KeyError, RecursionError, UnicodeError, OverflowError, TypeError) as exc:
-        raise ValueError(f"invalid schema-2 record: {exc}") from exc
+        raise ValueError(f"invalid schema-3 record: {exc}") from exc
 
 
 def _read_shard(path, game, cfg, target, complete):
@@ -211,9 +215,9 @@ def _read_shard(path, game, cfg, target, complete):
         meta = json.loads(arrays.pop("meta_json").tobytes())
     except RecursionError as exc:
         raise ValueError("nested shard metadata") from exc
-    if type(meta) is not dict or meta.get("schema_version") != 2:
-        raise ValueError("expected schema_version 2")
-    for arr in (arrays["policies"], arrays["steps"]["value"], arrays["steps"]["weight"]):
+    if type(meta) is not dict or meta.get("schema_version") != 3:
+        raise ValueError("expected schema_version 3")
+    for arr in (arrays["root_q"], arrays["policies"], arrays["steps"]["value"], arrays["steps"]["weight"]):
         if not np.isfinite(arr).all():
             raise ValueError("non-finite search data")
     for k in ("actor_id", "game_name", "arch"):

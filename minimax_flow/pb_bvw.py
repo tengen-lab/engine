@@ -3683,12 +3683,13 @@ def finished_game_rows(game, cfg, sl, nxt):
         dtype=np.float32,
     )
     gamma = max(0.0, min(0.99, 1.0 - 1.0 / max(1.0, float(cfg.st_value_horizon))))
-    st_vs_all = np.empty((length,), dtype=np.float32)
-    running_st = float(term)
-    for t in range(length - 1, -1, -1):
-        v_step_t = float(sl["vmix"][t]) if sl["is_full"][t] else float(sl["vraw"][t])
-        running_st = (1.0 - gamma) * v_step_t + gamma * (-running_st)
-        st_vs_all[t] = float(max(-1.0, min(1.0, running_st)))
+    st_vs_all = np.zeros((length,), dtype=np.float32)
+    if cfg.enable_aux_heads and cfg.st_value_weight > 0:
+        running_st = float(term)
+        for t in range(length - 1, -1, -1):
+            v_step_t = float(sl["vmix"][t]) if sl["is_full"][t] else float(sl["vraw"][t])
+            running_st = (1.0 - gamma) * v_step_t + gamma * (-running_st)
+            st_vs_all[t] = float(max(-1.0, min(1.0, running_st)))
     has_opp_all = np.array(
         [bool(t + 1 < length and sl["is_full"][t + 1]) for t in range(length)],
         dtype=bool,
@@ -3946,7 +3947,7 @@ def collect_gumbel_selfplay_batch(
                 intra_elig_sum += int(el_f.sum())
             for row_k, i in enumerate(target_idxs):
                 if out_records is not None:
-                    evidence[i] = dict(edges=trees[row_k], policy=t_pis[row_k][game.legal_mask(t_states[row_k])],
+                    evidence[i] = dict(edges=trees[row_k][0], root_q=trees[row_k][1], policy=t_pis[row_k][game.legal_mask(t_states[row_k])],
                                        intra=int(t_intra["node"][row_k]) if store_intra else 0,
                                        promoted=reuse_tok_mask and precomputed_root_out is None)
                 chosen_acts[i] = int(t_best[row_k])
@@ -4091,7 +4092,7 @@ def collect_gumbel_selfplay_batch(
                     else:
                         act_i = int(kf_best[row_k])
                     if out_records is not None:
-                        evidence[i] = dict(edges=fast_trees[row_k])
+                        evidence[i] = dict(edges=fast_trees[row_k][0], root_q=fast_trees[row_k][1])
                     chosen_acts[i] = act_i
                     tok_map[i] = game.encode_tokens(cur_states[i])
                     msk_map[i] = msk_i
@@ -5268,7 +5269,7 @@ def train_gumbel_rounds(
             sp_round_stats.update({
                 "ingested_shards": int(ingested_shards),
                 "verification_sec": ing["verification_sec"],
-                **{k: ing[k] for k in ("verify_forward_sec","verify_tree_sec","verify_research_sec","spotcheck_moves","trees_recomputed")},
+                **{k: ing[k] for k in ("verify_forward_sec","verify_tree_sec","verify_research_sec","spotcheck_moves","trees_recomputed","verify_root_positions","verify_leaf_positions")},
                 "ingested_evals": int(ingested_evals),
                 "local_sp_evals": int(local_sp_evals),
                 "rows_added": rows_added,

@@ -266,7 +266,7 @@ def _zero_ingest_stats(traj_counter: int) -> dict[str, Any]:
         "sp_fast_steps": 0,
         "n_trajs_added": 0,
         "verify_forward_sec": 0.0, "verify_tree_sec": 0.0, "verify_research_sec": 0.0,
-        "spotcheck_moves": 0, "trees_recomputed": 0,
+        "spotcheck_moves": 0, "trees_recomputed": 0, "verify_root_positions": 0, "verify_leaf_positions": 0,
         "new_traj_counter": int(traj_counter),
         "sp_vol_term": 0,
         "sp_lt60": 0,
@@ -758,7 +758,7 @@ class SelfPlayActorWorker:
     def _publish_shard(self, records, row_count, evals, roots, eff_tau_play):
         self.shard_seq += 1
         rounds = sorted({r for record in records for r in record["rounds"].tolist() if r >= 0})
-        meta = dict(schema_version=2, epoch=self.epoch, actor_id=self.actor_id, seq=self.shard_seq, model_round=self.loaded_round,
+        meta = dict(schema_version=3, epoch=self.epoch, actor_id=self.actor_id, seq=self.shard_seq, model_round=self.loaded_round,
                     model_rounds=rounds, game_name=self.game.name, arch=self.cfg.arch, d_model=self.cfg.d_model,
                     depth=self.cfg.depth, continual=bool(self.cfg.replay_window_enabled), tau_play=eff_tau_play,
                     evals=evals, root_evals=roots, rows=row_count, n_trajs_added=len(records))

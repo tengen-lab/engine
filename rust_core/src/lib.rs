@@ -713,7 +713,7 @@ impl GumbelSearchForest {
         )
     }
 
-    fn tree_edges(&self) -> Vec<Vec<(usize, usize, usize, usize)>> {
+    fn tree_edges(&self) -> Vec<(Vec<(usize, usize, usize, usize)>, Vec<f32>)> {
         self.inner.tree_edges()
     }
 

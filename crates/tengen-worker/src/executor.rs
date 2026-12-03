@@ -71,6 +71,20 @@ impl Executor {
             Some(p) => p,
             _ => {
                 let mut cmd = Command::new(python);
+                for key in ["PYTORCH_CUDA_ALLOC_CONF","PYTORCH_ALLOC_CONF"] {
+                    if let Ok(value)=std::env::var(key) {
+                        let options:Vec<_>=value.split(',').map(|option| {
+                            if option.split_once(':').is_some_and(|(k,_)|k.trim()=="expandable_segments") {
+                                "expandable_segments:False"
+                            }else{option}
+                        }).collect();
+                        let safe=options.join(",");
+                        if safe!=value {
+                            tracing::info!("{key}: overriding expandable_segments to False for CUDA graph pools");
+                            cmd.env(key,safe);
+                        }
+                    }
+                }
                 cmd.arg("-u")
                     .arg(root.join("scripts/run_hub_task.py"))
                     .current_dir(root)

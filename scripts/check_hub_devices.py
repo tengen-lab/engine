@@ -86,7 +86,7 @@ def run(n_shards, producer, consumer, dtype, seed):
                 )
                 spent += result["evals"]
             meta = dict(
-                schema_version=2,
+                schema_version=3,
                 epoch=0,
                 actor_id="audit",
                 game_name=g.name,

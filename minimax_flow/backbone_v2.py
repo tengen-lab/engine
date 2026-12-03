@@ -636,13 +636,14 @@ def _ray_scan_core(
             else triton_ray_scan_available(v_lin, c_g)
         )
     )
+    gate_logits = None if static_decay else w_a(x_eff)
     if run_triton:
         if static_decay:
             assert a_bias is not None
             a = torch.sigmoid(a_bias.float()).view(8, g)
         else:
             assert w_a is not None
-            a = torch.sigmoid(w_a(x_eff).float()).view(bsz, rows, cols, 8, g)
+            a = torch.sigmoid(gate_logits.float()).view(bsz, rows, cols, 8, g)
         y_cells = ray_scan_triton(
             v_lin,
             a,
@@ -709,7 +710,7 @@ def _ray_scan_core(
                 w_both = torch.stack([w_f, w_b], dim=2)  # (B, M, 2, G, L, L)
         else:
             assert w_a is not None
-            z = w_a(x_eff).view(bsz, n_cells, 4, 2, g)
+            z = gate_logits.view(bsz, n_cells, 4, 2, g)
             log_a = F.logsigmoid(z.to(work_dtype))
             if mask_cells is not None:
                 log_a = torch.where(mask_cells.view(bsz, n_cells, 1, 1, 1), log_a, log_a.new_zeros(()))
