@@ -6,7 +6,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 /// Minimal pure-Rust NumPy `.npy` v1.0 serializer for writing `.npz` shards
 /// readable by `numpy.load()` without requiring Python at shard generation time.
-fn encode_npy(descr: &str, shape: &[usize], payload: &[u8]) -> Result<Vec<u8>> {
+fn npy_header(descr: &str, shape: &[usize]) -> Result<Vec<u8>> {
     let shape_str = match shape.len() {
         0 => "()".to_string(),
         1 => format!("({},)", shape[0]),
@@ -19,7 +19,7 @@ fn encode_npy(descr: &str, shape: &[usize], payload: &[u8]) -> Result<Vec<u8>> {
             format!("({joined})")
         }
     };
-    let raw_dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
+    let raw_dict = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': {shape_str}, }}");
     // Total header size (10-byte preamble + dict + padding + '\n') must be a multiple of 64.
     let unpadded = 10 + raw_dict.len() + 1;
     let pad = (64 - (unpadded % 64)) % 64;
@@ -28,7 +28,7 @@ fn encode_npy(descr: &str, shape: &[usize], payload: &[u8]) -> Result<Vec<u8>> {
         return Err(anyhow!("NPY header exceeds v1.0 limit"));
     }
 
-    let mut out = Vec::with_capacity(10 + header_len + payload.len());
+    let mut out = Vec::with_capacity(10 + header_len);
     out.extend_from_slice(b"\x93NUMPY");
     out.push(1);
     out.push(0);
@@ -38,11 +38,15 @@ fn encode_npy(descr: &str, shape: &[usize], payload: &[u8]) -> Result<Vec<u8>> {
         out.push(b' ');
     }
     out.push(b'\n');
-    out.extend_from_slice(payload);
     Ok(out)
 }
 
 pub enum NpyArray<'a> {
+    Records {
+        descr: &'static str,
+        count: usize,
+        chunks: Vec<&'a [u8]>,
+    },
     U8(&'a [u8], Vec<usize>),
     I64(&'a [i64], Vec<usize>),
     F32(&'a [f32], Vec<usize>),
@@ -64,24 +68,38 @@ pub fn write_npz_file(path: &Path, arrays: &[(&str, NpyArray<'_>)]) -> Result<()
             format!("{name}.npy")
         };
         zip.start_file(entry_name, opts)?;
-        let npy_bytes = match arr {
-            NpyArray::U8(slice, shape) => encode_npy("|u1", shape, slice)?,
+        match arr {
+            NpyArray::Records {
+                descr,
+                count,
+                chunks,
+            } => {
+                zip.write_all(&npy_header(descr, &[*count])?)?;
+                for chunk in chunks {
+                    zip.write_all(chunk)?;
+                }
+            }
+            NpyArray::U8(slice, shape) => {
+                zip.write_all(&npy_header("'|u1'", shape)?)?;
+                zip.write_all(slice)?;
+            }
             NpyArray::I64(slice, shape) => {
                 let mut bytes = Vec::with_capacity(slice.len() * 8);
                 for &v in *slice {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
-                encode_npy("<i8", shape, &bytes)?
+                zip.write_all(&npy_header("'<i8'", shape)?)?;
+                zip.write_all(&bytes)?;
             }
             NpyArray::F32(slice, shape) => {
                 let mut bytes = Vec::with_capacity(slice.len() * 4);
                 for &v in *slice {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
-                encode_npy("<f4", shape, &bytes)?
+                zip.write_all(&npy_header("'<f4'", shape)?)?;
+                zip.write_all(&bytes)?;
             }
-        };
-        zip.write_all(&npy_bytes)?;
+        }
     }
     zip.finish()?;
     std::fs::rename(&tmp, path)?;

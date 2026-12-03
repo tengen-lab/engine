@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use crate::artifacts::{download_model,unpack,download_resume,Corrupt};
 use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
-use crate::npy_npz::{write_npz_file, NpyArray};
+use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProgressSample {

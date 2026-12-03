@@ -1525,6 +1525,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tengen-selfplay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fastrand",
+ "rayon",
+ "serde_json",
+ "tempfile",
+ "tengen-games",
+ "tengen-infer",
+ "zip",
+]
+
+[[package]]
 name = "tengen-worker"
 version = "0.1.0"
 dependencies = [
@@ -1548,6 +1562,7 @@ dependencies = [
  "tempfile",
  "tengen-games",
  "tengen-protocol",
+ "tengen-selfplay",
  "tokio",
  "tokio-util",
  "tracing",

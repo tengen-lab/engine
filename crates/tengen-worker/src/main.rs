@@ -8,7 +8,6 @@ mod engines;
 mod executor;
 mod import;
 mod managed;
-mod npy_npz;
 mod telemetry;
 mod worker;
 
