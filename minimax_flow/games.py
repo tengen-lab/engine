@@ -33,6 +33,10 @@ class Game:
     def initial_state(self) -> tuple[int, int]:
         raise NotImplementedError
 
+    def sample_initial_state(self, rng: np.random.Generator):
+        """Sample a rule-legal initial state without consuming RNG unless the game bundles multiple rule modes."""
+        return self.initial_state()
+
     def legal_actions(self, state: tuple[int, int]) -> tuple[int, ...]:
         raise NotImplementedError
 

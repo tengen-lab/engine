@@ -50,6 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--n-evals-full", type=int, default=32)
     ap.add_argument("--external-restart-prob", type=float, default=-1.0)
     ap.add_argument("--train-openings-file", default="")
+    ap.add_argument("--continual", action="store_true", help="Enable horizon-free continual self-play opening diversification and RGSC.")
+    ap.add_argument("--lr-decay-rounds", type=int, default=256)
     ap.add_argument("--compile-eval", choices=["on", "off", "default", "reduce-overhead"], default="reduce-overhead")
     ap.add_argument("--stop-sentinel", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
@@ -57,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     compile_eval, compile_eval_mode = _resolve_compile_eval(args.compile_eval)
+    continual = bool(args.continual)
 
     if args.game == "gomoku15_multirule":
         if args.arm not in GM_SPECS:
@@ -72,10 +75,16 @@ def main(argv: list[str] | None = None) -> int:
             compile_train=False,
             use_grad_checkpoint=False,
             n_parallel_sp=int(args.n_parallel_sp),
+            continual=continual,
+            lr_decay_rounds=int(args.lr_decay_rounds),
+        )
+        ext_prob = (
+            max(0.0, float(args.external_restart_prob))
+            if float(args.external_restart_prob) >= 0.0
+            else (0.0 if continual else 1.0)
         )
         op_file = Path(args.train_openings_file) if args.train_openings_file else (REPO / "data" / "gomoku15_multirule_train.json")
-        restarts = load_multirule_train_restarts(op_file)
-        ext_prob = 1.0 if float(args.external_restart_prob) < 0.0 else float(args.external_restart_prob)
+        restarts = load_multirule_train_restarts(op_file) if ext_prob > 0.0 else None
     else:
         if args.arm not in XQ_SPECS:
             raise ValueError(f"Unknown xiangqi arm {args.arm!r}; valid: {sorted(XQ_SPECS)}")
@@ -90,10 +99,16 @@ def main(argv: list[str] | None = None) -> int:
             compile_train=False,
             use_grad_checkpoint=False,
             n_parallel_sp=int(args.n_parallel_sp),
+            continual=continual,
+            lr_decay_rounds=int(args.lr_decay_rounds),
+        )
+        ext_prob = (
+            max(0.0, float(args.external_restart_prob))
+            if float(args.external_restart_prob) >= 0.0
+            else (0.0 if continual else 0.5)
         )
         op_file = Path(args.train_openings_file) if args.train_openings_file else (REPO / "data" / "xiangqi_balanced_train.json")
-        restarts = load_xq_train_restarts(op_file)
-        ext_prob = 0.5 if float(args.external_restart_prob) < 0.0 else float(args.external_restart_prob)
+        restarts = load_xq_train_restarts(op_file) if ext_prob > 0.0 else None
 
     game = GAMES[args.game]
     actor_id = args.actor_id.strip() or f"{args.game}_{args.arm}_{dev}"

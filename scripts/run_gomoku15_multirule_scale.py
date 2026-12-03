@@ -43,7 +43,15 @@ from minimax_flow.idea30_kit import (
     update_milestone_ladder_file,
     wilson_one_sided_lcb,
 )
-from minimax_flow.pb_bvw import GumbelSearchAgent, PBBVWConfig, experiment_lock, train_gumbel_az
+from minimax_flow.pb_bvw import (
+    CONTINUAL_DEFAULT_ROUNDS,
+    CONTINUAL_MILESTONES,
+    GumbelSearchAgent,
+    PBBVWConfig,
+    apply_continual_selfplay_preset,
+    experiment_lock,
+    train_gumbel_az,
+)
 from scripts.upgrade_gm15_resume_to_multirule import ARM_SPECS
 
 SPECS: dict[str, dict] = {
@@ -53,8 +61,9 @@ SPECS: dict[str, dict] = {
 }
 
 
-def save_tag_for(arm: str, *, seed: int) -> str:
-    return f"{arm}_allrules_s{int(seed)}"
+def save_tag_for(arm: str, *, seed: int, continual: bool = False) -> str:
+    mode_tag = "allrules_cont" if continual else "allrules"
+    return f"{arm}_{mode_tag}_s{int(seed)}"
 
 
 def load_multirule_train_restarts(path: Path) -> list[tuple[bytes, int]]:
@@ -106,13 +115,17 @@ def build_gm15_cfg(
     compile_train_mode: str = "default",
     use_grad_checkpoint: bool = True,
     n_parallel_sp: int = 256,
+    root_buf_cap: int = 500000,
     swa_scale: int = 64,
     swa_start_round: int = 32,
     fast_move_temp_early: float = 0.5,
     fast_move_temp_end: float = 0.15,
     fast_move_temp_halflife: float = 0.0,
+    continual: bool = False,
+    lr_decay_rounds: int = 256,
+    migrate_continual: bool = False,
 ) -> PBBVWConfig:
-    return PBBVWConfig(
+    cfg = PBBVWConfig(
         arch=str(spec["arch"]),
         d_model=int(spec["d_model"]),
         n_heads=int(spec["n_heads"]),
@@ -158,7 +171,7 @@ def build_gm15_cfg(
         td_batch_size=256,
         td_batch_trajs=12,
         n_parallel_sp=int(n_parallel_sp),
-        root_buf_cap=500000,
+        root_buf_cap=int(root_buf_cap),
         use_d4=True,
         allow_fp16=True,
         use_proof_bounds=True,
@@ -179,6 +192,15 @@ def build_gm15_cfg(
         compile_train=bool(compile_train),
         compile_train_mode=str(compile_train_mode),
     )
+    if continual:
+        apply_continual_selfplay_preset(
+            cfg,
+            "gomoku15_multirule",
+            lr_decay_rounds=int(lr_decay_rounds),
+            root_buf_cap=int(root_buf_cap),
+            allow_schedule_migration=bool(migrate_continual),
+        )
+    return cfg
 
 
 def run_smoke(device: torch.device) -> int:
@@ -207,19 +229,26 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
     spec = SPECS[args.arm]
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
-    save_tag = save_tag_for(args.arm, seed=args.seed)
+    continual = bool(args.continual)
+    save_tag = save_tag_for(args.arm, seed=args.seed, continual=continual)
     meta_fp = save_dir / f"gomoku15_multirule_{save_tag}_meta.json"
     ckpt_fp = save_dir / f"gomoku15_multirule_{save_tag}.pt"
     swa_fp = save_dir / f"gomoku15_multirule_{save_tag}_swa.pt"
 
-    rounds = int(args.rounds) if int(args.rounds) > 0 else int(spec["default_rounds"])
-    lr_total_rounds = int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else 512
+    if continual:
+        rounds = int(args.rounds) if int(args.rounds) > 0 else int(CONTINUAL_DEFAULT_ROUNDS)
+        lr_total_rounds = rounds
+        default_ms = CONTINUAL_MILESTONES
+    else:
+        rounds = int(args.rounds) if int(args.rounds) > 0 else int(spec["default_rounds"])
+        lr_total_rounds = int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else 512
+        default_ms = tuple(int(x) for x in spec["default_milestones"])
     stop_after_round = int(args.stop_after_round)
     target_rounds = min(rounds, stop_after_round) if stop_after_round > 0 else rounds
     milestones = (
         tuple(int(x.strip()) for x in args.milestones.split(",") if x.strip())
         if args.milestones.strip()
-        else tuple(int(x) for x in spec["default_milestones"])
+        else default_ms
     )
 
     if ckpt_fp.exists() and meta_fp.exists():
@@ -241,7 +270,13 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             print(f"[gm15_allrules:train] skipping completed {args.arm} ({old_meta.get('cum_nn_evals')} evals)", flush=True)
             return 0
 
-    train_restarts = load_multirule_train_restarts(Path(args.train_openings_file))
+    ext_prob = (
+        max(0.0, float(args.external_restart_prob))
+        if float(args.external_restart_prob) >= 0.0
+        else (0.0 if continual else 1.0)
+    )
+    train_restarts = load_multirule_train_restarts(Path(args.train_openings_file)) if ext_prob > 0.0 else []
+    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else 500000
     use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
     compile_eval = args.compile_eval != "off"
     compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
@@ -263,13 +298,20 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         compile_train_mode=compile_train_mode,
         use_grad_checkpoint=use_grad_ckpt,
         n_parallel_sp=int(args.n_parallel_sp),
+        root_buf_cap=eff_buf_cap,
+        continual=continual,
+        lr_decay_rounds=int(args.lr_decay_rounds),
+        migrate_continual=bool(args.migrate_continual),
     )
 
     game = GAMES["gomoku15_multirule"]
     dev_name, amp_name = runtime_hardware_info(device)
     print(
         f"=== [gm15_allrules|{device}|s{args.seed}] Train {args.arm} (Freestyle+Standard+Renju, "
-        f"restarts={len(train_restarts)}@{args.external_restart_prob}, rounds={rounds}, stop_after={stop_after_round}, "
+        f"sched={cfg.lr_schedule}(wu={cfg.lr_warmup_rounds},decay={cfg.lr_decay_rounds}/tot={lr_total_rounds}), "
+        f"restarts={len(train_restarts)}@{ext_prob}, rand_open={cfg.random_opening_max_plies}@{cfg.random_opening_prob}, "
+        f"rgsc={cfg.rgsc_prob}, win_c={cfg.replay_window_c}, buf_cap={cfg.root_buf_cap}, "
+        f"rounds={rounds}, stop_after={stop_after_round}, "
         f"compile_eval={compile_eval}:{compile_eval_mode}, grad_ckpt={use_grad_ckpt}) ===",
         flush=True,
     )
@@ -310,17 +352,32 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "cond_start_layer": int(spec["cond_start_layer"]),
             "cond_norm": bool(spec["cond_norm"]),
             "lr": float(spec["lr"]),
-            "lr_schedule": "cosine",
-            "lr_min_ratio": 0.1,
-            "lr_warmup_rounds": int(spec["lr_warmup_rounds"]),
+            "lr_schedule": str(cfg.lr_schedule),
+            "lr_min_ratio": float(cfg.lr_min_ratio),
+            "lr_warmup_rounds": int(cfg.lr_warmup_rounds),
+            "lr_decay_rounds": int(cfg.lr_decay_rounds),
+            "lr_power_alpha": float(cfg.lr_power_alpha),
+            "decouple_wd_groups": bool(cfg.decouple_wd_groups),
+            "adam_beta2": float(cfg.adam_beta2),
             "lr_total_rounds": lr_total_rounds,
+            "replay_window_enabled": bool(cfg.replay_window_enabled),
+            "replay_window_r0": float(cfg.replay_window_r0),
+            "replay_window_c": float(cfg.replay_window_c),
+            "replay_window_beta": float(cfg.replay_window_beta),
+            "replay_window_min": int(cfg.replay_window_min),
+            "balanced_opening_prob": float(cfg.balanced_opening_prob),
+            "random_opening_prob": float(cfg.random_opening_prob),
+            "random_opening_max_plies": int(cfg.random_opening_max_plies),
+            "rgsc_prob": float(cfg.rgsc_prob),
+            "continual": bool(continual),
+            "root_buf_cap": int(cfg.root_buf_cap),
             "planned_rounds": rounds,
             "stop_after_round": stop_after_round,
             "n_evals_full": int(cfg.n_evals_full),
             "n_evals_fast": int(cfg.n_evals_fast),
-            "external_restart_file": str(args.train_openings_file),
+            "external_restart_file": (str(args.train_openings_file) if ext_prob > 0.0 else ""),
             "external_restart_count": len(train_restarts),
-            "external_restart_prob": float(args.external_restart_prob),
+            "external_restart_prob": float(ext_prob),
             "swa_scale": int(cfg.swa_scale),
             "swa_every": int(cfg.swa_every),
             "swa_start_round": int(cfg.swa_start_round),
@@ -372,7 +429,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             resume=True,
             stop_after_round=stop_after_round,
             external_restart_states=train_restarts,
-            external_restart_prob=float(args.external_restart_prob),
+            external_restart_prob=float(ext_prob),
             round_callback=_on_round_callback,
             actor_spool_dir=args.actor_spool_dir,
             max_model_lag_rounds=int(args.max_model_lag),
@@ -396,7 +453,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
 def run_eval(args: argparse.Namespace, device: torch.device) -> int:
     t0 = perf_counter()
     save_dir = Path(args.save_dir)
-    save_tag = save_tag_for(args.arm, seed=args.seed)
+    save_tag = save_tag_for(args.arm, seed=args.seed, continual=bool(args.continual))
     ms = int(args.milestone)
     if ms < 0:
         raise ValueError(f"--milestone must be >= 0, got {ms}")
@@ -790,7 +847,11 @@ def main() -> int:
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
     ap.add_argument("--milestones", default="")
-    ap.add_argument("--external-restart-prob", type=float, default=1.0)
+    ap.add_argument("--continual", action="store_true", help="Enable horizon-free inv_sqrt LR, power-law replay window, and pure-rule openings.")
+    ap.add_argument("--lr-decay-rounds", type=int, default=256)
+    ap.add_argument("--migrate-continual", action="store_true", help="Allow migrating a legacy cosine resume checkpoint to continual mode.")
+    ap.add_argument("--root-buf-cap", type=int, default=0)
+    ap.add_argument("--external-restart-prob", type=float, default=-1.0)
     ap.add_argument("--train-openings-file", default=str(REPO / "data" / "gomoku15_multirule_train.json"))
     ap.add_argument("--data-dir", default=str(REPO / "data"))
     ap.add_argument("--grad-checkpoint", choices=["auto", "on", "off"], default="auto")

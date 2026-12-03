@@ -53,6 +53,11 @@ class Gomoku15MultiRuleGame(Game):
         r = self.default_rule if rule is None else int(rule)
         return bytes(rc.gomoku15_initial_state(r))
 
+    def sample_initial_state(self, rng: np.random.Generator) -> bytes:
+        """Uniformly sample one of the three Gomoku rule sets from an empty board."""
+        rule = int(rng.integers(0, 3))
+        return self.initial_state(rule)
+
     def state_from_moves(self, rule: int, moves: list[int] | tuple[int, ...]) -> bytes:
         rc = _require_rust()
         return bytes(rc.gomoku15_from_moves(int(rule), [int(m) for m in moves]))

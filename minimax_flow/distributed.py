@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import fcntl
 import gzip
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,7 @@ from minimax_flow.idea30_kit import (
 )
 from minimax_flow.pb_bvw import (
     PBBVWConfig,
+    RegretStatePool,
     RootReplayBuffer,
     _build_gumbel_model_and_eval,
     _spawn_gumbel_sp_slot,
@@ -487,12 +490,18 @@ class SelfPlayActorWorker:
 
         self.model, self.eval_model, _ = _build_gumbel_model_and_eval(game, cfg, device)
         self.model.eval()
+        self.rgsc_pool = RegretStatePool(4096) if float(cfg.rgsc_prob) > 0.0 else None
         self.sp_slots = [
             _spawn_gumbel_sp_slot(
                 game,
                 external_restart_states=external_restart_states,
                 external_restart_prob=self.external_restart_prob,
+                rgsc_pool=self.rgsc_pool,
+                rgsc_prob=cfg.rgsc_prob,
                 allow_rgsc=False,
+                random_opening_prob=cfg.random_opening_prob,
+                random_opening_max_plies=cfg.random_opening_max_plies,
+                random_opening_box_margin=cfg.random_opening_box_margin,
                 rng=self.rng,
             )[0]
             for _ in range(cfg.n_parallel_sp)
@@ -579,17 +588,19 @@ class SelfPlayActorWorker:
         if not pt_fp.is_file():
             return False
 
-        verified = False
+        raw_bytes: bytes | None = None
         for attempt in range(4):
-            if pt_fp.is_file() and compute_file_sha256(pt_fp) == target_sha:
-                verified = True
-                break
+            if pt_fp.is_file():
+                cand_bytes = pt_fp.read_bytes()
+                if hashlib.sha256(cand_bytes).hexdigest() == target_sha:
+                    raw_bytes = cand_bytes
+                    break
             if attempt < 3:
                 time.sleep(0.25)
-        if not verified:
+        if raw_bytes is None:
             return False
 
-        sd = torch.load(pt_fp, map_location=self.device, weights_only=True)
+        sd = torch.load(io.BytesIO(raw_bytes), map_location=self.device, weights_only=True)
         raw_mod = getattr(self.model, "_orig_mod", self.model)
         # assign=False copies tensor contents in-place so CompiledEvalWrapper CUDA Graphs remain valid
         raw_mod.load_state_dict(sd, strict=True, assign=False)
@@ -626,14 +637,14 @@ class SelfPlayActorWorker:
             "traj_ids": np.empty((0,), dtype=np.int64),
         }
 
-    def resolve_tau_play(self, tau_play: float | None = 0.35) -> float:
+    def resolve_tau_play(self, tau_play: float | None = None) -> float:
         if tau_play is None or float(tau_play) < 0.0:
             if self.loaded_tau_play is not None:
                 return float(self.loaded_tau_play)
             return 0.35
         return float(tau_play)
 
-    def run_one_shard(self, *, tau_play: float | None = 0.35, tau_m: float = 1.0) -> Path | None:
+    def run_one_shard(self, *, tau_play: float | None = None, tau_m: float = 1.0) -> Path | None:
         """Produce one self-play shard if model is available and spool is below backpressure limit."""
         if self.pending_shard_count() >= self.max_pending_shards:
             return None
@@ -672,7 +683,7 @@ class SelfPlayActorWorker:
             emit_trajectory=_emit_shard_trajectory,
             external_restart_states=self.external_restart_states,
             external_restart_prob=self.external_restart_prob,
-            rgsc_pool=None,
+            rgsc_pool=self.rgsc_pool,
         )
 
         if collected_batches:
@@ -745,7 +756,7 @@ class SelfPlayActorWorker:
         max_shards: int = 0,
         poll_sec: float = 5.0,
         stop_sentinel: Path | None = None,
-        tau_play: float | None = 0.35,
+        tau_play: float | None = None,
     ) -> int:
         """Continuously emit self-play shards until `max_shards` reached or `stop_sentinel` exists."""
         produced = 0
@@ -771,12 +782,12 @@ class SelfPlayActorWorker:
 EVAL_GAME_SPECS: dict[str, dict[str, Any]] = {
     "gomoku15_multirule": {
         "file_prefix": "gomoku15_multirule",
-        "save_tag_fn": lambda arm, seed: f"{arm}_allrules_s{int(seed)}",
+        "save_tag_fn": lambda arm, seed, continual=False: f"{arm}_{'allrules_cont' if continual else 'allrules'}_s{int(seed)}",
         "eval_script": REPO / "scripts" / "run_gomoku15_multirule_scale.py",
     },
     "xiangqi": {
         "file_prefix": "xiangqi",
-        "save_tag_fn": lambda arm, seed: f"{arm}_r6b_bal_s{int(seed)}",
+        "save_tag_fn": lambda arm, seed, continual=False: f"{arm}_r6b_{'cont' if continual else 'bal'}_s{int(seed)}",
         "eval_script": REPO / "scripts" / "run_xiangqi_scale.py",
     },
 }
@@ -795,19 +806,25 @@ class EvaluatorDaemon:
         eval_script: Path | None = None,
         extra_args: list[str] | None = None,
         device: str = "cpu",
+        continual: bool = False,
     ) -> None:
         if game_kind not in EVAL_GAME_SPECS:
             raise ValueError(f"Unsupported game_kind={game_kind!r}; expected one of {sorted(EVAL_GAME_SPECS)}")
         spec = EVAL_GAME_SPECS[game_kind]
+        eff_extra_args = list(extra_args or ())
+        eff_continual = bool(continual) or ("--continual" in eff_extra_args)
+        if eff_continual and "--continual" not in eff_extra_args:
+            eff_extra_args.append("--continual")
         self.save_dir = Path(save_dir)
         self.game_kind = str(game_kind)
         self.arm = str(arm)
         self.seed = int(seed)
+        self.continual = eff_continual
         self.file_prefix = str(spec["file_prefix"])
-        self.save_tag = str(spec["save_tag_fn"](arm, seed))
+        self.save_tag = str(spec["save_tag_fn"](arm, seed, eff_continual))
         self.prefix = f"{self.file_prefix}_{self.save_tag}"
         self.eval_script = Path(eval_script) if eval_script is not None else Path(spec["eval_script"])
-        self.extra_args = list(extra_args or ())
+        self.extra_args = eff_extra_args
         self.device = str(device)
 
     @property

@@ -40,7 +40,15 @@ from minimax_flow.idea30_kit import (  # noqa: E402
     update_milestone_ladder_file,
     wilson_one_sided_lcb,
 )
-from minimax_flow.pb_bvw import GumbelSearchAgent, PBBVWConfig, experiment_lock, train_gumbel_az  # noqa: E402
+from minimax_flow.pb_bvw import (  # noqa: E402
+    CONTINUAL_DEFAULT_ROUNDS,
+    CONTINUAL_MILESTONES,
+    GumbelSearchAgent,
+    PBBVWConfig,
+    apply_continual_selfplay_preset,
+    experiment_lock,
+    train_gumbel_az,
+)
 from minimax_flow.xiangqi_external import PikafishUCIPlayer, play_paired_pikafish_openings  # noqa: E402
 
 XQ_SPECS: dict[str, dict] = {
@@ -113,8 +121,9 @@ XQ_SPECS: dict[str, dict] = {
 }
 
 
-def save_tag_for(arm: str, *, seed: int) -> str:
-    return f"{arm}_r6b_bal_s{int(seed)}"
+def save_tag_for(arm: str, *, seed: int, continual: bool = False) -> str:
+    mode_tag = "cont" if continual else "bal"
+    return f"{arm}_r6b_{mode_tag}_s{int(seed)}"
 
 
 def load_xq_train_restarts(path: Path) -> list[tuple[bytes, int]]:
@@ -166,8 +175,11 @@ def build_xq_cfg(
     tau_schedule_evals: int = 0,
     swa_scale: int = 64,
     swa_start_round: int = 24,
+    continual: bool = False,
+    lr_decay_rounds: int = 256,
+    migrate_continual: bool = False,
 ) -> PBBVWConfig:
-    return PBBVWConfig(
+    cfg = PBBVWConfig(
         arch=str(spec["arch"]),
         d_model=int(spec["d_model"]),
         n_heads=int(spec["n_heads"]),
@@ -234,6 +246,15 @@ def build_xq_cfg(
         compile_train=bool(compile_train),
         compile_train_mode=str(compile_train_mode),
     )
+    if continual:
+        apply_continual_selfplay_preset(
+            cfg,
+            "xiangqi",
+            lr_decay_rounds=int(lr_decay_rounds),
+            root_buf_cap=int(root_buf_cap),
+            allow_schedule_migration=bool(migrate_continual),
+        )
+    return cfg
 
 
 def _default_pikafish_bin() -> str:
@@ -276,19 +297,26 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
     spec = XQ_SPECS[args.arm]
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
-    save_tag = save_tag_for(args.arm, seed=args.seed)
+    continual = bool(args.continual)
+    save_tag = save_tag_for(args.arm, seed=args.seed, continual=continual)
     meta_fp = save_dir / f"xiangqi_{save_tag}_meta.json"
     ckpt_fp = save_dir / f"xiangqi_{save_tag}.pt"
     swa_fp = save_dir / f"xiangqi_{save_tag}_swa.pt"
 
-    rounds = int(args.rounds) if int(args.rounds) > 0 else int(spec["default_rounds"])
-    lr_total_rounds = int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else rounds
+    if continual:
+        rounds = int(args.rounds) if int(args.rounds) > 0 else int(CONTINUAL_DEFAULT_ROUNDS)
+        lr_total_rounds = rounds
+        default_ms = CONTINUAL_MILESTONES
+    else:
+        rounds = int(args.rounds) if int(args.rounds) > 0 else int(spec["default_rounds"])
+        lr_total_rounds = int(args.lr_total_rounds) if int(args.lr_total_rounds) > 0 else rounds
+        default_ms = tuple(int(x) for x in spec["default_milestones"])
     stop_after_round = int(args.stop_after_round)
     target_rounds = min(rounds, stop_after_round) if stop_after_round > 0 else rounds
     milestones = (
         tuple(int(x.strip()) for x in args.milestones.split(",") if x.strip())
         if args.milestones.strip()
-        else tuple(int(x) for x in spec["default_milestones"])
+        else default_ms
     )
 
     if ckpt_fp.exists() and meta_fp.exists():
@@ -310,7 +338,13 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             print(f"[xq_scale:train] skipping completed {args.arm} ({old_meta.get('cum_nn_evals')} evals)", flush=True)
             return 0
 
-    train_openings = load_xq_train_restarts(Path(args.train_openings_file))
+    ext_prob = (
+        max(0.0, float(args.external_restart_prob))
+        if float(args.external_restart_prob) >= 0.0
+        else (0.0 if continual else 0.50)
+    )
+    train_openings = load_xq_train_restarts(Path(args.train_openings_file)) if ext_prob > 0.0 else []
+    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (250000 if continual else 500000)
     use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
     compile_eval = args.compile_eval != "off"
     compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
@@ -332,8 +366,11 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         compile_train_mode=compile_train_mode,
         use_grad_checkpoint=use_grad_ckpt,
         n_parallel_sp=int(args.n_parallel_sp),
-        root_buf_cap=int(args.root_buf_cap),
+        root_buf_cap=eff_buf_cap,
         tau_schedule_evals=int(args.tau_schedule_evals),
+        continual=continual,
+        lr_decay_rounds=int(args.lr_decay_rounds),
+        migrate_continual=bool(args.migrate_continual),
     )
 
     game = GAMES["xiangqi"]
@@ -341,9 +378,12 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
     print(
         f"=== [xq_scale|{device}|s{args.seed}] Train {args.arm} (arch={spec['arch']}, "
         f"outer={spec['n_outer_override']}x{spec['d_model']}/{spec['d_inner_override']}, ffn={spec['ffn_hidden_override']}, "
-        f"edge_k={spec['edge_dist_k']}, cond={spec['cond_mode']}, lr={spec['lr']}, warmup={spec['lr_warmup_rounds']}/{lr_total_rounds}, "
-        f"M_full={cfg.n_evals_full}, ext_openings={len(train_openings)}@{args.external_restart_prob}, "
-        f"rounds={rounds}, stop_after={stop_after_round}, milestones={milestones}, "
+        f"edge_k={spec['edge_dist_k']}, cond={spec['cond_mode']}, lr={spec['lr']}, "
+        f"sched={cfg.lr_schedule}(wu={cfg.lr_warmup_rounds},decay={cfg.lr_decay_rounds}/tot={lr_total_rounds}), "
+        f"M_full={cfg.n_evals_full}, ext_openings={len(train_openings)}@{ext_prob}, "
+        f"rand_open={cfg.random_opening_max_plies}@{cfg.random_opening_prob}, rgsc={cfg.rgsc_prob}, "
+        f"win_c={cfg.replay_window_c}, buf_cap={cfg.root_buf_cap}, "
+        f"rounds={rounds}, stop_after={stop_after_round}, milestones={len(milestones)}x, "
         f"compile_eval={compile_eval}:{compile_eval_mode}, grad_ckpt={use_grad_ckpt}) ===",
         flush=True,
     )
@@ -386,10 +426,24 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "cond_start_layer": int(spec["cond_start_layer"]),
             "cond_norm": bool(spec["cond_norm"]),
             "lr": float(spec["lr"]),
-            "lr_schedule": "cosine",
-            "lr_min_ratio": 0.1,
-            "lr_warmup_rounds": int(spec["lr_warmup_rounds"]),
+            "lr_schedule": str(cfg.lr_schedule),
+            "lr_min_ratio": float(cfg.lr_min_ratio),
+            "lr_warmup_rounds": int(cfg.lr_warmup_rounds),
+            "lr_decay_rounds": int(cfg.lr_decay_rounds),
+            "lr_power_alpha": float(cfg.lr_power_alpha),
+            "decouple_wd_groups": bool(cfg.decouple_wd_groups),
+            "adam_beta2": float(cfg.adam_beta2),
             "lr_total_rounds": lr_total_rounds,
+            "replay_window_enabled": bool(cfg.replay_window_enabled),
+            "replay_window_r0": float(cfg.replay_window_r0),
+            "replay_window_c": float(cfg.replay_window_c),
+            "replay_window_beta": float(cfg.replay_window_beta),
+            "replay_window_min": int(cfg.replay_window_min),
+            "balanced_opening_prob": float(cfg.balanced_opening_prob),
+            "random_opening_prob": float(cfg.random_opening_prob),
+            "random_opening_max_plies": int(cfg.random_opening_max_plies),
+            "rgsc_prob": float(cfg.rgsc_prob),
+            "continual": bool(continual),
             "planned_rounds": rounds,
             "stop_after_round": stop_after_round,
             "n_evals_full": int(cfg.n_evals_full),
@@ -397,9 +451,9 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "p_full_mode": str(cfg.p_full_mode),
             "intra_tree_min_visits": int(cfg.intra_tree_min_visits),
             "value_target_mode": str(cfg.value_target_mode),
-            "external_restart_file": str(args.train_openings_file),
+            "external_restart_file": (str(args.train_openings_file) if ext_prob > 0.0 else ""),
             "external_restart_count": len(train_openings),
-            "external_restart_prob": float(args.external_restart_prob),
+            "external_restart_prob": float(ext_prob),
             "compile_eval": bool(compile_eval_active),
             "compile_eval_mode": str(compile_eval_mode),
             "swa_scale": int(cfg.swa_scale),
@@ -468,7 +522,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             resume=True,
             stop_after_round=stop_after_round,
             external_restart_states=train_openings,
-            external_restart_prob=float(args.external_restart_prob),
+            external_restart_prob=float(ext_prob),
             round_callback=_on_round_callback,
             actor_spool_dir=args.actor_spool_dir,
             max_model_lag_rounds=int(args.max_model_lag),
@@ -521,7 +575,7 @@ def _resolve_cand_paths(save_dir: Path, save_tag: str, milestone: int, *, weight
 def run_eval(args: argparse.Namespace, device: torch.device) -> int:
     t0 = perf_counter()
     save_dir = Path(args.save_dir)
-    save_tag = save_tag_for(args.arm, seed=args.seed)
+    save_tag = save_tag_for(args.arm, seed=args.seed, continual=bool(args.continual))
     ms_int = int(args.milestone)
     if ms_int < 0:
         raise ValueError(f"--milestone must be >= 0, got {ms_int}")
@@ -860,7 +914,10 @@ def main() -> int:
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
     ap.add_argument("--milestones", default="")
-    ap.add_argument("--external-restart-prob", type=float, default=0.50)
+    ap.add_argument("--continual", action="store_true", help="Enable horizon-free inv_sqrt LR, power-law replay window, and pure-rule openings.")
+    ap.add_argument("--lr-decay-rounds", type=int, default=256)
+    ap.add_argument("--migrate-continual", action="store_true", help="Allow migrating a legacy cosine resume checkpoint to continual mode.")
+    ap.add_argument("--external-restart-prob", type=float, default=-1.0)
     ap.add_argument("--train-openings-file", default=str(REPO / "data" / "xiangqi_balanced_train.json"))
     ap.add_argument("--eval-openings-file", default=str(REPO / "data" / "xiangqi_balanced_eval_50.json"))
     ap.add_argument("--grad-checkpoint", choices=["auto", "on", "off"], default="auto")
@@ -877,7 +934,7 @@ def main() -> int:
     ap.add_argument("--out-file", default="")
     ap.add_argument("--actor-spool-dir", type=Path, default=None)
     ap.add_argument("--max-model-lag", type=int, default=8)
-    ap.add_argument("--root-buf-cap", type=int, default=500000)
+    ap.add_argument("--root-buf-cap", type=int, default=0)
     ap.add_argument("--tau-schedule-evals", type=int, default=0)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()

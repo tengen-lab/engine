@@ -200,6 +200,26 @@ class PBBVWConfig:
     lr_schedule: str = "constant"
     lr_min_ratio: float = 0.1
     lr_warmup_rounds: int = 0
+    lr_decay_rounds: int = 128
+    lr_power_alpha: float = 0.5
+    decouple_wd_groups: bool = False
+    adam_beta2: float = 0.999
+    replay_window_enabled: bool = False
+    replay_window_r0: float = 0.40
+    replay_window_c: float = 0.0
+    replay_window_beta: float = 0.72
+    replay_window_min: int = 8192
+    max_replay_per_round: float = 0.0
+    balanced_opening_prob: float = 0.0
+    balanced_opening_candidates: int = 8
+    balanced_opening_draw_penalty: float = 0.30
+    balanced_opening_temp: float = 0.15
+    balanced_opening_eps: float = 0.15
+    random_opening_prob: float = 0.0
+    random_opening_max_plies: int = 0
+    random_opening_box_margin: int = 0
+    allow_schedule_migration: bool = False
+    allow_buf_resize: bool = False
     swa_scale: int = 0
     swa_every: int = 1
     swa_start_round: int = 16
@@ -238,6 +258,100 @@ class PBBVWConfig:
     unc_w_td_jump: float = 1.5
     value_target_mode: str = "mix50"
     value_td_lambda: float = 0.8
+
+
+CONTINUAL_MILESTONES: tuple[int, ...] = (
+    1024000,
+    2048000,
+    4096000,
+    8192000,
+    16384000,
+    32768000,
+    65536000,
+    102400000,
+    131072000,
+    262144000,
+    524288000,
+    1048576000,
+    2097152000,
+    4194304000,
+    8388608000,
+    16777216000,
+    33554432000,
+)
+CONTINUAL_DEFAULT_ROUNDS = 1_000_000
+
+_CONTINUAL_OPENING_PRESETS: dict[str, dict[str, Any]] = {
+    "xiangqi": {
+        "balanced_opening_prob": 0.35,
+        "random_opening_prob": 0.15,
+        "random_opening_max_plies": 2,
+        "random_opening_box_margin": 0,
+        "rgsc_prob": 0.15,
+        "default_buf_cap": 250000,
+    },
+    "gomoku15_multirule": {
+        "balanced_opening_prob": 0.60,
+        "random_opening_prob": 0.0,
+        "random_opening_max_plies": 4,
+        "random_opening_box_margin": 3,
+        "rgsc_prob": 0.15,
+        "default_buf_cap": 500000,
+    },
+}
+
+
+def apply_continual_selfplay_preset(
+    cfg: PBBVWConfig,
+    game_name: str,
+    *,
+    lr_decay_rounds: int = 256,
+    root_buf_cap: int = 0,
+    allow_schedule_migration: bool = False,
+) -> PBBVWConfig:
+    """Configure `cfg` for open-ended continual self-play without fixed round horizons."""
+    op = _CONTINUAL_OPENING_PRESETS.get(
+        str(game_name),
+        {
+            "balanced_opening_prob": 0.35,
+            "random_opening_prob": 0.15,
+            "random_opening_max_plies": 2,
+            "random_opening_box_margin": 0,
+            "rgsc_prob": 0.15,
+            "default_buf_cap": 250000,
+        },
+    )
+    cfg.lr_schedule = "inv_sqrt"
+    cfg.lr_power_alpha = 0.30
+    cfg.lr_decay_rounds = int(lr_decay_rounds)
+    cfg.lr_min_ratio = 0.20
+    cfg.weight_decay = 0.01
+    cfg.decouple_wd_groups = True
+    cfg.adam_beta2 = 0.99
+    cfg.swa_scale = 128
+    cfg.replay_window_enabled = True
+    cfg.replay_window_r0 = 0.40
+    cfg.replay_window_c = 0.0
+    cfg.replay_window_beta = 0.72
+    cfg.replay_window_min = 8192
+    cfg.max_replay_per_round = 8.0
+    cfg.policy_surprise_weight = 0.0
+    cfg.root_buf_cap = int(root_buf_cap) if int(root_buf_cap) > 0 else int(op["default_buf_cap"])
+    cfg.allow_buf_resize = True
+    cfg.allow_schedule_migration = bool(allow_schedule_migration)
+    cfg.tau_play_start = 0.25
+    cfg.tau_play_end = 0.25
+    cfg.tau_schedule_evals = 0
+    cfg.balanced_opening_prob = float(op["balanced_opening_prob"])
+    cfg.balanced_opening_candidates = 8
+    cfg.balanced_opening_draw_penalty = 0.30
+    cfg.balanced_opening_temp = 0.15
+    cfg.balanced_opening_eps = 0.15
+    cfg.random_opening_prob = float(op["random_opening_prob"])
+    cfg.random_opening_max_plies = int(op["random_opening_max_plies"])
+    cfg.random_opening_box_margin = int(op["random_opening_box_margin"])
+    cfg.rgsc_prob = float(op["rgsc_prob"])
+    return cfg
 
 
 class NodeReplayBuffer:
@@ -641,35 +755,89 @@ def _build_adamw_optimizer(
     weight_decay: float,
     gate_lr_mult: float = 10.0,
     gate_weight_decay: float = 0.0,
+    decouple_wd_groups: bool = False,
+    adam_beta2: float = 0.999,
 ) -> torch.optim.AdamW:
-    """Build AdamW optimizer giving `_AutoGateV2Param` logits a configurable-WD/LR param group."""
+    """Build AdamW optimizer, optionally decoupling trunk 2D weight decay from norms/heads/embeddings and auto-gates."""
     if float(gate_weight_decay) < 0.0:
         raise ValueError(f"gate_weight_decay must be >= 0.0, got {gate_weight_decay!r}")
+    beta2 = float(adam_beta2)
+    if not math.isfinite(beta2) or beta2 <= 0.0 or beta2 >= 1.0:
+        raise ValueError(f"adam_beta2 must be finite in (0.0, 1.0), got {adam_beta2!r}")
+    betas = (0.9, beta2)
     gate_ids = collect_auto_gate_logit_param_ids(model)
-    if not gate_ids:
-        trainable = [p for p in model.parameters() if p.requires_grad]
-        return torch.optim.AdamW(trainable, lr=float(lr), weight_decay=float(weight_decay))
-    normal_params: list[torch.nn.Parameter] = []
-    gate_params: list[torch.nn.Parameter] = []
-    seen: set[int] = set()
-    for p in model.parameters():
+    if not decouple_wd_groups:
+        if not gate_ids:
+            trainable = [p for p in model.parameters() if p.requires_grad]
+            return torch.optim.AdamW(trainable, lr=float(lr), weight_decay=float(weight_decay), betas=betas)
+        normal_params: list[torch.nn.Parameter] = []
+        gate_params: list[torch.nn.Parameter] = []
+        seen: set[int] = set()
+        for p in model.parameters():
+            if not p.requires_grad:
+                continue
+            pid = id(p)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if pid in gate_ids:
+                gate_params.append(p)
+            else:
+                normal_params.append(p)
+        groups: list[dict] = []
+        if normal_params:
+            groups.append({
+                "params": normal_params,
+                "lr": float(lr),
+                "weight_decay": float(weight_decay),
+                "group_name": "adamw",
+            })
+        if gate_params:
+            groups.append({
+                "params": gate_params,
+                "lr": float(lr) * float(gate_lr_mult),
+                "weight_decay": float(gate_weight_decay),
+                "group_name": "auto_gate_logits",
+            })
+        return torch.optim.AdamW(groups, lr=float(lr), weight_decay=float(weight_decay), betas=betas)
+
+    trunk_decay_params: list[torch.nn.Parameter] = []
+    no_decay_params: list[torch.nn.Parameter] = []
+    gate_params = []
+    seen_dec: set[int] = set()
+    for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         pid = id(p)
-        if pid in seen:
+        if pid in seen_dec:
             continue
-        seen.add(pid)
+        seen_dec.add(pid)
         if pid in gate_ids:
             gate_params.append(p)
+        elif (
+            (name.startswith("blocks.") or name.startswith("shared_block.") or name.startswith("outer_blocks."))
+            and p.ndim >= 2
+            and ("emb" not in name)
+            and ("rel_bias" not in name)
+            and ("cond_mod" not in name)
+        ):
+            trunk_decay_params.append(p)
         else:
-            normal_params.append(p)
-    groups: list[dict] = []
-    if normal_params:
+            no_decay_params.append(p)
+    groups = []
+    if trunk_decay_params:
         groups.append({
-            "params": normal_params,
+            "params": trunk_decay_params,
             "lr": float(lr),
             "weight_decay": float(weight_decay),
-            "group_name": "adamw",
+            "group_name": "trunk_decay",
+        })
+    if no_decay_params:
+        groups.append({
+            "params": no_decay_params,
+            "lr": float(lr),
+            "weight_decay": 0.0,
+            "group_name": "no_decay",
         })
     if gate_params:
         groups.append({
@@ -678,7 +846,7 @@ def _build_adamw_optimizer(
             "weight_decay": float(gate_weight_decay),
             "group_name": "auto_gate_logits",
         })
-    return torch.optim.AdamW(groups, lr=float(lr), weight_decay=float(weight_decay))
+    return torch.optim.AdamW(groups, lr=float(lr), weight_decay=0.0, betas=betas)
 
 
 class CompiledEvalWrapper:
@@ -994,9 +1162,11 @@ def _compute_lr_multiplier(
     schedule: str = "constant",
     min_ratio: float = 0.1,
     warmup_rounds: int = 0,
+    decay_rounds: int = 128,
+    power_alpha: float = 0.5,
 ) -> float:
-    """Compute per-round LR multiplier for constant or linear-warmup + cosine decay."""
-    if schedule not in ("constant", "cosine"):
+    """Compute per-round LR multiplier for constant, cosine, or horizon-free inv_sqrt power-law decay."""
+    if schedule not in ("constant", "cosine", "inv_sqrt"):
         raise ValueError(f"Unsupported lr_schedule: {schedule!r}")
     mr = float(min_ratio)
     if not math.isfinite(mr) or mr < 0.0 or mr > 1.0:
@@ -1004,6 +1174,19 @@ def _compute_lr_multiplier(
     wu = int(warmup_rounds)
     if wu < 0:
         raise ValueError(f"lr_warmup_rounds must be >= 0, got {warmup_rounds!r}")
+    if schedule == "inv_sqrt":
+        dr = int(decay_rounds)
+        if dr < 1:
+            raise ValueError(f"lr_decay_rounds must be >= 1 for inv_sqrt, got {decay_rounds!r}")
+        alpha = float(power_alpha)
+        if not math.isfinite(alpha) or alpha <= 0.0 or alpha > 1.0:
+            raise ValueError(f"lr_power_alpha must be finite in (0.0, 1.0], got {power_alpha!r}")
+        r = max(0, int(round_idx))
+        if wu > 0 and r < wu:
+            return float(r + 1) / float(wu + 1)
+        prog = float(r - wu) / float(dr)
+        raw = (1.0 + prog) ** (-alpha)
+        return float(max(mr, raw))
     if schedule == "constant" or int(total_rounds) <= 1:
         return 1.0
     tot = int(total_rounds)
@@ -1774,12 +1957,14 @@ class GumbelSearchAgent:
 
 
 class RegretStatePool:
-    """Bounded priority pool of high-regret non-terminal midgame states for RGSC restarts (no extra hunter net)."""
+    """Bounded priority pool of high-regret non-terminal midgame states with age-bounded eviction."""
 
-    def __init__(self, max_size: int = 4096) -> None:
+    def __init__(self, max_size: int = 4096, *, max_age_adds: int = 32768) -> None:
         self.max_size = int(max_size)
-        self._entries: list[tuple[object, int, float]] = []
+        self.max_age_adds = int(max_age_adds)
+        self._entries: list[tuple[object, int, float, int]] = []
         self._cursor = 0
+        self._seq = 0
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -1788,42 +1973,75 @@ class RegretStatePool:
         r = float(regret)
         if not math.isfinite(r) or r <= 0.0:
             return
+        self._seq += 1
         if len(self._entries) < self.max_size:
-            self._entries.append((state, int(ply), r))
+            self._entries.append((state, int(ply), r, int(self._seq)))
             return
-        # O(1) rotating window-of-8 min replacement keeps high-regret positions bounded without scan overhead
+        # O(1) rotating window-of-8 min replacement evicting expired entries first, else lowest regret
         win = min(8, self.max_size)
         base = self._cursor % self.max_size
-        min_idx = min(((base + j) % self.max_size for j in range(win)), key=lambda idx: self._entries[idx][2])
+        min_idx = min(
+            ((base + j) % self.max_size for j in range(win)),
+            key=lambda idx: (-1.0 if (self._seq - self._entries[idx][3] > self.max_age_adds) else self._entries[idx][2]),
+        )
         self._cursor = (base + win) % self.max_size
-        if r > self._entries[min_idx][2]:
-            self._entries[min_idx] = (state, int(ply), r)
+        expired = (self._seq - self._entries[min_idx][3]) > self.max_age_adds
+        if expired or r > self._entries[min_idx][2]:
+            self._entries[min_idx] = (state, int(ply), r, int(self._seq))
 
     def sample(self, rng: np.random.Generator) -> tuple[object, int]:
         weights = np.array([max(1e-6, e[2]) for e in self._entries], dtype=np.float64)
         probs = weights / weights.sum()
         idx = int(rng.choice(len(self._entries), p=probs))
-        st, ply, w = self._entries[idx]
-        self._entries[idx] = (st, ply, w * 0.5)
+        st, ply, w, seq = self._entries[idx]
+        self._entries[idx] = (st, ply, w * 0.5, seq)
         return st, ply
 
     def state_dict(self) -> dict:
         return {
             "max_size": int(self.max_size),
+            "max_age_adds": int(self.max_age_adds),
             "entries": list(self._entries),
             "cursor": int(self._cursor),
+            "seq": int(self._seq),
         }
 
     def load_state_dict(self, sd: dict) -> None:
-        self._entries = list(sd.get("entries", []))[:self.max_size]
+        raw_entries = list(sd.get("entries", []))[:self.max_size]
+        norm_entries: list[tuple[object, int, float, int]] = []
+        for e in raw_entries:
+            if len(e) >= 4:
+                norm_entries.append((e[0], int(e[1]), float(e[2]), int(e[3])))
+            else:
+                norm_entries.append((e[0], int(e[1]), float(e[2]), 0))
+        self._entries = norm_entries
         self._cursor = int(sd.get("cursor", 0)) % max(1, self.max_size)
+        self._seq = int(sd.get("seq", max((e[3] for e in norm_entries), default=0)))
 
 
 class RootReplayBuffer:
     """Fixed-capacity replay buffer for KataGo/Gumbel-AZ root, fast value/field, UOS aux & EWS work targets."""
 
-    def __init__(self, maxlen: int, n_cells: int, n_actions: int, *, store_opp_pi: bool = False, store_intra: bool = False) -> None:
+    def __init__(
+        self,
+        maxlen: int,
+        n_cells: int,
+        n_actions: int,
+        *,
+        store_opp_pi: bool = False,
+        store_intra: bool = False,
+        window_enabled: bool = False,
+        window_r0: float = 0.40,
+        window_c: float = 0.0,
+        window_beta: float = 0.72,
+        window_min: int = 8192,
+    ) -> None:
         self.maxlen = int(maxlen)
+        self.window_enabled = bool(window_enabled)
+        self.window_r0 = float(window_r0)
+        self.window_c = float(window_c)
+        self.window_beta = float(window_beta)
+        self.window_min = int(window_min)
         self.tokens = np.empty((maxlen, n_cells), dtype=np.uint8)
         self.masks = np.empty((maxlen, n_actions), dtype=bool)
         self.pi_tgt = np.empty((maxlen, n_actions), dtype=np.float32)
@@ -1845,6 +2063,30 @@ class RootReplayBuffer:
         self.intra_w = np.zeros((maxlen,), dtype=np.float32) if store_intra else None
         self.size = 0
         self.cursor = 0
+        self.total_rows_added = 0
+
+    def active_window_size(self) -> int:
+        """Return effective newest-row sampling window size (`self.size` when power-law window is disabled)."""
+        if self.size <= 0:
+            return 0
+        if not self.window_enabled and self.window_c <= 0.0:
+            return int(self.size)
+        n_tot = max(int(self.size), int(self.total_rows_added))
+        w_min = max(1, int(self.window_min))
+        if self.window_enabled:
+            if n_tot <= w_min:
+                return int(self.size)
+            dyn = int(
+                float(w_min)
+                + float(self.window_r0)
+                * ((float(n_tot) ** self.window_beta) - (float(w_min) ** self.window_beta))
+                / (float(self.window_beta) * (float(w_min) ** (self.window_beta - 1.0)))
+            )
+            floor = min(int(self.size), w_min)
+            return min(int(self.size), max(floor, dyn))
+        dyn = int(self.window_c * (float(n_tot) ** self.window_beta))
+        floor = min(int(self.size), w_min)
+        return min(int(self.size), max(floor, dyn))
 
     def add_batch(
         self,
@@ -1870,6 +2112,7 @@ class RootReplayBuffer:
         k = int(tokens.shape[0])
         if k <= 0:
             return
+        self.total_rows_added += k
         hp = np.ones((k,), dtype=bool) if has_pi is None else has_pi.astype(bool, copy=False)
         lw = np.zeros((k,), dtype=np.float32) if log_works is None else log_works.astype(np.float32, copy=False)
         dp = np.zeros((k,), dtype=np.float32) if draw_probs is None else draw_probs.astype(np.float32, copy=False)
@@ -1932,6 +2175,14 @@ class RootReplayBuffer:
     ) -> np.ndarray:
         if k_draw <= 0 or self.size <= 0:
             return np.empty(0, dtype=np.int64)
+        if pool is None and (self.window_enabled or self.window_c > 0.0):
+            w_eff = self.active_window_size()
+            if w_eff <= 0:
+                return np.empty(0, dtype=np.int64)
+            if surprise_frac <= 0.0:
+                rel = rng.integers(0, w_eff, size=k_draw, dtype=np.int64)
+                return (self.cursor - w_eff + rel) % self.maxlen
+            pool = (self.cursor - w_eff + np.arange(w_eff, dtype=np.int64)) % self.maxlen
         n_pool = self.size if pool is None else len(pool)
         if n_pool <= 0:
             return np.empty(0, dtype=np.int64)
@@ -1988,7 +2239,8 @@ class RootReplayBuffer:
         two_fold_disjoint: bool = False,
         persistent_fold_parity: bool = False,
     ) -> dict[str, np.ndarray | int | bool]:
-        n = min(batch_size, self.size)
+        w_eff = self.active_window_size()
+        n = min(batch_size, w_eff)
         idxs = self._draw_from_indices(rng, n, surprise_frac)
         fold_split = n // 2
         folds_disjoint = False
@@ -2079,6 +2331,7 @@ class RootReplayBuffer:
             "size": n,
             "cursor": int(self.cursor),
             "maxlen": int(self.maxlen),
+            "total_rows_added": int(max(n, self.total_rows_added)),
         }
         for name in (
             "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
@@ -2090,18 +2343,43 @@ class RootReplayBuffer:
                 sd[name] = arr[:n].copy()
         return sd
 
-    def load_state_dict(self, sd: dict) -> None:
-        """Restore serialized replay buffer arrays into pre-allocated storage."""
+    def load_state_dict(self, sd: dict, *, allow_resize: bool = False) -> None:
+        """Restore serialized replay buffer arrays, optionally resizing maxlen while keeping newest chronological rows."""
         saved_maxlen = int(sd.get("maxlen", self.maxlen))
-        if saved_maxlen != self.maxlen:
-            raise ValueError(
-                f"RootReplayBuffer maxlen mismatch on resume: checkpoint={saved_maxlen} vs configured={self.maxlen}"
-            )
         n_raw = int(sd.get("size", 0))
-        if n_raw < 0 or n_raw > self.maxlen:
+        if n_raw < 0 or n_raw > saved_maxlen:
             raise ValueError(
-                f"RootReplayBuffer size out of bounds on resume: size={n_raw} vs maxlen={self.maxlen}"
+                f"RootReplayBuffer size out of bounds on resume: size={n_raw} vs saved_maxlen={saved_maxlen}"
             )
+        self.total_rows_added = max(n_raw, int(sd.get("total_rows_added", n_raw)))
+        if saved_maxlen != self.maxlen:
+            if not allow_resize:
+                raise ValueError(
+                    f"RootReplayBuffer maxlen mismatch on resume: checkpoint={saved_maxlen} vs configured={self.maxlen}"
+                )
+            if n_raw <= 0:
+                self.size = 0
+                self.cursor = 0
+                return
+            if n_raw < saved_maxlen:
+                chrono = np.arange(n_raw, dtype=np.int64)
+            else:
+                saved_cur = int(sd.get("cursor", 0)) % max(1, saved_maxlen)
+                chrono = (saved_cur + np.arange(n_raw, dtype=np.int64)) % saved_maxlen
+            n_keep = min(n_raw, self.maxlen)
+            keep = chrono[-n_keep:]
+            self.size = int(n_keep)
+            self.cursor = int(n_keep % max(1, self.maxlen))
+            for name in (
+                "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
+                "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
+                "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
+            ):
+                dst = getattr(self, name, None)
+                src = sd.get(name)
+                if dst is not None and src is not None:
+                    dst[:n_keep] = src[keep]
+            return
         n = n_raw
         self.size = n
         self.cursor = int(sd.get("cursor", n)) % max(1, self.maxlen)
@@ -2674,49 +2952,69 @@ def _validate_gumbel_resume(
         ):
             raise ValueError("Legacy resume train_rows incompatible with requested train_steps")
     ck_lr_schedule = str(ck.get("lr_schedule", "constant"))
-    if ck_lr_schedule != str(cfg.lr_schedule):
+    if not cfg.allow_schedule_migration and ck_lr_schedule != str(cfg.lr_schedule):
         raise ValueError(f"Resume lr_schedule mismatch: checkpoint={ck_lr_schedule!r} vs configured={cfg.lr_schedule!r}")
-    if "opt_group_names" in ck and opt_group_names is not None:
-        if [str(x) for x in ck["opt_group_names"]] != [str(x) for x in opt_group_names]:
+    if not cfg.allow_schedule_migration:
+        if "opt_group_names" in ck and opt_group_names is not None:
+            if [str(x) for x in ck["opt_group_names"]] != [str(x) for x in opt_group_names]:
+                raise ValueError(
+                    f"Resume opt_group_names mismatch: checkpoint={ck['opt_group_names']!r} vs configured={opt_group_names!r}"
+                )
+        if "opt_group_param_counts" in ck and opt_group_param_counts is not None:
+            if [int(x) for x in ck["opt_group_param_counts"]] != [int(x) for x in opt_group_param_counts]:
+                raise ValueError(
+                    f"Resume opt_group_param_counts mismatch: checkpoint={ck['opt_group_param_counts']!r} "
+                    f"vs configured={opt_group_param_counts!r}"
+                )
+    if not cfg.allow_schedule_migration:
+        if "base_lrs" in ck:
+            ck_base_lrs = ck["base_lrs"]
+            if not isinstance(ck_base_lrs, (list, tuple)) or len(ck_base_lrs) != len(base_lrs):
+                raise ValueError(f"Resume base_lrs param-group count mismatch: checkpoint vs configured={len(base_lrs)}")
+            for idx_pg, (lr_ck, lr_cfg) in enumerate(zip(ck_base_lrs, base_lrs)):
+                if not math.isclose(float(lr_ck), float(lr_cfg), rel_tol=1e-9, abs_tol=1e-12):
+                    raise ValueError(f"Resume base_lrs[{idx_pg}] mismatch: checkpoint={float(lr_ck)!r} vs configured={float(lr_cfg)!r}")
+        else:
+            if str(cfg.lr_schedule) != "constant":
+                raise ValueError(f"Legacy resume checkpoint lacks 'base_lrs' and cannot resume with lr_schedule={cfg.lr_schedule!r}")
+            opt_pgs = (ck.get("optimizer") or {}).get("param_groups") if isinstance(ck.get("optimizer"), dict) else None
+            if not isinstance(opt_pgs, list) or len(opt_pgs) != len(base_lrs):
+                raise ValueError(f"Legacy resume optimizer param_groups count mismatch vs configured={len(base_lrs)}")
+            for idx_pg, (pg_ck, lr_cfg) in enumerate(zip(opt_pgs, base_lrs)):
+                if not isinstance(pg_ck, dict) or "lr" not in pg_ck:
+                    raise ValueError(f"Legacy resume optimizer param_groups[{idx_pg}] missing 'lr'")
+                if not math.isclose(float(pg_ck["lr"]), float(lr_cfg), rel_tol=1e-9, abs_tol=1e-12):
+                    raise ValueError(f"Legacy resume optimizer param_groups[{idx_pg}]['lr'] mismatch")
+    if not cfg.allow_schedule_migration:
+        if cfg.lr_schedule == "cosine":
+            if "planned_rounds" in ck and int(ck["planned_rounds"]) != int(lr_horizon):
+                raise ValueError(f"Resume planned_rounds mismatch for cosine LR: checkpoint={ck['planned_rounds']} vs requested={lr_horizon}")
+            if "lr_min_ratio" in ck and not math.isclose(float(ck["lr_min_ratio"]), float(cfg.lr_min_ratio), rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(f"Resume lr_min_ratio mismatch: checkpoint={ck['lr_min_ratio']!r} vs configured={cfg.lr_min_ratio!r}")
+            if "lr_warmup_rounds" in ck and int(ck["lr_warmup_rounds"]) != int(cfg.lr_warmup_rounds):
+                raise ValueError(f"Resume lr_warmup_rounds mismatch: checkpoint={ck['lr_warmup_rounds']} vs configured={cfg.lr_warmup_rounds}")
+        elif cfg.lr_schedule == "inv_sqrt":
+            if "lr_min_ratio" in ck and not math.isclose(float(ck["lr_min_ratio"]), float(cfg.lr_min_ratio), rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(f"Resume lr_min_ratio mismatch: checkpoint={ck['lr_min_ratio']!r} vs configured={cfg.lr_min_ratio!r}")
+            if "lr_warmup_rounds" in ck and int(ck["lr_warmup_rounds"]) != int(cfg.lr_warmup_rounds):
+                raise ValueError(f"Resume lr_warmup_rounds mismatch: checkpoint={ck['lr_warmup_rounds']} vs configured={cfg.lr_warmup_rounds}")
+            if "lr_decay_rounds" in ck and int(ck["lr_decay_rounds"]) != int(cfg.lr_decay_rounds):
+                raise ValueError(f"Resume lr_decay_rounds mismatch: checkpoint={ck['lr_decay_rounds']} vs configured={cfg.lr_decay_rounds}")
+            if "lr_power_alpha" in ck and not math.isclose(float(ck["lr_power_alpha"]), float(cfg.lr_power_alpha), rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(f"Resume lr_power_alpha mismatch: checkpoint={ck['lr_power_alpha']!r} vs configured={cfg.lr_power_alpha!r}")
+        if "decouple_wd_groups" in ck and bool(ck["decouple_wd_groups"]) != bool(cfg.decouple_wd_groups):
+            raise ValueError(f"Resume decouple_wd_groups mismatch: checkpoint={ck['decouple_wd_groups']!r} vs configured={cfg.decouple_wd_groups!r}")
+        if "adam_beta2" in ck and not math.isclose(float(ck["adam_beta2"]), float(cfg.adam_beta2), rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(f"Resume adam_beta2 mismatch: checkpoint={ck['adam_beta2']!r} vs configured={cfg.adam_beta2!r}")
+        if "replay_window_enabled" in ck and bool(ck["replay_window_enabled"]) != bool(cfg.replay_window_enabled):
             raise ValueError(
-                f"Resume opt_group_names mismatch: checkpoint={ck['opt_group_names']!r} vs configured={opt_group_names!r}"
+                f"Resume replay_window_enabled mismatch: checkpoint={ck['replay_window_enabled']!r} vs configured={cfg.replay_window_enabled!r}"
             )
-    if "opt_group_param_counts" in ck and opt_group_param_counts is not None:
-        if [int(x) for x in ck["opt_group_param_counts"]] != [int(x) for x in opt_group_param_counts]:
-            raise ValueError(
-                f"Resume opt_group_param_counts mismatch: checkpoint={ck['opt_group_param_counts']!r} "
-                f"vs configured={opt_group_param_counts!r}"
-            )
-    if "base_lrs" in ck:
-        ck_base_lrs = ck["base_lrs"]
-        if not isinstance(ck_base_lrs, (list, tuple)) or len(ck_base_lrs) != len(base_lrs):
-            raise ValueError(f"Resume base_lrs param-group count mismatch: checkpoint vs configured={len(base_lrs)}")
-        for idx_pg, (lr_ck, lr_cfg) in enumerate(zip(ck_base_lrs, base_lrs)):
-            if not math.isclose(float(lr_ck), float(lr_cfg), rel_tol=1e-9, abs_tol=1e-12):
-                raise ValueError(f"Resume base_lrs[{idx_pg}] mismatch: checkpoint={float(lr_ck)!r} vs configured={float(lr_cfg)!r}")
-    else:
-        if str(cfg.lr_schedule) != "constant":
-            raise ValueError(f"Legacy resume checkpoint lacks 'base_lrs' and cannot resume with lr_schedule={cfg.lr_schedule!r}")
-        opt_pgs = (ck.get("optimizer") or {}).get("param_groups") if isinstance(ck.get("optimizer"), dict) else None
-        if not isinstance(opt_pgs, list) or len(opt_pgs) != len(base_lrs):
-            raise ValueError(f"Legacy resume optimizer param_groups count mismatch vs configured={len(base_lrs)}")
-        for idx_pg, (pg_ck, lr_cfg) in enumerate(zip(opt_pgs, base_lrs)):
-            if not isinstance(pg_ck, dict) or "lr" not in pg_ck:
-                raise ValueError(f"Legacy resume optimizer param_groups[{idx_pg}] missing 'lr'")
-            if not math.isclose(float(pg_ck["lr"]), float(lr_cfg), rel_tol=1e-9, abs_tol=1e-12):
-                raise ValueError(f"Legacy resume optimizer param_groups[{idx_pg}]['lr'] mismatch")
-    if cfg.lr_schedule == "cosine":
-        if "planned_rounds" in ck and int(ck["planned_rounds"]) != int(lr_horizon):
-            raise ValueError(f"Resume planned_rounds mismatch for cosine LR: checkpoint={ck['planned_rounds']} vs requested={lr_horizon}")
-        if "lr_min_ratio" in ck and not math.isclose(float(ck["lr_min_ratio"]), float(cfg.lr_min_ratio), rel_tol=1e-9, abs_tol=1e-12):
-            raise ValueError(f"Resume lr_min_ratio mismatch: checkpoint={ck['lr_min_ratio']!r} vs configured={cfg.lr_min_ratio!r}")
-        if "lr_warmup_rounds" in ck and int(ck["lr_warmup_rounds"]) != int(cfg.lr_warmup_rounds):
-            raise ValueError(f"Resume lr_warmup_rounds mismatch: checkpoint={ck['lr_warmup_rounds']} vs configured={cfg.lr_warmup_rounds}")
     if "gate_min_floor" in ck and not math.isclose(float(ck["gate_min_floor"]), float(cfg.gate_min_floor), rel_tol=1e-9, abs_tol=1e-12):
         raise ValueError(f"Resume gate_min_floor mismatch: checkpoint={ck['gate_min_floor']!r} vs configured={cfg.gate_min_floor!r}")
     if "gate_weight_decay" in ck and not math.isclose(float(ck["gate_weight_decay"]), float(cfg.gate_weight_decay), rel_tol=1e-9, abs_tol=1e-12):
         raise ValueError(f"Resume gate_weight_decay mismatch: checkpoint={ck['gate_weight_decay']!r} vs configured={cfg.gate_weight_decay!r}")
-    if int(ck.get("swa_scale", 0)) != int(cfg.swa_scale):
+    if not cfg.allow_schedule_migration and int(ck.get("swa_scale", 0)) != int(cfg.swa_scale):
         raise ValueError(f"Resume swa_scale mismatch: checkpoint={ck.get('swa_scale', 0)} vs configured={cfg.swa_scale}")
     if bool(ck.get("promote_voluntary_end_fast", False)) != bool(cfg.promote_voluntary_end_fast):
         raise ValueError(
@@ -2820,14 +3118,15 @@ def _validate_gumbel_resume(
         raise ValueError(
             f"Resume value_td_lambda mismatch: checkpoint={ck['value_td_lambda']!r} vs configured={cfg.value_td_lambda!r}"
         )
-    if not math.isclose(float(ck.get("tau_play_start", 0.55)), float(cfg.tau_play_start), rel_tol=1e-9, abs_tol=1e-12):
-        raise ValueError(
-            f"Resume tau_play_start mismatch: checkpoint={ck.get('tau_play_start', 0.55)!r} vs configured={cfg.tau_play_start!r}"
-        )
-    if not math.isclose(float(ck.get("tau_play_end", 0.12)), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
-        raise ValueError(
-            f"Resume tau_play_end mismatch: checkpoint={ck.get('tau_play_end', 0.12)!r} vs configured={cfg.tau_play_end!r}"
-        )
+    if not cfg.allow_schedule_migration:
+        if not math.isclose(float(ck.get("tau_play_start", 0.55)), float(cfg.tau_play_start), rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f"Resume tau_play_start mismatch: checkpoint={ck.get('tau_play_start', 0.55)!r} vs configured={cfg.tau_play_start!r}"
+            )
+        if not math.isclose(float(ck.get("tau_play_end", 0.12)), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f"Resume tau_play_end mismatch: checkpoint={ck.get('tau_play_end', 0.12)!r} vs configured={cfg.tau_play_end!r}"
+            )
     if swa_enabled:
         if "swa_every" in ck and int(ck["swa_every"]) != int(cfg.swa_every):
             raise ValueError(f"Resume swa_every mismatch: checkpoint={ck['swa_every']} vs configured={cfg.swa_every}")
@@ -3142,6 +3441,112 @@ def _new_sp_slot(st: Any, start_ply: int) -> dict:
     }
 
 
+def _filter_opening_candidates(game: Game, acts: tuple[int, ...], box_margin: int) -> tuple[int, ...]:
+    margin = max(0, int(box_margin))
+    if (
+        margin > 0
+        and getattr(game, "action_mode", "") in ("place", "place_pass")
+        and game.rows > 2 * margin
+        and game.cols > 2 * margin
+    ):
+        box_acts = tuple(
+            int(a)
+            for a in acts
+            if 0 <= int(a) < game.n_cells
+            and margin <= (int(a) // game.cols) < (game.rows - margin)
+            and margin <= (int(a) % game.cols) < (game.cols - margin)
+        )
+        if box_acts:
+            return box_acts
+    return acts
+
+
+def _select_wdl_balanced_opening(
+    game: Game,
+    *,
+    eval_model: torch.nn.Module | None,
+    device: torch.device | None,
+    amp_dtype: torch.dtype | None,
+    max_plies: int,
+    box_margin: int,
+    n_candidates: int,
+    draw_penalty: float,
+    temp: float,
+    eps: float,
+    rng: np.random.Generator,
+) -> tuple[Any, int, int]:
+    """Generate a rule-only opening and balance the final ply using batched WDL imbalance cost."""
+    st = game.sample_initial_state(rng)
+    ply = 0
+    k_total = int(rng.integers(1, max(1, int(max_plies)) + 1))
+    for _ in range(max(0, k_total - 1)):
+        acts = game.legal_actions(st)
+        if not acts:
+            return st, ply, 0
+        cand = _filter_opening_candidates(game, acts, box_margin)
+        act = int(cand[int(rng.integers(0, len(cand)))])
+        nxt = game.step(st, act)
+        if game.terminal_value(nxt) is not None:
+            break
+        st = nxt
+        ply += 1
+
+    acts_last = game.legal_actions(st)
+    if not acts_last:
+        return st, ply, 0
+    cand_last = _filter_opening_candidates(game, acts_last, box_margin)
+    k_pick = min(len(cand_last), max(2, int(n_candidates)))
+    chosen_idxs = rng.choice(len(cand_last), size=k_pick, replace=False)
+    cand_pairs: list[tuple[int, Any]] = []
+    for idx_c in chosen_idxs:
+        act_c = int(cand_last[int(idx_c)])
+        nxt_c = game.step(st, act_c)
+        if game.terminal_value(nxt_c) is None:
+            cand_pairs.append((act_c, nxt_c))
+    if not cand_pairs:
+        return st, ply, 0
+    if len(cand_pairs) == 1 or eval_model is None or device is None:
+        sel = int(rng.integers(0, len(cand_pairs)))
+        return cand_pairs[sel][1], ply + 1, 0
+
+    tok_c = torch.from_numpy(np.stack([game.encode_tokens(nxt_c) for _, nxt_c in cand_pairs], axis=0)).to(device)
+    msk_c = torch.from_numpy(np.stack([game.legal_mask(nxt_c) for _, nxt_c in cand_pairs], axis=0)).to(device)
+    root_it = getattr(eval_model, "adaptive_loop_root_iters", None)
+    was_training = eval_model.training
+    eval_model.eval()
+    try:
+        with torch.no_grad():
+            out_c = _forward_model(eval_model, tok_c, msk_c, tau=1.0, amp_dtype=amp_dtype, n_iters=root_it)
+    finally:
+        eval_model.train(was_training)
+    ev_used = int(len(cand_pairs))
+
+    if "v_logits" in out_c and int(out_c["v_logits"].shape[-1]) == 3:
+        probs_wdl = torch.softmax(out_c["v_logits"].float(), dim=-1).cpu().numpy()
+        v_abs = np.abs(probs_wdl[:, 2] - probs_wdl[:, 0])
+        p_d = probs_wdl[:, 1]
+    else:
+        v_abs = np.abs(out_c["v"].float().cpu().numpy())
+        p_d = np.zeros_like(v_abs)
+
+    cost = v_abs + float(draw_penalty) * p_d
+    ok = np.flatnonzero((v_abs <= 0.35) & (p_d <= 0.75))
+    pool_idxs = ok if len(ok) > 0 else np.arange(len(cand_pairs), dtype=np.int64)
+    logits = -cost[pool_idxs] / max(1e-3, float(temp))
+    logits -= float(np.max(logits))
+    w_b = np.exp(logits)
+    w_sum = float(w_b.sum())
+    if w_sum > 0.0 and math.isfinite(w_sum):
+        w_b = w_b / w_sum
+        eps_c = min(1.0, max(0.0, float(eps)))
+        p_pick = (1.0 - eps_c) * w_b + (eps_c / float(len(pool_idxs)))
+        sel_rel = int(rng.choice(len(pool_idxs), p=p_pick))
+    else:
+        sel_rel = int(rng.integers(0, len(pool_idxs)))
+    sel = int(pool_idxs[sel_rel])
+    return cand_pairs[sel][1], ply + 1, ev_used
+
+
 def _spawn_gumbel_sp_slot(
     game: Game,
     *,
@@ -3150,16 +3555,71 @@ def _spawn_gumbel_sp_slot(
     rgsc_pool: RegretStatePool | None = None,
     rgsc_prob: float = 0.0,
     allow_rgsc: bool = False,
+    random_opening_prob: float = 0.0,
+    random_opening_max_plies: int = 0,
+    random_opening_box_margin: int = 0,
+    balanced_opening_prob: float = 0.0,
+    balanced_opening_candidates: int = 8,
+    balanced_opening_draw_penalty: float = 0.30,
+    balanced_opening_temp: float = 0.15,
+    balanced_opening_eps: float = 0.15,
+    eval_model: torch.nn.Module | None = None,
+    device: torch.device | None = None,
+    amp_dtype: torch.dtype | None = None,
+    out_evals: list[int] | None = None,
     rng: np.random.Generator,
 ) -> tuple[dict, bool, bool]:
-    """Sample either an external restart, an RGSC regret restart, or initial game state."""
+    """Sample either an external restart, an RGSC regret restart, WDL-balanced opening, or rule-only start."""
     if external_restart_states and float(external_restart_prob) > 0.0 and float(rng.random()) < float(external_restart_prob):
         es_state, es_ply = external_restart_states[int(rng.integers(0, len(external_restart_states)))]
+        if out_evals is not None:
+            out_evals.append(0)
         return _new_sp_slot(es_state, int(es_ply)), True, False
     if allow_rgsc and rgsc_pool is not None and len(rgsc_pool) >= 32 and float(rng.random()) < float(rgsc_prob):
         rs_state, rs_ply = rgsc_pool.sample(rng)
+        if out_evals is not None:
+            out_evals.append(0)
         return _new_sp_slot(rs_state, rs_ply), False, True
-    return _new_sp_slot(game.initial_state(), 0), False, False
+
+    u_open = float(rng.random())
+    bal_p = max(0.0, float(balanced_opening_prob))
+    rand_p = max(0.0, float(random_opening_prob))
+    if eval_model is not None and bal_p > 0.0 and int(random_opening_max_plies) > 0 and u_open < bal_p:
+        st, ply, ev_used = _select_wdl_balanced_opening(
+            game,
+            eval_model=eval_model,
+            device=device,
+            amp_dtype=amp_dtype,
+            max_plies=int(random_opening_max_plies),
+            box_margin=int(random_opening_box_margin),
+            n_candidates=int(balanced_opening_candidates),
+            draw_penalty=float(balanced_opening_draw_penalty),
+            temp=float(balanced_opening_temp),
+            eps=float(balanced_opening_eps),
+            rng=rng,
+        )
+        if out_evals is not None:
+            out_evals.append(int(ev_used))
+        return _new_sp_slot(st, ply), False, False
+
+    st = game.sample_initial_state(rng)
+    ply = 0
+    if rand_p > 0.0 and int(random_opening_max_plies) > 0 and u_open < (bal_p + rand_p):
+        n_open = int(rng.integers(1, int(random_opening_max_plies) + 1))
+        for _ in range(n_open):
+            acts = game.legal_actions(st)
+            if not acts:
+                break
+            cand = _filter_opening_candidates(game, acts, random_opening_box_margin)
+            act = int(cand[int(rng.integers(0, len(cand)))])
+            nxt = game.step(st, act)
+            if game.terminal_value(nxt) is not None:
+                break
+            st = nxt
+            ply += 1
+    if out_evals is not None:
+        out_evals.append(0)
+    return _new_sp_slot(st, ply), False, False
 
 
 def collect_gumbel_selfplay_batch(
@@ -3225,7 +3685,7 @@ def collect_gumbel_selfplay_batch(
     store_intra = bool(cfg.intra_tree_policy)
     use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
     use_fast_temp = float(cfg.fast_move_temp_early) > 0.0 or float(cfg.fast_move_temp_end) > 0.0
-    track_draw_raw = str(cfg.value_target_mode) != "mix50" and int(cfg.value_bins) == 3
+    track_draw_raw = int(cfg.value_bins) == 3
 
     while sp_evals < budget:
         rem = budget - sp_evals
@@ -3562,7 +4022,7 @@ def collect_gumbel_selfplay_batch(
                     else game.terminal_field_tokens(nxt).astype(np.uint8)
                 )
                 t_odd = game.flip_tokens(t_even).astype(np.uint8)
-                if rgsc_pool is not None and length >= 4:
+                if rgsc_pool is not None and length >= 4 and len(sl.get("states", ())) == length:
                     for t in range(length):
                         abs_ply = int(sl["start_ply"]) + t
                         if abs_ply >= 4 and t < length - 2:
@@ -3609,7 +4069,15 @@ def collect_gumbel_selfplay_batch(
                             pis_all[t] = sl["pis"][t]
                     flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
                     lws = np.array(sl["log_work"], dtype=np.float32)
-                    dps = np.array([0.5 * is_draw_term if sl["is_full"][t] else is_draw_term for t in range(length)], dtype=np.float32)
+                    dps = np.array([
+                        (
+                            0.5 * is_draw_term
+                            + 0.5 * min(float(sl["draw_raw"][t]), max(0.0, 1.0 - abs(float(sl["vmix"][t]))))
+                        )
+                        if sl["is_full"][t]
+                        else is_draw_term
+                        for t in range(length)
+                    ], dtype=np.float32)
                     batch_dict = {
                         "tokens": np.stack(sl["tokens"], axis=0).astype(np.uint8),
                         "masks": np.stack(sl["masks"], axis=0).astype(bool),
@@ -3638,7 +4106,11 @@ def collect_gumbel_selfplay_batch(
                                 0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t]
                                 for t, rp in zip(keep_idx, rem_par)
                             ], dtype=np.float32)
-                            dps = np.full((len(keep_idx),), 0.5 * is_draw_term, dtype=np.float32)
+                            dps = np.array([
+                                0.5 * is_draw_term
+                                + 0.5 * min(float(sl["draw_raw"][t]), max(0.0, 1.0 - abs(float(sl["vmix"][t]))))
+                                for t in keep_idx
+                            ], dtype=np.float32)
                         else:
                             vs_all = _compute_consistent_traj_values(
                                 float(term),
@@ -3684,6 +4156,11 @@ def collect_gumbel_selfplay_batch(
                     "vol_term": vol_term,
                     "end_pieces": end_pieces,
                 })
+                bal_evals: list[int] = []
+                can_bal_eval = (
+                    float(cfg.balanced_opening_prob) > 0.0
+                    and (sp_evals + max(2, int(cfg.balanced_opening_candidates)) <= budget + int(cfg.n_evals_full) * 2)
+                )
                 new_slot, used_ext, used_rgsc = _spawn_gumbel_sp_slot(
                     game,
                     external_restart_states=external_restart_states,
@@ -3691,8 +4168,24 @@ def collect_gumbel_selfplay_batch(
                     rgsc_pool=rgsc_pool,
                     rgsc_prob=cfg.rgsc_prob,
                     allow_rgsc=True,
+                    random_opening_prob=cfg.random_opening_prob,
+                    random_opening_max_plies=cfg.random_opening_max_plies,
+                    random_opening_box_margin=cfg.random_opening_box_margin,
+                    balanced_opening_prob=cfg.balanced_opening_prob,
+                    balanced_opening_candidates=cfg.balanced_opening_candidates,
+                    balanced_opening_draw_penalty=cfg.balanced_opening_draw_penalty,
+                    balanced_opening_temp=cfg.balanced_opening_temp,
+                    balanced_opening_eps=cfg.balanced_opening_eps,
+                    eval_model=(eval_model if can_bal_eval else None),
+                    device=(device if can_bal_eval else None),
+                    amp_dtype=(amp_dtype if can_bal_eval else None),
+                    out_evals=bal_evals,
                     rng=rng,
                 )
+                if bal_evals and int(bal_evals[0]) > 0:
+                    open_ev = int(bal_evals[0])
+                    sp_evals += open_ev
+                    sp_root_evals += open_ev
                 if used_ext:
                     ext_restarts += 1
                 if used_rgsc:
@@ -3786,6 +4279,8 @@ def train_gumbel_az(
         schedule=cfg.lr_schedule,
         min_ratio=cfg.lr_min_ratio,
         warmup_rounds=cfg.lr_warmup_rounds,
+        decay_rounds=cfg.lr_decay_rounds,
+        power_alpha=cfg.lr_power_alpha,
     )
     if int(cfg.swa_every) < 1:
         raise ValueError(f"swa_every must be >= 1, got {cfg.swa_every!r}")
@@ -3846,6 +4341,8 @@ def train_gumbel_az(
             weight_decay=cfg.weight_decay,
             gate_lr_mult=cfg.gate_lr_mult,
             gate_weight_decay=cfg.gate_weight_decay,
+            decouple_wd_groups=bool(cfg.decouple_wd_groups),
+            adam_beta2=float(cfg.adam_beta2),
         )
     else:
         raise ValueError(f"Unsupported optimizer: {cfg.optimizer!r}")
@@ -3867,7 +4364,18 @@ def train_gumbel_az(
     )
     store_opp = bool(cfg.enable_aux_heads and cfg.opp_policy_weight > 0.0)
     store_intra = bool(cfg.intra_tree_policy)
-    buf = RootReplayBuffer(buf_cap, game.n_cells, game.n_actions, store_opp_pi=store_opp, store_intra=store_intra)
+    buf = RootReplayBuffer(
+        buf_cap,
+        game.n_cells,
+        game.n_actions,
+        store_opp_pi=store_opp,
+        store_intra=store_intra,
+        window_enabled=bool(cfg.replay_window_enabled),
+        window_r0=float(cfg.replay_window_r0),
+        window_c=cfg.replay_window_c,
+        window_beta=cfg.replay_window_beta,
+        window_min=cfg.replay_window_min,
+    )
     rgsc_pool = RegretStatePool(4096) if cfg.rgsc_prob > 0.0 else None
 
     def _new_slot(st, start_ply: int) -> dict:
@@ -3917,6 +4425,9 @@ def train_gumbel_az(
             rgsc_pool=rgsc_pool,
             rgsc_prob=cfg.rgsc_prob,
             allow_rgsc=allow_rgsc,
+            random_opening_prob=cfg.random_opening_prob,
+            random_opening_max_plies=cfg.random_opening_max_plies,
+            random_opening_box_margin=cfg.random_opening_box_margin,
             rng=rng,
         )
         if used_ext:
@@ -3963,10 +4474,29 @@ def train_gumbel_az(
             opt_group_param_counts=opt_group_param_counts,
         )
         ck_round = int(ck.get("round", 0))
+        ck_cum_evals = int(ck.get("cum_evals", 0))
         if "buf" in ck:
-            buf.load_state_dict(ck["buf"])
+            buf.load_state_dict(ck["buf"], allow_resize=bool(cfg.allow_buf_resize))
+            if cfg.allow_schedule_migration and "total_rows_added" not in ck["buf"]:
+                buf.total_rows_added = max(int(buf.size), ck_cum_evals // 35)
         model.load_state_dict(ck["model"])
-        optimizer.load_state_dict(ck["optimizer"])
+        ck_opt_names = [str(x) for x in ck["opt_group_names"]] if "opt_group_names" in ck else None
+        ck_opt_counts = [int(x) for x in ck["opt_group_param_counts"]] if "opt_group_param_counts" in ck else None
+        opt_compatible = (
+            (ck_opt_names is None or ck_opt_names == opt_group_names)
+            and (ck_opt_counts is None or ck_opt_counts == opt_group_param_counts)
+            and isinstance(ck.get("optimizer"), dict)
+            and len(ck["optimizer"].get("param_groups", ())) == len(optimizer.param_groups)
+        )
+        if opt_compatible:
+            optimizer.load_state_dict(ck["optimizer"])
+        elif cfg.allow_schedule_migration:
+            print(
+                f"[resume] optimizer param groups changed on migration ({ck_opt_names} -> {opt_group_names}); resetting optimizer moments",
+                flush=True,
+            )
+        else:
+            optimizer.load_state_dict(ck["optimizer"])
         if "scaler" in ck and use_scaler and isinstance(ck["scaler"], dict) and len(ck["scaler"]) > 0:
             scaler.load_state_dict(ck["scaler"])
         if rgsc_pool is not None and "rgsc_pool" in ck:
@@ -4015,12 +4545,18 @@ def train_gumbel_az(
         if cfg.field_balance_mode == "grad_norm" and ck.get("field_eff_weight") is not None:
             runner.field_eff_weight = float(ck["field_eff_weight"])
         runner.field_balance_step = int(ck.get("field_balance_step", 0))
-        if "base_lrs" in ck and isinstance(ck["base_lrs"], (list, tuple)) and len(ck["base_lrs"]) == len(optimizer.param_groups):
+        if (
+            not cfg.allow_schedule_migration
+            and "base_lrs" in ck
+            and isinstance(ck["base_lrs"], (list, tuple))
+            and len(ck["base_lrs"]) == len(optimizer.param_groups)
+        ):
             base_lrs = [float(x) for x in ck["base_lrs"]]
-        if eff_tau_schedule_evals <= 0 and int(ck.get("tau_schedule_evals", 0)) > 0:
-            eff_tau_schedule_evals = int(ck["tau_schedule_evals"])
-        if ck.get("last_tau_play") is not None:
-            prev_tau_play = float(ck["last_tau_play"])
+        if not cfg.allow_schedule_migration:
+            if eff_tau_schedule_evals <= 0 and int(ck.get("tau_schedule_evals", 0)) > 0:
+                eff_tau_schedule_evals = int(ck["tau_schedule_evals"])
+            if ck.get("last_tau_play") is not None:
+                prev_tau_play = float(ck["last_tau_play"])
         swa_count = int(ck.get("swa_count", 0))
         if swa_enabled and ck.get("swa_params") is not None:
             swa_params = [t.to(device=device, dtype=torch.float32).clone() for t in ck["swa_params"]]
@@ -4165,6 +4701,21 @@ def train_gumbel_az(
             "lr_schedule": str(cfg.lr_schedule),
             "lr_min_ratio": float(cfg.lr_min_ratio),
             "lr_warmup_rounds": int(cfg.lr_warmup_rounds),
+            **(
+                {
+                    "lr_decay_rounds": int(cfg.lr_decay_rounds),
+                    "lr_power_alpha": float(cfg.lr_power_alpha),
+                }
+                if cfg.lr_schedule == "inv_sqrt"
+                else {}
+            ),
+            "decouple_wd_groups": bool(cfg.decouple_wd_groups),
+            "adam_beta2": float(cfg.adam_beta2),
+            "replay_window_enabled": bool(cfg.replay_window_enabled),
+            "replay_window_r0": float(cfg.replay_window_r0),
+            "replay_window_c": float(cfg.replay_window_c),
+            "replay_window_beta": float(cfg.replay_window_beta),
+            "replay_window_min": int(cfg.replay_window_min),
             "gate_lr_mult": float(cfg.gate_lr_mult),
             "gate_weight_decay": float(cfg.gate_weight_decay),
             "gate_min_floor": float(cfg.gate_min_floor),
@@ -4236,10 +4787,13 @@ def train_gumbel_az(
         from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model
 
         if start_round < end_round:
-            init_frac = min(1.0, float(cum_evals) / float(eff_tau_schedule_evals)) if eff_tau_schedule_evals > 0 else (start_round / max(1, rounds - 1))
-            init_tau = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** init_frac)
-            if cfg.tau_play_end <= cfg.tau_play_start and resumed:
-                init_tau = min(cur_tau_play, float(init_tau))
+            if math.isclose(float(cfg.tau_play_start), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
+                init_tau = float(cfg.tau_play_start)
+            else:
+                init_frac = min(1.0, float(cum_evals) / float(eff_tau_schedule_evals)) if eff_tau_schedule_evals > 0 else (start_round / max(1, rounds - 1))
+                init_tau = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** init_frac)
+                if cfg.tau_play_end <= cfg.tau_play_start and resumed:
+                    init_tau = min(cur_tau_play, float(init_tau))
             publish_actor_model(
                 spool_path,
                 model=model,
@@ -4266,14 +4820,19 @@ def train_gumbel_az(
             schedule=cfg.lr_schedule,
             min_ratio=cfg.lr_min_ratio,
             warmup_rounds=cfg.lr_warmup_rounds,
+            decay_rounds=cfg.lr_decay_rounds,
+            power_alpha=cfg.lr_power_alpha,
         )
         for pg, blr in zip(optimizer.param_groups, base_lrs):
             pg["lr"] = blr * lr_mult
         cur_lr = float(optimizer.param_groups[0]["lr"])
-        frac = min(1.0, float(cum_evals) / float(eff_tau_schedule_evals)) if eff_tau_schedule_evals > 0 else (r / max(1, rounds - 1))
-        tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
-        if cfg.tau_play_end <= cfg.tau_play_start and (resumed or r > start_round):
-            tau_play = min(cur_tau_play, float(tau_play))
+        if math.isclose(float(cfg.tau_play_start), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
+            tau_play = float(cfg.tau_play_start)
+        else:
+            frac = min(1.0, float(cum_evals) / float(eff_tau_schedule_evals)) if eff_tau_schedule_evals > 0 else (r / max(1, rounds - 1))
+            tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
+            if cfg.tau_play_end <= cfg.tau_play_start and (resumed or r > start_round):
+                tau_play = min(cur_tau_play, float(tau_play))
         cur_tau_play = float(tau_play)
         round_evals = 0
         round_root_evals = 0
@@ -4404,7 +4963,15 @@ def train_gumbel_az(
         losses = []
         round_steps_applied = 0
         if buf.size >= 16:
-            for _ in range(train_steps_per_round):
+            if float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0:
+                max_steps_by_buf = max(
+                    1,
+                    int(math.ceil(float(cfg.max_replay_per_round) * float(buf.size) / float(gumbel_batch_size))),
+                )
+                eff_train_steps = min(int(train_steps_per_round), max_steps_by_buf)
+            else:
+                eff_train_steps = int(train_steps_per_round)
+            for _ in range(eff_train_steps):
                 b = buf.sample(
                     gumbel_batch_size,
                     rng,
@@ -4563,6 +5130,8 @@ def train_gumbel_az(
                 **iface_tracker.summary(),
             }
             history.append(entry)
+            if len(history) > 4096:
+                history = history[-2048:]
             round_entry = entry
             swa_tag = f" swa={swa_count}" if swa_enabled else ""
             gate_lrs = [float(pg["lr"]) for pg in optimizer.param_groups if pg.get("group_name") == "auto_gate_logits"]
