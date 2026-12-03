@@ -1,4 +1,5 @@
 """Shared Xiangqi reference recipe and submission boundaries."""
+
 import hashlib
 import json
 import sys
@@ -28,16 +29,31 @@ def sha256(path):
 
 def shard(path, recipe, target, model_round=1):
     meta, arrays = read_shard(path, recipe.game, recipe.cfg, target, complete=True)
-    expected = dict(game_name=recipe.game.name, arch=recipe.cfg.arch, depth=recipe.cfg.depth,
-                    d_model=recipe.cfg.d_model, continual=bool(recipe.cfg.replay_window_enabled),
-                    model_round=model_round, model_rounds=[model_round],
-                    n_trajs_added=len(arrays["games"]), tau_play=recipe.cfg.tau_play_start)
+    expected = dict(
+        game_name=recipe.game.name,
+        arch=recipe.cfg.arch,
+        depth=recipe.cfg.depth,
+        d_model=recipe.cfg.d_model,
+        continual=bool(recipe.cfg.replay_window_enabled),
+        model_round=model_round,
+        model_rounds=[model_round],
+        n_trajs_added=len(arrays["games"]),
+        tau_play=recipe.cfg.tau_play_start,
+    )
     for name, value in expected.items():
         if meta.get(name) != value:
-            raise ValueError(f"{name}: submission {meta.get(name)!r}, reference {value!r}")
-    if not len(arrays["games"]) or set(map(int, np.unique(arrays["rounds"]))) - {-1} != {model_round}:
+            raise ValueError(
+                f"{name}: submission {meta.get(name)!r}, reference {value!r}"
+            )
+    if not len(arrays["games"]) or set(map(int, np.unique(arrays["rounds"]))) - {
+        -1
+    } != {model_round}:
         raise ValueError("empty games or per-move rounds differ from lease")
-    rows = len(arrays["steps"]) if recipe.cfg.train_fast_value_field else np.count_nonzero(arrays["steps"]["mode"])
+    rows = (
+        len(arrays["steps"])
+        if recipe.cfg.train_fast_value_field
+        else np.count_nonzero(arrays["steps"]["mode"])
+    )
     if rows != meta["rows"]:
         raise ValueError("declared rows differ from modes")
     return meta, arrays
