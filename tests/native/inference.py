@@ -204,7 +204,7 @@ def predict(a):
 
 
 def compare(fixture, candidate, precision, destination, baseline_path):
-    _, _, legal, _ = inputs(fixture)
+    _, _, legal, tau = inputs(fixture)
     legal = legal.astype(bool)
     stats = {}
     failed = np.zeros(len(legal), bool)
@@ -247,6 +247,21 @@ def compare(fixture, candidate, precision, destination, baseline_path):
                 absolute_error_quantiles=qs,
                 max_abs_error=float(diff.max()) if finite.all() else None,
             )
+            violations = np.flatnonzero(bad & finite)
+            worst = sorted(
+                violations, key=lambda i: diff[i] / tol[row[i]], reverse=True
+            )[:5]
+            indices = np.nonzero(mask)
+            stats[k]["largest_finite_violations"] = [
+                dict(
+                    row=int(row[i]),
+                    tau=float(tau[row[i]]),
+                    absolute_error=float(diff[i]),
+                    tolerance=float(tol[row[i]]),
+                    **({"action": int(indices[1][i])} if k == "log_pi" else {}),
+                )
+                for i in worst
+            ]
             if k == "log_pi":
                 with np.errstate(over="ignore", invalid="ignore"):
                     prob_diff = np.abs(
