@@ -27,7 +27,7 @@ tengen join
 
 分发版本为单调递增的正整数，标签为 `v<版本>`。训练协议版本由 `hub_client_version` 单独定义。仓库名集中在 `release/repository`，发布公钥在 `release/public-key`。签名覆盖 manifest.json 的原始字节，包括发布版本、协议版本、引擎提交、平台、两个附件的名称、大小和 SHA-256。latest.json 包含清单与签名，两者均为标准 Base64。
 
-推送标签后，GitHub Actions 在 Linux 容器执行工作区测试，构建静态 rustls 客户端、abi3 引擎包和安装脚本。干净 Ubuntu 使用真实 PyTorch，Alpine 使用同一款 musl 客户端的 rust-rollout。两组均以非 root 用户登录本地测试 Hub，完成棋局，验证 426 更新、签名错误、文件损坏和磁盘不足时保留原版本。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。引擎包在正式构建和两次验收构建间核对同一 SHA-256，正式客户端也要在两个系统执行版本自检。
+向 `tengen-lab/engine` 推送形如 `v1` 的正整数版本标签时触发 Build and verify release。GitHub Actions 在 Linux 容器执行工作区测试，构建静态 rustls 客户端、abi3 引擎包和安装脚本。干净 Ubuntu 使用真实 PyTorch，Alpine 使用同一款 musl 客户端的 rust-rollout。两组均以非 root 用户登录本地测试 Hub，完成棋局，验证 426 更新、签名错误、文件损坏和磁盘不足时保留原版本。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。引擎包在正式构建和两次验收构建间核对同一 SHA-256，正式客户端也要在两个系统执行版本自检。
 
 通过后，工作流创建草稿并附上 install.sh、tengen-x86_64-unknown-linux-musl、engine-<版本>.tar.zst、manifest.json 和 SHA256SUMS。维护者先下载草稿并核对本地检出的标签提交。下例中的已审目录必须保存全部五个文件。签发需要 gh、Python 3.11 或更高版本及支持 Ed25519 的 OpenSSL。
 
@@ -47,3 +47,5 @@ bash release/test.sh
 bash release/build.sh "$VERSION" "$OUT"
 python3 release/acceptance.py "$OUT"
 ```
+
+本次交付已在 Mac 用临时密钥验证两版客户端的签名安装、升级、回退和含 3 盘完局的 PyTorch CPU 任务。真实 GitHub Actions 上的 Linux 构建、干净 Ubuntu 和 Alpine 验收、首次安装下载量与用时、草稿附件上传，均待首次推送发布标签时验证。正式签名和公开 Release 由维护者在草稿核对后执行。
