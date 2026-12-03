@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use std::path::Path;
 use tengen_games::xiangqi::{get_move_table, COLS, N_ACTIONS, N_CELLS, ROWS};
 
@@ -272,12 +272,7 @@ impl Cpu {
 
 impl Inference for Cpu {
     fn load(&mut self, path: &Path) -> Result<()> {
-        let next = Model::load(path, self.0.precision)?;
-        ensure!(
-            next.config == self.0.config && next.nodes == self.0.nodes,
-            "new weights use a different network specification"
-        );
-        self.0 = next;
+        self.0.weights = self.0.replacement_weights(path)?;
         Ok(())
     }
 
