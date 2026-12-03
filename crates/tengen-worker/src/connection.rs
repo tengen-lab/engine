@@ -15,6 +15,14 @@ pub fn transient(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
+pub fn fatal_hub_error(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<StatusCode>().map(StatusCode::as_u16), Some(401 | 403 | 426))
+}
+
+pub fn obsolete_task(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<StatusCode>().map(StatusCode::as_u16), Some(404 | 409))
+}
+
 pub fn retry_after(response: &Response) -> Duration {
     let Some(raw) = response
         .headers()
@@ -92,10 +100,16 @@ async fn checked(
     } else {
         String::new()
     };
-    let e = if status.as_u16() == 426 {
-        anyhow!("Upgrade and rebuild tengen (HTTP 426): {msg}")
+    let e = if include_body {
+        let guidance = match status.as_u16() {
+            401 => " Run tengen login with a valid worker key.",
+            403 => " Ask the administrator to check account approval, node status and granted roles.",
+            426 => " Upgrade and rebuild tengen before joining again.",
+            _ => "",
+        };
+        anyhow::Error::msg(status).context(format!("Hub HTTP {status}: {msg}.{guidance}"))
     } else {
-        anyhow!("Hub HTTP {status}: {msg}")
+        anyhow!("Object download refused (HTTP {status})")
     };
     Err(if retryable {
         Failure::Retry(e, after)

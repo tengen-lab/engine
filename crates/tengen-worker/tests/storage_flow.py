@@ -87,6 +87,13 @@ class Hub(BaseHTTPRequestHandler):
             )
         elif self.path.endswith("/complete"):
             task_id = self.path.split("/")[-2]
+            if node == "fail-conflict" and store.counts[node, "complete"] == 1:
+                self.send_json({"error": "invalid_completion"}, 400)
+                return
+            if node == "conflict" and store.counts[node, "complete"] == 1:
+                store.done.put({"obsolete": True})
+                self.send_json({"error": "artifact_registration_changed"}, 409)
+                return
             if node in ("cancel", "renew") and store.counts[node, "complete"] == 1:
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
@@ -145,6 +152,10 @@ class Hub(BaseHTTPRequestHandler):
                 store.jobs[node].put(None)
             self.send_json(dict(ok=True, quarantined_shards=[], next=nxt))
         elif self.path.endswith("/fail"):
+            if node == "fail-conflict":
+                self.send_json({"error": "lease_not_active"}, 409)
+                store.done.put({"obsolete": True})
+                return
             store.failed.append(self.path.split("/")[-2])
             if self.path.split("/")[-2] != "not-started":
                 store.done.put({"error": data["error"]})
@@ -317,6 +328,13 @@ def main():
             print(
                 f"[delivery retry] two disconnects, 503, 429 and lost ack; one contribution and one upload; elapsed={time.monotonic() - start:.2f}s"
             )
+            assert learn(2, None, "conflict", remote=artifact("resume")) == {"obsolete": True}
+            command(task, "conflict")
+            assert hub.inventory == [] and hub.counts["conflict", "lease"] == 2
+            print("[conflict] same process completed its next task after HTTP 409 with empty session inventory")
+            assert command(task, "fail-conflict") == {"obsolete": True}
+            command(task, "fail-conflict")
+            assert hub.counts["fail-conflict", "fail"] == 1 and hub.counts["fail-conflict", "lease"] == 2
             command(task, "renew")
             assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2
             print("[renewal] delivery succeeded after original expiry; heartbeat renewed during retry")

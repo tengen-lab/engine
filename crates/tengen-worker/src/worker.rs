@@ -225,13 +225,26 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         if let Err(e) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
             tracing::warn!("Cannot prune cache: {e}");
         }
-        match result? {
+        match result.unwrap_or_else(TaskEnd::Failed) {
             TaskEnd::Completed(next) => supplied = next,
             TaskEnd::Cancelled(reason) => {
-                driver.cancel().await;
+                if matches!(lease.payload, tengen_protocol::TaskPayload::LearnRound { .. }) {
+                    driver.cancel().await;
+                }
                 tracing::warn!(%reason,lease_id=%lease.lease_id,"Lease ended");
             }
             TaskEnd::Failed(e) => {
+                if connection::fatal_hub_error(&e) {
+                    return Err(e);
+                }
+                if matches!(lease.payload, tengen_protocol::TaskPayload::LearnRound { .. }) {
+                    driver.cancel().await;
+                }
+                if connection::obsolete_task(&e) {
+                    tracing::warn!(error=%e,lease_id=%lease.lease_id,"Discarded obsolete task");
+                    if one { break; }
+                    continue;
+                }
                 let msg = e.to_string();
                 report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg).await?;
                 if msg.starts_with("verifier_self_test_failed")
@@ -352,6 +365,7 @@ async fn heartbeat(
                     None => Instant::now() + Duration::from_secs(tengen_protocol::LEASE_TTL_SECS),
                 }
             }
+            Ok(Err(e)) if connection::fatal_hub_error(&e) => return Err(e),
             Ok(Err(e)) if delivering.load(Ordering::Relaxed) => {
                 // A committed /complete response may have been lost. Let the idempotent retry finish.
                 tracing::info!("Lease no longer renewable during delivery: {e}");
@@ -376,10 +390,14 @@ async fn report_fail(
         node_id: node_id.to_string(),
         error: error.chars().take(2000).collect(),
     };
-    let _: serde_json::Value = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(tengen_protocol::LEASE_TTL_SECS),
-        connection::json(|| client.post(&url).bearer_auth(&cfg.api_token).json(&req)),
-    )
-    .await??;
+        connection::json::<serde_json::Value, _>(|| client.post(&url).bearer_auth(&cfg.api_token).json(&req)),
+    ).await {
+        Ok(Ok(_)) => (),
+        Ok(Err(e)) if connection::fatal_hub_error(&e) => return Err(e),
+        Ok(Err(e)) => tracing::warn!(%lease_id,error=%e,"Hub declined task failure report"),
+        Err(_) => tracing::warn!(%lease_id,"Lease expired while reporting task failure"),
+    }
     Ok(())
 }
