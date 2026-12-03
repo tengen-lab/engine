@@ -55,7 +55,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "shards": [],
                         "resume_path": None,
                         "output_actor_model_path": str(r1_dir / "actor_r1.pt"),
-                        "output_resume_path": str(r1_dir / "resume_r1.pt"),
+                        "output_resume_path": str(r1_dir / "resume_r1.pt.gz"),
                         "output_milestone_ckpt_path": str(r1_dir / "ckpt_r1.pt"),
                         "output_meta_path": str(r1_dir / "meta_r1.json"),
                         "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
@@ -68,7 +68,7 @@ class HubTaskRunnerTests(unittest.TestCase):
             out1 = json.loads(res1_json.read_text(encoding="utf-8"))
             self.assertEqual(out1["new_round"], 1)
             self.assertTrue((r1_dir / "actor_r1.pt").is_file())
-            self.assertTrue((r1_dir / "resume_r1.pt").is_file())
+            self.assertTrue((r1_dir / "resume_r1.pt.gz").is_file())
 
             # 2. Two self_play_batch shards from actor_r1.pt
             shard_paths = []
@@ -116,9 +116,9 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "from_round": 1,
                         "target_round": 2,
                         "shards": shard_paths,
-                        "resume_path": str(r1_dir / "resume_r1.pt"),
+                        "resume_path": str(r1_dir / "resume_r1.pt.gz"),
                         "output_actor_model_path": str(r2_dir / "actor_r2.pt"),
-                        "output_resume_path": str(r2_dir / "resume_r2.pt"),
+                        "output_resume_path": str(r2_dir / "resume_r2.pt.gz"),
                         "output_milestone_ckpt_path": str(r2_dir / "ckpt_r2.pt"),
                         "output_meta_path": str(r2_dir / "meta_r2.json"),
                         "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},

@@ -10,6 +10,7 @@ use tengen_protocol::{
 use tokio::sync::watch;
 
 use crate::auth::register_node;
+use crate::cache::{prune_cache, CACHE_MAX_BYTES};
 use crate::config::WorkerConfig;
 use crate::driver::{AnyDriver, ProgressSample, RuntimeDriver};
 use crate::engines::EnginePaths;
@@ -38,7 +39,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         ));
     }
 
+    // Default for API calls; file transfers set their own limit by size.
     let client = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
 
@@ -172,10 +175,17 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             "Leased task"
         );
 
-        let res = run_leased_task(&client, &cfg, &node_id, &driver, &lease).await;
+        let res = match run_leased_task(&client, &cfg, &node_id, &driver, &lease).await {
+            Ok(report) => complete_lease(&client, &cfg, &node_id, &lease.lease_id, report).await,
+            Err(err) => Err(err),
+        };
+        // Inputs and outputs of a round can be gigabytes; everything worth keeping is in the cache or on the Hub.
+        let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
+        if let Err(err) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
+            tracing::warn!("Failed to prune {}: {err}", cfg.cache_dir.display());
+        }
         match res {
-            Ok(report) => {
-                complete_lease(&client, &cfg, &node_id, &lease.lease_id, report).await?;
+            Ok(()) => {
                 tracing::info!(lease_id = %lease.lease_id, "Task completed and accepted by Hub");
                 if opts.once || opts.once_if_available {
                     return Ok(());
@@ -186,6 +196,11 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 let _ = report_fail(&client, &cfg, &node_id, &lease.lease_id, &err.to_string()).await;
                 if opts.once || opts.once_if_available {
                     return Err(err);
+                }
+                // The Hub may hand the same task straight back.
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(opts.poll_sec.max(1))) => {},
+                    _ = shutdown_rx.changed() => break,
                 }
             }
         }

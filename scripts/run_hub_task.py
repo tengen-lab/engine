@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import json
 import math
@@ -82,6 +83,8 @@ _TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
     "compile_eval": "--compile-eval",
     "grad_checkpoint": "--grad-checkpoint",
 }
+# A resume checkpoint is mostly the replay buffer (sparse masks and policies), several GB uncompressed for Xiangqi.
+_COPY_CHUNK = 16 * 1024 * 1024
 _SMOKE_EVAL_OVERRIDES = frozenset({"eval_mcts_evals", "eval_pairs"})
 
 
@@ -249,7 +252,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     prefix = f"{game.name}_{save_tag}"
     resume_fp = save_dir / f"{prefix}_resume.pt"
     if task.get("resume_path"):
-        shutil.copy2(task["resume_path"], resume_fp)
+        with gzip.open(task["resume_path"], "rb") as src, resume_fp.open("wb") as dst:
+            shutil.copyfileobj(src, dst, _COPY_CHUNK)
     elif from_round > 0:
         raise ValueError(f"learn_round from_round={from_round} needs a resume checkpoint; refusing to restart training from scratch")
 
@@ -285,7 +289,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     if not spool.model_pt_path.is_file():
         raise FileNotFoundError(f"Missing published actor weights at {spool.model_pt_path}")
     shutil.copy2(spool.model_pt_path, out_actor)
-    shutil.copy2(resume_fp, out_resume)
+    with resume_fp.open("rb") as src, gzip.open(out_resume, "wb", compresslevel=1) as dst:
+        shutil.copyfileobj(src, dst, _COPY_CHUNK)
     if task.get("output_milestone_ckpt_path"):
         # Hub milestones are round numbers, so a milestone is the full-precision raw weights of this round.
         shutil.copy2(save_dir / f"{prefix}.pt", task["output_milestone_ckpt_path"])

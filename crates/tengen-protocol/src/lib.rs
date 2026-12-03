@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -112,8 +114,6 @@ pub enum TaskPayload {
         model_round: i64,
         target_evals: i64,
         model_download: ArtifactDownload,
-        shard_upload_url: String,
-        shard_object_key: String,
         config_overrides: Value,
     },
     EvalMilestone {
@@ -121,8 +121,6 @@ pub enum TaskPayload {
         milestone: i64,
         checkpoint_download: ArtifactDownload,
         meta_download: Option<ArtifactDownload>,
-        report_upload_url: String,
-        report_object_key: String,
         config_overrides: Value,
     },
     LearnRound {
@@ -131,14 +129,8 @@ pub enum TaskPayload {
         target_round: i64,
         shards: Vec<ShardInput>,
         resume_download: Option<ArtifactDownload>,
-        actor_model_upload_url: String,
-        actor_model_object_key: String,
-        resume_upload_url: String,
-        resume_object_key: String,
-        milestone_ckpt_upload_url: Option<String>,
-        milestone_ckpt_object_key: Option<String>,
-        meta_upload_url: Option<String>,
-        meta_object_key: Option<String>,
+        /// Milestone rounds also upload `ArtifactKind::Milestone` and `ArtifactKind::Meta`.
+        is_milestone: bool,
         config_overrides: Value,
     },
 }
@@ -184,11 +176,33 @@ pub struct TaskHeartbeatResponse {
     pub expires_at: Option<String>,
 }
 
+/// What a lease may upload. The Hub names the object; the node only declares size and SHA-256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Shard,
+    Report,
+    ActorModel,
+    Resume,
+    Milestone,
+    Meta,
+}
+
+/// `POST /api/v1/tasks/{lease_id}/uploads`, sent after the file exists and before it is uploaded.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct UploadedArtifact {
-    pub object_key: String,
-    pub sha256: String,
+pub struct UploadRequest {
+    pub node_id: String,
+    pub kind: ArtifactKind,
     pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadGrant {
+    pub url: String,
+    /// Covered by the signature, so they must be sent exactly as given.
+    pub headers: BTreeMap<String, String>,
+    pub expires_in: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,7 +226,6 @@ pub enum CompletionReport {
         rows_count: i64,
         wall_sec: f64,
         signature_json: String,
-        shard: UploadedArtifact,
     },
     EvalDone {
         milestone: i64,
@@ -222,7 +235,6 @@ pub enum CompletionReport {
         wall_sec: f64,
         summary_json: Value,
         sample_games: Vec<SampleGameRecord>,
-        report: UploadedArtifact,
     },
     LearnDone {
         from_round: i64,
@@ -237,10 +249,6 @@ pub enum CompletionReport {
         wall_sec: f64,
         ingested_shard_ids: Vec<String>,
         rejected_shard_ids: Vec<String>,
-        actor_model: UploadedArtifact,
-        resume_ckpt: UploadedArtifact,
-        milestone_ckpt: Option<UploadedArtifact>,
-        meta_json: Option<UploadedArtifact>,
     },
 }
 
@@ -279,11 +287,6 @@ mod tests {
                 rows_count: 240,
                 wall_sec: 1.5,
                 signature_json: "{\"game\":\"go9\"}".to_string(),
-                shard: UploadedArtifact {
-                    object_key: "runs/r1/shards/s1.npz".to_string(),
-                    sha256: "abc123".to_string(),
-                    size_bytes: 1024,
-                },
             },
         };
         let v = serde_json::to_value(&req).unwrap();
@@ -291,6 +294,20 @@ mod tests {
         assert_eq!(v["report"]["model_round"], json!(3));
         let dec: TaskCompleteRequest = serde_json::from_value(v).unwrap();
         assert_eq!(dec.node_id, "node_1");
+    }
+
+    #[test]
+    fn test_upload_request_wire_names() {
+        let req = UploadRequest {
+            node_id: "n".to_string(),
+            kind: ArtifactKind::ActorModel,
+            size_bytes: 7,
+            sha256: "ab".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({"node_id": "n", "kind": "actor_model", "size_bytes": 7, "sha256": "ab"})
+        );
     }
 
     #[test]

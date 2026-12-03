@@ -6,14 +6,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tengen_games::{find_game_descriptor, GameKind, GameState};
-use tengen_protocol::{
-    CompletionReport, SampleGameRecord, TaskLease, TaskPayload, UploadedArtifact,
-};
+use tengen_protocol::{ArtifactKind, CompletionReport, SampleGameRecord, ShardInput, TaskLease, TaskPayload};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::cache::{ensure_downloaded, upload_file};
+use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use crate::npy_npz::{write_npz_file, NpyArray};
 
@@ -23,6 +21,25 @@ pub struct ProgressSample {
     pub games_done: u64,
     pub sps: f64,
     pub message: Option<String>,
+}
+
+/// Download one shard; `false` when its content is not what its producer declared. One bad shard must not fail the
+/// learn task: the Hub would offer the same shards again and the run would never advance.
+async fn download_shard(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    shard: &ShardInput,
+    dest: &Path,
+) -> Result<bool> {
+    match ensure_downloaded(client, hub_url, cache_dir, &shard.url, shard.sha256.as_deref(), dest).await {
+        Ok(_) => Ok(true),
+        Err(err) if err.is::<ChecksumMismatch>() => {
+            tracing::warn!(shard_id = %shard.shard_id, error = %err, "Rejecting shard");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub trait RuntimeDriver: Send + Sync {
@@ -336,8 +353,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             model_round,
             target_evals,
             model_download,
-            shard_upload_url,
-            shard_object_key,
             config_overrides,
         } = &lease.payload
         else {
@@ -377,12 +392,14 @@ impl RuntimeDriver for PyTorchEngineDriver {
         });
 
         let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
-        let uploaded = upload_file(
+        upload_artifact(
             client,
             hub_url,
             api_token,
-            shard_upload_url,
-            shard_object_key,
+            cache_dir,
+            &self.node_id,
+            &lease.lease_id,
+            ArtifactKind::Shard,
             &shard_out,
         )
         .await?;
@@ -397,7 +414,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
                 .as_str()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "{}".to_string()),
-            shard: uploaded,
         })
     }
 
@@ -416,8 +432,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             milestone,
             checkpoint_download,
             meta_download,
-            report_upload_url,
-            report_object_key,
             config_overrides,
         } = &lease.payload
         else {
@@ -461,12 +475,14 @@ impl RuntimeDriver for PyTorchEngineDriver {
         });
 
         let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
-        let uploaded = upload_file(
+        upload_artifact(
             client,
             hub_url,
             api_token,
-            report_upload_url,
-            report_object_key,
+            cache_dir,
+            &self.node_id,
+            &lease.lease_id,
+            ArtifactKind::Report,
             &report_out,
         )
         .await?;
@@ -482,7 +498,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
             summary_json: res["summary_json"].clone(),
             sample_games,
-            report: uploaded,
         })
     }
 
@@ -502,14 +517,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             target_round,
             shards,
             resume_download,
-            actor_model_upload_url,
-            actor_model_object_key,
-            resume_upload_url,
-            resume_object_key,
-            milestone_ckpt_upload_url,
-            milestone_ckpt_object_key,
-            meta_upload_url,
-            meta_object_key,
+            is_milestone,
             config_overrides,
         } = &lease.payload
         else {
@@ -523,18 +531,14 @@ impl RuntimeDriver for PyTorchEngineDriver {
         tokio::fs::create_dir_all(&shards_dir).await?;
         tokio::fs::create_dir_all(&output_dir).await?;
 
+        let mut rejected_shard_ids = Vec::new();
         let mut shard_specs = Vec::with_capacity(shards.len());
         for (idx, sh) in shards.iter().enumerate() {
             let p = shards_dir.join(format!("{idx:04}_{}.npz", sh.shard_id));
-            ensure_downloaded(
-                client,
-                hub_url,
-                cache_dir,
-                &sh.url,
-                sh.sha256.as_deref(),
-                &p,
-            )
-            .await?;
+            if !download_shard(client, hub_url, cache_dir, sh, &p).await? {
+                rejected_shard_ids.push(sh.shard_id.clone());
+                continue;
+            }
             shard_specs.push(json!({
                 "shard_id": sh.shard_id,
                 "path": p,
@@ -551,13 +555,9 @@ impl RuntimeDriver for PyTorchEngineDriver {
         }
 
         let actor_out = output_dir.join("latest_actor_model.pt");
-        let resume_out = output_dir.join("resume.pt");
-        let milestone_out = milestone_ckpt_upload_url
-            .as_ref()
-            .map(|_| output_dir.join("milestone.pt"));
-        let meta_out = meta_upload_url
-            .as_ref()
-            .map(|_| output_dir.join("run_meta.json"));
+        let resume_out = output_dir.join("resume.pt.gz");
+        let milestone_out = is_milestone.then(|| output_dir.join("milestone.pt"));
+        let meta_out = is_milestone.then(|| output_dir.join("run_meta.json"));
 
         let spec = json!({
             "kind": "learn_round",
@@ -577,42 +577,29 @@ impl RuntimeDriver for PyTorchEngineDriver {
 
         let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
 
-        let actor_uploaded = upload_file(
-            client,
-            hub_url,
-            api_token,
-            actor_model_upload_url,
-            actor_model_object_key,
-            &actor_out,
-        )
-        .await?;
-        let resume_uploaded = upload_file(
-            client,
-            hub_url,
-            api_token,
-            resume_upload_url,
-            resume_object_key,
-            &resume_out,
-        )
-        .await?;
-
-        let milestone_uploaded = match (milestone_ckpt_upload_url, milestone_ckpt_object_key, &milestone_out) {
-            (Some(u), Some(k), Some(p)) if p.exists() => {
-                Some(upload_file(client, hub_url, api_token, u, k, p).await?)
-            }
-            _ => None,
-        };
-        let meta_uploaded = match (meta_upload_url, meta_object_key, &meta_out) {
-            (Some(u), Some(k), Some(p)) if p.exists() => {
-                Some(upload_file(client, hub_url, api_token, u, k, p).await?)
-            }
-            _ => None,
-        };
+        let mut outputs = vec![(ArtifactKind::ActorModel, &actor_out), (ArtifactKind::Resume, &resume_out)];
+        if let (Some(ckpt), Some(meta)) = (&milestone_out, &meta_out) {
+            outputs.extend([(ArtifactKind::Milestone, ckpt), (ArtifactKind::Meta, meta)]);
+        }
+        for (kind, path) in outputs {
+            upload_artifact(
+                client,
+                hub_url,
+                api_token,
+                cache_dir,
+                &self.node_id,
+                &lease.lease_id,
+                kind,
+                path,
+            )
+            .await?;
+        }
 
         let ingested_shard_ids: Vec<String> =
             serde_json::from_value(res["ingested_shard_ids"].clone()).unwrap_or_default();
-        let rejected_shard_ids: Vec<String> =
-            serde_json::from_value(res["rejected_shard_ids"].clone()).unwrap_or_default();
+        rejected_shard_ids.extend(
+            serde_json::from_value::<Vec<String>>(res["rejected_shard_ids"].clone()).unwrap_or_default(),
+        );
 
         Ok(CompletionReport::LearnDone {
             from_round: *from_round,
@@ -627,10 +614,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
             ingested_shard_ids,
             rejected_shard_ids,
-            actor_model: actor_uploaded,
-            resume_ckpt: resume_uploaded,
-            milestone_ckpt: milestone_uploaded,
-            meta_json: meta_uploaded,
         })
     }
 }
@@ -717,8 +700,6 @@ impl RuntimeDriver for RustRolloutDriver {
             model_round,
             target_evals,
             model_download,
-            shard_upload_url,
-            shard_object_key,
             ..
         } = &lease.payload
         else {
@@ -831,12 +812,14 @@ impl RuntimeDriver for RustRolloutDriver {
             ],
         )?;
 
-        let uploaded = upload_file(
+        upload_artifact(
             client,
             hub_url,
             api_token,
-            shard_upload_url,
-            shard_object_key,
+            cache_dir,
+            &self.node_id,
+            &lease.lease_id,
+            ArtifactKind::Shard,
             &shard_out,
         )
         .await?;
@@ -848,7 +831,6 @@ impl RuntimeDriver for RustRolloutDriver {
             rows_count,
             wall_sec: t0.elapsed().as_secs_f64(),
             signature_json: sig,
-            shard: uploaded,
         })
     }
 
@@ -866,8 +848,6 @@ impl RuntimeDriver for RustRolloutDriver {
             run,
             milestone,
             checkpoint_download,
-            report_upload_url,
-            report_object_key,
             ..
         } = &lease.payload
         else {
@@ -974,12 +954,14 @@ impl RuntimeDriver for RustRolloutDriver {
 
         let report_out = output_dir.join("eval_report.json");
         tokio::fs::write(&report_out, serde_json::to_vec_pretty(&summary_json)?).await?;
-        let uploaded = upload_file(
+        upload_artifact(
             client,
             hub_url,
             api_token,
-            report_upload_url,
-            report_object_key,
+            cache_dir,
+            &self.node_id,
+            &lease.lease_id,
+            ArtifactKind::Report,
             &report_out,
         )
         .await?;
@@ -992,7 +974,6 @@ impl RuntimeDriver for RustRolloutDriver {
             wall_sec: t0.elapsed().as_secs_f64(),
             summary_json,
             sample_games,
-            report: uploaded,
         })
     }
 
@@ -1012,14 +993,7 @@ impl RuntimeDriver for RustRolloutDriver {
             target_round,
             shards,
             resume_download,
-            actor_model_upload_url,
-            actor_model_object_key,
-            resume_upload_url,
-            resume_object_key,
-            milestone_ckpt_upload_url,
-            milestone_ckpt_object_key,
-            meta_upload_url,
-            meta_object_key,
+            is_milestone,
             ..
         } = &lease.payload
         else {
@@ -1054,16 +1028,8 @@ impl RuntimeDriver for RustRolloutDriver {
 
         for (idx, sh) in shards.iter().enumerate() {
             let p = input_dir.join(format!("shard_{idx}_{}.npz", sh.shard_id));
-            ensure_downloaded(
-                client,
-                hub_url,
-                cache_dir,
-                &sh.url,
-                sh.sha256.as_deref(),
-                &p,
-            )
-            .await?;
-            let is_valid_zip = std::fs::File::open(&p)
+            let intact = download_shard(client, hub_url, cache_dir, sh, &p).await?;
+            let is_valid_zip = intact && std::fs::File::open(&p)
                 .ok()
                 .and_then(|f| zip::ZipArchive::new(f).ok())
                 .map(|ar| !ar.is_empty())
@@ -1099,44 +1065,26 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::write(&actor_out, &raw_bytes).await?;
         tokio::fs::write(&resume_out, &raw_bytes).await?;
 
-        let actor_uploaded: UploadedArtifact = upload_file(
-            client,
-            hub_url,
-            api_token,
-            actor_model_upload_url,
-            actor_model_object_key,
-            &actor_out,
-        )
-        .await?;
-        let resume_uploaded: UploadedArtifact = upload_file(
-            client,
-            hub_url,
-            api_token,
-            resume_upload_url,
-            resume_object_key,
-            &resume_out,
-        )
-        .await?;
-
-        let milestone_uploaded = match (milestone_ckpt_upload_url, milestone_ckpt_object_key) {
-            (Some(u), Some(k)) => Some(
-                upload_file(client, hub_url, api_token, u, k, &resume_out).await?,
-            ),
-            _ => None,
-        };
-        let meta_uploaded = match (meta_upload_url, meta_object_key) {
-            (Some(u), Some(k)) => {
-                let meta_out = output_dir.join("run_meta.json");
-                let meta = json!({
-                    "run_id": run.id,
-                    "round": target_round,
-                    "milestones": if milestone_ckpt_upload_url.is_some() { vec![*target_round] } else { vec![] },
-                });
-                tokio::fs::write(&meta_out, serde_json::to_vec_pretty(&meta)?).await?;
-                Some(upload_file(client, hub_url, api_token, u, k, &meta_out).await?)
-            }
-            _ => None,
-        };
+        let mut outputs = vec![(ArtifactKind::ActorModel, &actor_out), (ArtifactKind::Resume, &resume_out)];
+        let meta_out = output_dir.join("run_meta.json");
+        if *is_milestone {
+            let meta = json!({ "run_id": run.id, "round": target_round });
+            tokio::fs::write(&meta_out, serde_json::to_vec_pretty(&meta)?).await?;
+            outputs.extend([(ArtifactKind::Milestone, &resume_out), (ArtifactKind::Meta, &meta_out)]);
+        }
+        for (kind, path) in outputs {
+            upload_artifact(
+                client,
+                hub_url,
+                api_token,
+                cache_dir,
+                &self.node_id,
+                &lease.lease_id,
+                kind,
+                path,
+            )
+            .await?;
+        }
 
         let r_f = (*target_round).max(0) as f64;
         let loss_policy = 1.15 / (1.0 + 0.18 * r_f);
@@ -1156,10 +1104,6 @@ impl RuntimeDriver for RustRolloutDriver {
             wall_sec: t0.elapsed().as_secs_f64(),
             ingested_shard_ids,
             rejected_shard_ids,
-            actor_model: actor_uploaded,
-            resume_ckpt: resume_uploaded,
-            milestone_ckpt: milestone_uploaded,
-            meta_json: meta_uploaded,
         })
     }
 }
