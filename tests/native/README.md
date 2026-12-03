@@ -1,0 +1,72 @@
+# 原生象棋客户端验收
+
+标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](../../docs/hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向受信任的 Python 版 1,600 万评估权重。
+
+## 推理
+
+`data/xiangqi-512.json.gz` 包含 512 个不重复的真实自对弈输入、行棋记录指纹和手数、合法着法上的 CPU float32 输出、容差和 Python CUDA float16 对照结果。标准数据对应 XQ_b4c384，权重 SHA-256 为 `5598c2326cbf4d4c8a70474a46aec72a838e28dd93e4f487b9d9ce8b6b8f6d6f`。两个温度 1 和 0.25 各占一半。107 个局面在前 12 手，182 个在 12 手后且棋子多于 14 枚，223 个最多剩 14 枚棋子，170 个正在被将军，184 个至多有 3 个合法着法。类别有重叠。
+
+```sh
+python tests/native/fixture.py unpack tests/native/data/xiangqi-512.json.gz fixture
+# 用待测程序读取 fixture 并把三份输出写入 candidate
+python tests/native/inference.py compare --fixture fixture --candidate candidate \
+  --precision float16 --report inference.json
+```
+
+`manifest.json` 的 `n`、`n_cells`、`n_actions` 定义维度。本组维度为 512、90、2062。各文件按 C 行序连续排列、无文件头，四字节浮点数使用小端。按相同温度分批调用后恢复原行序。
+
+| 文件 | 类型和形状 | 内容 |
+|---|---|---|
+| tokens.u8 | uint8 [n,n_cells] | 己方视角的棋子编码 |
+| legal.u8 | uint8 [n,n_actions] | 合法为 1，其余为 0 |
+| tau.f32 | float32 [n] | 该行策略温度 |
+| log_pi.f32 | float32 [n,n_actions] | 已归一化的对数概率，非法动作必须是负无穷 |
+| value.f32、draw.f32 | 各 float32 [n] | 行棋方价值、WDL 中间类别的和棋概率 |
+
+每四行模拟一次设备自查。CPU 按温度分批测 float32 及提交精度，以四行合法 log_pi、value、draw 的最大精度差调用生产 `tolerance`。待测输出不参与标定。报告并列列出 Python CUDA 与候选的绝对误差分布、超限元素和局面数，并给出 `exp(log_pi)` 后的最大概率差。三个字段的中位数、p99、最大误差分别不得超过 Python 的 1.5 倍。至少一项超限的局面数上限为 Python 的两倍加一。非法着法输出错误、有效输出非有限或文件尺寸错误直接失败。本标准的 Python 有 1 个局面超限，因此总上限为 3 个局面。
+
+生成新局面组时同时保存它自己的 CUDA 对照。CPU 重放可将第二条命令改为 `--device cpu --precision float32` 并另选输出目录。生成和重放都会核对输入或权重指纹。
+
+```sh
+python tests/native/inference.py generate --weights "$W" --shards baseline/*.npz --out new-fixture
+python tests/native/inference.py pytorch --fixture new-fixture --weights "$W" --device cuda:0 \
+  --precision float16 --out cuda-output --report new-fixture/cuda-fp16.json
+python tests/native/fixture.py pack new-fixture new-fixture/cuda-fp16.json new-sample.json.gz
+```
+
+## 对局与学习机
+
+每份基准调用 Python Hub 的完整租约流程，独立设种、从空 RGSC 池开始。使用目标 150,000 次评估，按预估成本一次开盘，下完该批才交付，实际花费随盘长变化。参考组和候选组要使用相同权重、配方、轮次、目标预算和开局池历史。跨多个租约复用一个开局池时，独立实验单位应取整个会话，此处的单租约置换检验适用于独立启动的租约。分片自身不含独立可核对的权重指纹。
+
+```sh
+python tests/native/baseline.py "$W" baseline/python-01.npz --lease 1
+python tests/native/compare_games.py --python baseline/*.npz --candidate native/*.npz --report games.json
+python tests/native/verify.py --weights "$W" --device cuda:0 --shards native/*.npz --repeats 2 --report learner.json
+```
+
+默认轮次为 1。若实际租约不同，用 `--round` 和 `--target` 指定租约值。对照默认要求两组提交的每手精度标记均为 float16。`--reference-precision` 和 `--precision` 可指定实际使用的精度。输入为解压后的 schema 3 NPZ。每次运行均读取原件，不消费分片。
+
+棋谱检验以整份租约为单位给两组重新分配标签。每份分别计平均盘长、盘长分布、先手负平胜、完整手比例、每盘核实和提交评估数、完整手策略熵、完整手根访问数、着法分布、完整手中的树内样本率、开局来源分布和每盘自愿结束次数。核实评估数取非终局展开、快速手和提升探测；提交评估数还含开局花费。策略熵单位为 nat，着法分布只计自对弈实际落子。每份报告保留自愿结束原始次数、每个线字段的范围和精度标记。象棋规则的自愿结束计数为零。
+
+标量效应量为候选组均值减参考组均值，分布效应量为总变差距离。长局和短局均保留，盘长区间边界为 30、60、90、120、180 手，开局来源按 schema 顺序。小样本穷举置换，其余默认做 9,999 次随机置换。12 个棋谱指标使用 Holm 校正，共用 0.025 的显著性水平。报告以参考组租约间标准差、双侧 Bonferroni 临界值和正态近似估计 80% 功效能检出的差及检出 3% 盘长差所需的每组份数。方差估不出时留空。未拒绝差异假设不能证明等效。
+
+学习机以 `check_level="high"` 逐份执行原版 `verify_games`，记录拒收原因、最大误差与容差之比、回放训练字段的范围、计功评估数与抽样树数。首遍按输入顺序累计 log_e 并重算 Hub 的报警量，重复抽查单列。两种秩统计直接记录原函数的返回值；所有重复样本给十分位计数，均匀性检验各取每个独立租约首遍的一个秩，以 10,000 次均匀抽样计算 KS 的 Monte Carlo p 值。两个秩检验共用其余 0.025 并作 Holm 校正。完局选择对均匀性的影响与生产文档相同。分开验证的独立租约报告可用 `verify.py --merge a.json b.json --report total.json` 合并；跨份去重需要按顺序在同一进程验证。
+
+命令返回 0 表示该次检验通过；推理的 `pytorch` 命令用于测量对照，`compare` 才执行相对门槛。小样本的检验力见输出中的 `mde80_pct_of_reference`。
+
+## 验收工具自身的对照
+
+```sh
+python -W error tests/native/controls.py --report controls.json
+```
+
+Mac CPU 上，固定种子短训一张 32 通道的小网络，使用仓库开局库的真实着法和评分。每组生成 16 份单盘棋谱，上限 32 手，每个完整手预算 8。两组独立 Python 对照检查误报。另生成三种完整对局，分别让快步偏向最小合法动作、将完整搜索预算减半、将快步温度从 0.25 提到 20。另三种修改作用在提交文件上，分别翻转搜索值符号、删除树内样本、提前一手结束。删减时同步更新数组长度和偏移，工具要求出现对应的数值或规则拒收原因。默认进程返回码同时覆盖对照通过和六种错误的检出。用 `--out` 可以保留原始棋谱。
+
+四根设备自查的误报率和故障检出使用真实权重。下例的 `cuda-output` 与 `new-fixture` 必须来自同一批输入。每组从 512 个局面中等概率抽四个不同局面，重用冻结的输出，再用这一组的 CPU 高低精度误差重新计算容差；共抽十万组。程序同时统计旧规则、新规则、单根有限超限和非有限立即失败。该比率描述这批局面的重采样，生产长期误报率还取决于真实局面分布。
+
+```sh
+python tests/native/inference.py pytorch --fixture new-fixture --device cpu --batch 4 \
+  --precision float16 --weights "$W" --out cpu-low
+python tests/native/device_trials.py --fixture new-fixture --cpu-low cpu-low --cuda cuda-output \
+  --weights "$W" --device cuda:0 --report device-trials.json
+```
