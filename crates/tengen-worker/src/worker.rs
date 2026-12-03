@@ -183,7 +183,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
-    let request = TaskLeaseRequest {
+    let mut request = TaskLeaseRequest {
+        exclude_runs: vec![],
         node_id: node_id.clone(),
         roles,
         games: games_filter,
@@ -275,21 +276,28 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let sampler = gpu_uuid.clone().map(|uuid|
             tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(), uuid))
         );
-        let result = crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
-            &client,
-            &cfg,
-            &node_id,
-            &driver,
-            &lease,
-            shutdown_rx.clone(),
-            if one || (opts.managed && crate::managed::due()) { None } else { Some(&request) },
-            None,
-        )).await;
+        // Older hubs can grant a run they were asked to skip. Return it without downloading again.
+        let already_excluded = request.exclude_runs.contains(&lease.run_id);
+        let result = if already_excluded {
+            Ok(TaskEnd::UnsupportedNetwork("Run previously excluded by this client".into()))
+        } else {
+            crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
+                &client,
+                &cfg,
+                &node_id,
+                &driver,
+                &lease,
+                shutdown_rx.clone(),
+                if one || (opts.managed && crate::managed::due()) { None } else { Some(&request) },
+                None,
+            )).await
+        };
         previous_end=Some(Instant::now());
         if let Some(h)=sampler { h.abort(); }
         let times=crate::telemetry::snapshot(&metrics);
         let (outcome,error)=match &result {
             Ok(TaskEnd::Completed(_))=>("completed",None), Ok(TaskEnd::Cancelled(s))=>("cancelled",Some(s.clone())),
+            Ok(TaskEnd::UnsupportedNetwork(s))=>("unsupported_network",Some(s.clone())),
             Ok(TaskEnd::Failed(e))|Err(e)=>("failed",Some(e.to_string())),
         };
         let (kind,round)=match &lease.payload {
@@ -317,6 +325,23 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     driver.discard_learning_session(run).await;
                 }
                 tracing::warn!(%reason,lease_id=%lease.lease_id,"Lease ended");
+            }
+            TaskEnd::UnsupportedNetwork(reason) => {
+                report_fail(&client, &cfg, &node_id, &lease.lease_id, "unsupported_network", Some(times)).await?;
+                if already_excluded {
+                    if one { break; }
+                    tokio::select! {
+                        _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
+                        _ = shutdown_rx.changed() => break,
+                    }
+                } else {
+                    tracing::warn!(run_id=%lease.run_id, %reason, "这条训练线使用了新的网络结构，请更新客户端。已交回任务，继续领取其他训练线。");
+                    if request.exclude_runs.len() == 100 {
+                        request.exclude_runs.remove(0);
+                    }
+                    request.exclude_runs.push(lease.run_id.clone());
+                }
+                continue;
             }
             TaskEnd::Failed(e) => {
                 if connection::fatal_hub_error(&e) {
@@ -355,6 +380,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
 pub(crate) enum TaskEnd {
     Completed(Option<TaskLeaseResponse>),
     Failed(anyhow::Error),
+    UnsupportedNetwork(String),
     Cancelled(String),
 }
 
@@ -381,6 +407,7 @@ pub(crate) async fn run_leased_task(
     let report = tokio::select! {
         result = execute => match result {
             Ok(report) => report,
+            Err(e) if e.is::<tengen_infer::UnsupportedNetwork>() => return Ok(TaskEnd::UnsupportedNetwork(e.to_string())),
             Err(e) => return Ok(TaskEnd::Failed(e)),
         },
         ended = &mut renewal => return Ok(TaskEnd::Cancelled(ended?)),

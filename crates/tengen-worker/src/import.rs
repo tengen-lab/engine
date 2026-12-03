@@ -86,7 +86,7 @@ pub async fn command(
     let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
     let result = match result {
         Ok(TaskEnd::Completed(_)) => Ok(()),
-        Ok(TaskEnd::Cancelled(s)) => Err(anyhow!(s)),
+        Ok(TaskEnd::Cancelled(s) | TaskEnd::UnsupportedNetwork(s)) => Err(anyhow!(s)),
         Ok(TaskEnd::Failed(e)) | Err(e) => Err(e),
     };
     let timings = telemetry::snapshot(&stats);

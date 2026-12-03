@@ -247,6 +247,8 @@ pub struct LiveSession {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskLeaseRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_runs: Vec<String>,
     pub live_sessions: Vec<LiveSession>,
     pub node_id: String,
     pub roles: Vec<WorkerRole>,

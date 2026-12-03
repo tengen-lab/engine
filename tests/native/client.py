@@ -43,14 +43,17 @@ class Hub(storage_flow.Hub):
             )
         elif route == "lease":
             s.lease_request = data
+            task, lease_id = s.task, s.lease_id
+            if s.unsupported_task and "future-network" not in data.get("exclude_runs", []):
+                task, lease_id = s.unsupported_task, "unsupported-lease"
             self.send_json(
                 dict(
                     lease=dict(
-                        lease_id=s.lease_id,
-                        run_id="native-reference",
+                        lease_id=lease_id,
+                        run_id=task["run"]["id"],
                         expires_at=s.expires,
                         heartbeat_interval_sec=30,
-                        payload=s.task,
+                        payload=task,
                     ),
                     retry_after_sec=1,
                     reason=None,
@@ -72,6 +75,11 @@ class Hub(storage_flow.Hub):
         elif route == "heartbeat":
             self.send_json(dict(ok=True, cancel=False, expires_at=s.expires))
         elif route == "fail":
+            if s.unsupported_task and self.path.endswith("/unsupported-lease/fail"):
+                s.returned.append(data["error"])
+                if s.returned == ["unsupported_network"]:
+                    self.send_json(dict(ok=True))
+                    return
             s.fail = data
             self.send_json(dict(ok=True))
         else:
@@ -124,6 +132,10 @@ def main():
     p.add_argument("--weights", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--lease", type=int, required=True)
+    p.add_argument(
+        "--check-unsupported", action="store_true",
+        help="offer an unknown network first and require the client to return it and finish the supported run",
+    )
     p.add_argument("--target", type=int, default=150000)
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
@@ -184,6 +196,23 @@ def main():
             target_evals=a.target,
             model_download=artifact,
         )
+        hub.unsupported_task, hub.returned = None, []
+        if a.check_unsupported:
+            header = json.dumps({"__metadata__": {
+                "format": "tengen-actor-1", "arm": "future", "game": "xiangqi",
+                "config": json.dumps({"arch": "future", "value_bins": 3}),
+            }}).encode()
+            header += b" " * (-len(header) % 8)
+            content = len(header).to_bytes(8, "little") + header
+            future = subprocess.check_output(["zstd", "-q", "-c"], input=content[::2] + content[1::2])
+            hub.objects["/future"] = future
+            hub.unsupported_task = dict(
+                hub.task, run=dict(run, id="future-network", arm="future"),
+                model_download=dict(
+                    artifact, url=hub.url + "/future",
+                    sha256=hashlib.sha256(future).hexdigest(), size_bytes=len(future),
+                ),
+            )
         hub.complete, hub.fail, hub.capabilities, hub.lease_request = (
             None,
             None,
@@ -212,6 +241,7 @@ def main():
                     str(a.binary.resolve()),
                     "--config",
                     str(cfg),
+                    *(["--python", str(temp / "missing-python")] if a.check_unsupported else []),
                     "join",
                     "--driver",
                     "native",
@@ -221,6 +251,7 @@ def main():
                     "cuda:0",
                     "--once",
                 ],
+                timeout=120 if a.check_unsupported else None,
                 cwd=ROOT,
                 env=dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1"),
             )
@@ -235,6 +266,10 @@ def main():
             lease_roles=(hub.lease_request or {}).get("roles"),
             weights_sha256=hashlib.sha256(raw).hexdigest(),
         )
+        if a.check_unsupported:
+            details.update(returned=hub.returned, exclude_runs=(hub.lease_request or {}).get("exclude_runs"))
+            if details["returned"] != ["unsupported_network"] or details["exclude_runs"] != ["future-network"]:
+                raise ValueError(f"Unexpected network compatibility handling: {details}")
         a.report.write_text(json.dumps(details, indent=2) + "\n")
         if result.returncode or hub.fail or not hub.complete or len(hub.puts) != 1:
             raise SystemExit(

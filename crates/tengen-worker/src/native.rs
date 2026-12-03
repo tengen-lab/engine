@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fmt, fs::File, io::Read, path::Path, sync::Arc, time::Instant};
-use tengen_infer::{Backend, DeviceInfo, Inference, Precision};
+use tengen_infer::{Backend, DeviceInfo, Inference, Precision, UnsupportedNetwork};
 use tengen_protocol::{TaskLease, TaskPayload};
 use tengen_selfplay::{play, RegretPool, Task};
 use tokio::sync::{watch, Mutex};
@@ -98,8 +98,23 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
     );
     let cfg: Value =
         serde_json::from_str(meta["config"].as_str().context("Missing actor config")?)?;
-    let expected = json!({
-        "arch":"u_dw_ray", "value_bins":3, "replay_window_enabled":true, "p_full_mode":"uniform",
+    let arch = cfg["arch"]
+        .as_str()
+        .context("Missing network architecture")?;
+    ensure!(
+        arch == "u_dw_ray",
+        UnsupportedNetwork(format!("Unsupported actor architecture {arch}"))
+    );
+    let bins = cfg["value_bins"]
+        .as_u64()
+        .context("Missing network value_bins")?;
+    ensure!(
+        bins == 3,
+        UnsupportedNetwork(format!(
+            "Unsupported actor architecture {arch} with value_bins={bins}"
+        ))
+    );
+    let expected = json!({ "replay_window_enabled":true, "p_full_mode":"uniform",
         "p_full_search":0.25,"n_evals_fast":1,"max_considered_actions":16,"c_visit":50.,"c_scale":1.,
         "use_proof_bounds":true,"use_dag":false,"intra_tree_policy":true,"intra_tree_min_visits":2,"intra_scale_mode":"prop",
         "tau_play_start":0.25,"tau_play_end":0.25,"fast_move_temp_early":0.,"fast_move_temp_end":0.,
@@ -258,19 +273,25 @@ impl Session {
             .as_deref()
             .context("Missing actor digest")?;
         let load = crate::telemetry::timer("load_model");
-        if let Some((_, current, model)) = self.model.as_mut().filter(|(arm, _, _)| arm == &run.arm)
-        {
-            if current != digest {
-                if let Err(error) = model.load(weights) {
-                    self.model = None;
-                    return Err(error);
+        if let Some((arm, current, model)) = self.model.as_mut() {
+            if arm != &run.arm {
+                self.model = None;
+            } else if current != digest {
+                match model.load(weights) {
+                    Ok(()) => *current = digest.to_owned(),
+                    Err(e) if e.is::<tengen_infer::NetworkChanged>() => self.model = None,
+                    Err(e) => {
+                        self.model = None;
+                        return Err(e);
+                    }
                 }
-                *current = digest.to_owned();
             }
-        } else {
-            self.model = None;
-            let model = tengen_infer::open(backend, index, weights)
-                .map_err(|e| Unsupported(format!("Cannot initialize {}: {e:#}", name(backend))))?;
+        }
+        if self.model.is_none() {
+            let model = tengen_infer::open(backend, index, weights).map_err(|e| {
+                let message = format!("Cannot initialize {}: {e:#}", name(backend));
+                e.context(Unsupported(message))
+            })?;
             self.model = Some((run.arm.clone(), digest.to_owned(), model));
         }
         drop(load);

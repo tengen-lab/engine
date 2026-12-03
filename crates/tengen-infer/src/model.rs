@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::path::Path;
 use tengen_games::xiangqi::{COLS, N_ACTIONS, N_CELLS, ROWS};
 
-use crate::{Batch, Output, Precision};
+use crate::{Batch, Output, Precision, UnsupportedNetwork};
 
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Config {
@@ -270,10 +270,7 @@ impl Builder<'_> {
         let max = self.model.config.edge_dist_k;
         let token = self.weight("token_emb.weight", &[15, d])?;
         let regs = self.tensors.tensor("registers")?.shape().to_vec();
-        ensure!(
-            regs.len() == 3 && regs[1] <= 16,
-            "invalid register shape {regs:?}"
-        );
+        ensure!(regs.len() == 3, "invalid register shape {regs:?}");
         let rows = 1 + N_CELLS + regs[1];
         let pos = self.parameter(Parameter::Position {
             d,
@@ -466,14 +463,14 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
         if let Some(actual) = raw.get(key).filter(|v| !v.is_null()) {
             ensure!(
                 actual == &expected,
-                "unsupported {key}={actual} (expected {expected})"
+                UnsupportedNetwork(format!("unsupported {key}={actual} (expected {expected})"))
             );
         }
     }
     if let Some(v) = raw.get("rule_cond_modes").filter(|v| !v.is_null()) {
         ensure!(
             matches!(v.as_u64(), Some(0 | 1)),
-            "unsupported rule_cond_modes={v} (expected 0 or 1)"
+            UnsupportedNetwork(format!("unsupported rule_cond_modes={v} (expected 0 or 1)"))
         );
     }
     for (key, base) in [
@@ -483,23 +480,30 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
         if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
             ensure!(
                 Some(v) == raw.get(base),
-                "unsupported {key}={v} (expected {base}={})",
-                raw[base]
+                UnsupportedNetwork(format!(
+                    "unsupported {key}={v} (expected {base}={})",
+                    raw[base]
+                ))
             );
         }
     }
     let tensors = SafeTensors::deserialize(bytes)?;
+    let stored = tensors
+        .tensor("registers")?
+        .shape()
+        .get(1)
+        .copied()
+        .context("invalid registers shape")?;
     if let Some(v) = raw.get("n_registers").filter(|v| !v.is_null()) {
-        let stored = tensors
-            .tensor("registers")
-            .ok()
-            .and_then(|t| t.shape().get(1).copied());
         ensure!(
-            v.as_u64()
-                .is_some_and(|n| n <= 16 && Some(n as usize) == stored),
-            "unsupported n_registers={v} (must match the registers tensor, up to 16)"
+            v.as_u64().and_then(|n| usize::try_from(n).ok()) == Some(stored),
+            "n_registers={v} differs from the registers tensor"
         );
     }
+    ensure!(
+        stored <= 16,
+        UnsupportedNetwork(format!("unsupported n_registers={stored}, maximum is 16"))
+    );
     let cfg: Config = serde_json::from_value(raw)?;
     ensure!(
         meta.get("arm").is_some_and(|s| !s.is_empty()),
@@ -531,10 +535,7 @@ impl Model {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
         let (cfg, tensors) = read_checkpoint(&bytes)?;
-        ensure!(
-            cfg == self.config,
-            "new weights use a different network specification"
-        );
+        ensure!(cfg == self.config, crate::NetworkChanged);
         let mut weights = Vec::new();
         for param in &self.parameters {
             param.append(&tensors, self.precision, self.angle_precision, &mut weights)?;
@@ -546,19 +547,33 @@ impl Model {
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
         let (cfg, tensors) = read_checkpoint(&bytes)?;
         ensure!(
-            (1..=32).contains(&cfg.n_outer_override) && cfg.depth == 3 * cfg.n_outer_override,
+            cfg.n_outer_override > 0 && cfg.depth > 0,
             "invalid depth or n_outer_override"
         );
         ensure!(
-            (1..=2048).contains(&cfg.d_model)
-                && (1..=2048).contains(&cfg.d_inner_override)
-                && (1..=8192).contains(&cfg.ffn_hidden_override)
-                && cfg.edge_dist_k <= 90,
-            "invalid d_model, d_inner_override, ffn_hidden_override or edge_dist_k"
+            cfg.n_outer_override <= 32 && cfg.depth == 3 * cfg.n_outer_override,
+            UnsupportedNetwork(format!(
+                "unsupported depth={} with n_outer_override={}",
+                cfg.depth, cfg.n_outer_override
+            ))
         );
         ensure!(
-            (1..=64).contains(&cfg.n_heads) && cfg.d_inner_override % (2 * cfg.n_heads) == 0,
-            "invalid n_heads for d_inner_override"
+            cfg.d_model > 0
+                && cfg.d_inner_override > 0
+                && cfg.ffn_hidden_override > 0
+                && cfg.n_heads > 0,
+            "invalid zero network dimension"
+        );
+        ensure!(
+            cfg.d_model <= 2048 && cfg.d_inner_override <= 2048 && cfg.ffn_hidden_override <= 8192 && cfg.edge_dist_k <= 90,
+            UnsupportedNetwork(format!("unsupported network dimensions: d_model={}, d_inner_override={}, ffn_hidden_override={}, edge_dist_k={}", cfg.d_model, cfg.d_inner_override, cfg.ffn_hidden_override, cfg.edge_dist_k))
+        );
+        ensure!(
+            cfg.n_heads <= 64 && cfg.d_inner_override % (2 * cfg.n_heads) == 0,
+            UnsupportedNetwork(format!(
+                "unsupported n_heads={} for d_inner_override={}",
+                cfg.n_heads, cfg.d_inner_override
+            ))
         );
         let mut builder = Builder {
             tensors,

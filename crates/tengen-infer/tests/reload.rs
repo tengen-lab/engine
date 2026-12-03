@@ -120,10 +120,18 @@ fn failed_weight_update_preserves_the_last_complete_model() -> Result<()> {
     fixture(&path, 0, true, json!({}))?;
     let err = engine.load(&path).unwrap_err();
     assert!(err.to_string().contains("move_k.bias"));
+    assert!(!err.is::<tengen_infer::UnsupportedNetwork>());
     let after = engine.run(&batch, 1.)?;
     assert_eq!(after.value, next.value);
     assert_eq!(after.draw, next.draw);
     assert_eq!(after.log_pi, next.log_pi);
+
+    fixture(&path, 0, false, json!({"cond_start_layer": 2}))?;
+    assert!(engine
+        .load(&path)
+        .unwrap_err()
+        .is::<tengen_infer::NetworkChanged>());
+    reference(&path, Precision::Float32)?;
     Ok(())
 }
 
@@ -188,13 +196,15 @@ fn declared_network_semantics_must_match_the_actor_graph() -> Result<()> {
         ("static_decay", json!(true)),
     ] {
         fixture(&path, 0, false, json!({field: value.clone()}))?;
-        for msg in [
-            model.load(&path).unwrap_err().to_string(),
-            reference(&path, Precision::Float32)
-                .err()
-                .unwrap()
-                .to_string(),
+        for error in [
+            model.load(&path).unwrap_err(),
+            reference(&path, Precision::Float32).err().unwrap(),
         ] {
+            assert_eq!(
+                error.is::<tengen_infer::UnsupportedNetwork>(),
+                field != "n_registers"
+            );
+            let msg = error.to_string();
             assert!(
                 msg.contains(field) && msg.contains(&value.to_string()),
                 "{msg}"

@@ -6,6 +6,26 @@ mod model;
 use anyhow::{bail, ensure, Result};
 use std::path::Path;
 
+/// The declared network uses an architecture or operation this backend cannot evaluate.
+#[derive(Debug)]
+pub struct UnsupportedNetwork(pub String);
+
+impl std::fmt::Display for UnsupportedNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for UnsupportedNetwork {}
+
+#[derive(Debug)]
+pub struct NetworkChanged;
+impl std::fmt::Display for NetworkChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("new weights use a different network specification")
+    }
+}
+impl std::error::Error for NetworkChanged {}
+
 pub struct Batch<'a> {
     pub n: usize,
     pub tokens: &'a [u8],

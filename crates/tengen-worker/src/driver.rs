@@ -355,6 +355,10 @@ impl RuntimeDriver for NetworkDriver {
         let native = if let Some(actor) = &self.native {
             match actor.execute(lease,&self.node_id,&model_path,&shard_out,work_dir,progress).await {
                 Ok(data) => Some(data),
+                Err(e) if self.engine_dir.is_some() && e.is::<tengen_infer::UnsupportedNetwork>() => {
+                    tracing::info!(run_id=%run.id, reason=%e, "这条训练线使用了新的网络结构，已改用 Python 下棋。请更新客户端以使用原生推理。");
+                    None
+                }
                 Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
                     tracing::info!(reason=%e, "Using Python for this self-play lease");
                     None

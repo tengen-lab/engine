@@ -271,7 +271,7 @@ fn require_supported(m: &Model) -> Result<()> {
         if let Op::Attention { heads } = n.op {
             ensure!(
                 n.cols / heads == 32,
-                "CUDA attention requires a 32-channel head"
+                crate::UnsupportedNetwork("CUDA attention requires a 32-channel head".into())
             );
         }
     }
