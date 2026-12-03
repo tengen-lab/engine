@@ -10,3 +10,6 @@
 | 9 路围棋开局和外部评测 | 固定种子 2039 生成合法着法。档位表记录外置 [KataGo](https://github.com/lightvector/KataGo) 的权重文件名和指纹。 | KataGo 源码主要采用 MIT，例外与依赖见其 [LICENSE](https://github.com/lightvector/KataGo/blob/master/LICENSE)。权重按各自下载来源授权。 |
 
 上述评测引擎、网络权重和规则图像均由部署者单独取得。运行时由 [uv](https://github.com/astral-sh/uv)（MIT 或 Apache-2.0）安装 CPython（PSF）、[NumPy](https://numpy.org/doc/stable/license.html)（BSD-3-Clause 及随包许可）和 [PyTorch](https://github.com/pytorch/pytorch/blob/main/LICENSE)（BSD 风格及随包许可）。CUDA 轮子的 NVIDIA 组件按各组件所附条款使用。依赖安装保留其发行包的授权文件。Rust 依赖的精确版本和校验和在 Cargo.lock，其各自的许可由对应 crate 的包元数据和许可证文件给出。
+
+
+发布版附带上游的 CPython standalone 原始归档，保留其中的 Python 和捆绑组件许可。CUDA 环境从锁定的 ziglang 轮子安装 Zig 和随附工具链。无显卡测试提取 NVIDIA 官方开发包中的链接桩，发布包不分发该桩。[CPython 独立构建许可](https://gregoryszorc.com/docs/python-build-standalone/main/overview.html#licensing) [Zig 许可](https://github.com/ziglang/zig/blob/0.13.0/LICENSE)

@@ -7,6 +7,7 @@ mod driver;
 mod engines;
 mod executor;
 mod import;
+mod install_download;
 mod managed;
 mod npy_npz;
 mod telemetry;
@@ -174,7 +175,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Commands::PrepareRuntime { slot, device } => managed::prepare_runtime(&slot, &device),
+        Commands::PrepareRuntime { slot, device } => managed::prepare_runtime(&slot, &device).await,
         Commands::VerifyInstall => managed::verify_install().await,
         Commands::ReleaseInfo => {
             println!("{} {}", managed::built(), config::client_version());
@@ -198,7 +199,7 @@ async fn main() -> Result<()> {
                 let (root, _active) = managed::hold_active()?;
                 let res = import::command(
                     &cfg_path,
-                    root.join("venv/bin/python")
+                    root.join("run-python")
                         .to_str()
                         .context("Non-UTF8 install path")?,
                     &cli.engines,
@@ -279,7 +280,7 @@ async fn main() -> Result<()> {
                 if with_engine {
                     engine_dir = Some(slot.join("engine"));
                     interpreter = slot
-                        .join("venv/bin/python")
+                        .join("run-python")
                         .to_str()
                         .context("Non-UTF8 install path")?
                         .into();

@@ -66,6 +66,8 @@ def container_test(root, official, os_name, image, driver):
             test,
             "-v",
             f"{official}:/official:ro",
+            "-v",
+            f"{HERE}:/test:ro",
             "--tmpfs",
             "/scarce:rw,exec,mode=1777,size=1m",
             "-e",
@@ -87,7 +89,7 @@ def container_test(root, official, os_name, image, driver):
                 user="0",
             )
         inside(
-            'for x in python python3 rustc cargo cc gcc nvcc; do ! command -v "$x" || exit 1; done'
+            'for x in python python3 rustc cargo cc gcc clang ld nvcc; do ! command -v "$x" || exit 1; done'
         )
         version = json.loads((official / "manifest.json").read_bytes())
         assert (
@@ -128,6 +130,8 @@ def container_test(root, official, os_name, image, driver):
             f"first game finished at {elapsed:.2f}s ({size} external bytes)",
             flush=True,
         )
+        if driver == "pytorch":
+            inside("sh /test/verify_launcher.sh")
         inside(install)
         running = 'readlink "$HOME/.local/share/tengen/current"'
         old = inside(running)
