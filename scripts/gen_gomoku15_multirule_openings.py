@@ -17,6 +17,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import pgrm_core  # noqa: E402
+from minimax_flow.external_binaries import engine_binary
 from minimax_flow.games import GAMES  # noqa: E402
 from minimax_flow.gomoku_multirule import RULE_FREESTYLE, RULE_NAMES, RULE_RENJU, RULE_STANDARD  # noqa: E402
 from minimax_flow.gomoku_opening import OpeningRule, canonical_rif_openings, legal_opening_candidates  # noqa: E402
@@ -135,7 +136,7 @@ def build_taraguchi_like_openings(rule: int, count: int, seed: int) -> list[list
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rapfi-bin", default="/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2")
+    ap.add_argument("--rapfi-bin", default=str(engine_binary("rapfi")))
     args = ap.parse_args()
     rapfi_bin = Path(args.rapfi_bin).expanduser().resolve()
     if not rapfi_bin.exists():

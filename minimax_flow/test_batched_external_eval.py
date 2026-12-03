@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 from minimax_flow.backbone_v2 import ChannelSplitDiffRay2D, PackedTwoStateRayScan2D  # noqa: E402
 from minimax_flow.batched_external_eval import (  # noqa: E402
     play_paired_pikafish_openings_batched,
@@ -285,17 +286,7 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
         self.assertEqual(len(partial_closed), 1)
 
         # Real Pikafish UCI binary parity when installed
-        pf_bin = next(
-            (
-                p
-                for p in (
-                    Path("/home/user/tengen-pgrm/engines/pikafish/src/pikafish"),
-                    Path("/home/user/tengen-pgrm/engines/pikafish/src/pikafish"),
-                )
-                if p.exists()
-            ),
-            Path("/home/user/tengen-pgrm/engines/pikafish/src/pikafish"),
-        )
+        pf_bin = engine_binary("pikafish")
         if pf_bin.exists():
             from minimax_flow.xiangqi_external import PikafishUCIPlayer
 
@@ -448,17 +439,7 @@ class TestBatchedExternalEvalAndRay2(unittest.TestCase):
         self.assertEqual(len(turn_err_closed), 3)
 
         # Real Rapfi Gomocup binary parity when installed
-        rp_bin = next(
-            (
-                p
-                for p in (
-                    Path("/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2"),
-                    Path("/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2"),
-                )
-                if p.exists()
-            ),
-            Path("/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2"),
-        )
+        rp_bin = engine_binary("rapfi")
         if rp_bin.exists():
             from minimax_flow.gomoku_external import RapfiGomocupPlayer
 

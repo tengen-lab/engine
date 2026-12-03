@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 import minimax_flow.games  # noqa: F401
 from minimax_flow.xiangqi import XiangqiGame  # noqa: E402
 from minimax_flow.xiangqi_external import PikafishUCIPlayer  # noqa: E402
@@ -38,7 +39,7 @@ def _canon_state_z2(game: XiangqiGame, st: bytes) -> tuple[int, tuple[int, ...]]
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pikafish-bin", default="/home/user/tengen-pgrm/engines/pikafish/src/pikafish")
+    ap.add_argument("--pikafish-bin", default=str(engine_binary("pikafish")))
     ap.add_argument("--eval-nodes", type=int, default=400)
     ap.add_argument("--cp-bound", type=int, default=80)
     ap.add_argument("--n-eval", type=int, default=50)

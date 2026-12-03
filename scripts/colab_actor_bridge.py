@@ -79,7 +79,7 @@ class ColabSpec:
 class ColabClient:
     """Stateless HTTPS Jupyter `/api/contents/` client with automatic proxy token refresh and chunked uploads."""
 
-    def __init__(self, spec: ColabSpec, *, colab_bin: str = "/path/to/engine") -> None:
+    def __init__(self, spec: ColabSpec, *, colab_bin: str = "colab") -> None:
         self.spec = spec
         self.colab_bin = str(colab_bin)
         self._known_dirs: set[str] = set()
@@ -737,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-dir", type=Path, default=None)
     ap.add_argument("--status-file", type=Path, default=None)
     ap.add_argument("--once", action="store_true")
-    ap.add_argument("--colab-bin", default="/path/to/engine")
+    ap.add_argument("--colab-bin", default="colab")
     ap.add_argument("--stop-sentinel", type=Path, default=None)
     args = ap.parse_args(argv)
 

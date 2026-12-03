@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 import minimax_flow.games  # noqa: F401
 from minimax_flow.games import GAMES
 from minimax_flow.gomoku_external import RapfiGomocupPlayer, play_paired_rapfi_multirule
@@ -909,7 +910,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--milestone", type=int, default=0)
     ap.add_argument("--our-eval-m", type=int, default=64)
     ap.add_argument("--ladder-eval-m", type=int, default=32)
-    ap.add_argument("--rapfi-bin", default="/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2")
+    ap.add_argument("--rapfi-bin", default=str(engine_binary("rapfi")))
     ap.add_argument("--rapfi-nodes", default="64,256,1024")
     ap.add_argument("--rapfi-pairs", type=int, default=20)
     ap.add_argument("--rapfi-weights", choices=["auto", "raw", "swa"], default="raw")

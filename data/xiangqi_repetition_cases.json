@@ -1,0 +1,613 @@
+{
+  "rule_reference": "https://www.pikafish.com/rule.html",
+  "cases": [
+    {
+      "id": 1,
+      "fen": "2ba1k3/4a4/4b4/9/9/2r6/4C4/2NA2C2/9/4K4 b - - 0 1",
+      "moves": [
+        "c4e4",
+        "d2e1",
+        "e4c4",
+        "e1d2",
+        "c4e4",
+        "d2e1",
+        "e4c4",
+        "e1d2"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 2,
+      "fen": "3ak4/9/9/9/9/3r5/4c4/R3B4/4A4/2B1KA3 b - - 0 1",
+      "moves": [
+        "d4c4",
+        "e0d0",
+        "c4d4",
+        "d0e0",
+        "d4c4",
+        "e0d0",
+        "c4d4",
+        "d0e0"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 3,
+      "fen": "1r2k4/9/7r1/1C7/9/9/9/4B4/4A4/1R1K1AB2 b - - 0 1",
+      "moves": [
+        "h7h6",
+        "b6b7",
+        "h6h7",
+        "b7b6",
+        "h7h6",
+        "b6b7",
+        "h6h7",
+        "b7b6"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 4,
+      "fen": "5k3/9/9/9/2p6/2r6/C8/N2NB4/9/C3K4 b - - 0 1",
+      "moves": [
+        "c4a4",
+        "a3d3",
+        "a4c4",
+        "d3a3",
+        "c4a4",
+        "a3d3",
+        "a4c4",
+        "d3a3"
+      ],
+      "expected_result": "red_loses"
+    },
+    {
+      "id": 5,
+      "fen": "4k4/9/9/9/9/8C/4cCc1P/9/9/3K5 b - - 0 1",
+      "moves": [
+        "g3g4",
+        "f3f4",
+        "g4g3",
+        "f4f3",
+        "g3g4",
+        "f3f4",
+        "g4g3",
+        "f4f3"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 6,
+      "fen": "6P2/5k3/4b4/9/5c3/9/9/9/9/3K5 b - - 0 1",
+      "moves": [
+        "f8e8",
+        "g9f9",
+        "e8f8",
+        "f9g9",
+        "f8e8",
+        "g9f9",
+        "e8f8",
+        "f9g9"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 7,
+      "fen": "5k3/cc7/r8/9/9/9/1C7/B3R4/4A4/2BK1A3 b - - 0 1",
+      "moves": [
+        "a7b7",
+        "b3a3",
+        "b7a7",
+        "a3b3",
+        "a7b7",
+        "b3a3",
+        "b7a7",
+        "a3b3"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 8,
+      "fen": "4k4/9/9/4c4/9/9/4p4/1r7/4C4/3RK4 b - - 0 1",
+      "moves": [
+        "b2b1",
+        "e1e2",
+        "b1b2",
+        "e2e1",
+        "b2b1",
+        "e1e2",
+        "b1b2",
+        "e2e1"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 9,
+      "fen": "9/4k4/4c4/9/9/C1r5p/P3R4/4B4/9/4K1B2 b - - 0 1",
+      "moves": [
+        "c4c3",
+        "e3e4",
+        "c3c4",
+        "e4e3",
+        "c4c3",
+        "e3e4",
+        "c3c4",
+        "e4e3"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 10,
+      "fen": "4ck3/4a4/9/9/9/9/9/3AC1C2/3RKR3/9 b - - 0 1",
+      "moves": [
+        "e8f7",
+        "e2f2",
+        "f7e8",
+        "f2e2",
+        "e8f7",
+        "e2f2",
+        "f7e8",
+        "f2e2"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 11,
+      "fen": "2b1k4/9/4c4/4R4/9/4c4/9/9/9/4K4 b - - 0 1",
+      "moves": [
+        "e4d4",
+        "e6d6",
+        "d4e4",
+        "d6e6",
+        "e4d4",
+        "e6d6",
+        "d4e4",
+        "d6e6"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 12,
+      "fen": "2n1k4/2R6/9/9/9/9/9/9/6r2/5K3 b - - 0 1",
+      "moves": [
+        "g1g0",
+        "f0f1",
+        "g0g1",
+        "f1f0",
+        "g1g0",
+        "f0f1",
+        "g0g1",
+        "f1f0"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 13,
+      "fen": "1Cb1rk3/6P2/9/9/9/9/9/9/9/3K5 b - - 0 1",
+      "moves": [
+        "e9d9",
+        "d0e0",
+        "d9e9",
+        "e0d0",
+        "e9d9",
+        "d0e0",
+        "d9e9",
+        "e0d0"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 14,
+      "fen": "4k4/9/4b4/9/6r2/4N4/9/B8/4A4/2BK1A3 b - - 0 1",
+      "moves": [
+        "g5g4",
+        "e4f6",
+        "g4f4",
+        "f6h5",
+        "f4f5",
+        "h5g3",
+        "f5g5",
+        "g3e4",
+        "g5g4",
+        "e4f6",
+        "g4f4",
+        "f6h5",
+        "f4f5",
+        "h5g3",
+        "f5g5",
+        "g3e4"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 15,
+      "fen": "4k4/9/4b4/9/6r2/4N4/9/B8/4A4/2BK1A3 b - - 0 1",
+      "moves": [
+        "g5g4",
+        "e4f6",
+        "g4f4",
+        "f6h5",
+        "f4f5",
+        "h5g3",
+        "f5g5",
+        "g3e4",
+        "g5g4",
+        "e4f6",
+        "g4g6",
+        "f6e4",
+        "g6g4"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 16,
+      "fen": "9/3k5/3a5/3P5/9/9/4R4/9/4K4/2r6 b - - 0 1",
+      "moves": [
+        "c0c1",
+        "e1e0",
+        "c1d1",
+        "d6c6",
+        "d1c1",
+        "c6d6",
+        "c1c0",
+        "e0e1",
+        "c0c1",
+        "e1e0"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 17,
+      "fen": "3k5/9/4b4/9/4c4/6B2/6R2/9/4K1n2/9 b - - 0 1",
+      "moves": [
+        "e5g5",
+        "g4e2",
+        "g1i2",
+        "g3i3",
+        "g5e5",
+        "e2g4",
+        "i2g1",
+        "i3g3",
+        "e5g5",
+        "g4e2",
+        "g1i2",
+        "g3i3",
+        "g5e5",
+        "e2g4",
+        "i2g1",
+        "i3g3"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 18,
+      "fen": "4k4/9/9/9/2p6/4n4/2C1n2C1/4N4/9/4K4 b - - 0 1",
+      "moves": [
+        "e3c4",
+        "e2g3",
+        "c4e3",
+        "g3e2",
+        "e3c4",
+        "e2g3",
+        "c4e3",
+        "g3e2"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 19,
+      "fen": "4k4/9/9/9/2p6/4n4/2R1n2C1/4N4/9/4K4 b - - 0 1",
+      "moves": [
+        "e3c4",
+        "e2g3",
+        "c4e3",
+        "g3e2",
+        "e3c4",
+        "e2g3",
+        "c4e3",
+        "g3e2"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 20,
+      "fen": "9/3c5/3a1k3/9/4R4/6B2/9/4B4/4K4/6r2 b - - 0 1",
+      "moves": [
+        "d8e8",
+        "e1d1",
+        "e8d8",
+        "d1e1",
+        "d8e8",
+        "e1d1",
+        "e8d8",
+        "d1e1"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 21,
+      "fen": "4k1C1C/1r7/5n3/9/9/9/9/4BA3/4A4/2B2K3 b - - 0 1",
+      "moves": [
+        "e9e8",
+        "g9g8",
+        "e8e9",
+        "g8g9",
+        "e9e8",
+        "g9g8",
+        "e8e9",
+        "g8g9"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 22,
+      "fen": "3k1a3/3ca4/9/4N4/9/3R5/9/9/9/5K3 b - - 0 1",
+      "moves": [
+        "d8d7",
+        "e6f8",
+        "d7d8",
+        "f8e6",
+        "d8d7",
+        "e6f8",
+        "d7d8",
+        "f8e6"
+      ],
+      "expected_result": "red_loses"
+    },
+    {
+      "id": 23,
+      "fen": "4kr1RC/9/3cb4/9/7n1/9/6n2/9/9/3K5 b - - 0 1",
+      "moves": [
+        "h5g7",
+        "h9g9",
+        "g7h5",
+        "g9h9",
+        "h5g7",
+        "h9g9",
+        "g7h5",
+        "g9h9"
+      ],
+      "expected_result": "red_loses"
+    },
+    {
+      "id": 24,
+      "fen": "4k4/4a4/4bn3/5R3/4C4/9/9/9/9/3K5 b - - 0 1",
+      "moves": [
+        "e9f9",
+        "e5f5",
+        "f9e9",
+        "f5e5",
+        "e9f9",
+        "e5f5",
+        "f9e9",
+        "f5e5"
+      ],
+      "expected_result": "red_loses"
+    },
+    {
+      "id": 25,
+      "fen": "4ka3/2Nr2RC1/9/9/9/9/9/9/9/5K3 b - - 0 1",
+      "moves": [
+        "f9e8",
+        "g8g9",
+        "e8f9",
+        "g9g8",
+        "f9e8",
+        "g8g9",
+        "e8f9",
+        "g9g8"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 26,
+      "fen": "4ka3/2Nr2RC1/9/9/9/9/9/9/9/5K3 b - - 0 1",
+      "moves": [
+        "f9e8",
+        "g8g7",
+        "e8f9",
+        "g7g8",
+        "f9e8",
+        "g8g7",
+        "e8f9",
+        "g7g8"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 27,
+      "fen": "4ka3/1Nr3RC1/9/9/9/9/9/9/9/5K3 b - - 0 1",
+      "moves": [
+        "f9e8",
+        "g8g7",
+        "e8f9",
+        "g7g8",
+        "f9e8",
+        "g8g7",
+        "e8f9",
+        "g7g8"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 28,
+      "fen": "3k5/9/3a5/6R2/6c2/6R2/6c2/5A3/9/5K3 b - - 0 1",
+      "moves": [
+        "g5f5",
+        "g4f4",
+        "f5g5",
+        "f4g4",
+        "g5f5",
+        "g4f4",
+        "f5g5",
+        "f4g4"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 29,
+      "fen": "3k5/9/3a5/6R2/6c2/6R2/6c2/5A3/9/5K3 b - - 0 1",
+      "moves": [
+        "g5e5",
+        "g4e4",
+        "e5g5",
+        "e4g4",
+        "g5e5",
+        "g4e4",
+        "e5g5",
+        "e4g4"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 30,
+      "fen": "3k5/9/3a2n2/6R2/6c2/6R2/6c2/5A3/9/5K3 b - - 0 1",
+      "moves": [
+        "g5e5",
+        "g4e4",
+        "e5g5",
+        "e4g4",
+        "g5e5",
+        "g4e4",
+        "e5g5",
+        "e4g4"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 31,
+      "fen": "3ak4/4a4/9/4rC3/9/9/9/5r3/3KC4/5R3 b - - 0 1",
+      "moves": [
+        "e9f9",
+        "e1f1",
+        "f9e9",
+        "f1e1",
+        "e9f9",
+        "e1f1",
+        "f9e9",
+        "f1e1"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 32,
+      "fen": "4k4/9/9/9/4P4/9/9/9/4A4/4KArcR b - - 0 1",
+      "moves": [
+        "e9f9",
+        "e5f5",
+        "f9e9",
+        "f5e5",
+        "e9f9",
+        "e5f5",
+        "f9e9",
+        "f5e5"
+      ],
+      "expected_result": "black_loses"
+    },
+    {
+      "id": 33,
+      "fen": "1Cba1k3/4a4/4P4/9/9/9/9/9/9/3K5 b - - 0 1",
+      "moves": [
+        "f9f8",
+        "b9b8",
+        "f8f9",
+        "b8b9",
+        "f9f8",
+        "b9b8",
+        "f8f9",
+        "b8b9"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 34,
+      "fen": "3k2P2/9/9/5r3/9/6R2/6R2/3r5/4A4/3AK4 b - - 0 1",
+      "moves": [
+        "f6e6",
+        "e0f0",
+        "e6f6",
+        "f0e0",
+        "f6e6",
+        "e0f0",
+        "e6f6",
+        "f0e0"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 35,
+      "fen": "3k5/4ac3/9/9/9/9/9/9/4A4/4KCrc1 b - - 0 1",
+      "moves": [
+        "e8f7",
+        "e1f2",
+        "f7e8",
+        "f2e1",
+        "e8f7",
+        "e1f2",
+        "f7e8",
+        "f2e1"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 36,
+      "fen": "5k3/9/9/5C3/4c4/5C3/9/9/5p3/4K4 b - - 0 1",
+      "moves": [
+        "e5f5",
+        "f4e4",
+        "f5e5",
+        "e4f4",
+        "e5f5",
+        "f4e4",
+        "f5e5",
+        "e4f4"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 37,
+      "fen": "3ak4/4a4/9/9/9/5n3/5R3/5K3/6r2/3A1A3 b - - 0 1",
+      "moves": [
+        "f4d5",
+        "f3d3",
+        "d5f4",
+        "d3f3",
+        "g1g2",
+        "f2f1",
+        "g2g1",
+        "f1f2"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 38,
+      "fen": "3ak4/3raR3/4b4/1N7/9/9/9/9/9/4K4 b - - 0 1",
+      "moves": [
+        "d8d6",
+        "b6c8",
+        "d6d8",
+        "c8b6",
+        "d8b8",
+        "b6d7",
+        "b8d8",
+        "d7b6"
+      ],
+      "expected_result": "draw"
+    },
+    {
+      "id": 39,
+      "fen": "4k4/9/9/9/9/9/9/4B4/C2r1r2C/4KA3 b - - 0 1",
+      "moves": [
+        "d1d3",
+        "f0e1",
+        "d3d1",
+        "e1f0",
+        "d1d3",
+        "f0e1",
+        "d3d1",
+        "e1f0"
+      ],
+      "expected_result": "draw"
+    }
+  ]
+}

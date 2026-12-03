@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 from minimax_flow.games import Gomoku15Game  # noqa: E402
 from minimax_flow.symmetry import BoardSymmetry  # noqa: E402
 
@@ -89,7 +90,7 @@ def run_rapfi_opengen(rapfi_bin: Path, *, num: int, plies: int, bal1: int, bal2:
 
 
 def main() -> int:
-    rapfi_bin = Path("/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2")
+    rapfi_bin = engine_binary("rapfi")
     data_dir = REPO / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     game = Gomoku15Game()

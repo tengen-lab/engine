@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 import minimax_flow.games  # noqa: F401
 from minimax_flow.games import GAMES  # noqa: E402
 from minimax_flow.idea30_kit import (  # noqa: E402
@@ -270,13 +271,7 @@ def build_xq_cfg(
 
 
 def _default_pikafish_bin() -> str:
-    for cand in (
-        "/home/user/tengen-pgrm/engines/pikafish/src/pikafish",
-        "/home/user/tengen-pgrm/engines/pikafish/src/pikafish",
-    ):
-        if Path(cand).exists():
-            return cand
-    return "/home/user/tengen-pgrm/engines/pikafish/src/pikafish"
+    return str(engine_binary("pikafish"))
 
 
 def run_smoke(device: torch.device) -> int:

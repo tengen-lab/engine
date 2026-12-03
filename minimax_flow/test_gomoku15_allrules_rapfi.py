@@ -17,6 +17,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import pgrm_core  # noqa: E402
+from minimax_flow.external_binaries import engine_binary
 import minimax_flow.games  # noqa: E402
 from minimax_flow.games import GAMES  # noqa: E402
 from minimax_flow.gomoku_external import RapfiGomocupPlayer, play_paired_rapfi_multirule  # noqa: E402
@@ -40,7 +41,7 @@ from minimax_flow.idea30_kit import build_idea30_model  # noqa: E402
 from minimax_flow.pb_bvw import GumbelSearchAgent, PBBVWConfig, PBSearchAgent, train_gumbel_az  # noqa: E402
 from scripts.upgrade_gm15_resume_to_multirule import ARM_SPECS, upgrade_checkpoint_dir  # noqa: E402
 
-RAPFI_BIN = Path("/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2")
+RAPFI_BIN = engine_binary("rapfi")
 
 
 def _rc(r: int, c: int) -> int:

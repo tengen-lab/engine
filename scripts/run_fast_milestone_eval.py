@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 from minimax_flow.batched_external_eval import (  # noqa: E402
     play_paired_pikafish_openings_batched,
     play_paired_rapfi_multirule_batched,
@@ -60,13 +61,7 @@ from scripts.run_xiangqi_scale import (  # noqa: E402
 
 
 def _default_rapfi_bin() -> str:
-    for cand in (
-        "/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2",
-        "/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2",
-    ):
-        if Path(cand).exists():
-            return cand
-    return "/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2"
+    return str(engine_binary("rapfi"))
 
 
 def _resolve_compile_mode(requested: str, device: torch.device) -> str:

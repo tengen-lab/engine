@@ -1,4 +1,4 @@
-"""Verification suite for Chinese Xiangqi Rust engine, 39 official Pikafish rules, and unified training pipeline."""
+"""Verification suite for Chinese Xiangqi Rust engine, 39 repetition fixtures, and unified training pipeline."""
 from __future__ import annotations
 
 import json
@@ -49,8 +49,8 @@ class TestXiangqiPikafish(unittest.TestCase):
                         pf_n = pf.perft(d, fen=fen)
                         self.assertEqual(rust_n, pf_n, f"Perft mismatch depth={d} fen={fen}: {rust_n} vs {pf_n}")
 
-    def test_all_39_official_pikafish_rule_cases(self) -> None:
-        cases_fp = REPO / "data" / "pikafish_official_rule_cases.json"
+    def test_all_39_repetition_cases(self) -> None:
+        cases_fp = REPO / "data" / "xiangqi_repetition_cases.json"
         payload = json.loads(cases_fp.read_text(encoding="utf-8"))
         cases = payload["cases"]
         self.assertEqual(len(cases), 39)

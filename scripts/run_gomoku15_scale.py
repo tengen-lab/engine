@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.external_binaries import engine_binary
 import minimax_flow.games  # noqa: F401
 from minimax_flow.eval_antibitter import _make_gomoku_openings, _play_paired_rapfi_openings
 from minimax_flow.games import GAMES, Gomoku15Game
@@ -567,7 +568,7 @@ def main() -> int:
     ap.add_argument("--arena-batch-size", type=int, default=64)
     ap.add_argument("--h2h-m64-openings", type=int, default=100)
     ap.add_argument("--h2h-m256-openings", type=int, default=50)
-    ap.add_argument("--rapfi-bin", default="/home/user/tengen-pgrm/engines/rapfi/pbrain-rapfi-linux-clang-avx2")
+    ap.add_argument("--rapfi-bin", default=str(engine_binary("rapfi")))
     ap.add_argument("--rapfi-nodes-m64", default="64,256,1024")
     ap.add_argument("--rapfi-nodes-m256", default="64,256,1024,4096")
     ap.add_argument("--rapfi-pairs", type=int, default=20)
