@@ -27,6 +27,8 @@
 
 版本 3 的客户端交付时可直接领取下一份任务。租约有效十分钟，每两分钟续约；空闲时按 Hub 给出的时间等待；等待原因变化时打印一次。
 
+任务耗时、设备采样和学习数据可从 Hub 导为 JSON 或 CSV。客户端工作目录的 `logs/tasks.jsonl` 按租约保存结果，`logs/worker.log` 保存运行日志。
+
 每个客户端有自己的常驻执行器。默认领取账号获准的全部角色，传入 --roles 可以收窄。
 
 引擎路径用命令行参数或环境变量指定。客户端注册时上报可用的引擎；缺引擎时评测任务直接失败。
@@ -39,6 +41,7 @@
 | `--pikafish-bin` | `TENGEN_PIKAFISH_BIN` | Pikafish 可执行文件，`pikafish.nnue` 放在旁边 |
 | `--katago-bin` | `TENGEN_KATAGO_BIN` | KataGo 可执行文件 |
 | `--katago-nets-dir` | `TENGEN_KATAGO_NETS_DIR` | 存放档位表里列出的 KataGo 网络文件，按 SHA-256 校验 |
+
 ### 从现有训练存档继续
 
 管理员按存档中的累计数建立带 `import` 的暂停训练线。创建者使用有学习权限的工作密钥登录，然后运行 `tengen import --run <id> --resume <原始名称_resume.pt>`。同目录应有对应的 `*_meta.json`，文件改名时可用 `--meta <路径>`。客户端在本地核对身份、配方、模型、步数、优化器和回放缓冲后才上传。导入完成后训练线仍暂停，管理员确认后启用，从原轮次的下一轮开始按 Hub 的训练额度学习。
