@@ -27,7 +27,7 @@ draft = tmp / "draft"
 version = int(sys.argv[3])
 manifest = json.loads((reviewed / "manifest.json").read_bytes())
 assert manifest["release"] == version and manifest["engine_commit"] == sys.argv[4], "unexpected source"
-assets = ["install.sh", "tengen-x86_64-unknown-linux-musl", f"engine-{version}.tar.zst"]
+assets = ["install.sh", "tengen-x86_64-unknown-linux-gnu", f"engine-{version}.tar.zst"]
 assert [manifest[k]["filename"] for k in ("client", "engine")] == assets[1:]
 cpython = manifest["cpython"]["filename"]
 assert Path(cpython).name == cpython and cpython.startswith("cpython-") and cpython.endswith(".tar.gz")

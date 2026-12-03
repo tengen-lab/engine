@@ -17,7 +17,7 @@
 
 ## 安装发布版
 
-Linux x86_64 和 WSL2 用户可在发布后用以下命令安装、登录并领取任务。把 YOUR_HUB 换成训练服务的地址。
+使用 glibc 2.17 或更新版本的 Linux x86_64 和 WSL2 用户可在发布后用以下命令安装、登录并领取任务。把 YOUR_HUB 换成训练服务的地址。
 
 ```sh
 curl -fsSL https://tengen.atoma.one/install.sh | sh
@@ -25,7 +25,7 @@ tengen login --hub YOUR_HUB
 tengen join
 ```
 
-程序装入当前用户的 ~/.local/bin，首次运行使用 uv 准备固定版本的 Python 和 PyTorch。NVIDIA 节点只需已有驱动。查看 CPU、Alpine、镜像、修复和离线签名说明。[安装与发布](docs/releases.md)
+程序装入当前用户的 ~/.local/bin，PyTorch 学习或评测节点使用 uv 准备固定版本的 Python 和 PyTorch。NVIDIA 节点需要已有驱动。查看系统要求、镜像、修复和离线签名说明。[安装与发布](docs/releases.md)
 
 ## Hub 分布式任务
 

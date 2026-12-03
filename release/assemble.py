@@ -24,8 +24,8 @@ def assemble(directory, version, commit):
         release=version,
         client_version=int((repo.parent / "hub_client_version").read_text()),
         engine_commit=commit,
-        target="x86_64-unknown-linux-musl",
-        client=asset(directory / "tengen-x86_64-unknown-linux-musl"),
+        target="x86_64-unknown-linux-gnu",
+        client=asset(directory / "tengen-x86_64-unknown-linux-gnu"),
         engine=asset(directory / f"engine-{version}.tar.zst"),
     )
     sources = json.loads((repo / "sources.json").read_bytes())["release"]

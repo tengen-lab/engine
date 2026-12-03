@@ -13,8 +13,10 @@ import uuid
 from sign import sign
 
 HERE = Path(__file__).resolve().parent
-UBUNTU = "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
-ALPINE = "alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+UBUNTU = "ubuntu:22.04@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9"
+DEBIAN = "debian:12-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f"
+ROCKY = "rockylinux/rockylinux:9-minimal@sha256:c266f8ca78d9824161314dce5979c6929ece3723cb9f3a73ff0acbba357685d4"
+HUB = "python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
 
 
 def cmd(*args, **kw):
@@ -52,7 +54,7 @@ def container_test(root, official, os_name, image, driver):
             f"{root}:/fixture",
             "-v",
             f"{HERE}:/test:ro",
-            "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89",
+            HUB,
             "python",
             "/test/acceptance_hub.py",
             "/fixture",
@@ -83,7 +85,7 @@ def container_test(root, official, os_name, image, driver):
             "7200",
         )
         inside("mkdir -p /tmp/test-user; chown 65534 /tmp/test-user", user="0")
-        if driver == "pytorch":
+        if image != ROCKY:
             inside(
                 "apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates",
                 user="0",
@@ -93,14 +95,13 @@ def container_test(root, official, os_name, image, driver):
         )
         version = json.loads((official / "manifest.json").read_bytes())
         assert (
-            inside("/official/tengen-x86_64-unknown-linux-musl release-info")
+            inside("/official/tengen-x86_64-unknown-linux-gnu release-info")
             == f"{version['release']} {version['client_version']}"
         )
         start = time.monotonic()
         net = lambda: int(inside("cat /sys/class/net/eth0/statistics/rx_bytes"))
         before = net()
-        get = "curl -fsSL" if driver == "pytorch" else "wget -qO-"
-        install = get + " http://127.0.0.1:18763/latest/download/install.sh | sh"
+        install = "curl -fsSL http://127.0.0.1:18763/latest/download/install.sh | sh"
         inside(install)
         cli = '"$HOME/.local/bin/tengen"'
         inside(cli + " login --hub http://127.0.0.1:18763 --token local-acceptance")
@@ -153,7 +154,7 @@ def container_test(root, official, os_name, image, driver):
             / (
                 "engine-2.tar.zst"
                 if driver == "pytorch"
-                else "tengen-x86_64-unknown-linux-musl"
+                else "tengen-x86_64-unknown-linux-gnu"
             )
         )
         with asset.open("r+b") as f:
@@ -201,6 +202,8 @@ def container_test(root, official, os_name, image, driver):
         assert played["kind"] == "self_play_done" and played["games_count"] > 0
         assert played["model_round"] == learned["new_round"] and played["model_rounds"] == [2]
         inside(cli + " doctor --device cpu")
+        no_driver = inside(cli + " doctor --device cuda", ok=False)
+        assert "NVIDIA driver" in no_driver and "--device cpu" in no_driver
         print(
             f"PASS {os_name} signature rejection, damaged package and low-disk rollback, HTTP 426 update and next task",
             flush=True,
@@ -242,7 +245,10 @@ def main():
             (out / "latest.json").write_text(
                 json.dumps(sign(out / "manifest.json", secret, key))
             )
-        for spec in (("Ubuntu", UBUNTU, "pytorch"), ("Alpine", ALPINE, "rust-rollout")):
+        for spec in (("Ubuntu 22.04", UBUNTU, "rust-rollout"),
+                     ("Debian 12", DEBIAN, "rust-rollout"),
+                     ("Rocky 9", ROCKY, "rust-rollout"),
+                     ("Ubuntu 22.04 PyTorch", UBUNTU, "pytorch")):
             container_test(root, official, *spec)
 
 

@@ -1,12 +1,20 @@
 #!/bin/sh
 set -eu
 case "$(uname -s)/$(uname -m)" in Linux/x86_64) ;; *) echo 'This client requires x86_64 Linux or WSL2.' >&2; exit 1 ;; esac
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+case "$glibc" in
+  "glibc "*) version=${glibc#glibc }; major=${version%%.*}; rest=${version#*.}; minor=${rest%%.*} ;;
+  *) echo 'The Tengen client requires glibc 2.17 or newer.' >&2; exit 1 ;;
+esac
+if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 17 ]; }; then
+  echo "Found $glibc. The Tengen client requires glibc 2.17 or newer." >&2; exit 1
+fi
 root=${TENGEN_HOME:-"$HOME/.local/share/tengen"}
 bindir=${TENGEN_BIN_DIR:-"$HOME/.local/bin"}
 bases=${TENGEN_RELEASE_BASE:-'@RELEASE_BASES@'}
 size=@BYTES@
 version=@RELEASE@
-name=tengen-x86_64-unknown-linux-musl
+name=tengen-x86_64-unknown-linux-gnu
 mkdir -p "$root/bootstrap" "$bindir"
 root=$(cd "$root" && pwd)
 bindir=$(cd "$bindir" && pwd)

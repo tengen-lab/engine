@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 const KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/public-key"));
 const UV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uv.zst"));
 const PYTHON: &str = "3.12.13";
-const BINARY: &str = "tengen-x86_64-unknown-linux-musl";
+const BINARY: &str = "tengen-x86_64-unknown-linux-gnu";
 
 pub fn built() -> u64 {
     env!("TENGEN_BUILT_RELEASE")
@@ -74,7 +74,7 @@ fn verified(envelope: &[u8], key: &str) -> Result<Release> {
         r.schema == 1
             && r.release > 0
             && r.client_version > 0
-            && r.target == "x86_64-unknown-linux-musl",
+            && r.target == "x86_64-unknown-linux-gnu",
         "Unsupported release manifest"
     );
     ensure!(
@@ -274,12 +274,6 @@ fn backend(device: &str) -> Result<&'static str> {
     } else {
         bail!("Driver supports CUDA {ver}. Upgrade it to support CUDA 11.8 or use --device cpu")
     }
-}
-fn gnu_runtime() -> bool {
-    Command::new("getconf")
-        .arg("GNU_LIBC_VERSION")
-        .output()
-        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"glibc "))
 }
 fn extract(input: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
@@ -541,10 +535,6 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
     _lock.lock()?;
     prune_releases(&root)?;
     let flavor = if engine {
-        ensure!(
-            gnu_runtime(),
-            "PyTorch requires glibc Linux. On Alpine use --driver rust-rollout"
-        );
         Some(backend(device)?)
     } else {
         None
@@ -794,9 +784,6 @@ pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<(
             "Engine: PyTorch {} and native rules loaded",
             String::from_utf8_lossy(&o.stdout).trim()
         ),
-        _ if !gnu_runtime() => {
-            eprintln!("Engine: PyTorch needs glibc Linux; use --driver rust-rollout on musl")
-        }
         Ok(o) => eprintln!(
             "Engine: {}. Check required shared libraries or run tengen setup",
             String::from_utf8_lossy(&o.stderr)
@@ -846,7 +833,7 @@ mod tests {
         let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
         let public = STANDARD.encode(key.public_key().as_ref());
-        let mut data = json!({"schema":1,"target":"x86_64-unknown-linux-musl","release":2,"client_version":4,"engine_commit":"b".repeat(40),
+        let mut data = json!({"schema":1,"target":"x86_64-unknown-linux-gnu","release":2,"client_version":4,"engine_commit":"b".repeat(40),
              "client":{"filename":BINARY,"size_bytes":42,"sha256":"a".repeat(64)},
              "engine":{"filename":"engine-2.tar.zst","size_bytes":15,"sha256":"b".repeat(64)}});
         let cp = &dl::CATALOG.cpython;
@@ -887,7 +874,7 @@ mod tests {
                     String::from_utf8_lossy(&req[..n]).starts_with(&format!("GET /{site}/latest "))
                 );
                 let cp = &dl::CATALOG.cpython;
-                let data = serde_json::to_vec(&json!({"schema":1,"target":"x86_64-unknown-linux-musl",
+                let data = serde_json::to_vec(&json!({"schema":1,"target":"x86_64-unknown-linux-gnu",
                     "release":version,"client_version":5,"engine_commit":"a".repeat(40),
                     "client":{"filename":BINARY,"size_bytes":10,"sha256":"b".repeat(64)},
                     "engine":{"filename":format!("engine-{version}.tar.zst"),"size_bytes":11,"sha256":"c".repeat(64)},
