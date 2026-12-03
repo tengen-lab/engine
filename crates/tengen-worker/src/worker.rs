@@ -14,7 +14,6 @@ use crate::config::WorkerConfig;
 use crate::connection;
 use crate::driver::{AnyDriver, ProgressSample, RuntimeDriver};
 use crate::engines::EnginePaths;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 
@@ -332,23 +331,25 @@ pub(crate) async fn run_leased_task(
     import_files: Option<(&Path,Option<&Path>)>,
 ) -> Result<TaskEnd> {
     let (tx, rx) = watch::channel(ProgressSample::default());
-    let delivering = AtomicBool::new(false);
-    let work = async {
-        let execute=async {
-            if let Some((source,meta))=import_files {
-                crate::import::execute(driver,cfg,client,node_id,lease,source,meta,&tx).await
-            } else {
-                driver.execute_lease(&cfg.work_dir,client,&cfg.hub_url,&cfg.api_token,&cfg.cache_dir,lease,&tx).await
-            }
-        };
-        let report = tokio::select! {
-            res=execute=>match res {
-                Ok(r)=>r,Err(e)=>return Ok(TaskEnd::Failed(e)),
-            },
-            _=shutdown.changed()=>return Ok(TaskEnd::Failed(anyhow!("Client stopped while executing task"))),
-        };
+    let renewal = heartbeat(client, cfg, node_id, lease, rx);
+    tokio::pin!(renewal);
+    let execute = async {
+        if let Some((source, meta)) = import_files {
+            crate::import::execute(driver, cfg, client, node_id, lease, source, meta, &tx).await
+        } else {
+            driver.execute_lease(&cfg.work_dir, client, &cfg.hub_url, &cfg.api_token, &cfg.cache_dir, lease, &tx).await
+        }
+    };
+    let report = tokio::select! {
+        result = execute => match result {
+            Ok(report) => report,
+            Err(e) => return Ok(TaskEnd::Failed(e)),
+        },
+        ended = &mut renewal => return Ok(TaskEnd::Cancelled(ended?)),
+        _ = shutdown.changed() => return Ok(TaskEnd::Failed(anyhow!("Client stopped while executing task"))),
+    };
+    let deliver = async {
         let url = format!("{}/api/v1/tasks/{}/complete", cfg.hub_url, lease.lease_id);
-        delivering.store(true, Ordering::Relaxed);
         crate::telemetry::retry_stage(Some("complete"));
         let res: TaskCompleteResponse = connection::retry(|| async {
             let mut next = next.cloned();
@@ -373,10 +374,13 @@ pub(crate) async fn run_leased_task(
         anyhow::ensure!(res.ok, "Hub did not accept completed task");
         Ok(TaskEnd::Completed(res.next))
     };
+    tokio::pin!(deliver);
     tokio::select! {
-        res=work=>res,
-        ended=heartbeat(client,cfg,node_id,lease,rx,&delivering)=>{
-            Ok(TaskEnd::Cancelled(ended?))
+        result = &mut deliver => result,
+        _ = renewal => {
+            // /complete can commit and grant the next lease before its response arrives.
+            tracing::info!("Heartbeat ended during delivery; waiting for completion response");
+            deliver.await
         }
     }
 }
@@ -387,7 +391,6 @@ async fn heartbeat(
     node: &str,
     lease: &TaskLease,
     rx: watch::Receiver<ProgressSample>,
-    delivering: &AtomicBool,
 ) -> Result<String> {
     let url = format!("{}/api/v1/tasks/{}/heartbeat", cfg.hub_url, lease.lease_id);
     let mut deadline = connection::expiry(&lease.expires_at)?;
@@ -424,12 +427,6 @@ async fn heartbeat(
                 }
             }
             Ok(Err(e)) if connection::fatal_hub_error(&e) => return Err(e),
-            Ok(Err(e)) if delivering.load(Ordering::Relaxed) => {
-                // A committed /complete response may have been lost. Let the idempotent retry finish.
-                tracing::info!("Lease no longer renewable during delivery: {e}");
-                sleep_until(deadline).await;
-                return Ok("Lease expired during delivery".into());
-            }
             Ok(Err(e)) => return Ok(format!("Heartbeat refused: {e}")),
             Err(_) => return Ok("Lease expired before renewal".into()),
         }

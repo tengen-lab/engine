@@ -42,7 +42,7 @@ class Hub(BaseHTTPRequestHandler):
                 lease_id=f"job{self.server.sequence}",
                 run_id="run",
                 expires_at=(
-                    datetime.now(timezone.utc) + timedelta(seconds=6 if node in ("renew", "cancel") else 600)
+                    datetime.now(timezone.utc) + timedelta(seconds=6 if node in ("renew", "cancel", "cancel-execute") else 600)
                 ).isoformat(),
                 heartbeat_interval_sec=120,
                 payload=task,
@@ -80,6 +80,11 @@ class Hub(BaseHTTPRequestHandler):
             else:
                 self.send_json(result)
         elif self.path.endswith("/uploads"):
+            if node == "cancel-execute":
+                store.executing.set()
+                assert store.cancel_sent.wait(12)
+                self.drop_connection()
+                return
             key = "/objects/" + data["sha256"]
             store.declarations[key] = data
             self.send_json(
@@ -101,7 +106,15 @@ class Hub(BaseHTTPRequestHandler):
                 store.done.put({"obsolete": True})
                 self.send_json({"error": "artifact_registration_changed"}, 409)
                 return
-            if node in ("cancel", "renew") and store.counts[node, "complete"] == 1:
+            if node == "cancel" and store.counts[node, "complete"] == 1:
+                store.completing.set()
+                # Release the completion only after the worker has processed the heartbeat response.
+                deadline = time.monotonic() + 15
+                log = store.base / node / "worker.log"
+                while "Heartbeat ended during delivery" not in log.read_text():
+                    assert time.monotonic() < deadline, "heartbeat interrupted completion"
+                    time.sleep(0.01)
+            if node == "renew" and store.counts[node, "complete"] == 1:
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
                 self.send_header("Retry-After", "8")
@@ -169,14 +182,19 @@ class Hub(BaseHTTPRequestHandler):
             self.send_json(dict(ok=True))
         elif self.path.endswith("/heartbeat"):
             if node == "cancel":
-                store.done.put({"cancelled": True})
+                assert store.completing.wait(12)
+            if node == "cancel-execute":
+                assert store.executing.wait(12)
             self.send_json(
                 dict(
                     ok=True,
-                    cancel=node == "cancel",
+                    cancel=node in ("cancel", "cancel-execute"),
                     expires_at=(datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
                 )
             )
+            if node == "cancel-execute":
+                store.cancel_sent.set()
+                store.done.put({"cancelled": True})
         else:
             self.send_error(404)
 
@@ -230,6 +248,8 @@ def main():
         procs = {}
         logs = {}
         hub.jobs = {}
+        hub.base = base
+        hub.completing, hub.executing, hub.cancel_sent = (threading.Event() for _ in range(3))
         hub.done = queue.Queue()
         hub.faults, hub.failed, hub.responses = [], [], []
         hub.applied, hub.counts, hub.sequence, hub.repeated = {}, Counter(), 0, 0
@@ -344,9 +364,15 @@ def main():
             command(task, "renew")
             assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2
             print("[renewal] delivery succeeded after original expiry; heartbeat renewed during retry")
-            assert command(task, "cancel") == {"cancelled": True}
-            assert hub.counts["cancel", "complete"] == 1 and hub.counts["cancel", "fail"] == 0
-            print("[cancellation] heartbeat stopped pending delivery")
+            first = learn(1, None, "cancel")
+            following = learn(2, first["session_id"], "cancel")
+            assert following["new_round"] == 2 and following["session_id"] == first["session_id"]
+            assert hub.counts["cancel", "lease"] == 1 and hub.counts["cancel", "complete"] == 2
+            assert hub.counts["cancel", "heartbeat"] >= 1 and hub.counts["cancel", "fail"] == 0
+            print("[delivery] heartbeat cancelled before complete response; chained lease ran with the same learning session")
+            assert command(task, "cancel-execute") == {"cancelled": True}
+            assert hub.counts["cancel-execute", "complete"] == 0 and hub.counts["cancel-execute", "fail"] == 0
+            print("[execution] heartbeat cancelled unfinished task")
             hub.faults = ["stop_next"]
             hub.after_shutdown = dict(**task, run=run.copy(), config_overrides=overrides)
             command(task, "net")
