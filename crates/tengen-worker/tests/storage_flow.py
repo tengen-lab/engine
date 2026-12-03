@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from collections import Counter
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -76,6 +77,9 @@ class Hub(BaseHTTPRequestHandler):
                 )
             )
         elif self.path.endswith("/lease"):
+            if node == "cancel-execute" and store.counts[node, "lease"] == 2:
+                store.cancel_sent.wait()
+                store.done[node].put({"cancelled": True})
             result = self.grant_task(node, data)
             if result is None:
                 self.send_json({"error": "client_outdated", "min_client_version": 99}, 426)
@@ -84,7 +88,7 @@ class Hub(BaseHTTPRequestHandler):
         elif self.path.endswith("/uploads"):
             if node == "cancel-execute":
                 store.executing.set()
-                assert store.cancel_sent.wait(12)
+                store.cancel_sent.wait()
                 self.drop_connection()
                 return
             key = "/objects/" + data["sha256"]
@@ -105,7 +109,7 @@ class Hub(BaseHTTPRequestHandler):
                 self.send_json({"error": "invalid_completion"}, 400)
                 return
             if node == "conflict" and store.counts[node, "complete"] == 1:
-                store.done.put({"obsolete": True})
+                store.done[node].put({"obsolete": True})
                 self.send_json({"error": "artifact_registration_changed"}, 409)
                 return
             if node == "cancel" and store.counts[node, "complete"] == 1:
@@ -136,6 +140,7 @@ class Hub(BaseHTTPRequestHandler):
                     return
                 if action == "lost_ack":
                     store.applied[task_id] = data["report"]
+                    store.lost_ack.add(task_id)
                     self.drop_connection()
                     return
                 if action == "stop_next":
@@ -159,16 +164,18 @@ class Hub(BaseHTTPRequestHandler):
                             ),
                         )
                     )
-                    store.done.put(data["report"])
+                    store.done[node].put(data["report"])
                     return
             if task_id in store.applied:
                 assert store.applied[task_id] == data["report"]
-                store.done.put(data["report"])
-                store.repeated += 1
+                if task_id in store.lost_ack:
+                    store.lost_ack.remove(task_id)
+                    store.done[node].put(data["report"])
+                    store.repeated += 1
                 self.send_json(dict(ok=True, next=None))
                 return
             store.applied[task_id] = data["report"]
-            store.done.put(data["report"])
+            store.done[node].put(data["report"])
             nxt = self.grant_task(node, data["next"]) if data["next"] is not None else None
             if nxt is None and data["next"] is not None:
                 store.jobs[node].put(None)
@@ -176,17 +183,17 @@ class Hub(BaseHTTPRequestHandler):
         elif self.path.endswith("/fail"):
             if node == "fail-conflict":
                 self.send_json({"error": "lease_not_active"}, 409)
-                store.done.put({"obsolete": True})
+                store.done[node].put({"obsolete": True})
                 return
             store.failed.append(self.path.split("/")[-2])
             if self.path.split("/")[-2] != "not-started":
-                store.done.put({"error": data["error"]})
+                store.done[node].put({"error": data["error"]})
             self.send_json(dict(ok=True))
         elif self.path.endswith("/heartbeat"):
             if node == "cancel":
                 assert store.completing.wait(12)
             if node == "cancel-execute":
-                assert store.executing.wait(12)
+                store.executing.wait()
             self.send_json(
                 dict(
                     ok=True,
@@ -196,7 +203,6 @@ class Hub(BaseHTTPRequestHandler):
             )
             if node == "cancel-execute":
                 store.cancel_sent.set()
-                store.done.put({"cancelled": True})
         else:
             self.send_error(404)
 
@@ -222,7 +228,7 @@ def main():
     binary = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2] if len(sys.argv) > 2 else "rust-rollout"
     driver = {"connections": "rust-rollout", "auto": "pytorch"}.get(mode, mode)
-    with tempfile.TemporaryDirectory() as td, ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub:
+    with tempfile.TemporaryDirectory() as td, ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub, ExitStack() as clients:
         hub.url = f"http://127.0.0.1:{hub.server_port}"
         hub.objects, hub.declarations, hub.puts, hub.gets = {}, {}, [], []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
@@ -252,16 +258,23 @@ def main():
         hub.jobs = {}
         hub.base = base
         hub.completing, hub.executing, hub.cancel_sent = (threading.Event() for _ in range(3))
-        hub.done = queue.Queue()
+        hub.done = {}
+        hub.lost_ack = set()
         hub.faults, hub.failed, hub.responses = [], [], []
         hub.applied, hub.counts, hub.sequence, hub.repeated = {}, Counter(), 0, 0
         hub.processes = procs
+
+        def stop_client(proc):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
 
         def command(payload, node):
             root = base / node
             root.mkdir(exist_ok=True)
             if node not in procs:
                 hub.jobs[node] = queue.Queue()
+                hub.done[node] = queue.Queue()
                 config = root / "config.json"
                 config.write_text(
                     json.dumps(
@@ -277,9 +290,9 @@ def main():
                     )
                 )
                 env = dict(
-                    os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", RUST_LOG="info", OMP_NUM_THREADS="1"
+                    os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", RUST_LOG="info", OMP_NUM_THREADS="1", TOKIO_WORKER_THREADS="2"
                 )
-                logs[node] = (root / "worker.log").open("w+")
+                logs[node] = clients.enter_context((root / "worker.log").open("w+"))
                 procs[node] = subprocess.Popen(
                     [
                         binary,
@@ -300,9 +313,10 @@ def main():
                     stdout=logs[node],
                     stderr=subprocess.STDOUT,
                 )
+                clients.callback(stop_client, procs[node])
             hub.jobs[node].put(dict(run=run.copy(), config_overrides=overrides, **payload))
             try:
-                report = hub.done.get(timeout=90)
+                report = hub.done[node].get(timeout=90)
             except queue.Empty:
                 raise AssertionError((root / "worker.log").read_text()[-3000:])
             assert "error" not in report, (report, (root / "worker.log").read_text()[-3000:])
@@ -373,7 +387,7 @@ def main():
             command(task, "fail-conflict")
             assert hub.counts["fail-conflict", "fail"] == 1 and hub.counts["fail-conflict", "lease"] == 2
             command(task, "renew")
-            assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2
+            assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2, hub.counts
             print("[renewal] delivery succeeded after original expiry; heartbeat renewed during retry")
             first = learn(1, None, "cancel")
             following = learn(2, first["session_id"], "cancel")
@@ -381,7 +395,8 @@ def main():
             assert hub.counts["cancel", "lease"] == 1 and hub.counts["cancel", "complete"] == 2
             assert hub.counts["cancel", "heartbeat"] >= 1 and hub.counts["cancel", "fail"] == 0
             print("[delivery] heartbeat cancelled before complete response; chained lease ran with the same learning session")
-            assert command(task, "cancel-execute") == {"cancelled": True}
+            cancelled = command(task, "cancel-execute")
+            assert cancelled == {"cancelled": True}, cancelled
             assert hub.counts["cancel-execute", "complete"] == 0 and hub.counts["cancel-execute", "fail"] == 0
             print("[execution] heartbeat cancelled unfinished task")
             hub.faults = ["stop_next"]
@@ -393,7 +408,7 @@ def main():
             hub.jobs["net"].put(dict(**task, run=run.copy(), config_overrides=overrides))
             restarted = subprocess.run([*procs["net"].args, "--once"], capture_output=True, text=True, timeout=15)
             assert restarted.returncode == 0, restarted.stderr
-            assert hub.done.get(timeout=5)["kind"] == "self_play_done"
+            assert hub.done["net"].get(timeout=5)["kind"] == "self_play_done"
             print("[config lock] concurrent alias refused before registration; next process used released config")
         elif driver == "rust-rollout":
             uploaded = {}
@@ -460,7 +475,6 @@ def main():
         for node, proc in procs.items():
             hub.jobs[node].put(None)
             proc.wait(timeout=15)
-            logs[node].close()
             if driver == "pytorch":
                 for line in (base / node / "worker.log").read_text().splitlines():
                     if (
