@@ -1,6 +1,6 @@
 # 原生象棋客户端验收
 
-标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](../../docs/hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向学习机发布的 1,600 万评估 BF16 safetensors 权重。
+标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](../../docs/hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy、safetensors 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向学习机发布的 1,600 万评估 BF16 safetensors 权重。
 
 ## 推理
 
@@ -46,7 +46,7 @@ python tests/native/compare_games.py --python baseline/*.npz --candidate native/
 python tests/native/verify.py --weights "$W" --device cuda:0 --shards native/*.npz --repeats 2 --report learner.json
 ```
 
-真实客户端用 `join --driver native --roles actor --device cuda:0 --once` 对接本进程的环回 Hub。工具按正式传输格式准备权重，保存客户端实际上传的分片，核对注册与交付的后端名称、轮次、评估数、行数、盘数和签名。CPU 小样本可设 `OMP_NUM_THREADS=1` 运行校验。
+环回验收需要命令行工具 zstd。真实客户端用 `join --driver native --roles actor --device cuda:0 --once` 对接本进程的环回 Hub。工具按正式传输格式准备权重，保存客户端实际上传的分片，核对注册与交付的后端名称、轮次、评估数、行数、盘数和签名。CPU 小样本可设 `OMP_NUM_THREADS=1` 运行校验。
 
 默认轮次为 1。若实际租约不同，用 `--round` 和 `--target` 指定租约值。对照默认要求两组提交的每手精度标记均为 float16。`--reference-precision` 和 `--precision` 可指定实际使用的精度。输入为解压后的 schema 3 NPZ。每次运行均读取原件，不消费分片。
 
@@ -77,3 +77,5 @@ python tests/native/device_rates.py device-errors.json.gz --report replay.json
 ```
 
 已发布的逐局面容差及四种故障误差保存在 `data/device-errors.json.gz`。直接运行 `python tests/native/device_rates.py tests/native/data/device-errors.json.gz --report replay.json` 可在 CPU 上复算十万组和精确概率。
+
+正式 BF16 权重上的 8 抽 2，在十万组中有 3 组正常推理被判失败。对固定 512 局面计算全部组合，误报率为 1.2917×10⁻⁵。四种故障的十万组检出率分别为随机置零单个嵌入通道 94.528%、错用一层投影权重 100%、价值反号 99.929%、仅保留三位尾数 98.171%。1,546 组抽到非有限输出，全部立即失败。验收使用 8 抽 2。
