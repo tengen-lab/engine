@@ -182,7 +182,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Setup { device, driver } => {
-            managed::setup(&device, driver == "pytorch", true).await?;
+            managed::setup(&device, driver == "pytorch", managed::UpdateReason::Repair).await?;
             Ok(())
         }
         Commands::Doctor { device } => {

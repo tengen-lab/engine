@@ -19,13 +19,13 @@ tengen join
 
 - **NVIDIA 节点**只需主机驱动。驱动报告支持 CUDA 12.4 或更高时用 cu124，11.8 至 12.3 用 cu118。运行包固定 CPython 3.12.13、PyTorch 2.6.0 及 NumPy 2.2.6。客户端附带 uv，将 Python、依赖缓存和引擎装入 `~/.local/share/tengen`。CPU 安装预留 2 GiB，CUDA 预留 12 GiB，另计压缩包解包空间。
 - **CPU 节点**可用 `tengen setup --device cpu` 和 `tengen join --device cpu`。PyTorch 任务需要 glibc 系统。静态 musl 客户端可在 Alpine 上用 `tengen join --driver rust-rollout` 运行基础对局。外部评测程序和权重由有评测权限的节点按 README 配置。
-- **安装目录和镜像**可分别通过 `TENGEN_HOME`、`TENGEN_BIN_DIR` 和 `TENGEN_RELEASE_BASE` 指定。发布镜像使用与 GitHub Releases 相同的路径结构，提供 `latest/download/latest.json` 和 `download/v<版本>/<附件名>`。客户端、引擎、签名清单、CPython 先从天元发布站取，失败后再试对应的 GitHub Release。显式设置 TENGEN_RELEASE_BASE 时只使用该地址。网络请求支持 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY。引导脚本应来自可信发布地址。
+- **安装目录和镜像**可分别通过 `TENGEN_HOME`、`TENGEN_BIN_DIR` 和 `TENGEN_RELEASE_BASE` 指定。发布镜像使用与 GitHub Releases 相同的路径结构，提供 `latest/download/latest.json` 和 `download/v<版本>/<附件名>`。客户端、引擎、签名清单、CPython 先从天元发布站取，失败后再试对应的 GitHub Release。Hub 返回 426 后，主站若仍提供正在运行的版本，也会查备用站。显式设置 TENGEN_RELEASE_BASE 时只使用该地址。网络请求支持 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY。引导脚本应来自可信发布地址。
 - **开发检出**可通过 `--engine-dir` 和 `--python` 指定代码及解释器。发布包里的 ENGINE_COMMIT 标记了引擎来源，原生规则扩展采用 Python 3.11 起的稳定 ABI，构建目标是 manylinux2014。
-- **更新与修复**在启动、每天一次的任务间隙和 Hub 返回 426 时检查发布版本。学习会话平时等续训存档发布后再切换。客户端核对签名、大小、指纹及引擎提交，在独立目录完成自检后原子切换 current，previous 指向上一版。仍有进程使用的目录保留到后续清理。更新失败时继续使用可用的安装；Hub 已拒绝该版时会报告原因及修复方法。手动执行 `tengen setup` 可重新安装。
+- **更新与修复**在启动、每天一次的任务间隙和 Hub 返回 426 时检查发布版本。学习会话平时等续训存档发布后再切换。客户端核对签名、大小、指纹及引擎提交，在独立目录完成自检后原子切换 current，previous 指向上一版。仍有进程使用的目录保留到后续清理。更新失败时继续使用可用的安装；Hub 已拒绝该版时会报告原因及修复方法。手动执行 `tengen setup` 可重新安装。安装中断后，下次在更新锁内清理未完成的候选目录。
 
 ### 首次下载和 CUDA 自检
 
-CPython 3.12.13 的 Linux x86_64 压缩包与客户端同版发布。安装器校验固定 SHA-256，再通过本地文件让 uv 安装。CPU、cu118 和 cu124 的依赖均由 uv 按锁文件执行 `pip sync --require-hashes`。以下是为 Linux CPython 3.12 选定的实际文件大小。发布清单中的客户端与引擎大小另计，安装时会打印冷安装合计；抽样、网络重试和 TLS 流量另计。
+CPython 3.12.13 的 Linux x86_64 压缩包与客户端同版发布。压缩包按固定 SHA-256 缓存，每次使用前核对大小和指纹，损坏后重新下载。每个候选版本从归档单独安装解释器，已有进程继续使用自己的版本。CPU、cu118 和 cu124 的依赖均由 uv 按锁文件执行 `pip sync --require-hashes`。以下是为 Linux CPython 3.12 选定的实际文件大小。发布清单中的客户端与引擎大小另计，安装时会打印冷安装合计；抽样、网络重试和 TLS 流量另计。
 
 | 环境 | 轮子数 | 全部轮子（字节） | 含 CPython（字节） |
 |---|---:|---:|---:|
@@ -33,7 +33,7 @@ CPython 3.12.13 的 Linux x86_64 压缩包与客户端同版发布。安装器�
 | cu118 | 24 | 3,035,398,588 | 3,069,544,507 |
 | cu124 | 26 | 3,159,932,258 | 3,194,078,177 |
 
-自动模式分别对 PyPI 和 PyTorch 测速。每个候选的采样用时最多 2 秒，从标准索引找到锁定的大轮子后请求前 1 MiB。首包延迟、吞吐和预计时间按组打印。PyPI 候选为清华、阿里云、南大和官方；PyTorch 候选为南大和官方，阿里云的 cu124 目录能下载轮子，但 `/cu124/torch/` 返回 404。配置中排除了这个平铺目录。uv 负责下载进度、缓存和重用。仅当整次同步失败时，才改用下一组索引重试一次。用 `TENGEN_MIRROR=cn` 或 `global` 强制选择一组；显式的 uv、PIP_INDEX_URL 或 PIP_EXTRA_INDEX_URL 索引优先于上述选择，此时自定义源需能提供锁定的 PyTorch 版本。
+自动模式分别对 PyPI 和 PyTorch 测速。每个候选的采样用时最多 2 秒，从标准索引找到锁定的大轮子后请求前 1 MiB。首包延迟、吞吐和预计时间按组打印。PyPI 候选为清华、阿里云、南大和官方；PyTorch 候选为南大和官方，阿里云的 cu124 目录能下载轮子，但 `/cu124/torch/` 返回 404。配置中排除了这个平铺目录。uv 负责下载进度、缓存和重用。仅当整次同步失败时，才改用下一组索引重试一次。用 `TENGEN_MIRROR=cn` 或 `global` 强制选择一组；单独设置 PIP_INDEX_URL 或 UV_DEFAULT_INDEX 会固定常规包来源，PyTorch 仍选择对应 CPU 或 CUDA 的专用索引。显式设置 UV_INDEX 或 PIP_EXTRA_INDEX_URL 时使用指定的附加索引。
 
 CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链接器，下载 80,896,325 字节。0.14.1 也通过了真实 Triton 启动器链接检查。0.14.1 和 0.15.2 的同平台轮子分别为 83,184,072、93,508,126 字节。TinyCC 只编译 C，无法提供这里同时配置的 C++ 编译器和完整目标工具链。CPU 环境省去 Zig、Triton 和 NVIDIA 依赖，三个环境均未包含 torchvision。
 
@@ -56,7 +56,7 @@ gh release download "v$VERSION" --repo "$(cat release/repository)" --dir "$REVIE
 read_release_key | bash release/publish.sh "$VERSION" "$REVIEWED"
 ```
 
-其中 read_release_key 代表维护者读取发布密钥的命令。脚本重新下载并逐文件比对草稿，核对清单提交、文件大小、指纹和公钥。随后以签好的 latest.json 替换草稿清单，更新 SHA256SUMS 的文件列表，再公开含六个附件的版本。维护者将同一套已签附件同步到天元发布站的版本路径和 latest 路径，站点根路径的 install.sh 提供引导脚本。私钥的内容只经过本机管道和内存。独立签名可以使用 `python3 release/sign.py manifest.json`，从标准输入读取相同格式的密钥。
+其中 read_release_key 代表维护者读取发布密钥的命令。脚本重新下载并逐文件比对草稿，核对清单提交、文件大小、指纹和公钥。随后上传签好的 latest.json、更新 SHA256SUMS、移除草稿清单，再公开含六个附件的版本。中断后可用同一批已审文件重跑，脚本核对已上传的签名和附件后补齐缺失的校验和。维护者将同一套已签附件同步到天元发布站的版本路径和 latest 路径，站点根路径的 install.sh 提供引导脚本。私钥的内容只经过本机管道和内存。独立签名可以使用 `python3 release/sign.py manifest.json`，从标准输入读取相同格式的密钥。
 
 在有 Docker 的 Linux 机器上也可以复跑完整验收。输出目录使用绝对路径。
 

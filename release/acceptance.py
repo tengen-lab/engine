@@ -175,6 +175,10 @@ def container_test(root, official, os_name, image, driver):
             "Insufficient disk space" in err
             and inside("readlink /scarce/home/current") == old
         )
+        inside('mkdir "$HOME/.local/share/tengen/releases/v2-interrupted"')
+        if driver == "pytorch":
+            inside('cache=$(find "$HOME/.local/share/tengen/cache/cpython" -name "*.tar.gz"); '
+                   'test -f "$cache"; printf x | dd of="$cache" bs=1 count=1 conv=notrunc status=none')
         (root / "latest").write_text("1")
         (root / "refuse-once").touch()
         inside(once)
@@ -182,7 +186,20 @@ def container_test(root, official, os_name, image, driver):
             inside(running) != old and inside(cli + " release-info").split()[0] == "2"
         )
         assert inside('readlink -f "$HOME/.local/share/tengen/previous"') == old
-        assert json.loads((root / "results.json").read_text())[-1]["games_count"] > 0
+        inside('test ! -e "$HOME/.local/share/tengen/releases/v2-interrupted"')
+        if driver == "pytorch":
+            inside('root="$HOME/.local/share/tengen"; "$root/previous/venv/bin/python" -c "import torch"; '
+                   'cache=$(find "$root/cache/cpython" -name "*.tar.gz"); '
+                   f'echo "{version["cpython"]["sha256"]}  $cache" | sha256sum -c -')
+        reports = json.loads((root / "results.json").read_text())
+        assert len(reports) == 4 and reports[1]["model_rounds"] == [1]
+        learned, played = reports[2:]
+        assert learned["kind"] == "learn_done" and learned["new_round"] == 2
+        assert [(v["shard_id"], v["outcome"]) for v in learned["shard_verdicts"]] == [("first", "ingested")]
+        if driver == "pytorch":
+            assert learned["samples_trained"] == 512
+        assert played["kind"] == "self_play_done" and played["games_count"] > 0
+        assert played["model_round"] == learned["new_round"] and played["model_rounds"] == [2]
         inside(cli + " doctor --device cpu")
         print(
             f"PASS {os_name} signature rejection, damaged package and low-disk rollback, HTTP 426 update and next task",

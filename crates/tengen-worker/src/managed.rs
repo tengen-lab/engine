@@ -115,11 +115,24 @@ fn verified(envelope: &[u8], key: &str) -> Result<Release> {
     }
     Ok(r)
 }
-async fn release_manifest(c: &Client, sources: &[Url], path: &str) -> Result<Release> {
+async fn release_manifest(
+    c: &Client,
+    sources: &[Url],
+    path: &str,
+    minimum: u64,
+    key: &str,
+) -> Result<Release> {
     let mut last = anyhow!("No release sources");
     for source in sources {
-        match fetch_manifest(c, source.join(path)?.as_str()).await {
-            Ok(r) => return Ok(r),
+        match fetch_manifest(c, source.join(path)?.as_str(), key).await {
+            Ok(r) if r.release >= minimum => return Ok(r),
+            Ok(r) => {
+                last = anyhow!(
+                    "Available signed release v{}; need v{minimum} or later",
+                    r.release
+                );
+                eprintln!("{}: {last}", source.host_str().unwrap_or("source"));
+            }
             Err(e) => {
                 eprintln!(
                     "Manifest from {}: {e}",
@@ -131,7 +144,7 @@ async fn release_manifest(c: &Client, sources: &[Url], path: &str) -> Result<Rel
     }
     Err(last)
 }
-async fn fetch_manifest(client: &Client, url: &str) -> Result<Release> {
+async fn fetch_manifest(client: &Client, url: &str, key: &str) -> Result<Release> {
     let res = client
         .get(url)
         .timeout(Duration::from_secs(25))
@@ -150,7 +163,7 @@ async fn fetch_manifest(client: &Client, url: &str) -> Result<Release> {
         );
         envelope.extend_from_slice(&part);
     }
-    verified(&envelope, KEY)
+    verified(&envelope, key)
 }
 
 pub async fn verify_install() -> Result<()> {
@@ -160,6 +173,8 @@ pub async fn verify_install() -> Result<()> {
         &client,
         &dl::release_sources()?,
         &format!("download/v{}/latest.json", built()),
+        built(),
+        KEY,
     )
     .await?;
     ensure!(
@@ -289,28 +304,47 @@ fn extract(input: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
-    let mut child = cmd.spawn().with_context(|| what.to_owned())?;
-    if what == "Prepare candidate runtime" {
-        ensure!(child.wait()?.success(), "{what} failed");
-        return Ok(());
-    }
-    let (done, wait) = std::sync::mpsc::channel::<()>();
-    let status = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let started = std::time::Instant::now();
-            while matches!(
-                wait.recv_timeout(Duration::from_secs(5)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                eprintln!("{what} in progress ({}s)", started.elapsed().as_secs());
-            }
-        });
-        let status = child.wait();
-        drop(done);
-        status
-    })?;
-    ensure!(status.success(), "{what} failed");
+    eprintln!("{what}");
+    let status = cmd.status().with_context(|| what.to_owned())?;
+    ensure!(status.success(), "{what} failed ({status})");
     Ok(())
+}
+
+async fn prepare_candidate(slot: &Path, device: &str) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    eprintln!("Prepare candidate runtime");
+    let mut child = tokio::process::Command::new(slot.join("tengen"))
+        .arg("prepare-runtime")
+        .arg(slot)
+        .arg(device)
+        .process_group(0)
+        .spawn()
+        .context("Start candidate installer")?;
+    let group = child.id().unwrap() as i32;
+    tokio::select! {
+        status = child.wait() => {
+            let status = status?;
+            ensure!(status.success(), "Prepare candidate runtime failed ({status})");
+            Ok(())
+        }
+        _ = async { tokio::select! { _ = interrupt.recv() => (), _ = terminate.recv() => () } } => {
+            // uv and compiler jobs inherit the candidate's process group.
+            unsafe { libc::killpg(group, libc::SIGKILL); }
+            child.wait().await?;
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Installation interrupted").into())
+        }
+    }
+}
+
+fn matches_file(path: &Path, size: u64, sha: &str) -> Result<bool> {
+    if !path.try_exists()? || fs::metadata(path)?.len() != size {
+        return Ok(false);
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(hex::encode(hash.finalize()) == sha)
 }
 async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Result<()> {
     let uv = dir.join("uv");
@@ -323,21 +357,23 @@ async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Re
     let make = || {
         let mut cmd = Command::new(&uv);
         cmd.env("TMPDIR", &temp)
-            .env("UV_PYTHON_INSTALL_DIR", root.join("python"))
+            .env("UV_PYTHON_INSTALL_DIR", dir.join("python"))
             .env("UV_CACHE_DIR", root.join("cache/uv"))
             .env("UV_NO_CONFIG", "1");
         cmd
     };
     let key = format!("cpython-{PYTHON}-linux-x86_64-gnu");
-    let interpreter = root.join("python").join(&key).join("bin/python3.12");
-    if !interpreter.is_file() {
-        let temp = tempfile::tempdir_in(root)?;
-        let py = &dl::CATALOG.cpython;
-        let mirror = if let Ok(mirror) = std::env::var("UV_PYTHON_INSTALL_MIRROR") {
-            mirror
-        } else {
-            let sub = temp.path().join(py.path.split('/').next().unwrap());
-            fs::create_dir_all(&sub)?;
+    let interpreter = dir.join("python").join(&key).join("bin/python3.12");
+    let py = &dl::CATALOG.cpython;
+    let mirror = if let Ok(mirror) = std::env::var("UV_PYTHON_INSTALL_MIRROR") {
+        mirror
+    } else {
+        let cache = root.join("cache/cpython").join(&py.sha256);
+        let sub = cache.join(py.path.split('/').next().unwrap());
+        fs::create_dir_all(&sub)?;
+        let archive = sub.join(&py.filename);
+        if !matches_file(&archive, py.size, &py.sha256)? {
+            let staged = dir.join(&py.filename);
             dl::release_file(
                 &dl::client()?,
                 &dl::release_sources()?,
@@ -345,18 +381,21 @@ async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Re
                 &py.filename,
                 py.size,
                 &py.sha256,
-                &sub.join(&py.filename),
+                &staged,
             )
             .await?;
-            Url::from_directory_path(temp.path())
-                .map_err(|_| anyhow!("Invalid local Python mirror"))?
-                .to_string()
-        };
-        run(
-            make().args(["python", "install", "--no-bin", "--mirror", &mirror, &key]),
-            "Install verified CPython",
-        )?;
-    }
+            // A separately mounted cache can require a copy; readers verify its hash.
+            fs::copy(&staged, &archive)?;
+            fs::remove_file(staged)?;
+        }
+        Url::from_directory_path(cache)
+            .map_err(|_| anyhow!("Invalid Python cache path"))?
+            .to_string()
+    };
+    run(
+        make().args(["python", "install", "--no-bin", "--mirror", &mirror, &key]),
+        "Install verified CPython",
+    )?;
     let venv = dir.join("venv");
     let python = venv.join("bin/python");
     run(
@@ -374,9 +413,7 @@ async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Re
         }
         let mut cmd = make();
         cmd.env("UV_DEFAULT_INDEX", &choice.primary);
-        if let Some(extra) = &choice.extra {
-            cmd.env("UV_INDEX", extra);
-        }
+        cmd.env("UV_INDEX", &choice.extra);
         last = run(
             cmd.args([
                 "pip",
@@ -452,7 +489,42 @@ fn switch(root: &Path, dst: &Path, name: &str) -> Result<()> {
     fs::rename(link, root.join(name))?;
     Ok(())
 }
-pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
+fn prune_releases(root: &Path) -> Result<()> {
+    let current = fs::canonicalize(root.join("current")).ok();
+    let previous = fs::canonicalize(root.join("previous")).ok();
+    for entry in fs::read_dir(root.join("releases"))? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let candidate = name
+            .to_str()
+            .and_then(|n| n.strip_prefix('v'))
+            .and_then(|n| n.split_once('-'))
+            .is_some_and(|(version, _)| version.parse::<u64>().is_ok());
+        if !candidate
+            || !entry.file_type()?.is_dir()
+            || current.as_ref() == Some(&path)
+            || previous.as_ref() == Some(&path)
+        {
+            continue;
+        }
+        match File::open(path.join("in-use")) {
+            Ok(lock) if lock.try_lock().is_ok() => fs::remove_dir_all(&path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::remove_dir_all(&path)?,
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum UpdateReason {
+    Routine,
+    Repair,
+    HubRequired,
+}
+
+pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<bool> {
     ensure!(
         built() > 0,
         "Install a distribution build or pass --engine-dir and --python for a checkout"
@@ -467,6 +539,7 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
         .truncate(false)
         .open(root.join("update.lock"))?;
     _lock.lock()?;
+    prune_releases(&root)?;
     let flavor = if engine {
         ensure!(
             gnu_runtime(),
@@ -483,18 +556,26 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
         .unwrap_or(0);
     let sources = dl::release_sources()?;
     let client = dl::client()?;
-    let release = release_manifest(&client, &sources, "latest/download/latest.json").await?;
-    ensure!(
-        release.release >= built().max(active_ver),
-        "Refusing release downgrade to {}",
-        release.release
-    );
+    let minimum =
+        active_ver.max(built().saturating_add(u64::from(reason == UpdateReason::HubRequired)));
+    let release = release_manifest(
+        &client,
+        &sources,
+        "latest/download/latest.json",
+        minimum,
+        KEY,
+    )
+    .await?;
     let engine_matches = !engine
         || (fs::read_to_string(root.join("current/engine/ENGINE_COMMIT"))
             .is_ok_and(|v| v.trim() == release.engine_commit)
             && fs::read_to_string(root.join("current/engine/hub_client_version"))
                 .is_ok_and(|v| v.trim() == release.client_version.to_string()));
-    if !force && release.release == active_ver && current_ok(&root, flavor) && engine_matches {
+    if reason != UpdateReason::Repair
+        && release.release == active_ver
+        && current_ok(&root, flavor)
+        && engine_matches
+    {
         return Ok(active_ver != built());
     }
     let assets = release.client.size_bytes.saturating_add(if engine {
@@ -558,13 +639,7 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
                     == release.client_version.to_string(),
             "Engine identity differs from signed release"
         );
-        run(
-            Command::new(slot.join("tengen"))
-                .arg("prepare-runtime")
-                .arg(slot)
-                .arg(device),
-            "Prepare candidate runtime",
-        )?;
+        prepare_candidate(slot, device).await?;
     }
     File::create(slot.join("in-use"))?;
     fs::write(slot.join("release"), release.release.to_string())?;
@@ -573,21 +648,8 @@ pub async fn setup(device: &str, engine: bool, force: bool) -> Result<bool> {
         switch(&root, Path::new("current/previous"), "previous")?;
     }
     switch(&root, slot, "current")?;
-    let current = temp.keep();
-    for entry in fs::read_dir(root.join("releases"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let p = entry.path();
-        if p != current && active.as_ref() != Some(&p) && p.is_dir() {
-            if let Ok(lock) = File::open(p.join("in-use")) {
-                if lock.try_lock().is_ok() {
-                    let _ = fs::remove_dir_all(p);
-                }
-            }
-        }
-    }
+    let _ = temp.keep();
+    prune_releases(&root)?;
     eprintln!("Activated release {}", release.release);
     Ok(release.release != built())
 }
@@ -623,7 +685,12 @@ pub fn due() -> bool {
 pub async fn refresh(device: &str, engine: bool, required: bool) -> Result<()> {
     let root = root()?;
     let want = if engine { Some(backend(device)?) } else { None };
-    match setup(device, engine, false).await {
+    let reason = if required {
+        UpdateReason::HubRequired
+    } else {
+        UpdateReason::Routine
+    };
+    match setup(device, engine, reason).await {
         Ok(reexec) => {
             fs::write(root.join("last_check"), [])?;
             if reexec {
@@ -633,11 +700,12 @@ pub async fn refresh(device: &str, engine: bool, required: bool) -> Result<()> {
                     .into());
             }
         }
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted) => return Err(e),
         Err(e) if !required && current_ok(&root, want) => {
             eprintln!("Update failed. Continuing with installed release: {e:#}");
             let _ = fs::write(root.join("last_check"), []);
         }
-        Err(e) if required => return Err(e.context("Hub requires an update. The installed release was retained; fix the download error and run tengen setup")),
+        Err(e) if required => return Err(e.context("Hub requires an update. Check the signed release available from your sources, then run tengen setup")),
         Err(e) => return Err(e),
     }
     Ok(())
@@ -798,6 +866,88 @@ mod tests {
         let wrong = serde_json::to_vec(&data).unwrap();
         let escape = json!({"manifest":STANDARD.encode(&wrong),"signature":STANDARD.encode(key.sign(&wrong).as_ref())});
         assert!(verified(&serde_json::to_vec(&escape).unwrap(), &public).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_required_update_checks_the_backup_for_a_newer_signed_release() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let public = STANDARD.encode(key.public_key().as_ref());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let sources = ["primary/", "backup/"].map(|s| Url::parse(&format!("{base}/{s}")).unwrap());
+        let server = std::thread::spawn(move || {
+            for (site, version) in [("primary", 2), ("backup", 3), ("primary", 2), ("backup", 3)] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = [0; 1024];
+                let n = conn.read(&mut req).unwrap();
+                assert!(
+                    String::from_utf8_lossy(&req[..n]).starts_with(&format!("GET /{site}/latest "))
+                );
+                let cp = &dl::CATALOG.cpython;
+                let data = serde_json::to_vec(&json!({"schema":1,"target":"x86_64-unknown-linux-musl",
+                    "release":version,"client_version":5,"engine_commit":"a".repeat(40),
+                    "client":{"filename":BINARY,"size_bytes":10,"sha256":"b".repeat(64)},
+                    "engine":{"filename":format!("engine-{version}.tar.zst"),"size_bytes":11,"sha256":"c".repeat(64)},
+                    "cpython":{"filename":cp.filename,"size_bytes":cp.size,"sha256":cp.sha256}})).unwrap();
+                let envelope = json!({"manifest":STANDARD.encode(&data), "signature":STANDARD.encode(key.sign(&data).as_ref())}).to_string();
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    envelope.len(),
+                    envelope
+                )
+                .unwrap();
+            }
+        });
+        let c = Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            release_manifest(&c, &sources, "latest", 3, &public)
+                .await
+                .unwrap()
+                .release,
+            3
+        );
+        let err = release_manifest(&c, &sources, "latest", 4, &public)
+            .await
+            .err()
+            .unwrap();
+        assert!(err
+            .to_string()
+            .contains("Available signed release v3; need v4"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_active_previous_and_running_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let releases = root.join("releases");
+        for name in [
+            "v1-previous",
+            "v2-active",
+            "v1-running",
+            "v3-incomplete",
+            "v1-unused",
+        ] {
+            fs::create_dir_all(releases.join(name)).unwrap();
+            if name != "v3-incomplete" {
+                File::create(releases.join(name).join("in-use")).unwrap();
+            }
+        }
+        symlink(releases.join("v2-active"), root.join("current")).unwrap();
+        symlink(releases.join("v1-previous"), root.join("previous")).unwrap();
+        let held = File::open(releases.join("v1-running/in-use")).unwrap();
+        held.lock_shared().unwrap();
+        prune_releases(&root).unwrap();
+        for name in ["v1-previous", "v2-active", "v1-running"] {
+            assert!(releases.join(name).exists());
+        }
+        for name in ["v1-unused", "v3-incomplete"] {
+            assert!(!releases.join(name).exists());
+        }
     }
 
     #[test]
