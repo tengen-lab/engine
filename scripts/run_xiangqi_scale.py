@@ -144,7 +144,10 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
                 for m in milestones
                 if 0 < int(m) <= old_evals
                 and (int(m) > old_migrated_at or str(int(m)) in old_ms_recs)
-                and not (save_dir / f"xiangqi_{save_tag}_e{int(m)}.pt").exists()
+                and (
+                    str(int(m)) not in old_ms_recs
+                    or (not continual and not (save_dir / f"xiangqi_{save_tag}_e{int(m)}.pt").exists())
+                )
             ]
             if missing_ms:
                 raise ValueError(
@@ -218,6 +221,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         history: list | None,
         compile_eval_active: bool,
         param_count: int | None = None,
+        base_lrs: list[float] | None = None,
     ) -> dict:
         return {
             "game": "xiangqi",
@@ -276,7 +280,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "swa_every": int(cfg.swa_every),
             "swa_start_round": int(cfg.swa_start_round),
             "swa_count": int(swa_count),
-            "base_lrs": res.get("base_lrs") if param_count is not None else None,
+            "base_lrs": base_lrs,
             "seed": int(args.seed),
             "device": str(device),
             "device_name": dev_name,
@@ -305,7 +309,14 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         }
 
     def _on_round_callback(r_done: int, _model, _swa_params, _buf, cb_entry: dict) -> None:
-        if cb_entry.get("new_milestone"):
+        ckpt_every = int(args.checkpoint_every)
+        should_sync_meta = (
+            bool(cb_entry.get("new_milestone"))
+            or bool(cb_entry.get("sigterm_checkpoint"))
+            or (not meta_fp.exists())
+            or (ckpt_every > 0 and int(r_done) % ckpt_every == 0)
+        )
+        if should_sync_meta:
             meta_live = _build_meta(
                 completed_rounds=int(r_done),
                 last_tau_play=float(cb_entry.get("tau_play", cfg.tau_play_start)),
@@ -319,7 +330,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
                 milestone_records=cb_entry.get("milestone_records") or {},
                 history=cb_entry.get("history") or [],
                 compile_eval_active=bool(compile_eval),
-                param_count=None,
+                param_count=sum(p.numel() for p in _model.parameters()),
             )
             save_json_atomic(meta_fp, meta_live)
 
@@ -360,6 +371,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             history=res.get("history"),
             compile_eval_active=bool(res.get("compile_eval_active", False)),
             param_count=int(res["param_count"]),
+            base_lrs=res.get("base_lrs"),
         )
         save_json_atomic(meta_fp, meta)
         print(

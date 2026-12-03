@@ -138,7 +138,10 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
                 for m in milestones
                 if 0 < int(m) <= old_evals
                 and (int(m) > old_migrated_at or str(int(m)) in old_ms_recs)
-                and not (save_dir / f"gomoku15_multirule_{save_tag}_e{int(m)}.pt").exists()
+                and (
+                    str(int(m)) not in old_ms_recs
+                    or (not continual and not (save_dir / f"gomoku15_multirule_{save_tag}_e{int(m)}.pt").exists())
+                )
             ]
             if missing_ms:
                 raise ValueError(
@@ -206,6 +209,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         migrated_at_evals: int = 0,
         milestone_records: dict,
         history: list,
+        param_count: int | None = None,
     ) -> dict:
         return {
             "game": "gomoku15_multirule",
@@ -262,7 +266,11 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "swa_start_round": int(cfg.swa_start_round),
             "swa_count": int(swa_count),
             "completed_rounds": int(completed_rounds),
-            "param_count": sum(p.numel() for p in build_idea30_model(game, spec, pass_token_mode="legacy", value_bins=3).parameters()),
+            "param_count": (
+                int(param_count)
+                if param_count is not None
+                else sum(p.numel() for p in build_idea30_model(game, spec, pass_token_mode="legacy", value_bins=3).parameters())
+            ),
             "cum_nn_evals": int(cum_evals),
             "train_rows": int(train_rows),
             "ext_restarts": int(ext_restarts),
@@ -278,7 +286,14 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         }
 
     def _on_round_callback(r_done: int, _model, _swa_params, _buf, cb_entry: dict) -> None:
-        if cb_entry.get("new_milestone"):
+        ckpt_every = int(args.checkpoint_every)
+        should_sync_meta = (
+            bool(cb_entry.get("new_milestone"))
+            or bool(cb_entry.get("sigterm_checkpoint"))
+            or (not meta_fp.exists())
+            or (ckpt_every > 0 and int(r_done) % ckpt_every == 0)
+        )
+        if should_sync_meta:
             meta_live = _build_meta(
                 completed_rounds=int(r_done),
                 cum_evals=int(cb_entry.get("cum_nn_evals", 0)),
@@ -290,6 +305,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
                 migrated_at_evals=int(cb_entry.get("migrated_at_evals", 0)),
                 milestone_records=cb_entry.get("milestone_records") or {},
                 history=cb_entry.get("history") or [],
+                param_count=sum(p.numel() for p in _model.parameters()),
             )
             save_json_atomic(meta_fp, meta_live)
 
@@ -327,6 +343,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             migrated_at_evals=int(res.get("migrated_at_evals", 0)),
             milestone_records=res.get("milestone_records", {}),
             history=res.get("history", []),
+            param_count=res.get("param_count"),
         )
         meta["param_count"] = int(res.get("param_count", meta["param_count"]))
         save_json_atomic(meta_fp, meta)

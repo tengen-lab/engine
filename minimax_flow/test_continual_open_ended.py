@@ -6,7 +6,10 @@ import contextlib
 import io
 import json
 import math
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -781,6 +784,242 @@ class ContinualOpenEndedTests(unittest.TestCase):
             )
             self.assertEqual(d_gm.save_tag, "GM15_b4c384_allrules_cont_s9")
             self.assertEqual(d_gm.extra_args, ["--continual"])
+
+    def test_continual_resume_archived_milestones_truncates_sp_rounds_and_sigterm_syncs_meta(self) -> None:
+        g = GAMES["othello4"]
+        dev = torch.device("cpu")
+        cfg = apply_continual_selfplay_preset(
+            _mini_continual_cfg(
+                replay_window_min=8,
+                rgsc_prob=0.0,
+                balanced_opening_prob=0.0,
+                random_opening_prob=0.0,
+            ),
+            "xiangqi",
+            root_buf_cap=64,
+        )
+        arm = "arch_test"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            res1 = train_gumbel_az(
+                g,
+                cfg,
+                seed=11,
+                rounds=3,
+                evals_per_round=16,
+                train_steps_per_round=1,
+                device=dev,
+                save_dir=td_p,
+                arm_name=arm,
+                milestone_evals=(8,),
+                checkpoint_every=1,
+                eval_every=1,
+                resume=True,
+                stop_after_round=1,
+            )
+            self.assertEqual(int(res1["completed_rounds"]), 1)
+            ms_fp = td_p / f"othello4_{arm}_e8.pt"
+            sp_fp = td_p / f"othello4_{arm}_sp_rounds.jsonl"
+            self.assertTrue(ms_fp.exists())
+            self.assertTrue(sp_fp.exists())
+
+            # Archive (delete) historical milestone file off training node and inject post-crash future/partial lines
+            ms_fp.unlink()
+            with sp_fp.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": 2, "cum_nn_evals": 999999}) + "\n")
+                fh.write('{"round": 3')
+
+            # Strict legacy behavior still rejects missing milestone files when allow_archived_milestones=False
+            cfg_strict = PBBVWConfig(**{**cfg.__dict__, "allow_archived_milestones": False})
+            with self.assertRaisesRegex(ValueError, "Cannot retroactively request"):
+                train_gumbel_az(
+                    g,
+                    cfg_strict,
+                    seed=11,
+                    rounds=3,
+                    evals_per_round=16,
+                    train_steps_per_round=1,
+                    device=dev,
+                    save_dir=td_p,
+                    arm_name=arm,
+                    milestone_evals=(8,),
+                    checkpoint_every=1,
+                    eval_every=1,
+                    resume=True,
+                    stop_after_round=2,
+                )
+
+            # Continual preset (allow_archived_milestones=True) resumes cleanly & self-heals _sp_rounds.jsonl
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                res2 = train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=11,
+                    rounds=3,
+                    evals_per_round=16,
+                    train_steps_per_round=1,
+                    device=dev,
+                    save_dir=td_p,
+                    arm_name=arm,
+                    milestone_evals=(8,),
+                    checkpoint_every=1,
+                    eval_every=1,
+                    resume=True,
+                    stop_after_round=2,
+                )
+            self.assertEqual(int(res2["completed_rounds"]), 2)
+            self.assertIn("[resume:info]", stdout_buf.getvalue())
+            self.assertIn("truncated", stdout_buf.getvalue())
+            self.assertFalse(ms_fp.exists(), "must not recreate already-recorded historical milestone")
+            rows = [json.loads(ln) for ln in sp_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([int(r["round"]) for r in rows], [1, 2])
+            self.assertLess(int(rows[1]["cum_nn_evals"]), 999999)
+
+            # Passing a genuinely unrecorded milestone still raises cleanly
+            with self.assertRaisesRegex(ValueError, "Cannot retroactively request"):
+                train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=11,
+                    rounds=3,
+                    evals_per_round=16,
+                    train_steps_per_round=1,
+                    device=dev,
+                    save_dir=td_p,
+                    arm_name=arm,
+                    milestone_evals=(4, 8),
+                    checkpoint_every=1,
+                    eval_every=1,
+                    resume=True,
+                    stop_after_round=3,
+                )
+
+            # SIGTERM graceful save (even with checkpoint_every=0) invokes round_callback with sigterm_checkpoint=True
+            cb_calls: list[tuple[int, bool]] = []
+
+            def _cb_sigterm(r_done: int, _m, _swa, _buf, entry: dict) -> None:
+                is_sig = bool(entry.get("sigterm_checkpoint"))
+                cb_calls.append((int(r_done), is_sig))
+                if int(r_done) == 3 and not is_sig:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            with self.assertRaises(SystemExit) as cm:
+                train_gumbel_az(
+                    g,
+                    cfg,
+                    seed=11,
+                    rounds=5,
+                    evals_per_round=16,
+                    train_steps_per_round=1,
+                    device=dev,
+                    save_dir=td_p,
+                    arm_name=arm,
+                    milestone_evals=(8,),
+                    checkpoint_every=0,
+                    eval_every=1,
+                    resume=True,
+                    stop_after_round=5,
+                    round_callback=_cb_sigterm,
+                )
+            self.assertEqual(cm.exception.code, 75)
+            self.assertEqual(cb_calls, [(3, False), (3, True)])
+
+    def test_scale_script_continual_refreshes_meta_json_on_checkpoint_and_missing_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cmd_base = [
+                sys.executable,
+                str(REPO / "scripts" / "run_xiangqi_scale.py"),
+                "--mode",
+                "train",
+                "--continual",
+                "--arm",
+                "XQ_b3c320",
+                "--seed",
+                "17",
+                "--save-dir",
+                str(td_p),
+                "--rounds",
+                "4",
+                "--evals-per-round",
+                "16",
+                "--train-steps",
+                "1",
+                "--n-parallel-sp",
+                "2",
+                "--n-evals-full",
+                "2",
+                "--checkpoint-every",
+                "1",
+                "--eval-every",
+                "1",
+                "--milestones",
+                "9999999",
+                "--compile-eval",
+                "off",
+                "--compile-train",
+                "off",
+                "--grad-checkpoint",
+                "off",
+                "--device",
+                "cpu",
+            ]
+            subprocess.run([*cmd_base, "--stop-after-round", "1"], cwd=str(REPO), capture_output=True, text=True, check=True)
+            meta_fp = td_p / "xiangqi_XQ_b3c320_r6b_cont_s17_meta.json"
+            self.assertTrue(meta_fp.exists())
+            meta1 = json.loads(meta_fp.read_text(encoding="utf-8"))
+            self.assertEqual(int(meta1["completed_rounds"]), 1)
+            self.assertIsInstance(meta1["base_lrs"], list)
+            self.assertGreater(int(meta1["param_count"]), 0)
+
+            # Simulate fresh VM without copied _meta.json: resume rebuilds _meta.json on checkpoint even with no milestone
+            meta_fp.unlink()
+            subprocess.run([*cmd_base, "--stop-after-round", "2"], cwd=str(REPO), capture_output=True, text=True, check=True)
+            self.assertTrue(meta_fp.exists())
+            meta2 = json.loads(meta_fp.read_text(encoding="utf-8"))
+            self.assertEqual(int(meta2["completed_rounds"]), 2)
+            self.assertGreater(int(meta2["cum_nn_evals"]), int(meta1["cum_nn_evals"]))
+
+            # Also verify _on_round_callback itself refreshes _meta.json before DONE (at checkpoint_every & SIGTERM)
+            from scripts import run_xiangqi_scale as rxs
+            with mock.patch("scripts.run_xiangqi_scale.save_json_atomic", wraps=rxs.save_json_atomic) as save_spy:
+                ns = argparse.Namespace(
+                    mode="train",
+                    arm="XQ_b3c320",
+                    seed=17,
+                    save_dir=str(td_p / "live_cb"),
+                    continual=True,
+                    rounds=4,
+                    lr_total_rounds=0,
+                    lr_decay_rounds=256,
+                    stop_after_round=2,
+                    evals_per_round=16,
+                    train_steps=1,
+                    n_parallel_sp=2,
+                    n_evals_full=2,
+                    eval_every=1,
+                    checkpoint_every=1,
+                    milestones="9999999",
+                    compile_eval="off",
+                    compile_train="off",
+                    grad_checkpoint="off",
+                    root_buf_cap=64,
+                    tau_schedule_evals=0,
+                    actor_spool_dir=None,
+                    max_model_lag=8,
+                    migrate_continual=False,
+                    migrate_from=None,
+                    external_restart_prob=-1.0,
+                    train_openings_file="",
+                    device="cpu",
+                )
+                rc = rxs.run_train(ns, torch.device("cpu"))
+                self.assertEqual(rc, 0)
+            written_rounds = [int(c.args[1]["completed_rounds"]) for c in save_spy.call_args_list]
+            self.assertEqual(written_rounds, [1, 2, 2])
+            self.assertIsNone(save_spy.call_args_list[0].args[1]["base_lrs"])
+            self.assertIsInstance(save_spy.call_args_list[2].args[1]["base_lrs"], list)
 
 
 if __name__ == "__main__":

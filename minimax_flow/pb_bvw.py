@@ -262,6 +262,7 @@ class PBBVWConfig:
     unc_w_td_jump: float = 1.5
     value_target_mode: str = "mix50"
     value_td_lambda: float = 0.8
+    allow_archived_milestones: bool = False
 
 
 CONTINUAL_MILESTONES: tuple[int, ...] = (
@@ -343,6 +344,7 @@ def apply_continual_selfplay_preset(
     cfg.root_buf_cap = int(root_buf_cap) if int(root_buf_cap) > 0 else int(op["default_buf_cap"])
     cfg.allow_buf_resize = True
     cfg.allow_schedule_migration = bool(allow_schedule_migration)
+    cfg.allow_archived_milestones = True
     cfg.tau_play_start = 0.25
     cfg.tau_play_end = 0.25
     cfg.tau_schedule_evals = 0
@@ -4839,21 +4841,38 @@ def train_gumbel_rounds(
                     elif dst_swa.exists() and ("saved_swa_milestones" not in ck or int(ms) in saved_swa_milestones):
                         saved_swa_milestones.add(int(ms))
         if milestone_evals:
-            missed_ms = sorted(
+            unrecorded_ms = sorted(
                 int(ms)
                 for ms in milestone_evals
                 if int(ms) > 0
                 and int(ms) <= cum_evals
-                and (int(ms) > migrated_at_evals or int(ms) in saved_milestones)
-                and (
-                    int(ms) not in saved_milestones
-                    or (save_dir is not None and not (save_dir / f"{game.name}_{arm_name}_e{int(ms)}.pt").exists())
-                )
+                and int(ms) > migrated_at_evals
+                and int(ms) not in saved_milestones
             )
-            if missed_ms:
+            if unrecorded_ms:
                 raise ValueError(
-                    f"Cannot retroactively request or recover missing milestone(s) {missed_ms} on resume at cum_evals={cum_evals}"
+                    f"Cannot retroactively request or recover missing milestone(s) {unrecorded_ms} on resume at cum_evals={cum_evals}"
                 )
+            if save_dir is not None:
+                missing_local_ms = sorted(
+                    int(ms)
+                    for ms in milestone_evals
+                    if int(ms) > 0
+                    and int(ms) <= cum_evals
+                    and int(ms) in saved_milestones
+                    and not (save_dir / f"{game.name}_{arm_name}_e{int(ms)}.pt").exists()
+                )
+                if missing_local_ms:
+                    if bool(cfg.allow_archived_milestones):
+                        print(
+                            f"[resume:info] historical milestone file(s) {missing_local_ms} not on local disk "
+                            f"(already recorded in saved_milestones); continuing training",
+                            flush=True,
+                        )
+                    else:
+                        raise ValueError(
+                            f"Cannot retroactively request or recover missing milestone(s) {missing_local_ms} on resume at cum_evals={cum_evals}"
+                        )
         if "torch_rng_state" in ck:
             torch.set_rng_state(ck["torch_rng_state"].cpu())
             if device.type == "cuda" and "cuda_rng_state" in ck:
@@ -4879,6 +4898,30 @@ def train_gumbel_rounds(
             f"evals={cum_evals} rows={train_rows} buf={buf.size}",
             flush=True,
         )
+        if save_dir is not None:
+            sp_rounds_init_fp = save_dir / f"{game.name}_{arm_name}_sp_rounds.jsonl"
+            if sp_rounds_init_fp.is_file():
+                raw_sp = sp_rounds_init_fp.read_text(encoding="utf-8")
+                kept_sp: list[str] = []
+                for ln in raw_sp.splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    try:
+                        row = json.loads(s)
+                    except Exception:
+                        continue
+                    if isinstance(row, dict) and int(row.get("round", 0)) <= int(start_round):
+                        kept_sp.append(s)
+                trimmed_sp = ("\n".join(kept_sp) + "\n") if kept_sp else ""
+                if trimmed_sp != raw_sp:
+                    tmp_sp = sp_rounds_init_fp.with_suffix(".jsonl.tmp")
+                    tmp_sp.write_text(trimmed_sp, encoding="utf-8")
+                    os.replace(tmp_sp, sp_rounds_init_fp)
+                    print(
+                        f"[resume:info] truncated {sp_rounds_init_fp.name} to <= round {start_round} ({len(kept_sp)} line(s))",
+                        flush=True,
+                    )
 
         del ck
 
@@ -5547,6 +5590,29 @@ def train_gumbel_rounds(
         if _stop_requested:
             if save_dir is not None and not saved_now:
                 _save_round_resume(r + 1)
+                if round_callback is not None:
+                    sig_entry = {
+                        **(
+                            round_entry
+                            if round_entry is not None
+                            else {
+                                "round": int(r + 1),
+                                "cum_nn_evals": int(cum_evals),
+                                "train_rows": int(train_rows),
+                                "tau_play": float(cur_tau_play),
+                                "swa_count": int(swa_count),
+                                "total_petaflops": float(flop_ledger.total_petaflops()),
+                                "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
+                            }
+                        ),
+                        "new_milestone": bool(new_milestone_saved),
+                        "sigterm_checkpoint": True,
+                        "migrated_at_evals": int(migrated_at_evals),
+                        "milestone_records": dict(milestone_records),
+                        "ext_restarts": int(ext_restarts),
+                        "history": history,
+                    }
+                    round_callback(int(r + 1), model, swa_params, buf, sig_entry)
             print(
                 f"  [{game.name}|{arm_name}|s{seed}] SIGTERM graceful checkpoint at r={r+1}/{rounds} evals={cum_evals}",
                 flush=True,
