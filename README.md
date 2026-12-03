@@ -71,7 +71,7 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 case "$(uname -s)" in
   Linux) python -m pip install --require-hashes --only-binary=:all: --extra-index-url https://download.pytorch.org/whl/cpu -r release/locks/cpu.txt ;;
-  Darwin) python -m pip install --only-binary=:all: 'torch==2.6.0' 'numpy==2.2.6' 'filelock==4.3.2' ;;
+  Darwin) python -m pip install --only-binary=:all: 'torch==2.6.0' 'numpy==2.2.6' 'filelock==4.3.2' 'safetensors==0.8.0' ;;
 esac
 bash scripts/test.sh
 ```
