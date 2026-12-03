@@ -138,7 +138,7 @@ pub async fn execute(
     };
     let dir = cfg.work_dir.join("leases").join(&lease.lease_id);
     tokio::fs::create_dir_all(&dir).await?;
-    let actor = dir.join("actor.pt");
+    let actor = dir.join("actor.safetensors");
     let resume = dir.join("resume.pt");
     let task = json!({"kind":"prepare_import","run":run,"round":round,"config_overrides":config_overrides,"device":"cpu",
         "source_resume":source,"meta":meta,"output_actor_model_path":actor,"output_resume_path":resume});

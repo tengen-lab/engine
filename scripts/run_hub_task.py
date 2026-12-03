@@ -39,6 +39,7 @@ if str(REPO) not in sys.path:
 
 import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
+from minimax_flow.actor_weights import load_actor_weights
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
 from minimax_flow.shard_verification import verifier_self_test
 from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
@@ -86,7 +87,7 @@ class HubExecutor:
                 model, compiled, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)
                 model.eval()
         if not digest or previous != digest:
-            sd = torch.load(path, map_location="cpu", weights_only=True)
+            sd = load_actor_weights(path)
             model.load_state_dict(sd, strict=True, assign=False)
         self.models[key] = (digest, model, compiled)
         self.load_sec += perf_counter() - start
@@ -382,6 +383,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
 
     inputs = dict(
+        actor_arm=run["arm"],
         verification_model=verification_model,
         auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
         from_round=from_round,
@@ -427,10 +429,10 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         descriptor=dict(run_id=run["id"], epoch=run["epoch"], round=target_round, session_id=session_id),
     )
 
-    if not spool.model_pt_path.is_file():
-        raise FileNotFoundError(f"Missing published actor weights at {spool.model_pt_path}")
+    if not spool.model_path.is_file():
+        raise FileNotFoundError(f"Missing published actor weights at {spool.model_path}")
     copying = perf_counter()
-    shutil.copy2(spool.model_pt_path, out_actor)
+    shutil.copy2(spool.model_path, out_actor)
     if out_resume is not None:
         shutil.copyfile(resume_fp, out_resume)
 

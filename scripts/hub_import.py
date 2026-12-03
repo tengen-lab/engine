@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from minimax_flow.distributed import _clean_cpu_state_dict
+from minimax_flow.actor_weights import save_actor_weights
 from minimax_flow.pb_bvw import (
     RootReplayBuffer,
     _build_adamw_optimizer,
@@ -227,7 +227,7 @@ def prepare_import(task, setup):
     ck.setdefault("recent_games", [])
     ck.setdefault("latest_policy_loss", 0.0)
     ck.setdefault("latest_value_loss", 0.0)
-    torch.save(_clean_cpu_state_dict(model, dtype=torch.bfloat16), task["output_actor_model_path"])
+    save_actor_weights(task["output_actor_model_path"], model, run["game"], run["arm"], cfg)
     torch.save(ck, task["output_resume_path"])
     return dict(
         round=ck["round"],

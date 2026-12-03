@@ -299,25 +299,29 @@ class SpoolEndpoint:
         raise NotImplementedError
 
 
+def _model_filename(meta):
+    return "latest_actor_model.safetensors" if meta.get("weights_format") == "safetensors" else "latest_actor_model.pt"
+
+
 class LocalEndpoint(SpoolEndpoint):
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         (self.root / "models").mkdir(parents=True, exist_ok=True)
         (self.root / "incoming").mkdir(parents=True, exist_ok=True)
 
-    @property
-    def model_pt(self) -> Path:
-        return self.root / "models" / "latest_actor_model.pt"
+    def model_file(self, meta) -> Path:
+        return self.root / "models" / _model_filename(meta)
 
     @property
     def model_json(self) -> Path:
         return self.root / "models" / "latest_actor_model.json"
 
     def read_model_meta(self) -> dict[str, Any] | None:
-        if not self.model_json.is_file() or not self.model_pt.is_file():
+        if not self.model_json.is_file():
             return None
         try:
-            return json.loads(self.model_json.read_text(encoding="utf-8"))
+            meta = json.loads(self.model_json.read_text(encoding="utf-8"))
+            return meta if self.model_file(meta).is_file() else None
         except Exception:
             return None
 
@@ -330,7 +334,7 @@ class LocalEndpoint(SpoolEndpoint):
         tmp_pt = dst_pt.parent / f".{dst_pt.name}.tmp.{os.getpid()}"
         tmp_js = dst_json.parent / f".{dst_json.name}.tmp.{os.getpid()}"
         try:
-            shutil.copy2(self.model_pt, tmp_pt)
+            shutil.copy2(self.model_file(meta), tmp_pt)
             shutil.copy2(self.model_json, tmp_js)
             os.replace(tmp_pt, dst_pt)
             os.replace(tmp_js, dst_json)
@@ -341,10 +345,11 @@ class LocalEndpoint(SpoolEndpoint):
         return meta
 
     def push_model_from_local(self, src_pt: Path, src_json: Path, meta: dict[str, Any]) -> None:
-        tmp_pt = self.model_pt.parent / f".{self.model_pt.name}.tmp.{os.getpid()}"
+        target = self.model_file(meta)
+        tmp_pt = target.parent / f".{target.name}.tmp.{os.getpid()}"
         tmp_js = self.model_json.parent / f".{self.model_json.name}.tmp.{os.getpid()}"
         shutil.copy2(src_pt, tmp_pt)
-        os.replace(tmp_pt, self.model_pt)
+        os.replace(tmp_pt, target)
         shutil.copy2(src_json, tmp_js)
         os.replace(tmp_js, self.model_json)
 
@@ -401,7 +406,7 @@ class ColabEndpoint(SpoolEndpoint):
         if meta is None:
             return None
         expected_sha = str(meta.get("sha256", ""))
-        raw_pt = self.client.rest_read_bytes(f"{self.root}/models/latest_actor_model.pt", missing_ok=True, timeout=300)
+        raw_pt = self.client.rest_read_bytes(f"{self.root}/models/{_model_filename(meta)}", missing_ok=True, timeout=300)
         if raw_pt is None:
             return None
         if expected_sha and _sha256_bytes(raw_pt) != expected_sha:
@@ -410,7 +415,7 @@ class ColabEndpoint(SpoolEndpoint):
             if meta is None:
                 return None
             expected_sha = str(meta.get("sha256", ""))
-            raw_pt = self.client.rest_read_bytes(f"{self.root}/models/latest_actor_model.pt", missing_ok=True, timeout=300)
+            raw_pt = self.client.rest_read_bytes(f"{self.root}/models/{_model_filename(meta)}", missing_ok=True, timeout=300)
             if raw_pt is None or (expected_sha and _sha256_bytes(raw_pt) != expected_sha):
                 raise RuntimeError(f"SHA mismatch downloading model from {self.spec.session}")
 
@@ -443,7 +448,7 @@ class ColabEndpoint(SpoolEndpoint):
             meta_out.pop("compression", None)
             tmp_pt = f"{models_dir}/.tmp_model_{os.getpid()}_{uuid.uuid4().hex[:6]}.pt"
             self.client.rest_upload_bytes(tmp_pt, pt_bytes, timeout=300)
-            self.client.rest_rename_overwrite(tmp_pt, f"{models_dir}/latest_actor_model.pt")
+            self.client.rest_rename_overwrite(tmp_pt, f"{models_dir}/{_model_filename(meta)}")
         else:
             gz_bytes = gzip.compress(pt_bytes, compresslevel=1)
             parts_name = f"parts_{expected_sha[:12]}_{os.getpid()}_{uuid.uuid4().hex[:4]}"

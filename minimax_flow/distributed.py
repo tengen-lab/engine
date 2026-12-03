@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 import fcntl
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -26,6 +25,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from minimax_flow.actor_weights import actor_file_format, load_actor_weights, save_actor_weights
 from minimax_flow.games import Game, GAMES
 from minimax_flow.shard_records import MAX_HUB_ROOTS, max_game_plies, encode, read_shard, trim_recent_games
 from minimax_flow.shard_verification import verify_games
@@ -49,32 +49,6 @@ REPO = Path(__file__).resolve().parents[1]
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _clean_cpu_state_dict(
-    model: torch.nn.Module,
-    *,
-    dtype: torch.dtype | None = None,
-) -> dict[str, torch.Tensor]:
-    raw = getattr(model, "_orig_mod", model)
-    out: dict[str, torch.Tensor] = {}
-    for k, v in raw.state_dict().items():
-        t = v.detach().cpu()
-        if dtype is not None and t.is_floating_point():
-            t = t.to(dtype=dtype)
-        out[k] = t.clone()
-    return out
-
-
-def _save_torch_atomic(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    try:
-        torch.save(obj, tmp)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
@@ -102,8 +76,8 @@ class ActorSpool:
         self.rejected_dir.mkdir(parents=True, exist_ok=True)
 
     @property
-    def model_pt_path(self) -> Path:
-        return self.models_dir / "latest_actor_model.pt"
+    def model_path(self) -> Path:
+        return self.models_dir / "latest_actor_model.safetensors"
 
     @property
     def model_json_path(self) -> Path:
@@ -156,9 +130,14 @@ def publish_actor_model_file(
 ) -> dict[str, Any]:
     """Publish an already serialized Learner snapshot (as downloaded from the Hub) to a local Actor spool."""
     spool = ActorSpool(spool_dir)
-    shutil.copy2(model_path, spool.model_pt_path)
+    fmt = actor_file_format(model_path)
+    destination = spool.model_path.with_suffix("." + fmt)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
+        with model_path.open("rb") as source:
+            shutil.copyfileobj(source, temp)
+    os.replace(temp.name, destination)
     meta = _actor_model_meta(
-        sha256=compute_file_sha256(spool.model_pt_path),
+        sha256=compute_file_sha256(destination),
         round_idx=round_idx,
         cum_evals=cum_evals,
         game_name=game.name,
@@ -168,6 +147,7 @@ def publish_actor_model_file(
         save_dtype="preserve",
         tau_play=tau_play,
     )
+    meta["weights_format"] = fmt
     save_json_atomic(spool.model_json_path, meta)
     return meta
 
@@ -184,13 +164,14 @@ def publish_actor_model(
     tau_play: float | None = None,
     save_dtype: torch.dtype | None = torch.bfloat16,
 ) -> dict[str, Any]:
-    """Atomically publish Learner's current weights (`.pt` first, then `.json` with SHA-256) for Actors."""
+    """Atomically publish Learner's current weights (safetensors first, then JSON with SHA-256) for Actors."""
     spool = ActorSpool(spool_dir)
-    sd = _clean_cpu_state_dict(model, dtype=save_dtype)
-    _save_torch_atomic(spool.model_pt_path, sd)
+    if save_dtype != torch.bfloat16:
+        raise ValueError("actor weights must use bfloat16")
+    save_actor_weights(spool.model_path, model, game_name, arm_name, cfg)
     raw = getattr(model, "_orig_mod", model)
     meta = _actor_model_meta(
-        sha256=compute_file_sha256(spool.model_pt_path),
+        sha256=compute_file_sha256(spool.model_path),
         round_idx=round_idx,
         cum_evals=cum_evals,
         game_name=game_name,
@@ -200,10 +181,11 @@ def publish_actor_model(
         save_dtype=(str(save_dtype).replace("torch.", "") if save_dtype is not None else "preserve"),
         tau_play=tau_play,
     )
-    archive = spool.models_dir / f"round_{round_idx}.pt"
+    meta["weights_format"] = "safetensors"
+    archive = spool.models_dir / f"round_{round_idx}.safetensors"
     link = archive.with_suffix(".tmp")
     link.unlink(missing_ok=True)
-    os.link(spool.model_pt_path, link)
+    os.link(spool.model_path, link)
     os.replace(link, archive)
     save_json_atomic(spool.model_json_path, meta)
     return meta
@@ -322,7 +304,8 @@ def ingest_shards_for_round(
     if verify_models is None:
         verify_models = {
             int(p.stem.split("_")[1]): p
-            for p in spool.models_dir.glob("round_*.pt")
+            for suffix in ("pt", "safetensors")
+            for p in spool.models_dir.glob(f"round_*.{suffix}")
             if 0 <= current_round - int(p.stem.split("_")[1]) <= max_model_lag_rounds
         }
 
@@ -330,7 +313,7 @@ def ingest_shards_for_round(
     def load_model(r):
         with torch.random.fork_rng(devices=[device] if device.type=="cuda" else []):
             model, _, _ = _build_gumbel_model_and_eval(game, cfg, device)
-        model.load_state_dict(torch.load(verify_models[r], map_location="cpu", weights_only=True))
+        model.load_state_dict(load_actor_weights(verify_models[r]))
         return model.eval()
 
     def priority(path):
@@ -574,7 +557,6 @@ class SelfPlayActorWorker:
     def maybe_reload_model(self) -> bool:
         """Hot-reload weights in-place (`assign=False`) when `latest_actor_model.json` changes SHA-256."""
         json_fp = self.spool.model_json_path
-        pt_fp = self.spool.model_pt_path
         if not json_fp.is_file():
             return False
         try:
@@ -582,6 +564,7 @@ class SelfPlayActorWorker:
         except Exception:
             return False
 
+        pt_fp = self.spool.model_path if meta.get("weights_format") == "safetensors" else self.spool.model_path.with_suffix(".pt")
         target_sha = str(meta.get("sha256", ""))
         if not target_sha:
             return False
@@ -624,7 +607,7 @@ class SelfPlayActorWorker:
         if raw_bytes is None:
             return False
 
-        sd = torch.load(io.BytesIO(raw_bytes), map_location=self.device, weights_only=True)
+        sd = load_actor_weights(raw_bytes)
         raw_mod = getattr(self.model, "_orig_mod", self.model)
         # assign=False copies tensor contents in-place so CompiledEvalWrapper CUDA Graphs remain valid
         raw_mod.load_state_dict(sd, strict=True, assign=False)

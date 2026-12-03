@@ -171,7 +171,8 @@ def main():
             (args.checkpoint, [("full", budget), ("half", budget // 2)]),
             (args.previous_checkpoint, [("previous", budget)]),
         ):
-            model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+            from minimax_flow.actor_weights import load_actor_weights
+            model.load_state_dict(load_actor_weights(path))
             for precision in precisions:
                 for kind, evals in searches:
                     for batch in args.batch_sizes:

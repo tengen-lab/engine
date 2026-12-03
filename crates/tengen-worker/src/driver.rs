@@ -529,7 +529,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             models.push(json!({"round": model.round, "path": path, "sha256":model.sha256}));
         }
         let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
-        let actor_out = output_dir.join("latest_actor_model.pt");
+        let actor_out = output_dir.join("latest_actor_model.safetensors");
         let resume_out = output_dir.join("resume.pt");
 
         let spec = json!({

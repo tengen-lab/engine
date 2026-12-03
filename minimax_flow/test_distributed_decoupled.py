@@ -525,7 +525,12 @@ class DistributedDecoupledTests(unittest.TestCase):
             )
             self.assertEqual(meta["save_dtype"], "bfloat16")
             self.assertAlmostEqual(float(meta["tau_play"]), 0.285, places=6)
-            sd_disk = torch.load(spool.model_pt_path, map_location="cpu", weights_only=True)
+            from safetensors import safe_open
+            from minimax_flow.actor_weights import load_actor_weights
+            with safe_open(spool.model_path, framework="pt") as weights:
+                self.assertEqual(weights.metadata()["format"], "tengen-actor-1")
+                self.assertEqual(json.loads(weights.metadata()["config"])["depth"], cfg.depth)
+            sd_disk = load_actor_weights(spool.model_path)
             first_float_key = next(k for k, v in sd_disk.items() if v.is_floating_point())
             self.assertEqual(sd_disk[first_float_key].dtype, torch.bfloat16)
 
@@ -557,8 +562,8 @@ class DistributedDecoupledTests(unittest.TestCase):
                 tau_play=0.242,
                 save_dtype=torch.bfloat16,
             )
-            pt_bytes = (ActorSpool(src_tmp).model_pt_path).read_bytes()
-            self.assertEqual(compute_file_sha256(ActorSpool(src_tmp).model_pt_path), meta2["sha256"])
+            pt_bytes = (ActorSpool(src_tmp).model_path).read_bytes()
+            self.assertEqual(compute_file_sha256(ActorSpool(src_tmp).model_path), meta2["sha256"])
             gz_bytes = gzip.compress(pt_bytes, compresslevel=1)
             split_idx = max(1, len(gz_bytes) // 2)
             parts_name = "parts_test_chunked"

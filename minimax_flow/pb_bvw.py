@@ -5134,7 +5134,7 @@ def train_gumbel_rounds(
                 round_idx=start_round,
                 cum_evals=cum_evals,
                 game_name=game.name,
-                arm_name=arm_name,
+                arm_name=live_round["actor_arm"] if live_round is not None else arm_name,
                 cfg=cfg,
                 tau_play=float(init_tau),
             )
@@ -5541,7 +5541,7 @@ def train_gumbel_rounds(
                 round_idx=r + 1,
                 cum_evals=cum_evals,
                 game_name=game.name,
-                arm_name=arm_name,
+                arm_name=live_round["actor_arm"] if live_round is not None else arm_name,
                 cfg=cfg,
                 tau_play=float(cur_tau_play),
             )

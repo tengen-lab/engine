@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import io
+from minimax_flow.actor_weights import load_actor_weights
 import json
 import math
 import re
@@ -403,7 +403,7 @@ def read_ckpt_state_dict_with_sha(ckpt_path: Path, device: torch.device) -> tupl
     """Read checkpoint bytes from disk once, hash them cryptographically, and decode `state_dict`."""
     raw_bytes = ckpt_path.read_bytes()
     sha = sha256_bytes(raw_bytes)
-    sd = torch.load(io.BytesIO(raw_bytes), map_location=device, weights_only=True)
+    sd = load_actor_weights(raw_bytes, device)
     return sd, sha
 
 
