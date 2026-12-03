@@ -138,7 +138,7 @@ def _tiny_spec(spec: dict) -> dict:
 
 def _run_meta(game: str, arm: str, **kw) -> dict:
     return {
-        "id": "run_x", "title": "t", "game": game, "arm": arm, "seed": 17, "status": "active",
+        "id": "run_x", "epoch":0, "title": "t", "game": game, "arm": arm, "seed": 17, "status": "active",
         "current_round": 0, "target_rounds": 0, "evals_per_round": 32000, "evals_per_shard": 16000,
         "shards_per_round": 2, "milestone_interval": 8, "max_model_lag_rounds": 32, "max_pending_shards": 12,
         "total_evals": 0, "total_games": 0, "total_rows": 0, **kw,
@@ -150,7 +150,6 @@ def _learn_task(root: Path, run: dict, **kw) -> dict:
         "kind": "learn_round", "run": run, "node_id": "n", "device": "cpu", "from_round": 0, "target_round": 1,
         "shards": [], "verify_models": [], "resume_path": None,
         "output_actor_model_path": str(root / "actor.pt"), "output_resume_path": str(root / "resume.pt"),
-        "output_milestone_ckpt_path": str(root / "ms.pt"), "output_meta_path": str(root / "meta.json"),
         "config_overrides": {}, **kw,
     }  # fmt: skip
 
@@ -276,6 +275,10 @@ class HubSelfPlayLearnTests(unittest.TestCase):
         games_fp = state / "actor_0.games"
         self.assertTrue(worker.load_unfinished_games(games_fp, current_round=33, max_model_lag_rounds=32))
         self.assertFalse(worker.load_unfinished_games(games_fp, current_round=34, max_model_lag_rounds=32))
+        replacement = hub.SelfPlayActorWorker(setup.game,setup.cfg,spool_dir=self.root/"new_epoch",device=CPU,epoch=1)
+        self.assertFalse(replacement.load_unfinished_games(games_fp,current_round=1,max_model_lag_rounds=32))
+        self.assertEqual(replacement.sp_slots,[])
+        self.assertEqual(len(replacement.rgsc_pool),0)
 
         seeds = {hub._task_seed(_selfplay_task(self.root, run, model, f"l{i}")) for i in range(4)}
         self.assertEqual(len(seeds), 4)
@@ -305,7 +308,7 @@ class HubSelfPlayLearnTests(unittest.TestCase):
                 from minimax_flow.test_distributed_decoupled import completed_evals
                 verified = sum(completed_evals(s["path"], GAMES["othello4"]) for s in shards)
                 self.assertEqual(sum(v["evals_verified"] for v in out["shard_verdicts"]),verified)
-                last = json.loads((d/"meta.json").read_text())["history"][-1]
+                last = torch.load(d/"resume.pt",weights_only=False)["history"][-1]
                 self.assertEqual(out["evals_added"],verified + last["local_sp_evals"])
                 self.assertEqual(last["ingested_evals"],verified)
                 self.assertGreaterEqual(out["rows_added"], sum(s["rows"] for s in shards))
@@ -317,8 +320,8 @@ class HubSelfPlayLearnTests(unittest.TestCase):
                 self.assertNotAlmostEqual(out["loss_policy"], 0.7 * out["loss_total"], places=6)
                 # total = policy + 0.35 * value + within-tree policy term (>= 0)
                 self.assertGreaterEqual(out["loss_total"], out["loss_policy"] + 0.35 * out["loss_value"] - 1e-4)
-            ms = torch.load(d / "ms.pt", weights_only=True)
-            self.assertTrue(all(t.dtype == torch.float32 for t in ms.values() if t.is_floating_point()))
+            ms = torch.load(d / "actor.pt", weights_only=True)
+            self.assertTrue(all(t.dtype == torch.bfloat16 for t in ms.values() if t.is_floating_point()))
             resume, model = str(d / "resume.pt"), d / "actor.pt"
             shards = []
             for i in range(2):
@@ -326,7 +329,7 @@ class HubSelfPlayLearnTests(unittest.TestCase):
                                    actor_state_dir=str(self.root / "games"))  # fmt: skip
                 sp = hub._handle_selfplay(t, CPU)
                 shards.append({"shard_id": f"r{r}_{i}", "path": t["output_shard_path"], "model_round": r,
-                               "rows": sp["rows_count"], "evals_spent": sp["evals_spent"], "model_rounds":sp["model_rounds"], "target_evals":170})  # fmt: skip
+                               "rows": sp["rows_count"], "evals_spent": sp["evals_spent"], "model_rounds":sp["model_rounds"], "target_evals":170, "producer_epoch":0})  # fmt: skip
             total_rows += sum(s["rows"] for s in shards)
             first, second = (self._shard(s["path"])["moves"].tobytes() for s in shards)
             self.assertNotEqual(first, second)  # same weights, different leases -> different games

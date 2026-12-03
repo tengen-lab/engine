@@ -224,7 +224,7 @@ def write_selfplay_shard(
     tmp_fp = spool.incoming_dir / f".tmp_{fname}"
     try:
         with tmp_fp.open("wb") as fh:
-            np.savez_compressed(fh, **npz_payload)
+            np.savez(fh, **npz_payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_fp, final_fp)
@@ -349,6 +349,8 @@ def ingest_shards_for_round(
         verdicts[path.name] = verdict
         try:
             meta, arrays = read_shard(path, game, cfg, lease.get("target_evals", max(1, target_evals)))
+            if lease and meta["epoch"] != lease["producer_epoch"]:
+                raise ValueError("record epoch differs from original actor lease")
             for k, expected in (
                 ("game_name", game_name),
                 ("arch", cfg.arch),
@@ -461,6 +463,7 @@ class SelfPlayActorWorker:
         *,
         spool_dir: Path,
         device: torch.device,
+        epoch: int = 0,
         actor_id: str | None = None,
         evals_per_shard: int = 32768,
         max_pending_shards: int = 8,
@@ -470,6 +473,7 @@ class SelfPlayActorWorker:
     ) -> None:
         self.game = game
         self.cfg = cfg
+        self.epoch = epoch
         self.spool = ActorSpool(spool_dir)
         self.device = device
         self.actor_id = str(actor_id or f"actor_{os.getpid()}")
@@ -608,7 +612,7 @@ class SelfPlayActorWorker:
         _save_torch_atomic(
             Path(path),
             {
-                "schema_version": 2,
+                "schema_version": 2, "epoch": self.epoch,
                 "game_name": str(self.game.name),
                 "n_parallel_sp": int(self.cfg.n_parallel_sp),
                 "model_round": int(self.loaded_round),
@@ -625,7 +629,7 @@ class SelfPlayActorWorker:
         # Written by this machine's previous actor task; never downloaded.
         sd = torch.load(path, map_location="cpu", weights_only=False)
         if (
-            sd.get("schema_version") != 2 or str(sd.get("game_name")) != str(self.game.name)
+            sd.get("epoch") != self.epoch or sd.get("schema_version") != 2 or str(sd.get("game_name")) != str(self.game.name)
             or int(sd.get("n_parallel_sp", -1)) != int(self.cfg.n_parallel_sp)
             or not 0 <= int(current_round) - int(sd["model_round"]) <= int(max_model_lag_rounds)
         ):
@@ -715,7 +719,7 @@ class SelfPlayActorWorker:
             st = {"evals": 0, "root_evals": 0, "leaf_evals": 0}
         self.shard_seq += 1
         rounds = sorted({r for record in records for r in record["rounds"].tolist() if r >= 0})
-        meta = dict(schema_version=2, actor_id=self.actor_id, seq=self.shard_seq, model_round=self.loaded_round,
+        meta = dict(schema_version=2, epoch=self.epoch, actor_id=self.actor_id, seq=self.shard_seq, model_round=self.loaded_round,
                     model_rounds=rounds, game_name=self.game.name, arch=self.cfg.arch, d_model=self.cfg.d_model,
                     depth=self.cfg.depth, continual=bool(self.cfg.replay_window_enabled), tau_play=eff_tau_play,
                     evals=st["evals"]+init_ev, root_evals=st["root_evals"]+init_ev, rows=row_count, n_trajs_added=len(records))

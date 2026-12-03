@@ -131,6 +131,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         let lease_url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
         let req = TaskLeaseRequest {
             node_id: node_id.clone(),
+            local_resumes: if opts.roles.contains(&WorkerRole::Learner) {crate::artifacts::list_resumes(&cfg.work_dir).await?} else {vec![]},
             roles: opts.roles.clone(),
             games: games_filter.clone(),
             run_id: opts.run_id.clone(),
@@ -187,7 +188,17 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         );
 
         let res = match run_leased_task(&client, &cfg, &node_id, &driver, &lease).await {
-            Ok(report) => complete_lease(&client, &cfg, &node_id, &lease.lease_id, report).await,
+            Ok(report) => {
+                let result = complete_lease(&client,&cfg,&node_id,&lease.lease_id,report).await;
+                if result.is_ok() {
+                    if let tengen_protocol::TaskPayload::LearnRound {run,resume_sha256:Some(prev),..}=&lease.payload {
+                        if let Err(e)=crate::artifacts::forget_resume(&cfg.work_dir,&run.id,prev).await {
+                            tracing::warn!("Could not retire previous local resume: {e}");
+                        }
+                    }
+                }
+                result
+            },
             Err(err) => Err(err),
         };
         // Inputs and outputs of a round can be gigabytes; everything worth keeping is in the cache or on the Hub.

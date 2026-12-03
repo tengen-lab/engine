@@ -62,8 +62,12 @@ pub async fn ensure_downloaded(
     cache_dir: &Path,
     raw_url: &str,
     expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
     dest_path: &Path,
 ) -> Result<(String, u64)> {
+    let size_limit = expected_size.context("missing artifact size")?;
+    let digest = expected_sha256.context("missing artifact SHA-256")?;
+    anyhow::ensure!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "invalid artifact digest");
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -72,6 +76,9 @@ pub async fn ensure_downloaded(
         if blob.exists() {
             let (got_sha, size) = sha256_file(&blob).await?;
             if got_sha.eq_ignore_ascii_case(expected.trim()) {
+                if size != size_limit {
+                    return Err(crate::artifacts::Corrupt("cached size differs from lease".into()).into());
+                }
                 tokio::fs::copy(&blob, dest_path).await?;
                 return Ok((got_sha, size));
             }
@@ -83,7 +90,7 @@ pub async fn ensure_downloaded(
     let mut last_err = None;
     for attempt in 0..3 {
         let tmp_path = dest_path.with_extension(format!("dl.{attempt}.tmp"));
-        match download_once(client, &url, &tmp_path).await {
+        match download_once(client, &url, &tmp_path, size_limit).await {
             Ok((got_sha, size)) => {
                 if let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) {
                     if !got_sha.eq_ignore_ascii_case(expected.trim()) {
@@ -99,16 +106,25 @@ pub async fn ensure_downloaded(
                 if let Some(p) = blob.parent() {
                     tokio::fs::create_dir_all(p).await?;
                 }
-                if !blob.exists() {
-                    let blob_tmp = blob.with_extension("tmp");
-                    tokio::fs::copy(&tmp_path, &blob_tmp).await?;
-                    tokio::fs::rename(&blob_tmp, &blob).await?;
+                match tokio::fs::hard_link(&tmp_path,&blob).await {
+                    Ok(_) => {},
+                    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {},
+                    Err(_) => {
+                        let temp = tempfile::NamedTempFile::new_in(blob.parent().unwrap())?;
+                        tokio::fs::copy(&tmp_path,temp.path()).await?;
+                        match temp.persist_noclobber(&blob) {
+                            Ok(_) => {},
+                            Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists => {},
+                            Err(e) => return Err(e.error.into()),
+                        }
+                    },
                 }
                 tokio::fs::rename(&tmp_path, dest_path).await?;
                 return Ok((got_sha, size));
             }
             Err(err) => {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
+                if err.is::<crate::artifacts::Corrupt>() { return Err(err); }
                 last_err = Some(err);
                 tokio::time::sleep(std::time::Duration::from_millis(500 * (1 << attempt))).await;
             }
@@ -117,7 +133,7 @@ pub async fn ensure_downloaded(
     Err(last_err.unwrap_or_else(|| anyhow!("Download failed for {}", without_query(&url))))
 }
 
-async fn download_once(client: &Client, url: &str, tmp_path: &Path) -> Result<(String, u64)> {
+async fn download_once(client: &Client, url: &str, tmp_path: &Path, limit: u64) -> Result<(String, u64)> {
     let resp = client
         .get(url)
         .timeout(MAX_DOWNLOAD_TIME)
@@ -134,11 +150,13 @@ async fn download_once(client: &Client, url: &str, tmp_path: &Path) -> Result<(S
         .context("Download stalled")?
     {
         let bytes = chunk.map_err(|e| e.without_url())?;
+        if total+bytes.len() as u64 > limit {return Err(crate::artifacts::Corrupt("transfer exceeds declared size".into()).into());}
         file.write_all(&bytes).await?;
         hasher.update(&bytes);
         total += bytes.len() as u64;
     }
     file.flush().await?;
+    if total != limit { return Err(crate::artifacts::Corrupt("transfer size mismatch".into()).into()); }
     Ok((hex::encode(hasher.finalize()), total))
 }
 
@@ -150,6 +168,25 @@ fn without_query(url: &str) -> &str {
 /// Declare the finished file to the Hub, then PUT it to the returned link (straight to R2 when the Hub has keys for it).
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_artifact(
+    client: &Client,
+    hub_url: &str,
+    api_token: &str,
+    cache_dir: &Path,
+    node_id: &str,
+    lease_id: &str,
+    kind: ArtifactKind,
+    local_path: &Path,
+) -> Result<()> {
+    let wire = if kind == ArtifactKind::Report {
+        anyhow::ensure!(local_path.metadata()?.len() <= 20*1024*1024, "report exceeds 20 MB");
+        local_path.to_path_buf()
+    } else {
+        crate::artifacts::pack(local_path, kind).await?
+    };
+    upload_wire(client,hub_url,api_token,cache_dir,node_id,lease_id,kind,&wire).await
+}
+
+pub async fn upload_wire(
     client: &Client,
     hub_url: &str,
     api_token: &str,

@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import gzip
 import hashlib
 import json
 import math
@@ -86,8 +85,6 @@ _TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
     "compile_eval": "--compile-eval",
     "grad_checkpoint": "--grad-checkpoint",
 }
-# A resume checkpoint is mostly the replay buffer (sparse masks and policies), several GB uncompressed for Xiangqi.
-_COPY_CHUNK = 16 * 1024 * 1024
 _SMOKE_EVAL_OVERRIDES = frozenset({"eval_mcts_evals", "eval_pairs"})
 
 
@@ -197,7 +194,7 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
         cfg,
         spool_dir=spool_dir,
         device=device,
-        actor_id=str(task.get("node_id", "hub_actor")),
+        actor_id=str(task.get("node_id", "hub_actor")), epoch=run["epoch"],
         evals_per_shard=int(task["target_evals"]),
         seed=_task_seed(task),
     )
@@ -261,8 +258,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     prefix = f"{game.name}_{save_tag}"
     resume_fp = save_dir / f"{prefix}_resume.pt"
     if task.get("resume_path"):
-        with gzip.open(task["resume_path"], "rb") as src, resume_fp.open("wb") as dst:
-            shutil.copyfileobj(src, dst, _COPY_CHUNK)
+        shutil.copyfile(task["resume_path"], resume_fp)
     elif from_round > 0:
         raise ValueError(f"learn_round from_round={from_round} needs a resume checkpoint; refusing to restart training from scratch")
 
@@ -299,11 +295,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     if not spool.model_pt_path.is_file():
         raise FileNotFoundError(f"Missing published actor weights at {spool.model_pt_path}")
     shutil.copy2(spool.model_pt_path, out_actor)
-    with resume_fp.open("rb") as src, gzip.open(out_resume, "wb", compresslevel=1) as dst:
-        shutil.copyfileobj(src, dst, _COPY_CHUNK)
-    if task.get("output_milestone_ckpt_path"):
-        # Hub milestones are round numbers, so a milestone is the full-precision raw weights of this round.
-        shutil.copy2(save_dir / f"{prefix}.pt", task["output_milestone_ckpt_path"])
+    shutil.copyfile(resume_fp, out_resume)
 
     history = res["history"]
     last = history[-1]
@@ -311,19 +303,6 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     def _added(key: str) -> float:
         return last[key] - prev.get(key, 0)
-
-    if task.get("output_meta_path"):
-        save_json_atomic(
-            Path(task["output_meta_path"]),
-            {
-                "game": game.name,
-                "arm": save_tag,
-                "continual": True,
-                "completed_rounds": int(res["completed_rounds"]),
-                "cum_nn_evals": int(res["cum_nn_evals"]),
-                "history": history,
-            },
-        )
 
     return {
         "new_round": int(res["completed_rounds"]),
@@ -476,7 +455,12 @@ def main(argv: list[str] | None = None) -> int:
     device = _resolve_device(str(task.get("device", "auto")))
     kind = str(task["kind"])
 
-    if kind == "self_play_batch":
+    if kind == "shard_limits":
+        from minimax_flow.shard_records import limits, DTYPES
+        setup = resolve_run_setup(task["run"],task["config_overrides"],device)
+        res = {"limits":[sum(limits(setup.game,setup.cfg,n)[1].values()) + 256*len(DTYPES) + 22
+                         for n in task["targets"]]}
+    elif kind == "self_play_batch":
         res = _handle_selfplay(task, device)
     elif kind == "learn_round":
         res = _handle_learn(task, device)

@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-m
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zstd = { version = "0.14.5", features = ["zstdmt"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
-[dev-dependencies]
 tempfile = "3"

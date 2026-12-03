@@ -11,7 +11,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
+use crate::artifacts::{download_model,pack,unpack,keep_resume,restore_resume,Corrupt};
+use crate::cache::{ensure_downloaded, upload_artifact, upload_wire, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use crate::npy_npz::{write_npz_file, NpyArray};
 
@@ -31,10 +32,17 @@ async fn download_shard(
     cache_dir: &Path,
     shard: &ShardInput,
     dest: &Path,
+    raw_limit: u64,
 ) -> Result<bool> {
-    match ensure_downloaded(client, hub_url, cache_dir, &shard.url, shard.sha256.as_deref(), dest).await {
-        Ok((_, size)) => Ok(shard.size_bytes == Some(size)),
-        Err(err) if err.is::<ChecksumMismatch>() => {
+    let wire = dest.with_added_extension("zst");
+    match ensure_downloaded(client, hub_url, cache_dir, &shard.url, shard.sha256.as_deref(), shard.size_bytes, &wire).await {
+        Ok((_, size)) if Some(size) == shard.size_bytes => match unpack(&wire,dest,ArtifactKind::Shard,raw_limit).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.is::<Corrupt>() => Ok(false),
+            Err(e) => Err(e),
+        },
+        Ok(_) => Ok(false),
+        Err(err) if (err.is::<ChecksumMismatch>() || err.is::<Corrupt>()) => {
             tracing::warn!(shard_id = %shard.shard_id, error = %err, "Rejecting shard");
             Ok(false)
         }
@@ -375,15 +383,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
         tokio::fs::create_dir_all(&output_dir).await?;
 
         let model_path = input_dir.join(&model_download.filename);
-        ensure_downloaded(
-            client,
-            hub_url,
-            cache_dir,
-            &model_download.url,
-            model_download.sha256.as_deref(),
-            &model_path,
-        )
-        .await?;
+        download_model(client,hub_url,cache_dir,model_download,&model_path).await?;
 
         let shard_out = output_dir.join("shard.npz");
         let spec = json!({
@@ -416,6 +416,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
 
         Ok(CompletionReport::SelfPlayDone {
             self_check_sec: serde_json::from_value(res["self_check_sec"].clone())?,
+            epoch: run.epoch,
             model_rounds: serde_json::from_value(res["model_rounds"].clone())?,
             model_round: *model_round,
             evals_spent: res["evals_spent"].as_i64().unwrap_or(*target_evals),
@@ -450,15 +451,14 @@ impl RuntimeDriver for PyTorchEngineDriver {
                 return Ok(CompletionReport::VerifyEvalDone {milestone:*milestone,outcome:EvalOutcome::Rejected,
                     reason_code:Some(RejectReason::Corrupt),reason:Some("Report exceeds 20 MB".into()),log_e:None,wall_sec:start.elapsed().as_secs_f64()});
             }
-            let downloaded = ensure_downloaded(client, hub_url, cache_dir, &report_download.url, Some(checksum), &report).await;
+            let downloaded = ensure_downloaded(client, hub_url, cache_dir, &report_download.url, Some(checksum), Some(size), &report).await;
             let intact = match downloaded {
                 Ok((_, actual)) => actual == size,
-                Err(err) if err.is::<ChecksumMismatch>() => false,
+                Err(err) if (err.is::<ChecksumMismatch>() || err.is::<Corrupt>()) => false,
                 Err(err) => return Err(err),
             };
             let (outcome, reason_code, log_e, reason) = if intact {
-                ensure_downloaded(client, hub_url, cache_dir, &checkpoint_download.url,
-                    checkpoint_download.sha256.as_deref(), &checkpoint).await?;
+                download_model(client,hub_url,cache_dir,checkpoint_download,&checkpoint).await?;
                 let result = self.invoke_python_runner(&dir, json!({"kind":"verify_eval", "run":run,
                     "milestone":milestone, "checkpoint_path":checkpoint, "report_path":report,
                     "device":self.device, "config_overrides":config_overrides}), progress).await?;
@@ -474,7 +474,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             run,
             milestone,
             checkpoint_download,
-            meta_download,
             config_overrides,
         } = &lease.payload
         else {
@@ -487,22 +486,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
         tokio::fs::create_dir_all(&output_dir).await?;
 
         let ckpt_path = input_dir.join(&checkpoint_download.filename);
-        ensure_downloaded(
-            client,
-            hub_url,
-            cache_dir,
-            &checkpoint_download.url,
-            checkpoint_download.sha256.as_deref(),
-            &ckpt_path,
-        )
-        .await?;
-
-        let mut meta_path_opt = None;
-        if let Some(md) = meta_download {
-            let p = input_dir.join(&md.filename);
-            ensure_downloaded(client, hub_url, cache_dir, &md.url, md.sha256.as_deref(), &p).await?;
-            meta_path_opt = Some(p);
-        }
+        download_model(client,hub_url,cache_dir,checkpoint_download,&ckpt_path).await?;
 
         let report_out = output_dir.join("eval_report.json");
         let spec = json!({
@@ -512,7 +496,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "device": self.device,
             "milestone": milestone,
             "checkpoint_path": ckpt_path,
-            "meta_path": meta_path_opt,
             "output_report_path": report_out,
             "config_overrides": config_overrides,
         });
@@ -554,7 +537,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             shards,
             verify_models,
             resume_download,
-            is_milestone,
+            upload_resume, resume_sha256,
             config_overrides,
         } = &lease.payload
         else {
@@ -570,9 +553,14 @@ impl RuntimeDriver for PyTorchEngineDriver {
 
         let mut shard_verdicts = Vec::new();
         let mut shard_specs = Vec::with_capacity(shards.len());
+        let limits:Vec<u64> = if shards.is_empty() {Vec::new()} else {
+            serde_json::from_value(self.invoke_python_runner(&lease_dir,json!({"kind":"shard_limits","run":run,
+                "config_overrides":config_overrides,"device":self.device,
+                "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),progress).await?["limits"].clone())?
+        };
         for (idx, sh) in shards.iter().enumerate() {
             let p = shards_dir.join(format!("{idx:04}_{}.npz", sh.shard_id));
-            if !download_shard(client, hub_url, cache_dir, sh, &p).await? {
+            if !download_shard(client, hub_url, cache_dir, sh, &p,limits[idx]).await? {
                 shard_verdicts.push(corrupt_shard(sh));
                 continue;
             }
@@ -581,28 +569,22 @@ impl RuntimeDriver for PyTorchEngineDriver {
                 "path": p,
                 "model_round": sh.model_round,
                 "actor_id": sh.actor_id, "node_id": sh.node_id, "target_evals": sh.target_evals,
-                "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent,
+                "producer_epoch":sh.producer_epoch, "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent,
             }));
         }
 
         let mut models = Vec::new();
         for model in verify_models {
             let path = input_dir.join(format!("verify_round_{}.pt", model.round));
-            let (_, size) = ensure_downloaded(client, hub_url, cache_dir, &model.url, Some(&model.sha256), &path).await?;
-            anyhow::ensure!(size == model.size_bytes, "Verification model size mismatch at round {}", model.round);
+            let artifact = tengen_protocol::ArtifactDownload {url:model.url.clone(),sha256:Some(model.sha256.clone()),
+                size_bytes:Some(model.size_bytes),filename:model.filename.clone()};
+            download_model(client,hub_url,cache_dir,&artifact,&path).await?;
             models.push(json!({"round": model.round, "path": path}));
         }
-        let mut resume_path_opt = None;
-        if let Some(rd) = resume_download {
-            let p = input_dir.join(&rd.filename);
-            ensure_downloaded(client, hub_url, cache_dir, &rd.url, rd.sha256.as_deref(), &p).await?;
-            resume_path_opt = Some(p);
-        }
-
+        let resume_path_opt = restore_resume(work_dir,&run.id,resume_sha256.as_deref(),resume_download.as_ref(),
+            client,hub_url,cache_dir,&input_dir.join("resume.pt")).await?;
         let actor_out = output_dir.join("latest_actor_model.pt");
-        let resume_out = output_dir.join("resume.pt.gz");
-        let milestone_out = is_milestone.then(|| output_dir.join("milestone.pt"));
-        let meta_out = is_milestone.then(|| output_dir.join("run_meta.json"));
+        let resume_out = output_dir.join("resume.pt");
 
         let spec = json!({
             "kind": "learn_round",
@@ -615,34 +597,22 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "resume_path": resume_path_opt,
             "output_actor_model_path": actor_out,
             "output_resume_path": resume_out,
-            "output_milestone_ckpt_path": milestone_out,
-            "output_meta_path": meta_out,
             "config_overrides": config_overrides,
         });
 
         let res = self.invoke_python_runner(&lease_dir, spec, progress).await?;
 
-        let mut outputs = vec![(ArtifactKind::ActorModel, &actor_out), (ArtifactKind::Resume, &resume_out)];
-        if let (Some(ckpt), Some(meta)) = (&milestone_out, &meta_out) {
-            outputs.extend([(ArtifactKind::Milestone, ckpt), (ArtifactKind::Meta, meta)]);
-        }
-        for (kind, path) in outputs {
-            upload_artifact(
-                client,
-                hub_url,
-                api_token,
-                cache_dir,
-                &self.node_id,
-                &lease.lease_id,
-                kind,
-                path,
-            )
-            .await?;
+        upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
+        let wire = pack(&resume_out,ArtifactKind::Resume).await?;
+        let next_sha = keep_resume(work_dir,&run.id,&wire).await?;
+        if *upload_resume {
+            upload_wire(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&wire).await?;
         }
 
         shard_verdicts.extend(serde_json::from_value::<Vec<ShardVerdict>>(res["shard_verdicts"].clone())?);
 
         Ok(CompletionReport::LearnDone {
+            resume_sha256: next_sha,
             from_round: *from_round,
             new_round: res["new_round"].as_i64().unwrap_or(*target_round),
             evals_added: res["evals_added"].as_i64().unwrap_or(0),
@@ -754,15 +724,7 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::create_dir_all(&output_dir).await?;
 
         let model_path = input_dir.join(&model_download.filename);
-        let _ = ensure_downloaded(
-            client,
-            hub_url,
-            cache_dir,
-            &model_download.url,
-            model_download.sha256.as_deref(),
-            &model_path,
-        )
-        .await?;
+        download_model(client,hub_url,cache_dir,model_download,&model_path).await?;
 
         let kind = GameKind::from_name(&run.game).map_err(|e| anyhow!(e))?;
         let desc = find_game_descriptor(&run.game).ok_or_else(|| anyhow!("Missing descriptor"))?;
@@ -844,6 +806,7 @@ impl RuntimeDriver for RustRolloutDriver {
         write_npz_file(
             &shard_out,
             &[
+                ("epoch", NpyArray::I64(&[run.epoch], vec![1])),
                 ("tokens", NpyArray::U8(&tokens, vec![rows_count as usize, n_cells])),
                 ("masks", NpyArray::U8(&masks, vec![rows_count as usize, n_acts])),
                 ("vs", NpyArray::F32(&vs, vec![rows_count as usize])),
@@ -867,6 +830,7 @@ impl RuntimeDriver for RustRolloutDriver {
 
         Ok(CompletionReport::SelfPlayDone {
             self_check_sec: 0.0,
+            epoch: run.epoch,
             model_rounds: vec![*model_round],
             model_round: *model_round,
             evals_spent,
@@ -905,15 +869,7 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::create_dir_all(&output_dir).await?;
 
         let ckpt_path = input_dir.join(&checkpoint_download.filename);
-        let _ = ensure_downloaded(
-            client,
-            hub_url,
-            cache_dir,
-            &checkpoint_download.url,
-            checkpoint_download.sha256.as_deref(),
-            &ckpt_path,
-        )
-        .await?;
+        download_model(client,hub_url,cache_dir,checkpoint_download,&ckpt_path).await?;
 
         let kind = GameKind::from_name(&run.game).map_err(|e| anyhow!(e))?;
         let desc = find_game_descriptor(&run.game).ok_or_else(|| anyhow!("Missing descriptor"))?;
@@ -1034,7 +990,7 @@ impl RuntimeDriver for RustRolloutDriver {
             target_round,
             shards,
             resume_download,
-            is_milestone,
+            upload_resume, resume_sha256,
             ..
         } = &lease.payload
         else {
@@ -1049,19 +1005,9 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::create_dir_all(&input_dir).await?;
         tokio::fs::create_dir_all(&output_dir).await?;
 
-        if let Some(rd) = resume_download {
-            let p = input_dir.join(&rd.filename);
-            let _ = ensure_downloaded(
-                client,
-                hub_url,
-                cache_dir,
-                &rd.url,
-                rd.sha256.as_deref(),
-                &p,
-            )
-            .await?;
-        }
-
+        restore_resume(work_dir,&run.id,resume_sha256.as_deref(),resume_download.as_ref(),
+            client,hub_url,cache_dir,&input_dir.join("resume.json")).await?;
+        let game = GameKind::from_name(&run.game).map_err(|e|anyhow!(e))?;
         let mut shard_verdicts = Vec::new();
         let mut evals_added = 0i64;
         let mut games_added = 0i64;
@@ -1069,7 +1015,8 @@ impl RuntimeDriver for RustRolloutDriver {
 
         for (idx, sh) in shards.iter().enumerate() {
             let p = input_dir.join(format!("shard_{idx}_{}.npz", sh.shard_id));
-            let intact = download_shard(client, hub_url, cache_dir, sh, &p).await?;
+            let cap = sh.target_evals.max(64) as u64 * (game.n_cells()+game.n_actions()+12) as u64 + 8192;
+            let intact = download_shard(client, hub_url, cache_dir, sh, &p,cap).await?;
             let is_valid_zip = intact && std::fs::File::open(&p)
                 .ok()
                 .and_then(|f| zip::ZipArchive::new(f).ok())
@@ -1107,25 +1054,11 @@ impl RuntimeDriver for RustRolloutDriver {
         tokio::fs::write(&actor_out, &raw_bytes).await?;
         tokio::fs::write(&resume_out, &raw_bytes).await?;
 
-        let mut outputs = vec![(ArtifactKind::ActorModel, &actor_out), (ArtifactKind::Resume, &resume_out)];
-        let meta_out = output_dir.join("run_meta.json");
-        if *is_milestone {
-            let meta = json!({ "run_id": run.id, "round": target_round });
-            tokio::fs::write(&meta_out, serde_json::to_vec_pretty(&meta)?).await?;
-            outputs.extend([(ArtifactKind::Milestone, &resume_out), (ArtifactKind::Meta, &meta_out)]);
-        }
-        for (kind, path) in outputs {
-            upload_artifact(
-                client,
-                hub_url,
-                api_token,
-                cache_dir,
-                &self.node_id,
-                &lease.lease_id,
-                kind,
-                path,
-            )
-            .await?;
+        upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
+        let wire = pack(&resume_out,ArtifactKind::Resume).await?;
+        let next_sha = keep_resume(work_dir,&run.id,&wire).await?;
+        if *upload_resume {
+            upload_wire(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&wire).await?;
         }
 
         let r_f = (*target_round).max(0) as f64;
@@ -1134,6 +1067,7 @@ impl RuntimeDriver for RustRolloutDriver {
         let loss_total = loss_policy + loss_value;
 
         Ok(CompletionReport::LearnDone {
+            resume_sha256: next_sha,
             from_round: *from_round,
             new_round: *target_round,
             evals_added,

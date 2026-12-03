@@ -69,6 +69,7 @@ pub struct RegisterNodeResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunSummary {
+    pub epoch: i64,
     pub id: String,
     pub title: String,
     pub game: String,
@@ -160,6 +161,7 @@ pub enum CheckLevel {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShardInput {
+    pub producer_epoch: i64,
     pub node_id: String,
     pub target_evals: i64,
     pub model_rounds: Vec<i64>,
@@ -190,7 +192,6 @@ pub enum TaskPayload {
         run: RunSummary,
         milestone: i64,
         checkpoint_download: ArtifactDownload,
-        meta_download: Option<ArtifactDownload>,
         config_overrides: Value,
     },
     VerifyEval {
@@ -207,8 +208,8 @@ pub enum TaskPayload {
         target_round: i64,
         shards: Vec<ShardInput>,
         resume_download: Option<ArtifactDownload>,
-        /// Milestone rounds also upload `ArtifactKind::Milestone` and `ArtifactKind::Meta`.
-        is_milestone: bool,
+        upload_resume: bool,
+        resume_sha256: Option<String>,
         config_overrides: Value,
     },
 }
@@ -223,7 +224,14 @@ pub struct TaskLease {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalResume {
+    pub run_id: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskLeaseRequest {
+    pub local_resumes: Vec<LocalResume>,
     pub node_id: String,
     pub roles: Vec<WorkerRole>,
     pub games: Vec<String>,
@@ -262,8 +270,6 @@ pub enum ArtifactKind {
     Report,
     ActorModel,
     Resume,
-    Milestone,
-    Meta,
 }
 
 /// `POST /api/v1/tasks/{lease_id}/uploads`, sent after the file exists and before it is uploaded.
@@ -298,6 +304,7 @@ pub struct SampleGameRecord {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompletionReport {
     SelfPlayDone {
+        epoch: i64,
         self_check_sec: f64,
         model_rounds: Vec<i64>,
         model_round: i64,
@@ -321,6 +328,7 @@ pub enum CompletionReport {
         wall_sec: f64,
     },
     LearnDone {
+        resume_sha256: String,
         from_round: i64,
         new_round: i64,
         evals_added: i64,
@@ -365,6 +373,7 @@ mod tests {
             node_id: "node_1".to_string(),
             report: CompletionReport::SelfPlayDone {
                 self_check_sec: 0.0,
+                epoch: 0,
                 model_round: 3,
                 model_rounds: vec![2, 3],
                 evals_spent: 4096,

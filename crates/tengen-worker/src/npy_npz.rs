@@ -55,7 +55,7 @@ pub fn write_npz_file(path: &Path, arrays: &[(&str, NpyArray<'_>)]) -> Result<()
     let tmp = path.with_extension("npz.tmp");
     let file = std::fs::File::create(&tmp)?;
     let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     for (name, arr) in arrays {
         let entry_name = if name.ends_with(".npy") {

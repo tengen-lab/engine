@@ -25,7 +25,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 "arm": "mini",
                 "seed": 17,
                 "status": "active",
-                "current_round": 0,
+                "current_round": 0, "epoch":0,
                 "target_rounds": 0,  # no endpoint: keep training until the Hub stops dispatching
                 "evals_per_round": 640,
                 "evals_per_shard": 320,
@@ -55,9 +55,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "shards": [], "verify_models": [],
                         "resume_path": None,
                         "output_actor_model_path": str(r1_dir / "actor_r1.pt"),
-                        "output_resume_path": str(r1_dir / "resume_r1.pt.gz"),
-                        "output_milestone_ckpt_path": str(r1_dir / "ckpt_r1.pt"),
-                        "output_meta_path": str(r1_dir / "meta_r1.json"),
+                        "output_resume_path": str(r1_dir / "resume_r1.pt"),
                         "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
                     }
                 ),
@@ -68,7 +66,7 @@ class HubTaskRunnerTests(unittest.TestCase):
             out1 = json.loads(res1_json.read_text(encoding="utf-8"))
             self.assertEqual(out1["new_round"], 1)
             self.assertTrue((r1_dir / "actor_r1.pt").is_file())
-            self.assertTrue((r1_dir / "resume_r1.pt.gz").is_file())
+            self.assertTrue((r1_dir / "resume_r1.pt").is_file())
 
             # 2. Two self_play_batch shards from actor_r1.pt
             shard_paths = []
@@ -98,7 +96,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                 sp_out = json.loads(sp_r.read_text(encoding="utf-8"))
                 self.assertGreater(sp_out["games_count"], 0)
                 self.assertGreater(sp_out["rows_count"], 0)
-                shard_paths.append({"shard_id": f"sh_{idx}", "path": str(sp_dir / f"shard_{idx}.npz"), "model_round": 1, "target_evals":320, "model_rounds":sp_out["model_rounds"], "evals_spent":sp_out["evals_spent"]})
+                shard_paths.append({"shard_id": f"sh_{idx}", "path": str(sp_dir / f"shard_{idx}.npz"), "model_round": 1, "producer_epoch":0, "target_evals":320, "model_rounds":sp_out["model_rounds"], "evals_spent":sp_out["evals_spent"]})
 
             # 3. Learn round 1 -> 2 consuming both shards
             r2_dir = root / "learn2"
@@ -116,11 +114,9 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "from_round": 1,
                         "target_round": 2,
                         "shards": shard_paths, "verify_models": [{"round":1,"path":str(r1_dir / "actor_r1.pt")}],
-                        "resume_path": str(r1_dir / "resume_r1.pt.gz"),
+                        "resume_path": str(r1_dir / "resume_r1.pt"),
                         "output_actor_model_path": str(r2_dir / "actor_r2.pt"),
-                        "output_resume_path": str(r2_dir / "resume_r2.pt.gz"),
-                        "output_milestone_ckpt_path": str(r2_dir / "ckpt_r2.pt"),
-                        "output_meta_path": str(r2_dir / "meta_r2.json"),
+                        "output_resume_path": str(r2_dir / "resume_r2.pt"),
                         "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8, "train_steps_per_round": 2},
                     }
                 ),
@@ -145,8 +141,7 @@ class HubTaskRunnerTests(unittest.TestCase):
                         "node_id": "eval_0",
                         "device": "cpu",
                         "milestone": 2,
-                        "checkpoint_path": str(r2_dir / "ckpt_r2.pt"),
-                        "meta_path": str(r2_dir / "meta_r2.json"),
+                        "checkpoint_path": str(r2_dir / "actor_r2.pt"),
                         "output_report_path": str(ev_dir / "report.json"),
                         "config_overrides": {"eval_mcts_evals": 4, "eval_pairs": 1},
                     }
