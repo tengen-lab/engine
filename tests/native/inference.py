@@ -124,24 +124,34 @@ def generate(a):
             ).items():
                 dest[k][ix] = value
     tols = {p: np.empty(n, "<f8") for p in ("float16", "float32")}
-    for i in range(0, n, 4):
-        sl = slice(i, i + 4)
-        mask = legal[sl].astype(bool)
-        diffs = [np.abs(high["log_pi"][sl][mask] - low["log_pi"][sl][mask])]
-        diffs.extend(np.abs(high[k][sl] - low[k][sl]) for k in ("value", "draw"))
-        delta = max(d.max().item() for d in diffs)
-        if not np.isfinite(delta):
-            raise ValueError(f"nonfinite CPU calibration at row {i}")
-        for p in tols:
-            tols[p][sl] = tolerance(
-                delta if p == "float16" else 0, recipe.cfg, getattr(torch, p)
-            )
+    mask = legal.astype(bool)
+    error = np.zeros(mask.shape, dtype=np.float64)
+    error[mask] = abs(
+        high["log_pi"][mask].astype(float) - low["log_pi"][mask].astype(float)
+    )
+    row_delta = np.maximum.reduce(
+        [np.max(error, axis=1)]
+        + [abs(high[k].astype(float) - low[k].astype(float)) for k in ("value", "draw")]
+    )
+    if not np.isfinite(row_delta).all():
+        raise ValueError("nonfinite CPU calibration")
+    row_tol = np.array(
+        [tolerance(delta, recipe.cfg, torch.float16) for delta in row_delta],
+        dtype="<f8",
+    )
+    tols["float16"][:] = np.repeat(np.maximum.reduceat(row_tol, np.arange(0, n, 4)), 4)[
+        :n
+    ]
+    tols["float32"][:] = tolerance(0, recipe.cfg, torch.float32)
     a.out.mkdir(parents=True, exist_ok=False)
     tok.tofile(a.out / "tokens.u8")
     legal.tofile(a.out / "legal.u8")
     tau.tofile(a.out / "tau.f32")
     np.savez_compressed(
-        a.out / "reference.npz", **high, **{f"tol_{p}": v for p, v in tols.items()}
+        a.out / "reference.npz",
+        **high,
+        row_tol_float16=row_tol,
+        **{f"tol_{p}": v for p, v in tols.items()},
     )
     report(
         dict(

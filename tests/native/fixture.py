@@ -30,7 +30,13 @@ def pack(directory, path, cuda_report):
                     log_pi=ref["log_pi"][i, ids].tolist(),
                     **{
                         k: float(ref[k][i])
-                        for k in ("value", "draw", "tol_float32", "tol_float16")
+                        for k in (
+                            "value",
+                            "draw",
+                            "tol_float32",
+                            "tol_float16",
+                            "row_tol_float16",
+                        )
                     },
                 )
             )
@@ -59,10 +65,8 @@ def unpack(path, out):
         out / "reference.npz",
         log_pi=lp,
         **{
-            k: np.array(
-                [row[k] for row in rows], "<f8" if k.startswith("tol_") else "<f4"
-            )
-            for k in ("value", "draw", "tol_float32", "tol_float16")
+            k: np.array([row[k] for row in rows], "<f8" if "tol_" in k else "<f4")
+            for k in ("value", "draw", "tol_float32", "tol_float16", "row_tol_float16")
         },
     )
     report(m, out / "manifest.json")

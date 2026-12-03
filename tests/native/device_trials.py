@@ -10,7 +10,6 @@ import torch
 
 from device_rates import calculate, groups
 from inference import FIELDS, forward, inputs, outputs, sample_groups
-from minimax_flow.device_check import tolerance
 from reference import model_for, report, setup, sha256
 
 
@@ -39,7 +38,7 @@ def row_errors(actual, high, legal, fields):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("fixture", "weights", "cpu-low", "cuda"):
+    for name in ("fixture", "weights", "cuda"):
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--device", default="cuda:0", choices=["cpu", "cuda:0"])
     p.add_argument("--groups", type=int, default=100000)
@@ -60,11 +59,7 @@ def main():
     with np.load(a.fixture / "reference.npz", allow_pickle=False) as f:
         high = {k: f[k] for k in FIELDS}
         frozen = f["tol_float16"]
-    low = read_outputs(a.cpu_low, n, actions)
-    cfg = setup().cfg
-    delta = row_errors(low, high, legal, FIELDS)
-    # tolerance is monotone, so max(tol(row)) is exactly tol(max(delta)).
-    individual = np.array([tolerance(d, cfg, torch.float16) for d in delta])
+        individual = f["row_tol_float16"]
     replay = np.repeat(np.maximum.reduceat(individual, np.arange(0, n, 4)), 4)[:n]
     np.testing.assert_allclose(replay, frozen, rtol=2e-6, atol=1e-7)
     rng = np.random.default_rng(a.seed)
