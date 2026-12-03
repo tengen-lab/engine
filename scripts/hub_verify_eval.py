@@ -95,7 +95,7 @@ def tier_setup(name, tier):
     )
 
 
-def verify_report(path: Path, name, run_id, milestone, ladder, model, device):
+def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *, timings=None):
     started = perf_counter()
     try:
         with path.open(encoding="utf8") as stream:
@@ -118,12 +118,16 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device):
             reason=str(exc)[:500],
             wall_sec=perf_counter() - started,
         )
+    research_started = perf_counter()
     agent = GumbelSearchAgent(
         game, model, device, budget_evals=ladder["games"][name]["our_evals"], use_proof_bounds=name != "go9"
     )
     for ti, st, action in positions:
         tiers[ti]["N"] += 1
         tiers[ti]["k"] += int(agent.select_action(st) != action)
+    if timings is not None:
+        timings.update(verify=dict(replay=research_started-started,research=perf_counter()-research_started,recompute=None),
+                       games=len(report["games"]),spotcheck_moves=len(positions))
     n = sum(t["N"] for t in tiers)
     k = sum(t["k"] for t in tiers)
     cutoffs = ladder.get("eval_move_thresholds", {}).get(name)

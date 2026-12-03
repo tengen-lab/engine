@@ -76,6 +76,8 @@ class HubExecutor:
         start = perf_counter()
         key = (setup.game.name, repr(setup.cfg), str(device))
         previous, model, compiled = self.models.get(key, (None, None, None))
+        if model is not None and digest and digest == previous:
+            return compiled
         if model is None:
             # Keep at most one reconstructible model of each device type.
             for old in [k for k in self.models if k[-1] == str(device)]:
@@ -94,6 +96,14 @@ class HubExecutor:
 _active = ContextVar("hub_executor", default=None)
 _active_digest = ContextVar("leased_model_digest", default=None)
 _protocol = ContextVar("hub_protocol", default=None)
+_measurements = ContextVar("hub_task_measurements", default=None)
+
+
+def measure(**values):
+    record = _measurements.get()
+    if record is not None:
+        record.update(values)
+
 
 
 def _small_arm(d_model: int, n_outer: int, *, lr: float) -> dict[str, Any]:
@@ -261,10 +271,13 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
         if state:
             state.load_sec += perf_counter() - began
     worker.loaded_round = model_round
+    play_started = perf_counter()
     with sample_roots() as samples:
         shard_fp, cost = worker.run_complete_shard(estimated_cost)
+    measure(run=perf_counter()-play_started-worker.last_stats["publish"], **worker.last_stats)
+    reference = _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu"))
     check_started = perf_counter()
-    check_device(samples, _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu")), cfg)
+    check_device(samples, reference, cfg)
     self_check_sec = perf_counter() - check_started
     if state:
         state.actor_history[run["id"]] = (run["epoch"], worker.rgsc_pool, cost)
@@ -277,6 +290,7 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
     wall_sec = perf_counter() - t0
     evals_spent = int(meta["evals"])
     games_count = int(meta["n_trajs_added"])
+    measure(evals=evals_spent, games=games_count, rows=rows_count, self_check=self_check_sec)
     _print_progress(evals_spent, games_count, wall_sec)
     sig = {k: meta[k] for k in ("game_name", "arch", "d_model", "depth", "continual", "tau_play", "model_round")}
     return {
@@ -407,6 +421,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     if not spool.model_pt_path.is_file():
         raise FileNotFoundError(f"Missing published actor weights at {spool.model_pt_path}")
+    copying = perf_counter()
     shutil.copy2(spool.model_pt_path, out_actor)
     if out_resume is not None:
         shutil.copyfile(resume_fp, out_resume)
@@ -418,6 +433,20 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     def _added(key: str) -> float:
         return last[key] - prev.get(key, 0)
 
+    recompute = last["verify_forward_sec"] + last["verify_tree_sec"]
+    research = last["verify_research_sec"]
+    verify_load = executor.load_sec
+    measure(
+        verify=dict(replay=max(0.0,last["verification_sec"]-recompute-research-verify_load),recompute=recompute,research=research),
+        train=last["train_seconds"],publish=last["publish_seconds"]+perf_counter()-copying,
+        steps=last["samples_trained"]//(cfg.node_batch_size+cfg.td_batch_size), lr=last["lr"],
+        loss_total=last["train_loss"],loss_policy=last["train_policy_loss"],loss_value=last["train_value_loss"],
+        grad_norm=last["grad_norm"],weight_norm=last["wnorm"],replay_window=last["replay_window"],buffer_rows=last["root_buf_size"],
+        shards_accepted=sum(v["outcome"]=="ingested" for v in res["shard_verdicts"]),
+        shards_rejected=sum(v["outcome"]=="rejected" for v in res["shard_verdicts"]),
+        max_deviation_ratio=max((v["max_numeric_ratio"] for v in res["shard_verdicts"] if v.get("max_numeric_ratio") is not None),default=None),
+        spotcheck_moves=last["spotcheck_moves"],evals=last["ingested_evals"], rows=last["rows_added"],games=int(_added("n_trajs")),
+    )
     for verdict in res["shard_verdicts"]:
         print(f"[shard_verdict] {json.dumps(verdict)}", flush=True)
     return {
@@ -478,11 +507,16 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     else:
         raise ValueError(f"No evaluation ladder is defined for {setup.game.name!r}")
 
+    play_seconds=perf_counter()-t0-(_active.get().load_sec if _active.get() else 0)
+    reference=_load_eval_model(setup, ckpt_path, torch.device("cpu"))
     check_started = perf_counter()
-    check_device(samples, _load_eval_model(setup, ckpt_path, torch.device("cpu")), setup.cfg)
+    check_device(samples, reference, setup.cfg)
     self_check_sec = perf_counter() - check_started
     report.update(milestone=milestone, elo_estimate=elo, sample_games=sample_games)
+    publishing=perf_counter()
     save_json_atomic(out_report, report)
+    measure(run=play_seconds,self_check=self_check_sec,publish=perf_counter()-publishing,games=len(report["games"]),
+            avg_game_length=sum(len(g["moves"]) for g in report["games"])/len(report["games"]))
     return {"wall_sec": perf_counter() - t0, "self_check_sec": self_check_sec}
 
 
@@ -591,7 +625,9 @@ def execute(task):
 
         setup = resolve_run_setup(task["run"], task["config_overrides"], device)
         model = _load_eval_model(setup, Path(task["checkpoint_path"]), device)
+        started=perf_counter()
         verifier_self_test(setup.game, setup.cfg, model, device)
+        measure(self_check=perf_counter()-started)
         res = verify_report(
             Path(task["report_path"]),
             setup.game.name,
@@ -599,7 +635,7 @@ def execute(task):
             task["milestone"],
             load_ladder(),
             model,
-            device,
+            device, timings=_measurements.get(),
         )
     elif kind == "eval_milestone":
         res = _handle_eval(task, device)
@@ -635,6 +671,8 @@ def main():
             request = json.loads(line)
             task = request["task"]
             _active_digest.set(task.get("model_digest"))
+            stats={}
+            _measurements.set(stats)
             state.load_sec = 0.0
             start = perf_counter()
             try:
@@ -666,7 +704,17 @@ def main():
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
                 response = dict(event="error", error=str(exc))
+            try:
+                import resource
+                unit = 1 if sys.platform == "darwin" else 1024
+                stats["rss_peak_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit)
+                if device.type == "cuda":
+                    stats["gpu_peak_bytes"] = torch.cuda.max_memory_allocated(device)
+            except (ImportError, OSError, RuntimeError):
+                pass
+            stats["load_model"] = state.load_sec
             response.update(
+                timings={k:v for k,v in stats.items() if not isinstance(v,float) or math.isfinite(v)},
                 id=request["id"],
                 live_sessions=state.inventory(),
                 load_sec=state.load_sec,

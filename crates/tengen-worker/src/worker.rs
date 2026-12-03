@@ -42,6 +42,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     }
 
     // Default for API calls; file transfers set their own limit by size.
+    crate::telemetry::configure(&cfg.work_dir,&cfg.api_token);
     let client = Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60))
@@ -71,12 +72,13 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     } else {
         opts.roles.clone()
     };
+    let mut capabilities = crate::config::collect_capabilities(opts.python_bin, external_engines.clone(), checkout.as_deref());
+    let mut next_probe = Instant::now()+Duration::from_secs(600);
     let reg = register_node(
         &client,
         &mut cfg,
         &requested,
-        opts.python_bin,
-        external_engines,
+        capabilities.clone(),
     )
     .await?;
     cfg.save(opts.config_path)?;
@@ -106,7 +108,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let node_id = reg.node_id;
     let driver = match opts.driver_kind {
         "pytorch" => {
-            let ed = checkout.expect("PyTorch checkout resolved");
+            let ed = checkout.clone().expect("PyTorch checkout resolved");
             AnyDriver::PyTorch(crate::driver::PyTorchEngineDriver {
                 python_bin: opts.python_bin.to_string(),
                 engines: opts.engines.clone(),
@@ -163,6 +165,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     };
     let mut supplied: Option<TaskLeaseResponse> = None;
     let mut last_wait = None;
+    let mut previous_end: Option<Instant> = None;
     loop {
         if *shutdown_rx.borrow() {
             if let Some(lease) = supplied.take().and_then(|r| r.lease) {
@@ -171,12 +174,21 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     &cfg,
                     &node_id,
                     &lease.lease_id,
-                    "Client stopped before starting the next task",
+                    "Client stopped before starting the next task", None,
                 )
                 .await?;
             }
             break;
         }
+        if Instant::now() >= next_probe {
+            let current=crate::config::collect_capabilities(opts.python_bin,external_engines.clone(),checkout.as_deref());
+            if capabilities != current {
+                register_node(&client,&mut cfg,&requested,current.clone()).await?;
+                capabilities=current;
+            }
+            next_probe=Instant::now()+Duration::from_secs(600);
+        }
+        let chained=supplied.is_some();
         let response = if let Some(r) = supplied.take() {
             r
         } else {
@@ -218,13 +230,20 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 &cfg,
                 &node_id,
                 &lease.lease_id,
-                "Client stopped before starting the task",
+                "Client stopped before starting the task", None,
             )
             .await?;
             break;
         }
         let one = opts.once || opts.once_if_available;
-        let result = run_leased_task(
+        let metrics=crate::telemetry::new(previous_end.map(|t| if chained {0.} else {t.elapsed().as_secs_f64()}));
+        crate::telemetry::lease(Some(&lease.lease_id));
+        let gpu_index=opts.device.strip_prefix("cuda:").or_else(||matches!(opts.device,"cuda"|"auto").then_some("0"));
+        let sampler=gpu_index.map(|i|{
+            let index=std::env::var("CUDA_VISIBLE_DEVICES").ok().and_then(|s|s.split(',').nth(i.parse().ok()?).map(str::to_owned)).unwrap_or_else(||i.into());
+            tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(),index))
+        });
+        let result = crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
             &client,
             &cfg,
             &node_id,
@@ -232,8 +251,22 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             &lease,
             shutdown_rx.clone(),
             if one { None } else { Some(&request) },
-        )
-        .await;
+        )).await;
+        previous_end=Some(Instant::now());
+        if let Some(h)=sampler { h.abort(); }
+        let times=crate::telemetry::snapshot(&metrics);
+        let (outcome,error)=match &result {
+            Ok(TaskEnd::Completed(_))=>("completed",None), Ok(TaskEnd::Cancelled(s))=>("cancelled",Some(s.clone())),
+            Ok(TaskEnd::Failed(e))|Err(e)=>("failed",Some(e.to_string())),
+        };
+        let (kind,round)=match &lease.payload {
+            tengen_protocol::TaskPayload::SelfPlayBatch{model_round,..}=>("self_play_batch",model_round),
+            tengen_protocol::TaskPayload::LearnRound{target_round,..}=>("learn_round",target_round),
+            tengen_protocol::TaskPayload::EvalMilestone{milestone,..}=>("eval_milestone",milestone),
+            tengen_protocol::TaskPayload::VerifyEval{milestone,..}=>("verify_eval",milestone),
+        };
+        crate::telemetry::task_log(serde_json::json!({"lease_id":lease.lease_id,"run_id":lease.run_id,"kind":kind,"round":round,"result":outcome,"error":error,"timings":times}));
+        crate::telemetry::lease(None);
         let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
         if let Err(e) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
             tracing::warn!("Cannot prune cache: {e}");
@@ -259,7 +292,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     continue;
                 }
                 let msg = e.to_string();
-                report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg).await?;
+                report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg, Some(times)).await?;
                 if msg.starts_with("verifier_self_test_failed")
                     || msg.starts_with("device_self_check_failed")
                 {
@@ -306,6 +339,7 @@ async fn run_leased_task(
         };
         let url = format!("{}/api/v1/tasks/{}/complete", cfg.hub_url, lease.lease_id);
         delivering.store(true, Ordering::Relaxed);
+        crate::telemetry::retry_stage(Some("complete"));
         let res: TaskCompleteResponse = connection::retry(|| async {
             let mut next = next.cloned();
             if let Some(req) = &mut next {
@@ -313,6 +347,7 @@ async fn run_leased_task(
             }
             // Refresh this field on every retry; a signal may arrive after a failed exchange.
             let request = TaskCompleteRequest {
+                timings:crate::telemetry::TASK.try_with(crate::telemetry::snapshot).ok(),
                 node_id: node_id.to_owned(),
                 report: report.clone(),
                 next: if *shutdown.borrow() {
@@ -397,11 +432,13 @@ async fn report_fail(
     node_id: &str,
     lease_id: &str,
     error: &str,
+    timings: Option<serde_json::Value>,
 ) -> Result<()> {
     let url = format!("{}/api/v1/tasks/{}/fail", cfg.hub_url, lease_id);
     let req = TaskFailRequest {
+        timings,
         node_id: node_id.to_string(),
-        error: error.chars().take(2000).collect(),
+        error: crate::telemetry::clean(error,&cfg.api_token).chars().take(2000).collect(),
     };
     match tokio::time::timeout(
         Duration::from_secs(tengen_protocol::LEASE_TTL_SECS),

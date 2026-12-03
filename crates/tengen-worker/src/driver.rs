@@ -396,7 +396,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             };
             let downloaded = ensure_downloaded(client, hub_url, cache_dir, &report_download.url, Some(checksum), Some(size), &report).await;
             let intact = match downloaded {
-                Ok((_, actual)) => actual == size,
+                Ok((_, actual)) => {crate::telemetry::bytes("download_raw_bytes",actual); actual == size},
                 Err(err) if (err.is::<ChecksumMismatch>() || err.is::<Corrupt>()) => false,
                 Err(err) => return Err(err),
             };

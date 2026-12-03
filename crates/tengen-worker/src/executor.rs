@@ -81,11 +81,16 @@ impl Executor {
                     .envs(engines.child_env())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true);
                 #[cfg(unix)]
                 cmd.process_group(0);
                 let mut child = cmd.spawn().context("starting Python executor")?;
+                if let Some(stderr)=child.stderr.take() {
+                    tokio::spawn(async move {let mut lines=BufReader::new(stderr).lines();
+                        while let Ok(Some(line))=lines.next_line().await {tracing::info!(target:"python","{line}");}
+                    });
+                }
                 let pid = child.id().context("executor exited during startup")?;
                 let input = child.stdin.take().unwrap();
                 let lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -129,6 +134,7 @@ impl Executor {
                 continue;
             }
             anyhow::ensure!(msg["id"] == p.seq, "unexpected executor response id");
+            crate::telemetry::python(&msg["timings"]);
             p.sessions = serde_json::from_value(msg["live_sessions"].clone())?;
             let result = match msg["event"].as_str() {
                 Some("result") => Ok(msg["data"].clone()),

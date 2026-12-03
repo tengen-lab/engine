@@ -37,10 +37,14 @@ impl WorkerRole {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeCapabilities {
     #[serde(default)]
     pub client_version: u32,
+    pub engine_commit: Option<String>,
+    pub engine_dirty: Option<bool>,
+    pub torch_version: Option<String>,
+    pub driver_version: Option<String>,
     pub os: String,
     pub arch: String,
     pub gpu_name: Option<String>,
@@ -354,6 +358,7 @@ pub enum CompletionReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskCompleteRequest {
+    pub timings: Option<Value>,
     pub next: Option<TaskLeaseRequest>,
     pub node_id: String,
     pub report: CompletionReport,
@@ -369,6 +374,7 @@ pub struct TaskCompleteResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskFailRequest {
+    pub timings: Option<Value>,
     pub node_id: String,
     pub error: String,
 }
@@ -381,6 +387,7 @@ mod tests {
     #[test]
     fn test_protocol_roundtrip_snake_case() {
         let req = TaskCompleteRequest {
+            timings: None,
             next: None,
             node_id: "node_1".to_string(),
             report: CompletionReport::SelfPlayDone {

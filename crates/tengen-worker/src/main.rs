@@ -1,4 +1,5 @@
 mod artifacts;
+mod telemetry;
 mod executor;
 mod auth;
 mod cache;
@@ -110,7 +111,7 @@ fn parse_roles(csv: &str) -> Result<Vec<WorkerRole>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
+    tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(telemetry::Writer::default)
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info,tengen_worker=info".to_string()),
         )

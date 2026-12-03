@@ -98,6 +98,7 @@ pub fn compress(src: &Path, dst: &Path, kind: ArtifactKind) -> Result<()> {
 }
 
 pub async fn pack(src: &Path, kind: ArtifactKind) -> Result<PathBuf> {
+    let _clock=crate::telemetry::timer("compress");
     let source = src.to_path_buf();
     let path = src.with_added_extension("zst");
     let dest = path.clone();
@@ -124,6 +125,7 @@ fn decompress(src: &Path, dst: &Path, kind: ArtifactKind, limit: u64) -> Result<
 }
 
 pub async fn unpack(src: &Path, dst: &Path, kind: ArtifactKind, limit: u64) -> Result<()> {
+    let _clock=crate::telemetry::timer("decompress");
     let input = src.to_owned();
     let output = dst.with_added_extension("partial");
     let tmp = output.clone();
@@ -134,6 +136,7 @@ pub async fn unpack(src: &Path, dst: &Path, kind: ArtifactKind, limit: u64) -> R
         return Err(e);
     }
     tokio::fs::rename(tmp, dst).await?;
+    if let Ok(m)=dst.metadata(){crate::telemetry::bytes("download_raw_bytes",m.len());}
     Ok(())
 }
 

@@ -671,7 +671,7 @@ class SelfPlayActorWorker:
     def run_complete_shard(self, estimated_cost):
         """Keep each Hub lease on one model and drain each cohort before opening another."""
         records = []
-        rows = evals = roots = 0
+        rows = evals = roots = steps = batches = plies = 0
         cold = not estimated_cost
 
         def emit(traj):
@@ -694,10 +694,16 @@ class SelfPlayActorWorker:
             )
             evals += opening_cost + st["evals"]
             roots += opening_cost + st["root_evals"]
+            steps += st["sp_steps"]
+            batches += st["batches_played"]
+            plies += sum(st["sp_lengths"])
             estimated_cost = evals / len(records)
             if not cold and count == wanted:
                 break
-        return self._publish_shard(records, rows, evals, roots, self.resolve_tau_play()), estimated_cost
+        began = perf_counter()
+        file = self._publish_shard(records, rows, evals, roots, self.resolve_tau_play())
+        self.last_stats = dict(publish=perf_counter()-began, avg_game_length=plies/len(records), avg_batch_size=steps/batches)
+        return file, estimated_cost
 
     def resolve_tau_play(self, tau_play: float | None = None) -> float:
         if tau_play is None or float(tau_play) < 0.0:

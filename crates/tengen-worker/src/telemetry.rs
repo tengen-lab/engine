@@ -1,0 +1,323 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+const FIELDS: &str = "wait_before download decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+pub type Shared = Arc<Mutex<Record>>;
+pub struct Record {
+    started: Instant,
+    values: Value,
+    retry_stage: Option<&'static str>,
+}
+tokio::task_local! { pub static TASK: Shared; }
+
+pub fn new(wait: Option<f64>) -> Shared {
+    let mut v = json!({});
+    for k in FIELDS.split_whitespace() {
+        v[k] = Value::Null;
+    }
+    v["wait_before"] = json!(wait);
+    v["verify"] = json!({"replay":null,"recompute":null,"research":null});
+    v["deliver_retries"] = json!({"count":0,"seconds":0.0});
+    Arc::new(Mutex::new(Record {
+        started: Instant::now(),
+        values: v,
+        retry_stage: None,
+    }))
+}
+
+pub fn add(key: &str, n: f64) {
+    if n.is_finite() {
+        let _ = TASK.try_with(|m| {
+            if let Ok(mut r) = m.lock() {
+                r.values[key] = json!(r.values[key].as_f64().unwrap_or(0.0) + n);
+            }
+        });
+    }
+}
+pub fn bytes(key: &str, n: u64) {
+    let _ = TASK.try_with(|m| {
+        if let Ok(mut r) = m.lock() {
+            r.values[key] = json!(r.values[key].as_u64().unwrap_or(0).saturating_add(n));
+        }
+    });
+}
+pub struct Timer(&'static str, Instant);
+pub fn timer(stage: &'static str) -> Timer {
+    Timer(stage, Instant::now())
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        add(self.0, self.1.elapsed().as_secs_f64());
+    }
+}
+
+pub fn retry_stage(stage: Option<&'static str>) {
+    let _ = TASK.try_with(|m| {
+        if let Ok(mut r) = m.lock() {
+            r.retry_stage = stage;
+        }
+    });
+}
+pub fn retried(seconds: f64) {
+    let _ = TASK.try_with(|m| {
+        if let Ok(mut r) = m.lock() {
+            if let Some(stage) = r.retry_stage {
+                if stage != "complete" {
+                    r.values[stage] = json!(r.values[stage].as_f64().unwrap_or(0.) + seconds);
+                }
+                let retry = &mut r.values["deliver_retries"];
+                retry["count"] = json!(retry["count"].as_u64().unwrap_or(0) + 1);
+                retry["seconds"] = json!(retry["seconds"].as_f64().unwrap_or(0.) + seconds);
+            }
+        }
+    });
+}
+pub fn python(data: &Value) {
+    let _ = TASK.try_with(|m| {
+        if let Ok(mut r) = m.lock() {
+            if let Some(map) = data.as_object() {
+                for (k, v) in map {
+                    if k == "verify" {
+                        for field in ["replay", "recompute", "research"] {
+                            if let Some(n) = v[field].as_f64().filter(|x| x.is_finite() && *x >= 0.)
+                            {
+                                r.values[k][field] = json!(n);
+                            }
+                        }
+                    } else if r.values.get(k).is_some()
+                        && v.is_number()
+                        && v.as_f64().is_some_and(f64::is_finite)
+                    {
+                        r.values[k] = v.clone();
+                    }
+                }
+            }
+        }
+    });
+}
+pub fn snapshot(m: &Shared) -> Value {
+    if let Ok(mut r) = m.lock() {
+        if r.values["total"].is_null() {
+            r.values["total"] = json!(r.started.elapsed().as_secs_f64());
+        }
+        return r.values.clone();
+    }
+    Value::Null
+}
+
+pub async fn sample_gpu(record: Shared, index: String) {
+    let mut count = 0.;
+    let mut util = 0.;
+    let mut power = 0.;
+    let mut powers = 0.;
+    loop {
+        let result = tokio::process::Command::new("nvidia-smi")
+            .args([
+                "-i",
+                &index,
+                "--query-gpu=name,utilization.gpu,power.draw,memory.used",
+                "--format=csv,noheader,nounits",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let Ok(out) = result else { return };
+        if !out.status.success() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let cols: Vec<_> = text.trim().split(',').map(str::trim).collect();
+        if cols.len() == 4 {
+            if let Ok(mut r) = record.lock() {
+                if !r.values["total"].is_null() {
+                    return;
+                }
+                r.values["gpu_model"] = json!(cols[0]);
+                if let Ok(v) = cols[1].parse::<f64>() {
+                    if (0. ..=100.).contains(&v) {
+                        count += 1.;
+                        util += v;
+                        r.values["gpu_util_pct"] = json!(util / count);
+                    }
+                }
+                if let Ok(w) = cols[2].parse::<f64>() {
+                    if w.is_finite() && w >= 0. {
+                        powers += 1.;
+                        power += w;
+                        r.values["gpu_power_w"] = json!(power / powers);
+                    }
+                }
+                if let Ok(mb) = cols[3].parse::<u64>() {
+                    r.values["gpu_peak_bytes"] = json!(r.values["gpu_peak_bytes"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .max(mb << 20));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+struct Logs {
+    dir: PathBuf,
+    secret: String,
+    lease: Option<String>,
+}
+static LOGS: OnceLock<Mutex<Logs>> = OnceLock::new();
+pub fn configure(dir: &Path, secret: &str) {
+    let _ = LOGS.set(Mutex::new(Logs {
+        dir: dir.join("logs"),
+        secret: secret.into(),
+        lease: None,
+    }));
+}
+pub fn lease(id: Option<&str>) {
+    if let Some(l) = LOGS.get() {
+        if let Ok(mut l) = l.lock() {
+            l.lease = id.map(str::to_string);
+        }
+    }
+}
+fn line(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    const LIMIT: u64 = 50_000_000;
+    if fs::metadata(path).is_ok_and(|m| m.len() + bytes.len() as u64 > LIMIT) {
+        for n in (1..5).rev() {
+            let src = if n == 1 {
+                path.to_path_buf()
+            } else {
+                PathBuf::from(format!("{}.{}", path.display(), n - 1))
+            };
+            let dst = PathBuf::from(format!("{}.{}", path.display(), n));
+            if src.exists() {
+                if dst.exists() {
+                    fs::remove_file(&dst)?;
+                }
+                fs::rename(src, dst)?;
+            }
+        }
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(bytes)
+}
+pub fn clean(text: &str, secret: &str) -> String {
+    let mut s = text.to_string();
+    if !secret.is_empty() {
+        s = s.replace(secret, "[redacted]");
+    }
+    let low = s.to_ascii_lowercase();
+    if [
+        "http://",
+        "https://",
+        "bearer ",
+        "authorization:",
+        "x-amz-signature",
+        "access_token",
+        "api_token",
+        "tengen_",
+        "token=",
+        "sig=",
+        "secret=",
+        "password=",
+    ]
+    .iter()
+    .any(|v| low.contains(v))
+    {
+        return "[redacted diagnostic]".into();
+    }
+    s
+}
+pub fn task_log(mut row: Value) {
+    if let Some(l) = LOGS.get() {
+        if let Ok(l) = l.lock() {
+            if let Some(s) = row["error"].as_str() {
+                row["error"] = json!(clean(s, &l.secret).chars().take(500).collect::<String>());
+            }
+            if let Ok(mut b) = serde_json::to_vec(&row) {
+                b.push(b'\n');
+                let _ = line(&l.dir.join("tasks.jsonl"), &b);
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub struct Writer(Vec<u8>);
+impl Write for Writer {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let text = String::from_utf8_lossy(&self.0);
+        if let Some(l) = LOGS.get() {
+            if let Ok(l) = l.lock() {
+                let s = format!(
+                    "{} lease={} {}\n",
+                    chrono::Utc::now().to_rfc3339(),
+                    l.lease.as_deref().unwrap_or("-"),
+                    clean(text.trim_end(), &l.secret)
+                );
+                let _ = line(&l.dir.join("worker.log"), s.as_bytes());
+                let _ = io::stderr().write_all(s.as_bytes());
+                return;
+            }
+        }
+        let _ = io::stderr().write_all(self.0.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_diagnostics_remove_credentials_and_signed_urls() {
+        assert!(!clean("invalid fakekey", "fakekey").contains("fakekey"));
+        assert_eq!(
+            clean("cannot GET https://storage.test/file?sig=abc", ""),
+            "[redacted diagnostic]"
+        );
+    }
+    #[test]
+    fn rotate_retains_five_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tasks.jsonl");
+        for n in 0..7 {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&file)
+                .unwrap();
+            f.set_len(50_000_000).unwrap();
+            line(&file, format!("{n}\n").as_bytes()).unwrap();
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "6\n");
+    }
+    #[tokio::test]
+    async fn malformed_measurements_do_not_change_valid_fields() {
+        let data = new(None);
+        TASK.scope(data.clone(), async {
+            python(&json!({"run":"invalid","ignored":42,"verify":false}));
+            assert!(snapshot(&data)["run"].is_null());
+            add("run", 0.25);
+            assert_eq!(snapshot(&data)["run"], 0.25);
+        })
+        .await;
+    }
+}

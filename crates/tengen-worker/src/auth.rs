@@ -161,7 +161,7 @@ pub async fn cmd_login(
         }
     }
 
-    let reg = register_node(&client, &mut cfg, &roles, python_bin, external_engines).await?;
+    let reg = register_node(&client, &mut cfg, &roles, collect_capabilities(python_bin, external_engines, None)).await?;
     cfg.save(config_path)?;
 
     println!("节点注册成功 / Node registered:");
@@ -187,8 +187,7 @@ pub async fn register_node(
     client: &Client,
     cfg: &mut WorkerConfig,
     roles: &[WorkerRole],
-    python_bin: &str,
-    external_engines: Vec<String>,
+    capabilities: tengen_protocol::NodeCapabilities,
 ) -> Result<RegisterNodeResponse> {
     if cfg.api_token.trim().is_empty() {
         return Err(anyhow!(
@@ -200,7 +199,7 @@ pub async fn register_node(
         node_name: cfg.node_name.clone(),
         machine_fingerprint: cfg.machine_fingerprint.clone(),
         roles: roles.to_vec(),
-        capabilities: collect_capabilities(python_bin, external_engines),
+        capabilities,
     };
     let reg:RegisterNodeResponse=crate::connection::json(||client.post(&url).bearer_auth(&cfg.api_token).json(&req)).await?;
     cfg.node_id = Some(reg.node_id.clone());

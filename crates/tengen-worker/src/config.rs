@@ -169,14 +169,6 @@ pub fn probe_gpu() -> (Option<String>, Option<u64>) {
     }
 }
 
-pub fn check_python_available(python_bin: &str) -> bool {
-    Command::new(python_bin)
-        .args(["-c", "import torch, numpy"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 pub fn client_version() -> u32 {
     include_str!("../../../hub_client_version").trim().parse().expect("invalid embedded hub_client_version")
 }
@@ -189,7 +181,7 @@ pub fn check_checkout_version(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>) -> NodeCapabilities {
+pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, engine_dir: Option<&Path>) -> NodeCapabilities {
     let (gpu_name, gpu_vram_mb) = probe_gpu();
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -198,6 +190,12 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>) -> 
         .into_iter()
         .map(|g| g.game_id)
         .collect();
+    let output=|cmd:&mut Command| cmd.output().ok().filter(|o|o.status.success())
+        .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let commit=engine_dir.and_then(|dir|output(Command::new("git").current_dir(dir).args(["rev-parse","HEAD"])));
+    let dirty=engine_dir.and_then(|dir|output(Command::new("git").current_dir(dir).args(["status","--porcelain"]))).map(|s|!s.is_empty());
+    let torch_version=output(Command::new(python_bin).args(["-c","import torch,numpy;print(torch.__version__)"]));
+    let driver_version=output(Command::new("nvidia-smi").args(["--query-gpu=driver_version","--format=csv,noheader"])).and_then(|s|s.lines().next().map(str::to_owned));
     NodeCapabilities {
         client_version: client_version(),
         os: std::env::consts::OS.to_string(),
@@ -205,7 +203,8 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>) -> 
         gpu_name,
         gpu_vram_mb,
         cpu_cores,
-        python_available: check_python_available(python_bin),
+        python_available: torch_version.is_some(),
+        engine_commit:commit, engine_dirty:dirty, torch_version, driver_version,
         supported_games,
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         external_engines,

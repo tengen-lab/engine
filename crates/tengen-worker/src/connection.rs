@@ -70,7 +70,9 @@ where
                 let wait =
                     Duration::from_secs_f64((backoff as f64 * jitter()).min(300.)).max(minimum);
                 tracing::warn!(seconds=wait.as_secs_f64(),error=%e,"Retrying transfer");
+                let started=Instant::now();
                 tokio::time::sleep(wait).await;
+                crate::telemetry::retried(started.elapsed().as_secs_f64());
                 backoff = (backoff * 2).min(300);
             }
         }

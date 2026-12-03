@@ -87,6 +87,13 @@ class Hub(BaseHTTPRequestHandler):
             )
         elif self.path.endswith("/complete"):
             task_id = self.path.split("/")[-2]
+            times = data["timings"]
+            assert times["total"] > 0 and times["deliver_retries"]["count"] >= 0
+            phases = ["download","decompress","load_model","compile","run","train","self_check","publish","compress","upload_grant","upload"]
+            used = sum(times[k] or 0 for k in phases) + sum(x or 0 for x in times["verify"].values())
+            assert used <= 1.05 * times["total"], (used,times)
+            if store.counts[node,"complete"] == 1: assert times["wait_before"] is None
+
             if node == "fail-conflict" and store.counts[node, "complete"] == 1:
                 self.send_json({"error": "invalid_completion"}, 400)
                 return

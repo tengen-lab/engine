@@ -2672,6 +2672,7 @@ class _GumbelStepRunner:
         self.train_intra_rows: int = 0
         self.last_policy_loss: float = 0.0
         self.last_value_loss: float = 0.0
+        self.last_grad_norm = None
 
     def _backward_root(
         self,
@@ -2855,6 +2856,7 @@ class _GumbelStepRunner:
         else:
             norm_all = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             grads_finite = bool(torch.isfinite(norm_all).item())
+        self.last_grad_norm = math.hypot(float(norm_nf), float(norm_f)) if self.is_iface_mode else float(norm_all)
         if self.use_scaler:
             prev_scale = float(self.scaler.get_scale())
             if grads_finite:
@@ -3824,6 +3826,7 @@ def collect_gumbel_selfplay_batch(
     sp_lt60 = 0
     sp_end_pieces: list[int] = []
     sp_lengths: list[int] = []
+    batches_played = 0
     sp_steps = 0
     sp_fast_steps = 0
     sp_vol_promos = 0
@@ -3869,6 +3872,7 @@ def collect_gumbel_selfplay_batch(
         else:
             slot_cap = rem if cfg.n_evals_fast <= 1 else max(1, (rem + cfg.n_evals_fast - 1) // cfg.n_evals_fast)
             batch_slots = sp_slots[:slot_cap]
+        batches_played += 1
         ended = []
         cur_states = [sl["state"] for sl in batch_slots]
         sp_steps += len(batch_slots)
@@ -4283,7 +4287,7 @@ def collect_gumbel_selfplay_batch(
         "sp_lt60": int(sp_lt60),
         "sp_end_pieces": sp_end_pieces,
         "sp_lengths": sp_lengths,
-        "sp_steps": int(sp_steps),
+        "sp_steps": int(sp_steps), "batches_played": batches_played,
         "sp_fast_steps": int(sp_fast_steps),
         "sp_vol_promos": int(sp_vol_promos),
         "sp_vol_promo_pass_kept": int(sp_vol_promo_pass_kept),
@@ -5164,6 +5168,7 @@ def train_gumbel_rounds(
         losses = []
         policy_losses: list[float] = []
         value_losses: list[float] = []
+        train_started = perf_counter()
         round_steps_applied = 0
         rows_added = buf.total_rows_added - rows_before
         if buf.size >= (1 if live_round is not None else 16):
@@ -5197,6 +5202,7 @@ def train_gumbel_rounds(
                 policy_losses.append(runner.last_policy_loss)
                 value_losses.append(runner.last_value_loss)
 
+        train_seconds = perf_counter() - train_started
         if losses:
             latest_loss = float(np.mean(losses))
             latest_policy_loss = float(np.mean(policy_losses))
@@ -5260,6 +5266,7 @@ def train_gumbel_rounds(
                 "local_sp_evals": int(local_sp_evals),
                 "rows_added": rows_added,
                 "samples_trained": round_steps_applied * gumbel_batch_size,
+                "train_seconds": train_seconds, "grad_norm": runner.last_grad_norm, "replay_window": buf.active_window_size(),
             })
         if cfg.arch in _LOOP_ARCHS:
             sp_round_stats.update({
@@ -5362,6 +5369,7 @@ def train_gumbel_rounds(
                 flush=True,
             )
 
+        publishing = perf_counter()
         if spool_path is not None:
             publish_actor_model(
                 spool_path,
@@ -5440,6 +5448,7 @@ def train_gumbel_rounds(
             raise SystemExit(75)
 
         if live_round is not None:
+            history[-1]["publish_seconds"] = perf_counter() - publishing
             cpu_rng = torch.get_rng_state()
             np_rng = np.random.get_state()
             cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None

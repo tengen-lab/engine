@@ -125,6 +125,22 @@ a.kill("SIGINT"); b.kill("SIGINT");
 await until("both clients exit cleanly", async () => a.exitCode === 0 && b.exitCode === 0, 30, 250);
 ok(noExecutors(children), "no orphan executor after kill, restart and Ctrl+C");
 await checkShards(run.id);
+const exported = (await req("/api/v1/admin/runs/"+run.id+"/telemetry?from=1&to=10&format=json",{cookie:admin.cookie})).d;
+ok(exported.rounds.length===10,"ten rounds exported");
+for (const row of exported.rounds) {
+  const t=row.learner.timings;
+  const v=Object.values(t.verify).reduce((a,b)=>a+(b??0),0);
+  const transfer=["download","decompress","compress","upload_grant","upload"].reduce((a,k)=>a+(t[k]??0),0);
+  const stages=["load_model","compile","run","train","self_check","publish"].reduce((a,k)=>a+(t[k]??0),0)+v+transfer+t.other;
+  ok(Math.abs(stages-t.total)<=0.05*t.total,"timings balance for round "+row.round);
+  log("telemetry_round",JSON.stringify({round:row.round,total:t.total,verify:v,train:t.train??0,transfer,other:t.other,
+      before:row.phases?.wait??null,actor_nodes:row.actors.length,bytes:Buffer.byteLength(JSON.stringify({learner:row.learner,actors:row.actors}))}));
+}
+const csv=await req("/api/v1/admin/runs/"+run.id+"/telemetry?from=1&to=10&format=csv",{cookie:admin.cookie});
+ok(csv.s===200 && csv.d.split("\n").length===12,"CSV export has ten rows");
+const tasks=(await req("/api/v1/admin/telemetry/tasks?run="+run.id+"&kind=self_play_batch",{cookie:admin.cookie})).d.tasks;
+ok(tasks.some(t=>t.status==="completed" && t.timings?.run>0 && t.versions?.engine_commit),"actor task timings and versions exported");
+
 r = await runRow(); log("final round", r.current_round, "epoch", r.epoch);
 // Keep four independent contributors active on the same open-ended line.
 run = (await req("/api/v1/admin/runs", {cookie: admin.cookie, body:{

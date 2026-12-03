@@ -70,6 +70,7 @@ pub async fn ensure_downloaded(
     expected_size: Option<u64>,
     dest_path: &Path,
 ) -> Result<(String, u64)> {
+    let _clock = crate::telemetry::timer("download");
     let size_limit = expected_size.context("missing artifact size")?;
     let digest = expected_sha256.context("missing artifact SHA-256")?;
     anyhow::ensure!(
@@ -90,6 +91,7 @@ pub async fn ensure_downloaded(
                     );
                 }
                 tokio::fs::copy(&blob, dest_path).await?;
+                crate::telemetry::bytes("download_bytes",0);
                 return Ok((got_sha, size));
             }
             let _ = tokio::fs::remove_file(&blob).await;
@@ -114,6 +116,7 @@ pub async fn ensure_downloaded(
         }
         .into());
     }
+    crate::telemetry::bytes("download_bytes",size);
     let blob = cache_blob_path(cache_dir, &got_sha);
     if let Some(p) = blob.parent() {
         tokio::fs::create_dir_all(p).await?;
@@ -187,6 +190,7 @@ pub async fn upload_artifact(
     kind: ArtifactKind,
     local_path: &Path,
 ) -> Result<()> {
+    if let Ok(m)=local_path.metadata(){crate::telemetry::bytes("upload_raw_bytes",m.len());}
     let wire = if kind == ArtifactKind::Report {
         anyhow::ensure!(
             local_path.metadata()?.len() <= 20 * 1024 * 1024,
@@ -244,8 +248,13 @@ async fn upload_once(
     local_path: &Path,
 ) -> std::result::Result<(), Failure> {
     let retry = |e: reqwest::Error| Failure::Retry(e.without_url().into(), Duration::ZERO);
+    crate::telemetry::retry_stage(Some("upload_grant"));
+    let grant_clock = crate::telemetry::timer("upload_grant");
     let grant: UploadGrant =
         connection::json_once(client.post(grant_url).bearer_auth(api_token).json(req)).await?;
+    drop(grant_clock);
+    crate::telemetry::retry_stage(Some("upload"));
+    let _clock = crate::telemetry::timer("upload");
     let file = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| Failure::Stop(e.into()))?;
@@ -262,6 +271,8 @@ async fn upload_once(
     let resp = put.send().await.map_err(retry)?;
     // 412: the object is already there, i.e. an earlier attempt arrived but its response was lost.
     if resp.status().is_success() || resp.status().as_u16() == 412 {
+        crate::telemetry::bytes("upload_bytes",req.size_bytes);
+        crate::telemetry::retry_stage(None);
         return Ok(());
     }
     let status = resp.status();
