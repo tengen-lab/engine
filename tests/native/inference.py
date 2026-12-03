@@ -1,0 +1,206 @@
+"""Make, replay, or compare independent Xiangqi inference fixtures."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from reference import model_for, report, setup, sha256, shard
+from minimax_flow.device_check import tolerance
+from minimax_flow.shard_verification import unpack_games
+
+FIELDS = ("log_pi", "value", "draw")
+QUANTILES = (0.5, 0.9, 0.95, 0.99, 0.999, 1)
+
+
+def positions(paths, recipe, n, seed, target, model_round):
+    rng = np.random.default_rng(seed)
+    labels = ["few_legal", "check", "endgame", "opening", "middle"]
+    rows, pools = {}, {label: [] for label in labels}
+    g = recipe.game
+    for path in paths:
+        _, arrays = shard(path, recipe, target, model_round)
+        for steps, _, _, _, _, digest in unpack_games(arrays, g, recipe.cfg):
+            for _, st, _, ply, *_ in steps:
+                tok = g.encode_tokens(st).astype("u1")
+                moves = np.asarray(g.legal_actions(st), dtype="<u2")
+                key = tok.tobytes(), moves.tobytes()
+                if key in rows:
+                    continue
+                pieces = np.count_nonzero(tok)
+                flags = (moves.size <= 3, g.state_info(st)[-1], pieces <= 14, ply < 12,
+                         ply >= 12 and pieces > 14)
+                tags = [name for name, yes in zip(labels, flags) if yes]
+                rows[key] = (ply, digest.hex(), tags)
+                for label in tags:
+                    pools[label].append(key)
+        if len(rows) >= n and min(map(len, pools.values())) >= max(1, n // 5):
+            break
+    if len(rows) < n or any(not v for v in pools.values()):
+        raise ValueError(f"need {n} distinct live positions and all strata; have {len(rows)}: "
+                         f"{ {k: len(v) for k,v in pools.items()} }")
+    chosen = {}
+    for label in labels:
+        avail = [k for k in pools[label] if k not in chosen]
+        chosen.update((avail[i], None) for i in rng.permutation(len(avail))[:min(max(1,n//5), n-len(chosen))])
+    rest = [k for k in rows if k not in chosen]
+    chosen.update((rest[i], None) for i in rng.permutation(len(rest))[:n-len(chosen)])
+    keys = list(chosen)
+    rng.shuffle(keys)
+    tokens = np.stack([np.frombuffer(k[0], dtype="u1") for k in keys])
+    legal = np.zeros((n, g.n_actions), dtype="u1")
+    origins = []
+    for i, k in enumerate(keys):
+        legal[i, np.frombuffer(k[1], dtype="<u2")] = 1
+        ply, digest, tags = rows[k]
+        origins.append(dict(game_digest=digest, ply=ply, categories=tags))
+    return tokens, legal, origins
+
+
+@torch.inference_mode()
+def forward(model, tok, mask, tau, device, precision):
+    t = torch.from_numpy(tok.astype(np.int64)).to(device)
+    m = torch.from_numpy(mask.astype(bool)).to(device)
+    with torch.autocast(torch.device(device).type, dtype=torch.float16, enabled=precision == "float16"):
+        output = model(t, m, tau=float(tau))
+    lp = output["log_pi"].float().masked_fill(~m, -torch.inf)
+    v = output["v"].float().reshape(-1)
+    draw = torch.softmax(output["v_logits"].float(), -1)[:, 1]
+    return {k: x.cpu().numpy() for k, x in zip(FIELDS, (lp, v, draw))}
+
+
+def sample_groups(taus, batch):
+    for start in range(0, len(taus), batch):
+        ix = np.arange(start, min(start+batch, len(taus)))
+        for tau in np.unique(taus[ix]):
+            yield ix[taus[ix] == tau], tau
+
+
+def outputs(n, actions):
+    return {k: np.empty((n, actions) if k == "log_pi" else n, "<f4") for k in FIELDS}
+
+
+def generate(a):
+    recipe = setup()
+    tok, legal, origins = positions(a.shards, recipe, a.positions, a.seed, a.target, a.round)
+    model = model_for(recipe, a.weights, "cpu")
+    n = len(tok)
+    tau = np.resize(np.array([1, 1, recipe.cfg.tau_play_start, recipe.cfg.tau_play_start], "<f4"), n)
+    high, low = outputs(n, legal.shape[1]), outputs(n, legal.shape[1])
+    for ix, temp in sample_groups(tau, 4):
+        for precision, dest in [("float32", high), ("float16", low)]:
+            for k, value in forward(model, tok[ix], legal[ix], temp, "cpu", precision).items():
+                dest[k][ix] = value
+    tols = {p: np.empty(n, "<f8") for p in ("float16", "float32")}
+    for i in range(0, n, 4):
+        sl = slice(i, i+4)
+        mask = legal[sl].astype(bool)
+        diffs = [np.abs(high["log_pi"][sl][mask] - low["log_pi"][sl][mask])]
+        diffs.extend(np.abs(high[k][sl] - low[k][sl]) for k in ("value", "draw"))
+        delta = max(d.max().item() for d in diffs)
+        if not np.isfinite(delta):
+            raise ValueError(f"nonfinite CPU calibration at row {i}")
+        for p in tols:
+            tols[p][sl] = tolerance(delta if p == "float16" else 0, recipe.cfg, getattr(torch, p))
+    a.out.mkdir(parents=True, exist_ok=False)
+    tok.tofile(a.out / "tokens.u8")
+    legal.tofile(a.out / "legal.u8")
+    tau.tofile(a.out / "tau.f32")
+    np.savez_compressed(a.out / "reference.npz", **high, **{f"tol_{p}":v for p,v in tols.items()})
+    report(dict(n=n, n_cells=tok.shape[1], n_actions=legal.shape[1], weights_sha256=sha256(a.weights),
+                seed=a.seed, torch_version=str(torch.__version__), categories={
+                    s: sum(s in r["categories"] for r in origins) for s in sorted({s for r in origins for s in r["categories"]})}),
+           a.out / "manifest.json")
+    report(origins, a.out / "positions.json")
+
+
+def inputs(directory):
+    m = json.loads((directory / "manifest.json").read_text())
+    n = m["n"]
+    return (m, np.fromfile(directory / "tokens.u8", "u1").reshape(n, m["n_cells"]),
+            np.fromfile(directory / "legal.u8", "u1").reshape(n, m["n_actions"]),
+            np.fromfile(directory / "tau.f32", "<f4").reshape(n))
+
+
+def predict(a):
+    m, tok, legal, taus = inputs(a.fixture)
+    if sha256(a.weights) != m["weights_sha256"]:
+        raise ValueError("weight fingerprint differs from the reference")
+    if torch.device(a.device).type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(min(1, 3 * 2**30 / torch.cuda.get_device_properties(0).total_memory), 0)
+    model = model_for(setup(), a.weights, a.device)
+    result = outputs(m["n"], m["n_actions"])
+    for ix, tau in sample_groups(taus, a.batch):
+        for k,v in forward(model, tok[ix], legal[ix], tau, a.device, a.precision).items():
+            result[k][ix] = v
+    a.out.mkdir(parents=True, exist_ok=False)
+    for k, arr in result.items():
+        arr.tofile(a.out / (k + ".f32"))
+    return compare(a.fixture, a.out, a.precision, a.report)
+
+
+def compare(fixture, candidate, precision, destination):
+    _, _, legal, _ = inputs(fixture)
+    legal = legal.astype(bool)
+    stats = {}
+    failed = np.zeros(len(legal), bool)
+    with np.load(fixture / "reference.npz", allow_pickle=False) as ref:
+        tol = ref[f"tol_{precision}"]
+        for k in FIELDS:
+            expected = ref[k]
+            actual = np.fromfile(candidate / (k + ".f32"), "<f4").reshape(expected.shape)
+            mask = legal if k == "log_pi" else np.ones(len(tol), bool)
+            row = np.nonzero(mask)[0]
+            diff = np.abs(actual[mask].astype(float) - expected[mask].astype(float))
+            finite = np.isfinite(diff)
+            bad = (~finite) | (diff > tol[row])
+            failed[row[bad]] = True
+            qs = dict(zip(map(str, QUANTILES), np.quantile(diff[finite], QUANTILES).tolist())) if finite.any() else {}
+            stats[k] = dict(elements=len(diff), nonfinite=int((~finite).sum()), over_tolerance=int(bad.sum()),
+                            rows_over_tolerance=int(np.unique(row[bad]).size), absolute_error_quantiles=qs,
+                            max_abs_error=float(diff.max()) if finite.all() else None)
+            if k == "log_pi":
+                illegal = (~legal) & (~np.isneginf(actual))
+                stats[k]["invalid_illegal_outputs"] = int(illegal.sum())
+                failed |= illegal.any(axis=1)
+    result = dict(rows=len(failed), failed_rows=int(failed.sum()), precision=precision, fields=stats)
+    report(result, destination)
+    return int(failed.any())
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    s = p.add_subparsers(dest="cmd", required=True)
+    gen = s.add_parser("generate")
+    gen.add_argument("--weights", required=True, type=Path)
+    gen.add_argument("--shards", required=True, nargs="+", type=Path)
+    gen.add_argument("--out", required=True, type=Path)
+    gen.add_argument("--positions", type=int, default=512)
+    gen.add_argument("--seed", type=int, default=9137)
+    gen.add_argument("--round", type=int, default=1)
+    gen.add_argument("--target", type=int, default=150000)
+    for name in ("pytorch", "compare"):
+        sub = s.add_parser(name)
+        sub.add_argument("--fixture", required=True, type=Path)
+        sub.add_argument("--precision", required=True, choices=["float32","float16"])
+        sub.add_argument("--report", type=Path)
+        if name == "pytorch":
+            sub.add_argument("--weights", required=True, type=Path)
+            sub.add_argument("--out", required=True, type=Path)
+            sub.add_argument("--device", choices=["cpu", "cuda:0"], required=True)
+            sub.add_argument("--batch", type=int, default=32)
+        else:
+            sub.add_argument("--candidate", required=True, type=Path)
+    a = p.parse_args()
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    if a.cmd == "generate":
+        if a.positions < 5:
+            p.error("need at least five positions to cover the requested categories")
+        generate(a)
+        return 0
+    return predict(a) if a.cmd == "pytorch" else compare(a.fixture, a.candidate, a.precision, a.report)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
