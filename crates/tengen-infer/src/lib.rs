@@ -37,7 +37,18 @@ pub trait Inference: Send {
     fn device(&self) -> DeviceInfo;
 }
 
-pub fn reference(_weights: &Path) -> Result<Box<dyn Inference>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Cuda,
+    OrtWebGpu,
+    OrtCuda,
+}
+
+pub fn open(backend: Backend, _device: usize, _weights: &Path) -> Result<Box<dyn Inference>> {
+    bail!("{backend:?} backend is not included in this build")
+}
+
+pub fn reference(_weights: &Path, _precision: Precision) -> Result<Box<dyn Inference>> {
     bail!("CPU reference is not available in this interface-only build")
 }
 
