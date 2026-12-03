@@ -129,6 +129,14 @@ Mac CPU 单线程，8×8 黑白棋 mini，完整搜索预算 8、每份目标 16
 
 4×4 黑白棋的完局任务共产出 259 盘，与同一策略一次开局并下完的 256 盘比较，平均盘长 12.367 与 12.473 手，经验分布的 KS 距离 0.0340，1% 双样本临界值 0.1434。每批提交所有已开局的棋。单线程 CPU 配方使用普通前向；另外在本机对同一小网络实际启用 `reduce-overhead`，批量 1、2、3、4、5、6、8、4、3、2、1 分别累计编译 1、2、2、2、3、3、3、3、3、3、3 张图，沿用现有的 1、4、8 补齐档。CUDA 编译和吞吐由显卡实测。
 
+### 本地 Hub 端到端
+
+将 `scripts/e2e_torch.mjs` 复制到 Hub 的 `scripts/`，在 Hub 副本执行 `npm run build`，然后用 `EC=/path/to/engine PY=/path/to/python OUT=/path/to/tmp node scripts/e2e_torch.mjs` 运行。Rust 试跑用 `TENGEN_BIN=/path/to/engine/target/release/tengen node scripts/e2e_rust_worker_smoke.mjs`。
+
+Hub `f031b9a`、engine `859a6ea`、本地 Wrangler、CPU mini 黑白棋：两客户端在第 9 轮被强杀，回退到第 8 轮，最终到第 24 轮。47 份已吸收、2 份待吸收，每份都是同一轮权重的完局。另建一条线同时运行四台 actor 和一台 learner，租约时间记录确认四台确实重叠，四台均有棋谱入库。完成至少六轮时共 28 份，23 份已吸收、5 份待吸收。两条线均为零 stale、零数据拒收。校验覆盖公开最近分片和本地 D1 的全部分片；直接读取 D1 的 quarantine_reason 区分回退原因。暂停恢复、里程碑评测、清理后的训练、Ctrl+C 以及执行器进程退出均通过。Rust 试跑结果为 `rounds=2/2 eval_win_rate=0.5 bob_evals=320`。
+
+该版本 `python -W error -m unittest discover` 返回 `Ran 115 tests in 161.988s`、`FAILED (failures=2, errors=8, skipped=1)`，与上表相同的十个已知问题。Rust 离线工作区测试共 48 项通过。环回测试包含同一进程在交付遭遇 409 后清除不确定的学习会话并完成下一份任务，以及上报失败遭遇 409 后继续领单。
+
 ### 批量评测与着法校准
 
 本机各取前 8 个冻结开局并换色，每组 16 盘，搜索预算 64。象棋用训练过的宽 32、深 2 的小网络，五子棋自由规则用同规模随机初始网络，对手通过本机 UCI 或 Gomocup 子进程返回合法着法。下表是每组完整对局的墙钟秒数，含引擎启动。
