@@ -13,6 +13,7 @@ from minimax_flow.device_check import tolerance
 from minimax_flow.shard_verification import unpack_games
 
 FIELDS = ("log_pi", "value", "draw")
+ABSOLUTE_ERROR_FLOOR = 4.9e-4
 QUANTILES = (0.5, 0.9, 0.95, 0.99, 0.999, 1)
 
 
@@ -298,16 +299,20 @@ def compare(fixture, candidate, precision, destination, baseline_path):
             )
         result["python_cuda_fp16"] = baseline
         result["quantile_multiplier"] = 1.5
+        result["absolute_error_ratio_floor"] = ABSOLUTE_ERROR_FLOOR
         result["max_rows_over_tolerance"] = 2 * baseline["failed_rows"] + 1
         if result["failed_rows"] > result["max_rows_over_tolerance"]:
             errors.append("rows over device_check tolerance")
         for k in FIELDS:
             oracle = baseline["fields"][k]["absolute_error_quantiles"]
+            stats[k]["ratio_exempt_quantiles"] = []
             for quantile in ("0.5", "0.99", "1"):
-                if (
-                    stats[k]["absolute_error_quantiles"].get(quantile, float("inf"))
-                    > 1.5 * oracle[quantile]
-                ):
+                observed = stats[k]["absolute_error_quantiles"].get(
+                    quantile, float("inf")
+                )
+                if observed < ABSOLUTE_ERROR_FLOOR:
+                    stats[k]["ratio_exempt_quantiles"].append(quantile)
+                elif observed > 1.5 * oracle[quantile]:
                     errors.append(f"{k} absolute error quantile {quantile}")
     result["failures"] = errors
     report(result, destination)

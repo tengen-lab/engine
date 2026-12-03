@@ -30,7 +30,7 @@ def main():
             min(1, 3 * 2**30 / torch.cuda.get_device_properties(device).total_memory),
             device,
         )
-    torch.set_num_threads(4)
+    torch.set_num_threads(min(4, torch.get_num_threads()))
     run = dict(
         id="native-reference",
         game="xiangqi",
