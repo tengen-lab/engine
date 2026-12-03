@@ -437,9 +437,10 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
         meta.get("format").is_some_and(|s| s == "tengen-actor-1"),
         "unsupported weight format"
     );
+    let game = meta.get("game").context("missing game")?;
     ensure!(
-        meta.get("game").is_some_and(|s| s == "xiangqi"),
-        "expected game=xiangqi"
+        game == "xiangqi",
+        "unsupported game={game} (expected xiangqi)"
     );
     let raw: serde_json::Value =
         serde_json::from_str(meta.get("config").context("missing config")?)?;
@@ -511,6 +512,16 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
                 .chunks_exact(2)
                 .all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7f80 != 0x7f80);
             ensure!(finite, "weight {name} contains a non-finite BF16 value");
+        } else {
+            use Dtype::*;
+            ensure!(
+                matches!(
+                    tensor.dtype(),
+                    BOOL | I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64
+                ),
+                "weight {name} has dtype {:?}; floating weights must be BF16",
+                tensor.dtype()
+            );
         }
     }
     Ok((cfg, tensors))
