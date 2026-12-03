@@ -164,14 +164,13 @@ fn main() -> Result<()> {
     );
     if args.bench > 0 {
         for &n in &args.batches {
-            ensure!(
-                n > 0 && n <= spec.n,
-                "benchmark batch {n} exceeds fixture or is zero"
-            );
+            ensure!(n > 0, "benchmark batch is zero");
+            let rows = (0..n).map(|i| i % spec.n).collect::<Vec<_>>();
+            let (tokens, legal) = gather(&rows);
             let batch = Batch {
                 n,
-                tokens: &t[..n * spec.n_cells],
-                legal: &m[..n * spec.n_actions],
+                tokens: &tokens,
+                legal: &legal,
             };
             engine.run(&batch, tau[0])?;
             let start = Instant::now();

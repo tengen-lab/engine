@@ -117,6 +117,9 @@ impl Cuda {
         };
         let module = ctx.module(code)?;
         kernels.insert(name, ctx.kernel(module, name)?);
+        if ctx.sm >= 75 {
+            kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
+        }
         let weights = DeviceWeights::new(&ctx, &model)?;
         model.weights = Vec::new();
         let table = get_move_table();
@@ -211,6 +214,9 @@ impl Cuda {
                     heads,
                 } => {
                     launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads)
+                }
+                Op::Attention { heads } if ctx.sm >= 75 => {
+                    launch!("tiled_attention",[n as u32,heads as u32,r.div_ceil(16) as u32],[128,1,1],0;out,inp(0),n,r,c,heads)
                 }
                 Op::Attention { heads } => {
                     launch!("attention",[n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),n,r,c,heads)
