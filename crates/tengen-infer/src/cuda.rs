@@ -1,0 +1,295 @@
+use anyhow::{ensure, Result};
+use half::f16;
+use std::{collections::HashMap, ffi::c_void, path::Path, sync::Arc};
+use tengen_games::xiangqi::{get_move_table, N_ACTIONS, N_CELLS};
+
+use crate::{
+    cuda_driver::{Buffer, ContextHandle},
+    model::{finish, validate, Model, Op},
+    Batch, DeviceInfo, Inference, Output, Precision,
+};
+
+struct DeviceWeights {
+    float: Buffer,
+    half: Buffer,
+}
+impl DeviceWeights {
+    fn new(ctx: &Arc<ContextHandle>, m: &Model) -> Result<Self> {
+        let float = ctx.allocate(4 * m.weights.len())?;
+        let half = ctx.allocate(2 * m.weights.len())?;
+        ctx.upload(float.ptr, &m.weights)?;
+        let packed: Vec<_> = m.weights.iter().copied().map(f16::from_f32).collect();
+        ctx.upload(half.ptr, &packed)?;
+        Ok(Self { float, half })
+    }
+}
+
+struct Scratch {
+    // One allocation is divided into live activation slots and the two GEMM conversion buffers.
+    _buffer: Buffer,
+    capacity: usize,
+    slots: Vec<u64>,
+    pack: u64,
+    product: u64,
+    tokens: u64,
+    legal: u64,
+}
+impl Scratch {
+    fn new(ctx: &Arc<ContextHandle>, m: &Model, capacity: usize) -> Result<Self> {
+        let mut bytes = 0;
+        let mut reserve = |size: usize| {
+            let start = bytes;
+            bytes += (size * capacity).next_multiple_of(256);
+            start as u64
+        };
+        let offsets: Vec<_> = m.sizes.iter().map(|&s| reserve(s * 4)).collect();
+        let linear = m.nodes.iter().filter(|n| matches!(n.op, Op::Linear { .. }));
+        let packed_size = linear
+            .clone()
+            .map(|n| n.rows * m.nodes[n.inputs[0]].cols)
+            .max()
+            .unwrap();
+        let product_size = linear.map(|n| n.rows * n.cols).max().unwrap();
+        let pack = reserve(packed_size * 2);
+        let product = reserve(product_size * 2);
+        let tokens = reserve(N_CELLS);
+        let legal = reserve(N_ACTIONS);
+        let buffer = ctx.allocate(bytes)?;
+        let base = buffer.ptr;
+        Ok(Self {
+            _buffer: buffer,
+            capacity,
+            slots: offsets.into_iter().map(|o| base + o).collect(),
+            pack: base + pack,
+            product: base + product,
+            tokens: base + tokens,
+            legal: base + legal,
+        })
+    }
+}
+
+pub(crate) struct Cuda {
+    ctx: Arc<ContextHandle>,
+    model: Model,
+    weights: DeviceWeights,
+    moves: Buffer,
+    kernels: HashMap<&'static str, *mut c_void>,
+    scratch: Option<Scratch>,
+}
+// Module function handles belong to our private context and are used only with that context current.
+unsafe impl Send for Cuda {}
+
+fn grid(n: usize, block: usize) -> [u32; 3] {
+    [n.div_ceil(block) as u32, 1, 1]
+}
+
+impl Cuda {
+    pub fn open(device: usize, path: &Path) -> Result<Self> {
+        let ctx = ContextHandle::create(device)?;
+        let bound = ctx.enter()?;
+        let mut model = Model::load(path, Precision::Float16)?;
+        require_supported(&model)?;
+        let common = ctx.module(include_str!("../kernels/actor.ptx"))?;
+        let mut kernels = HashMap::new();
+        for name in [
+            "embed",
+            "rms",
+            "pack",
+            "unpack",
+            "narrow_linear",
+            "slice_rows",
+            "residual",
+            "modulate",
+            "activation",
+            "rope",
+            "attention",
+            "depthwise",
+            "ray",
+            "pool",
+            "policy",
+        ] {
+            kernels.insert(name, ctx.kernel(common, name)?);
+        }
+        let (name, code) = if ctx.sm >= 75 {
+            ("gemm", include_str!("../kernels/gemm.ptx"))
+        } else {
+            ("simt", include_str!("../kernels/simt.ptx"))
+        };
+        let module = ctx.module(code)?;
+        kernels.insert(name, ctx.kernel(module, name)?);
+        let weights = DeviceWeights::new(&ctx, &model)?;
+        model.weights = Vec::new();
+        let table = get_move_table();
+        let indices: Vec<_> = table
+            .src
+            .iter()
+            .zip(&table.dst)
+            .flat_map(|(&s, &d)| [s, d])
+            .collect();
+        let moves = ctx.allocate(2 * indices.len())?;
+        ctx.upload(moves.ptr, &indices)?;
+        drop(bound);
+        Ok(Self {
+            ctx,
+            model,
+            weights,
+            moves,
+            kernels,
+            scratch: None,
+        })
+    }
+
+    fn forward(
+        &self,
+        s: &Scratch,
+        n: usize,
+        tokens: &[u8],
+        legal: &[u8],
+        tau: f32,
+    ) -> Result<Output> {
+        let ctx = &self.ctx;
+        let model = &self.model;
+        ctx.upload(s.tokens, tokens)?;
+        ctx.upload(s.legal, legal)?;
+        let f = |idx: usize| self.weights.float.ptr + 4 * idx as u64;
+        let h = |idx: usize| self.weights.half.ptr + 2 * idx as u64;
+        const THREADS: [u32; 3] = [256, 1, 1];
+        const WARPS: [u32; 3] = [32, 4, 1];
+        macro_rules! launch {
+            ($name:expr,$grid:expr,$block:expr,$shared:expr; $($x:expr),*)=>{
+                ctx.launch($name,self.kernels[$name],$grid,$block,$shared,[$(($x) as u64),*])?
+            };
+        }
+        for (i, node) in model.nodes.iter().enumerate() {
+            let out = s.slots[model.slots[i]];
+            let inp = |j: usize| s.slots[model.slots[node.inputs[j]]];
+            let src = |j: usize| &model.nodes[node.inputs[j]];
+            let (r, c) = (node.rows, node.cols);
+            let rows = n * r;
+            let len = rows * c;
+            let g = grid(len, 256);
+            match node.op {
+                Op::Embed { token, pos } => {
+                    launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),n,r,c)
+                }
+                Op::Norm { gain, low } => {
+                    launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low)
+                }
+                Op::Linear { w, bias } => {
+                    let k = src(0).cols;
+                    if c % 8 != 0 || k % 8 != 0 {
+                        launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k);
+                    } else {
+                        let count = rows * k;
+                        launch!("pack",grid(count,256),THREADS,0;s.pack,inp(0),count);
+                        if ctx.sm >= 75 {
+                            launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;s.product,s.pack,h(w),bias.map_or(0,h),rows,c,k);
+                        } else {
+                            launch!("simt",[rows.div_ceil(16) as u32,c.div_ceil(16) as u32,1],[16,16,1],0;s.product,s.pack,h(w),bias.map_or(0,h),rows,c,k);
+                        }
+                        launch!("unpack",g,THREADS,0;out,s.product,len);
+                    }
+                }
+                Op::Slice { start } => {
+                    launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start)
+                }
+                Op::Residual {
+                    start,
+                    low,
+                    modulated,
+                } => {
+                    launch!("residual",g,THREADS,0;out,inp(0),inp(1),if modulated{inp(2)}else{0},len,r,c,start,src(1).rows,low)
+                }
+                Op::Modulate => launch!("modulate",g,THREADS,0;out,inp(0),inp(1),len,r,c),
+                Op::Silu | Op::SwiGlu => {
+                    launch!("activation",g,THREADS,0;out,inp(0),len,c,matches!(node.op,Op::SwiGlu))
+                }
+                Op::Rope {
+                    q,
+                    k,
+                    angles,
+                    heads,
+                } => {
+                    launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads)
+                }
+                Op::Attention { heads } => {
+                    launch!("attention",[n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),n,r,c,heads)
+                }
+                Op::Depthwise { w } => {
+                    launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c)
+                }
+                Op::Ray { groups } => {
+                    launch!("ray",g,THREADS,0;out,inp(0),inp(1),inp(2),len,c,groups)
+                }
+                Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2),
+                Op::Policy => {
+                    launch!("policy",grid(len,4),WARPS,0;out,inp(0),inp(1),s.legal,self.moves.ptr,n,c,src(0).cols)
+                }
+            }
+        }
+        let mut logits = vec![0.; n * N_ACTIONS];
+        let mut wdl = vec![0.; n * 3];
+        ctx.download(s.slots[model.slots[model.logits]], &mut logits)?;
+        ctx.download(s.slots[model.slots[model.wdl]], &mut wdl)?;
+        Ok(finish(logits, &wdl, legal, tau))
+    }
+}
+fn require_supported(m: &Model) -> Result<()> {
+    for n in &m.nodes {
+        if let Op::Attention { heads } = n.op {
+            ensure!(
+                n.cols / heads == 32,
+                "CUDA attention requires a 32-channel head"
+            );
+        }
+    }
+    Ok(())
+}
+impl Inference for Cuda {
+    fn load(&mut self, weights: &Path) -> Result<()> {
+        let next = Model::load(weights, Precision::Float16)?;
+        ensure!(
+            next.config == self.model.config && next.nodes == self.model.nodes,
+            "new weights use a different network specification"
+        );
+        let _bound = self.ctx.enter()?;
+        let packed = DeviceWeights::new(&self.ctx, &next)?;
+        self.weights = packed;
+        // The same graph and modules can serve every round of a network specification.
+        Ok(())
+    }
+    fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
+        validate(batch, tau)?;
+        let _bound = self.ctx.enter()?;
+        let mut all = Output {
+            log_pi: Vec::with_capacity(batch.legal.len()),
+            value: Vec::with_capacity(batch.n),
+            draw: Vec::with_capacity(batch.n),
+        };
+        for start in (0..batch.n).step_by(256) {
+            let n = (batch.n - start).min(256);
+            if self.scratch.as_ref().is_none_or(|s| s.capacity < n) {
+                drop(self.scratch.take());
+                self.scratch = Some(Scratch::new(&self.ctx, &self.model, n.next_power_of_two())?);
+            }
+            let end = start + n;
+            let out = self.forward(
+                self.scratch.as_ref().unwrap(),
+                n,
+                &batch.tokens[start * N_CELLS..end * N_CELLS],
+                &batch.legal[start * N_ACTIONS..end * N_ACTIONS],
+                tau,
+            )?;
+            all.log_pi.extend(out.log_pi);
+            all.value.extend(out.value);
+            all.draw.extend(out.draw);
+        }
+        Ok(all)
+    }
+    fn precision(&self) -> Precision {
+        Precision::Float16
+    }
+    fn device(&self) -> DeviceInfo {
+        self.ctx.info.clone()
+    }
+}

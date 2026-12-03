@@ -1,0 +1,263 @@
+use crate::DeviceInfo;
+use anyhow::{bail, ensure, Context, Result};
+use libloading::Library;
+use std::{
+    ffi::{c_char, c_int, c_uint, c_void, CStr, CString},
+    ptr,
+    sync::Arc,
+};
+
+type Handle = *mut c_void;
+macro_rules! driver {
+    ($($field:ident: $name:literal ($($arg:ty),*)),* $(,)?)=>{
+        struct Api { _lib: Library, $( $field: unsafe extern "C" fn($($arg),*)->c_int, )* }
+        impl Api {
+            fn load()->Result<Self>{
+                let lib=unsafe{Library::new("libcuda.so.1")}.context("NVIDIA driver not found: install a Linux NVIDIA driver providing libcuda.so.1")?;
+                unsafe {Ok(Self{$($field:*lib.get(concat!($name,"\0").as_bytes()).context(concat!("NVIDIA driver lacks ",$name))?,)* _lib:lib})}
+            }
+        }
+    }
+}
+driver! {
+    init:"cuInit"(c_uint), version:"cuDriverGetVersion"(*mut c_int), device:"cuDeviceGet"(*mut c_int,c_int),
+    name:"cuDeviceGetName"(*mut c_char,c_int,c_int), uuid:"cuDeviceGetUuid"(*mut [u8;16],c_int),
+    total:"cuDeviceTotalMem_v2"(*mut usize,c_int), attr:"cuDeviceGetAttribute"(*mut c_int,c_int,c_int),
+    create:"cuCtxCreate_v2"(*mut Handle,c_uint,c_int), destroy:"cuCtxDestroy_v2"(Handle),
+    push:"cuCtxPushCurrent_v2"(Handle), pop:"cuCtxPopCurrent_v2"(*mut Handle),
+    load:"cuModuleLoadDataEx"(*mut Handle,*const c_void,c_uint,*mut c_uint,*mut Handle),
+    function:"cuModuleGetFunction"(*mut Handle,Handle,*const c_char),
+    alloc:"cuMemAlloc_v2"(*mut u64,usize), free:"cuMemFree_v2"(u64),
+    upload:"cuMemcpyHtoD_v2"(u64,*const c_void,usize), download:"cuMemcpyDtoH_v2"(*mut c_void,u64,usize),
+    launch:"cuLaunchKernel"(Handle,c_uint,c_uint,c_uint,c_uint,c_uint,c_uint,c_uint,Handle,*mut Handle,*mut Handle),
+    error:"cuGetErrorName"(c_int,*mut *const c_char),
+}
+
+impl Api {
+    fn check(&self, code: i32, action: &str) -> Result<()> {
+        if code == 0 {
+            return Ok(());
+        }
+        let mut text = ptr::null();
+        unsafe { (self.error)(code, &mut text) };
+        let msg = if text.is_null() {
+            "unknown error".into()
+        } else {
+            unsafe { CStr::from_ptr(text) }.to_string_lossy()
+        };
+        if code == 2 {
+            bail!("{action}: insufficient GPU memory ({msg})");
+        }
+        bail!("{action}: {msg} (CUDA error {code})");
+    }
+    fn describe(&self, ordinal: usize) -> Result<(DeviceInfo, i32, i32)> {
+        unsafe {
+            self.check((self.init)(0), "initializing NVIDIA driver")?;
+            let mut version = 0;
+            self.check(
+                (self.version)(&mut version),
+                "reading CUDA driver API version",
+            )?;
+            ensure!(version>=11080,"CUDA driver API {version} is too old; this PTX build requires CUDA 11.8 (Linux 520.61.05 or later)");
+            let mut dev = 0;
+            self.check(
+                (self.device)(&mut dev, ordinal.try_into()?),
+                &format!("selecting CUDA device {ordinal}"),
+            )?;
+            let (mut major, mut minor) = (0, 0);
+            self.check(
+                (self.attr)(&mut major, 75, dev),
+                "reading compute capability",
+            )?;
+            self.check(
+                (self.attr)(&mut minor, 76, dev),
+                "reading compute capability",
+            )?;
+            let cc = 10 * major + minor;
+            ensure!(
+                cc >= 60,
+                "CUDA device SM {cc} requires compute capability 6.0 or later"
+            );
+            let mut name = [0; 256];
+            let mut uuid = [0; 16];
+            let mut bytes = 0;
+            self.check((self.name)(name.as_mut_ptr(), 256, dev), "reading GPU name")?;
+            self.check((self.uuid)(&mut uuid, dev), "reading GPU UUID")?;
+            self.check((self.total)(&mut bytes, dev), "reading GPU memory")?;
+            let uuid = uuid
+                .iter()
+                .enumerate()
+                .fold(String::from("GPU-"), |mut s, (i, v)| {
+                    use std::fmt::Write;
+                    if [4, 6, 8, 10].contains(&i) {
+                        s.push('-');
+                    }
+                    let _ = write!(s, "{v:02x}");
+                    s
+                });
+            let driver_version = std::fs::read_to_string("/proc/driver/nvidia/version")
+                .ok()
+                .and_then(|s| {
+                    s.split_whitespace()
+                        .find(|s| {
+                            s.split('.').count() >= 3
+                                && s.bytes().all(|v| v == b'.' || v.is_ascii_digit())
+                        })
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| format!("CUDA {}.{}", version / 1000, version % 1000 / 10));
+            Ok((
+                DeviceInfo {
+                    name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(),
+                    uuid,
+                    memory_bytes: bytes as u64,
+                    driver_version,
+                },
+                dev,
+                cc,
+            ))
+        }
+    }
+}
+
+pub fn probe(index: usize) -> Result<DeviceInfo> {
+    Ok(ContextHandle::create(index)?.info.clone())
+}
+
+pub(crate) struct ContextHandle {
+    api: Api,
+    ctx: Handle,
+    pub info: DeviceInfo,
+    pub sm: i32,
+}
+// Every operation pushes the private context on the calling thread before accessing its resources.
+unsafe impl Send for ContextHandle {}
+unsafe impl Sync for ContextHandle {}
+
+impl ContextHandle {
+    pub fn create(index: usize) -> Result<Arc<Self>> {
+        let api = Api::load()?;
+        let (info, dev, sm) = api.describe(index)?;
+        let mut ctx = ptr::null_mut();
+        unsafe {
+            api.check((api.create)(&mut ctx, 0, dev), "creating CUDA context")?;
+            let mut old = ptr::null_mut();
+            api.check(
+                (api.pop)(&mut old),
+                "releasing CUDA context from opening thread",
+            )?;
+        }
+        Ok(Arc::new(Self { api, ctx, info, sm }))
+    }
+    pub fn enter(&self) -> Result<Current<'_>> {
+        self.api
+            .check(unsafe { (self.api.push)(self.ctx) }, "binding CUDA context")?;
+        Ok(Current(self))
+    }
+    pub fn module(&self, ptx: &str) -> Result<Handle> {
+        let image = CString::new(ptx)?;
+        let mut module = ptr::null_mut();
+        self.api.check(
+            unsafe {
+                (self.api.load)(
+                    &mut module,
+                    image.as_ptr().cast(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            "compiling embedded CUDA PTX",
+        )?;
+        Ok(module)
+    }
+    pub fn kernel(&self, module: Handle, name: &str) -> Result<Handle> {
+        let mut f = ptr::null_mut();
+        let key = CString::new(name)?;
+        self.api.check(
+            unsafe { (self.api.function)(&mut f, module, key.as_ptr()) },
+            name,
+        )?;
+        Ok(f)
+    }
+    pub fn allocate(self: &Arc<Self>, bytes: usize) -> Result<Buffer> {
+        let mut ptr = 0;
+        self.api.check(
+            unsafe { (self.api.alloc)(&mut ptr, bytes) },
+            "allocating GPU buffer",
+        )?;
+        Ok(Buffer {
+            context: self.clone(),
+            ptr,
+        })
+    }
+    pub fn upload<T>(&self, dst: u64, data: &[T]) -> Result<()> {
+        self.api.check(
+            unsafe { (self.api.upload)(dst, data.as_ptr().cast(), std::mem::size_of_val(data)) },
+            "copying input to GPU",
+        )
+    }
+    pub fn download(&self, src: u64, dst: &mut [f32]) -> Result<()> {
+        self.api.check(
+            unsafe {
+                (self.api.download)(dst.as_mut_ptr().cast(), src, std::mem::size_of_val(dst))
+            },
+            "reading GPU output",
+        )
+    }
+    pub fn launch<const N: usize>(
+        &self,
+        name: &str,
+        kernel: Handle,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared: usize,
+        args: [u64; N],
+    ) -> Result<()> {
+        // On Linux x86-64, the little-endian low word also supplies a PTX .u32 parameter.
+        let mut params = args
+            .each_ref()
+            .map(|a| ptr::from_ref(a).cast_mut().cast::<c_void>());
+        self.api.check(
+            unsafe {
+                (self.api.launch)(
+                    kernel,
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    shared as u32,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            name,
+        )
+    }
+}
+impl Drop for ContextHandle {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy)(self.ctx) };
+    }
+}
+pub(crate) struct Current<'a>(&'a ContextHandle);
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        let mut h = ptr::null_mut();
+        unsafe { (self.0.api.pop)(&mut h) };
+    }
+}
+pub(crate) struct Buffer {
+    context: Arc<ContextHandle>,
+    pub ptr: u64,
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Ok(_bound) = self.context.enter() {
+            unsafe { (self.context.api.free)(self.ptr) };
+        }
+    }
+}

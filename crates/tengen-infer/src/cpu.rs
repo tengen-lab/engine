@@ -274,7 +274,7 @@ impl Inference for Cpu {
     fn load(&mut self, path: &Path) -> Result<()> {
         let next = Model::load(path, self.0.precision)?;
         ensure!(
-            next.config == self.0.config,
+            next.config == self.0.config && next.nodes == self.0.nodes,
             "new weights use a different network specification"
         );
         self.0 = next;

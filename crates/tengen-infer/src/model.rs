@@ -34,7 +34,7 @@ pub(crate) fn rounded(x: f32, p: Precision) -> f32 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     Embed {
         token: usize,
@@ -78,6 +78,7 @@ pub(crate) enum Op {
     Policy,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Node {
     pub op: Op,
     pub inputs: Vec<usize>,

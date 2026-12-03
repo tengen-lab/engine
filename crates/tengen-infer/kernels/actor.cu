@@ -1,0 +1,127 @@
+// Build-time source for the embedded CUDA Driver API modules. No CUDA runtime is linked by the client.
+#include <cuda_fp16.h>
+#include <math_constants.h>
+
+#define KERNEL extern "C" __global__
+__device__ inline float low(float v) { return __half2float(__float2half_rn(v)); }
+__device__ inline float siluf(float v) { return v / (1.f + expf(-v)); }
+__device__ inline int index1() { return blockIdx.x * blockDim.x + threadIdx.x; }
+__device__ inline float warp_sum(float v) {
+    for (int s=16;s;s>>=1) v+=__shfl_down_sync(0xffffffff,v,s);
+    return __shfl_sync(0xffffffff,v,0);
+}
+KERNEL void embed(float* y,const unsigned char* tokens,const float* table,const float* pos,int n,int rows,int d) {
+    int i=index1(); if(i>=n*rows*d)return;
+    int row=i/d%rows, ch=i%d;
+    y[i]=pos[row*d+ch]+((row>=1 && row<=90)?table[tokens[(i/d/rows)*90+row-1]*d+ch]:0);
+}
+KERNEL void rms(float* y,const float* x,const float* w,int rows,int d,int half_input) {
+    int row=blockIdx.x*blockDim.y+threadIdx.y; if(row>=rows)return;
+    float sum=0;
+    for(int j=threadIdx.x;j<d;j+=32){float v=x[row*d+j];sum+=v*v;}
+    float inv=rsqrtf(warp_sum(sum)/d+1.e-6f);
+    for(int j=threadIdx.x;j<d;j+=32){float z=x[row*d+j]*inv;y[row*d+j]=half_input?low(low(z)*low(w[j])):z*w[j];}
+}
+KERNEL void pack(half* y,const float* x,int len) {int i=index1();if(i<len)y[i]=__float2half_rn(x[i]);}
+KERNEL void unpack(float* y,const half* x,int len) {int i=index1();if(i<len)y[i]=__half2float(x[i]);}
+KERNEL void narrow_linear(float* y,const float* x,const half* w,const float* bias,int m,int n,int k) {
+    int row=blockIdx.x, col=blockIdx.y*blockDim.y+threadIdx.y;
+    if(row>=m || col>=n)return;
+    float v=0;for(int j=threadIdx.x;j<k;j+=32)v=fmaf(low(x[row*k+j]),__half2float(w[col*k+j]),v);
+    v=warp_sum(v);
+    if(threadIdx.x==0)y[row*n+col]=low(v+(bias?low(bias[col]):0));
+}
+KERNEL void slice_rows(float* y,const float* x,int len,int inrows,int outrows,int c,int start) {
+    int i=index1();if(i<len)y[i]=x[(i/(outrows*c)*inrows+start)*c+i%(outrows*c)];
+}
+KERNEL void residual(float* y,const float* x,const float* delta,const float* ctl,int len,int rows,int c,int start,int span,int fp16) {
+    int i=index1();if(i>=len)return;
+    int row=i/c%rows, b=i/c/rows;float v=x[i];
+    if(row>=start && row<start+span){float z=delta[(b*span+row-start)*c+i%c];if(ctl)z=low(low(1+ctl[(b*3+2)*c+i%c])*z);v+=z;}
+    y[i]=fp16?low(v):v;
+}
+KERNEL void modulate(float* y,const float* x,const float* ctl,int len,int rows,int c) {
+    int i=index1();if(i>=len)return;int j=(i/c/rows)*3*c+i%c;y[i]=x[i]*low(1+ctl[j])+ctl[j+c];
+}
+KERNEL void activation(float* y,const float* x,int len,int c,int gate) {
+    int i=index1();if(i>=len)return;
+    if(gate){int j=(i/c)*2*c+i%c;y[i]=low(low(siluf(x[j]))*x[j+c]);}
+    else y[i]=low(siluf(x[i]));
+}
+KERNEL void rope(float* y,const float* x,const float* gain_q,const float* gain_k,const float* angles,int rows,int seq,int d,int heads) {
+    int hrow=blockIdx.x*blockDim.y+threadIdx.y;
+    if(hrow>=rows*heads)return;
+    int row=hrow/heads, head=hrow%heads, dh=d/heads, j=threadIdx.x;
+    int base=row*3*d+head*dh; int s=row%seq;
+    float q=x[base+j], k=x[base+d+j];
+    float qi=rsqrtf(warp_sum(q*q)/dh+1e-6f),ki=rsqrtf(warp_sum(k*k)/dh+1e-6f);
+    q=low(low(q*qi)*low(gain_q[j]));k=low(low(k*ki)*low(gain_k[j]));
+    if(s>=1 && s<=90){
+        int a=((s-1)*heads+head)*dh+2*(j%(dh/2));
+        float cs=angles[a],sn=angles[a+1];
+        float qp=__shfl_xor_sync(0xffffffff,q,dh/2),kp=__shfl_xor_sync(0xffffffff,k,dh/2);
+        float sign=j<dh/2?-1.f:1.f;
+        q=low(low(q*cs)+sign*low(qp*sn));k=low(low(k*cs)+sign*low(kp*sn));
+    }
+    y[base+j]=q;y[base+d+j]=k;y[base+2*d+j]=x[base+2*d+j];
+}
+KERNEL void attention(float* y,const float* x,int n,int seq,int d,int heads) {
+    // One block stages the keys and values of one head for all its queries.
+    extern __shared__ float kv[];
+    int b=blockIdx.x, h=blockIdx.y, lane=threadIdx.x, warp=threadIdx.y;
+    int dh=d/heads, base=b*seq*3*d+h*dh;
+    for(int t=warp;t<seq;t+=blockDim.y){
+        kv[t*dh+lane]=x[base+t*3*d+d+lane];kv[(seq+t)*dh+lane]=x[base+t*3*d+2*d+lane];
+    }
+    __syncthreads();
+    for(int row=warp;row<seq;row+=blockDim.y){
+        float q=x[base+row*3*d+lane],max_score=-CUDART_INF_F,den=0,acc=0;
+        for(int t=0;t<seq;t++){
+            float score=warp_sum(q*kv[t*dh+lane])*rsqrtf(float(dh));
+            float next=fmaxf(score,max_score);
+            float old=expf(max_score-next),p=expf(score-next);den=den*old+p;
+            acc=acc*old+p*kv[(seq+t)*dh+lane];max_score=next;
+        }
+        y[(b*seq+row)*d+h*dh+lane]=low(acc/den);
+    }
+}
+KERNEL void depthwise(float* y,const float* att,const float* qkv,const float* w,int len,int s,int d) {
+    int i=index1();if(i>=len)return;int row=i/d%s-1,ch=i%d,b=i/d/s;
+    float v=att[i];
+    if(row>=0 && row<90){
+        float sum=0;
+        for(int kr=0;kr<3;kr++)for(int kc=0;kc<3;kc++){
+            int rr=row/9+kr-1,cc=row%9+kc-1;
+            if(unsigned(rr)<10 && unsigned(cc)<9)
+                sum=fmaf(qkv[((b*s+rr*9+cc+1)*3+2)*d+ch],w[ch*9+kr*3+kc],sum);
+        }
+        v=low(v+low(sum));
+    }
+    y[i]=v;
+}
+KERNEL void ray(float* y,const float* v,const float* gate,const float* decay,int len,int d,int groups) {
+    int i=index1();if(i>=len)return;int cell=i/d%90,ch=i%d,b=i/d/90;
+    int group=ch/(d/(8*groups)),dir=group/groups;
+    const int dr[8]={0,0,1,-1,1,-1,1,-1},dc[8]={1,-1,0,0,1,-1,-1,1};
+    int r=cell/9-dr[dir],c=cell%9-dc[dir];float sum=0,factor=1;
+    while(unsigned(r)<10 && unsigned(c)<9){
+        int prev=(b*90+r*9+c);
+        sum=fmaf(factor,v[prev*d+ch],sum);
+        factor*=1.f/(1.f+expf(-decay[prev*8*groups+group]));r-=dr[dir];c-=dc[dir];
+    }
+    y[i]=low(low(sum)*low(siluf(gate[i])));
+}
+KERNEL void pool(float* y,const float* cells,int len,int d) {
+    int i=index1();if(i>=len)return;int j=i%d,b=i/(2*d);float sum=0,mx=-CUDART_INF_F;
+    for(int k=0;k<90;k++){float x=cells[(b*90+k)*d+j];sum+=x;mx=fmaxf(mx,x);}
+    y[i]=i/d%2?mx:sum/90.f;
+}
+KERNEL void policy(float* y,const float* q,const float* k,const unsigned char* legal,const unsigned short* moves,int n,int actions,int d){
+    int i=blockIdx.x*blockDim.y+threadIdx.y;if(i>=n*actions)return;
+    if(!legal[i]){if(threadIdx.x==0)y[i]=-CUDART_INF_F;return;}
+    int j=i%actions, b=i/actions;
+    int src=(b*90+moves[j*2])*d,dst=(b*90+moves[j*2+1])*d;
+    float sum=0;for(int ch=threadIdx.x;ch<d;ch+=32)sum=fmaf(q[src+ch],k[dst+ch],sum);
+    sum=warp_sum(sum);
+    if(threadIdx.x==0)y[i]=sum*rsqrtf(float(d));
+}
