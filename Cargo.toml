@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/tengen-games",
+  "crates/tengen-infer",
   "crates/tengen-protocol",
   "crates/tengen-worker",
   "rust_core",

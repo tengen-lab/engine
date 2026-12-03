@@ -1,0 +1,125 @@
+use anyhow::{bail, ensure, Result};
+use std::path::Path;
+
+pub struct Batch<'a> {
+    pub n: usize,
+    pub tokens: &'a [u8],
+    pub legal: &'a [u8],
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub log_pi: Vec<f32>,
+    pub value: Vec<f32>,
+    pub draw: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Precision {
+    Float32 = 0,
+    BFloat16 = 1,
+    Float16 = 2,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub memory_bytes: u64,
+    pub uuid: String,
+    pub driver_version: String,
+}
+
+pub trait Inference: Send {
+    fn load(&mut self, weights: &Path) -> Result<()>;
+    fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output>;
+    fn precision(&self) -> Precision;
+    fn device(&self) -> DeviceInfo;
+}
+
+pub fn reference(_weights: &Path) -> Result<Box<dyn Inference>> {
+    bail!("CPU reference is not available in this interface-only build")
+}
+
+/// A uniform policy for search fixtures. It never loads learned weights.
+pub struct Uniform;
+
+impl Inference for Uniform {
+    fn load(&mut self, _weights: &Path) -> Result<()> {
+        bail!("the uniform test model has no weights")
+    }
+
+    fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
+        ensure!(
+            tau.is_finite() && tau > 0.0,
+            "expected a positive temperature"
+        );
+        let mut log_pi = Vec::with_capacity(batch.legal.len());
+        if batch.n > 0 {
+            let actions = batch.legal.len() / batch.n;
+            ensure!(
+                actions > 0 && actions * batch.n == batch.legal.len(),
+                "invalid mask shape"
+            );
+            for row in batch.legal.chunks_exact(actions) {
+                let count = row.iter().filter(|&&legal| legal != 0).count();
+                ensure!(count > 0, "position has no legal moves");
+                let prob = -(count as f32).ln();
+                log_pi.extend(
+                    row.iter()
+                        .map(|&x| if x == 0 { f32::NEG_INFINITY } else { prob }),
+                );
+            }
+        }
+        Ok(Output {
+            log_pi,
+            value: vec![0.0; batch.n],
+            draw: vec![1.0 / 3.0; batch.n],
+        })
+    }
+
+    fn precision(&self) -> Precision {
+        Precision::Float32
+    }
+
+    fn device(&self) -> DeviceInfo {
+        DeviceInfo {
+            name: "uniform test model".into(),
+            memory_bytes: 0,
+            uuid: String::new(),
+            driver_version: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_respects_each_mask() {
+        let out = Uniform
+            .run(
+                &Batch {
+                    n: 2,
+                    tokens: &[],
+                    legal: &[0, 1, 0, 1, 0, 1],
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(
+            out.log_pi,
+            [
+                f32::NEG_INFINITY,
+                0.0,
+                f32::NEG_INFINITY,
+                -2f32.ln(),
+                f32::NEG_INFINITY,
+                -2f32.ln()
+            ]
+        );
+        assert_eq!(out.value, [0.0, 0.0]);
+        assert_eq!(out.draw, [1.0 / 3.0; 2]);
+    }
+}
