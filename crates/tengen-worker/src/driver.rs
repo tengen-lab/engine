@@ -683,14 +683,10 @@ impl RuntimeDriver for RustRolloutDriver {
             let game_traj_id = games_count;
             let start_row = rows_count as usize;
             let mut stms = Vec::new();
-            let mut term_val = 0.0f32;
-
-            loop {
+            let term_val = loop {
                 st.encode_tokens_into(&mut tok_buf);
                 st.legal_mask_into(max_moves, &mut msk_buf);
-                let Some(act) = pick_legal_action(&msk_buf, &mut rng) else {
-                    break;
-                };
+                let act = pick_legal_action(&msk_buf, &mut rng).context("Nonterminal rollout position has no legal action")?;
                 tokens.extend_from_slice(&tok_buf);
                 masks.extend_from_slice(&msk_buf);
                 stms.push(st.current_player());
@@ -700,13 +696,9 @@ impl RuntimeDriver for RustRolloutDriver {
 
                 st.step_in_place(act);
                 if let Some(tv) = st.terminal_value(max_moves, 7.0) {
-                    term_val = tv;
-                    break;
+                    break tv;
                 }
-                if (evals_spent as usize) >= budget {
-                    break;
-                }
-            }
+            };
 
             let terminal_player = st.current_player();
             let game_rows = (rows_count as usize) - start_row;
@@ -959,7 +951,9 @@ impl RuntimeDriver for RustRolloutDriver {
 
         for (idx, sh) in shards.iter().enumerate() {
             let p = input_dir.join(format!("shard_{idx}_{}.npz", sh.shard_id));
-            let cap = sh.target_evals.max(64) as u64 * (game.n_cells()+game.n_actions()+12) as u64 + 8192;
+            let last_game_plies = 80.max(2 * game.n_cells() + 2);
+            let max_rows = sh.target_evals.max(64) as u64 + last_game_plies as u64;
+            let cap = max_rows * (game.n_cells() + game.n_actions() + 12) as u64 + 8192;
             let intact = download_shard(client, hub_url, cache_dir, sh, &p,cap).await?;
             let is_valid_zip = intact && std::fs::File::open(&p)
                 .ok()

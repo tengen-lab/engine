@@ -51,9 +51,9 @@
 | 检查 | 数据处理 | 对机器的证据与依据 |
 |---|---|---|
 | 传输 SHA-256、大小或 ZIP 完整性不符 | rejected / corrupt | 无。损坏无法归因给生产者 |
-| 所需权重已过期、回退使原租约过期 | rejected / stale | 无。乱序交付及跨轮续局都可能出现 |
+| 所需权重已过期、回退使原租约过期 | rejected / stale | 无。过晚交付和训练线回退均可使生产轮次过期 |
 | 已声明 schema 的成员、类型、长度、有限值、任务声明不符；未来轮次或轮次清单自相矛盾 | rejected / violation | 版本和任务由租约固定。正确写入器不能输出与此声明矛盾的数据 |
-| 非法着法、终局后继续、终局或规则冲突 | rejected / violation | 从相应规则的初始局面开始重放，包含开局、RGSC 历史和跨轮续局，版本内结果确定 |
+| 非法着法、终局后继续、终局或规则冲突 | rejected / violation | 从相应规则的初始局面开始重放，包含开局及 RGSC 历史；scale 还覆盖跨轮续局，版本内结果确定 |
 | 非法树边、访问不守恒、超过预算、策略支持或树内权重违背定义 | rejected / violation | 整数、精确的规则结果和序列化定义决定。终局与即胜证明不收取叶评估费 |
 | 网络输出、改进策略或价值超过实测容差 | rejected / numeric | 设备之间可能有数值差。每个可评估分片产生一次伯努利似然比：超限为 50，通过为 0.5/0.99 |
 | 独立重搜、快速手抽样 | 数据通过其他检查即可使用 | 可能是正常随机波动。打乱并列名次，转为 e 值，与数值证据一起平均 |
@@ -83,12 +83,12 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。本机补棋遇�
 
 - 对照 Hub `f031b9a` 的注册、领任务、续约、上传、交付和失败响应。RunSummary 按 Hub 实发字段读取；注册返回 can_evaluate，学习任务包含 is_milestone，幂等重交成功可只返回 ok 和 next。
 - Rust 启动时核对编译进二进制的 hub_client_version 与代码库版本。Python 运行时读取同一文件。注册上报 client_version，Hub 要求的最低版本默认 2，注册或领任务返回 HTTP 426 时应升级并重新编译。升级前已经领到的任务可以交回。
-- self_play_done 含 model_round、升序去重的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。没有完局可以交空的轮次清单。
+- self_play_done 含 model_round、仅有生产轮次的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。每份至少有一盘完局。
 - learn_round 每个分片含 node_id、target_evals、model_rounds、check_level；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。Hub 至少保留最大权重滞后范围内的对弈权重。
 - learn_done 返回每个输入的 shard_verdicts。每项含 shard_id、outcome、reason_code、reason、log_e、evals_verified、games_verified、games_skipped、outcomes。outcomes 按最后一手的 model_round 和 rule 汇总 first_wins、draws、second_wins。reason 最长 500 字。
 - eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 交付 run、milestone、checkpoint_download、report_download、config_overrides。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。
 - Hub 将最近 32 轮按训练线、轮次、规则分层，比较每个节点与其余节点的先胜、和、后胜分布。使用各层超几何协方差之和作广义 CMH 检验，在协方差退化时降维。有足够样本和至少两台机器时，以 0.001 除以参与节点数作为标记阈值。
-- rust-rollout 仅处理 mini，使用独立的试跑格式、传输完整性检查和结构化结论，训练线不能与 PyTorch 混用。试跑报告同样包含完整对局。
+- rust-rollout 仅处理 mini，使用独立的试跑格式、传输完整性检查和结构化结论，训练线不能与 PyTorch 混用。试跑自对弈到达预算后下完当前一盘，用终局结果生成各手的训练值，试跑评测报告也包含完整对局。
 
 ## 四、回归与实测
 

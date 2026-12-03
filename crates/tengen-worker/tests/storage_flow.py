@@ -315,7 +315,8 @@ def main():
                 kind="self_play_batch", model_round=1, target_evals=64, model_download=artifact("actor_model")
             )
             for _ in range(50):
-                command(task, "actor50")
+                result = command(task, "actor50")
+                assert result["evals_spent"] > 64 and result["model_rounds"] == [1], result
             counts = {k: v for (node, k), v in hub.counts.items() if node == "actor50"}
             assert counts == dict(register=1, lease=1, uploads=50, complete=50), counts
             print(f"[connected actor] Hub requests={sum(counts.values())} {counts}; object PUT=50 GET=1")
