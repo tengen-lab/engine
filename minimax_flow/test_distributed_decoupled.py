@@ -621,6 +621,119 @@ class DistributedDecoupledTests(unittest.TestCase):
             self.assertEqual(st_still_paused["shards_moved"], 0)
             self.assertTrue(st_still_paused["shard_sync_paused"])
 
+    def test_10_continual_same_sha_refresh_lazy_slots_mismatch_quarantine_and_bridge_newest_prune(self) -> None:
+        from scripts.colab_actor_bridge import LocalEndpoint, sync_once
+
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(store_intra=False, n_parallel_sp=2)
+        cfg.replay_window_enabled = True
+        cfg.random_opening_max_plies = 1
+        cfg.balanced_opening_prob = 1.0
+        cfg.random_opening_prob = 0.0
+        dev = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spool_dir = root / "actor_spool"
+            learner_dir = root / "learner_spool"
+            actor_ep = LocalEndpoint(spool_dir)
+            learner_ep = LocalEndpoint(learner_dir)
+
+            m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
+            publish_actor_model(spool_dir, model=m, round_idx=0, cum_evals=0, game_name=g.name, arm_name="c", cfg=cfg, tau_play=0.55)
+            worker = SelfPlayActorWorker(
+                g, cfg, spool_dir=spool_dir, device=dev, actor_id="a_cont", evals_per_shard=40, max_pending_shards=8, seed=31,
+            )
+            self.assertEqual(worker.sp_slots, [], "Actor sp_slots must initialize lazily after model load")
+            self.assertTrue(worker.maybe_reload_model())
+            self.assertEqual(worker.loaded_round, 0)
+            self.assertAlmostEqual(float(worker.loaded_tau_play), 0.55, places=6)
+
+            # Re-publishing same weights with updated round / tau_play must refresh metadata without tensor reload
+            publish_actor_model(spool_dir, model=m, round_idx=5, cum_evals=160000, game_name=g.name, arm_name="c", cfg=cfg, tau_play=0.25)
+            self.assertFalse(worker.maybe_reload_model())
+            self.assertEqual(worker.loaded_round, 5)
+            self.assertEqual(worker.loaded_cum_evals, 160000)
+            self.assertAlmostEqual(float(worker.loaded_tau_play), 0.25, places=6)
+
+            with mock.patch("minimax_flow.pb_bvw._select_wdl_balanced_opening", wraps=__import__("minimax_flow.pb_bvw", fromlist=["_select_wdl_balanced_opening"])._select_wdl_balanced_opening) as open_spy:
+                shard_fp = worker.run_one_shard()
+                self.assertIsNotNone(shard_fp)
+                self.assertGreaterEqual(open_spy.call_count, 2)
+                with np.load(shard_fp, allow_pickle=False) as z:
+                    shard_meta = json.loads(bytes(z["meta_json"].tobytes()).decode("utf-8"))
+                self.assertTrue(bool(shard_meta["continual"]))
+                self.assertGreaterEqual(int(shard_meta["root_evals"]), 4)
+
+            # Legacy (continual=False) learner rejects continual actor shard via quarantine
+            legacy_cfg = _mini_cfg(store_intra=False, n_parallel_sp=2)
+            legacy_cfg.replay_window_enabled = False
+            buf_leg = RootReplayBuffer(128, g.n_cells, g.n_actions)
+            ing = ingest_shards_for_round(
+                spool_dir, buf=buf_leg, game_name=g.name, cfg=legacy_cfg,
+                current_round=5, target_evals=100, max_model_lag_rounds=8, traj_counter_start=0,
+            )
+            self.assertEqual(ing["shards_consumed"], 0)
+            rej_files = list((spool_dir / "rejected").glob("*.npz"))
+            self.assertEqual(len(rej_files), 1)
+            rej_logs = list((spool_dir / "rejected").glob("*.jsonl"))
+            self.assertGreaterEqual(len(rej_logs), 1)
+            self.assertIn("continual_mode_mismatch", rej_logs[0].read_text(encoding="utf-8"))
+
+            # Untagged shard ("continual" missing) must ALSO be quarantined as continual_mode_mismatch by continual Learner
+            untagged_fp = write_selfplay_shard(
+                spool_dir,
+                meta={"schema_version": 1, "model_round": 5, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
+                arrays=worker._empty_shard_arrays(),
+            )
+            ing_untagged = ingest_shards_for_round(
+                spool_dir, buf=RootReplayBuffer(128, g.n_cells, g.n_actions), game_name=g.name, cfg=cfg,
+                current_round=5, target_evals=100, max_model_lag_rounds=8, traj_counter_start=0,
+            )
+            self.assertEqual(ing_untagged["shards_consumed"], 0)
+            self.assertFalse(untagged_fp.exists())
+
+            # Global newest-first ordering across TWO actors + stale pruning + same-SHA meta-only refresh
+            actor_b_dir = root / "actor_b_spool"
+            actor_b_ep = LocalEndpoint(actor_b_dir)
+            publish_actor_model(learner_dir, model=m, round_idx=10, cum_evals=1000, game_name=g.name, arm_name="b", cfg=cfg, tau_play=0.50)
+            sync_once(learner_ep, [("actor_a", actor_ep), ("actor_b", actor_b_ep)], min_model_round_step=1, max_learner_pending_shards=10)
+            publish_actor_model(learner_dir, model=m, round_idx=50, cum_evals=100000, game_name=g.name, arm_name="b", cfg=cfg, tau_play=0.25)
+
+            for stale in (spool_dir / "incoming").glob("*.npz"):
+                stale.unlink()
+            for stale in (actor_b_dir / "incoming").glob("*.npz"):
+                stale.unlink()
+            (spool_dir / "incoming" / "shard_r00010_stale.npz").write_bytes(b"stale")
+            r45_name = "shard_r00045_actor_older.npz"
+            sh_a = write_selfplay_shard(
+                spool_dir,
+                meta={"schema_version": 1, "model_round": 45, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
+                arrays=worker._empty_shard_arrays(),
+            )
+            sh_a.rename(spool_dir / "incoming" / r45_name)
+            r49_name = "shard_r00049_actor_b_newest.npz"
+            sh_b = write_selfplay_shard(
+                actor_b_dir,
+                meta={"schema_version": 1, "model_round": 49, "evals": 32, "root_evals": 32, "leaf_evals": 0, "game_name": g.name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth, "continual": True},
+                arrays=worker._empty_shard_arrays(),
+            )
+            sh_b.rename(actor_b_dir / "incoming" / r49_name)
+
+            st_bridge = sync_once(
+                learner_ep, [("actor_a", actor_ep), ("actor_b", actor_b_ep)],
+                min_model_round_step=1, max_learner_pending_shards=1, max_actor_shard_lag=10,
+            )
+            self.assertEqual(st_bridge["errors"], [])
+            self.assertEqual(st_bridge["models_pushed"], 0)
+            self.assertEqual(st_bridge["meta_pushed"], 2)
+            self.assertEqual(int(actor_ep.read_model_meta()["round"]), 50)
+            self.assertAlmostEqual(float(actor_ep.read_model_meta()["tau_play"]), 0.25, places=6)
+            self.assertEqual(st_bridge["stale_shards_pruned"], 1)
+            self.assertEqual(st_bridge["shards_moved"], 1)
+            self.assertFalse((spool_dir / "incoming" / "shard_r00010_stale.npz").exists())
+            self.assertTrue((learner_dir / "incoming" / r49_name).is_file())
+            self.assertTrue((spool_dir / "incoming" / r45_name).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

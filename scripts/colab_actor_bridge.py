@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,12 @@ import numpy as np
 
 CHUNK_THRESHOLD_BYTES = 18 * 1024 * 1024
 PART_BYTES = 18 * 1024 * 1024
+_SHARD_ROUND_RE = re.compile(r"^shard_r(\d+)_")
+
+
+def _parse_shard_round(name: str) -> int | None:
+    m = _SHARD_ROUND_RE.match(str(name))
+    return int(m.group(1)) if m else None
 
 
 def _save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -276,6 +283,9 @@ class SpoolEndpoint:
     def push_model_from_local(self, src_pt: Path, src_json: Path, meta: dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def push_model_meta_only(self, meta: dict[str, Any], *, existing_meta: dict[str, Any] | None = None) -> None:
+        raise NotImplementedError
+
     def list_incoming_shards(self) -> list[str]:
         raise NotImplementedError
 
@@ -337,6 +347,10 @@ class LocalEndpoint(SpoolEndpoint):
         os.replace(tmp_pt, self.model_pt)
         shutil.copy2(src_json, tmp_js)
         os.replace(tmp_js, self.model_json)
+
+    def push_model_meta_only(self, meta: dict[str, Any], *, existing_meta: dict[str, Any] | None = None) -> None:
+        meta_out = _prepare_meta_only_payload(meta, existing_meta=existing_meta)
+        _save_json_atomic(self.model_json, meta_out)
 
     def list_incoming_shards(self) -> list[str]:
         return sorted(p.name for p in (self.root / "incoming").glob("*.npz") if not p.name.startswith("."))
@@ -449,6 +463,15 @@ class ColabEndpoint(SpoolEndpoint):
         self.client.rest_upload_bytes(tmp_js, meta_bytes, timeout=60)
         self.client.rest_rename_overwrite(tmp_js, f"{models_dir}/latest_actor_model.json")
 
+    def push_model_meta_only(self, meta: dict[str, Any], *, existing_meta: dict[str, Any] | None = None) -> None:
+        models_dir = f"{self.root}/models"
+        self.client.rest_mkdir_p(models_dir)
+        meta_out = _prepare_meta_only_payload(meta, existing_meta=existing_meta)
+        meta_bytes = (json.dumps(meta_out, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        tmp_js = f"{models_dir}/.tmp_model_{os.getpid()}_{uuid.uuid4().hex[:6]}.json"
+        self.client.rest_upload_bytes(tmp_js, meta_bytes, timeout=60)
+        self.client.rest_rename_overwrite(tmp_js, f"{models_dir}/latest_actor_model.json")
+
     def list_incoming_shards(self) -> list[str]:
         items = self.client.rest_list_dir(f"{self.root}/incoming", missing_ok=True)
         return sorted(
@@ -484,6 +507,22 @@ class ColabEndpoint(SpoolEndpoint):
         self.client.rest_delete(f"{self.root}/incoming/{shard_name}", missing_ok=True)
 
 
+def _prepare_meta_only_payload(
+    meta: dict[str, Any],
+    *,
+    existing_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Update round/tau/mode metadata while keeping chunked-download descriptors valid on the Actor."""
+    meta_out = dict(meta)
+    for k in ("parts_dir", "parts_count", "compression"):
+        meta_out.pop(k, None)
+    if existing_meta is not None and str(existing_meta.get("sha256", "")) == str(meta_out.get("sha256", "")):
+        for k in ("parts_dir", "parts_count", "compression"):
+            if k in existing_meta:
+                meta_out[k] = existing_meta[k]
+    return meta_out
+
+
 def _needs_model_push(l_meta: dict[str, Any] | None, a_meta: dict[str, Any] | None, min_round_step: int) -> bool:
     if l_meta is None:
         return False
@@ -499,6 +538,23 @@ def _needs_model_push(l_meta: dict[str, Any] | None, a_meta: dict[str, Any] | No
     return (l_round - a_round) >= max(1, int(min_round_step)) or l_round < a_round
 
 
+def _needs_meta_only_push(l_meta: dict[str, Any] | None, a_meta: dict[str, Any] | None, min_round_step: int) -> bool:
+    if l_meta is None or a_meta is None:
+        return False
+    l_sha = str(l_meta.get("sha256", ""))
+    if not l_sha or str(a_meta.get("sha256", "")) != l_sha:
+        return False
+    l_round = int(l_meta.get("round", 0))
+    a_round = int(a_meta.get("round", -999))
+    if (l_round - a_round) >= max(1, int(min_round_step)) or l_round < a_round:
+        return True
+    if bool(l_meta.get("continual", False)) != bool(a_meta.get("continual", False)):
+        return True
+    if l_round == a_round and l_meta.get("tau_play") != a_meta.get("tau_play"):
+        return True
+    return False
+
+
 def sync_once(
     learner: SpoolEndpoint,
     actors: list[tuple[str, SpoolEndpoint]],
@@ -506,11 +562,14 @@ def sync_once(
     cache_dir: Path | None = None,
     min_model_round_step: int = 1,
     max_learner_pending_shards: int = 20,
+    max_actor_shard_lag: int = 32,
 ) -> dict[str, Any]:
-    """Perform one resilient sync cycle: push latest model Learner->Actors (with SHA cache) and pull shards."""
+    """Perform one resilient sync cycle: push latest model/meta Learner->Actors and pull shards newest-first globally."""
     stats: dict[str, Any] = {
         "models_pushed": 0,
+        "meta_pushed": 0,
         "shards_moved": 0,
+        "stale_shards_pruned": 0,
         "learner_round": None,
         "learner_sha": None,
         "learner_pending_shards": None,
@@ -525,8 +584,10 @@ def sync_once(
             stats["errors"].append(f"learner_meta: {exc}")
             l_meta = None
 
+        learner_round: int | None = None
         if l_meta is not None:
-            stats["learner_round"] = int(l_meta.get("round", 0))
+            learner_round = int(l_meta.get("round", 0))
+            stats["learner_round"] = learner_round
             stats["learner_sha"] = str(l_meta.get("sha256", ""))
 
         learner_pending = 0
@@ -544,7 +605,7 @@ def sync_once(
         cached_js: Path | None = None
 
         def _ensure_learner_model() -> tuple[dict[str, Any] | None, Path | None, Path | None]:
-            nonlocal l_meta, cached_pt, cached_js
+            nonlocal l_meta, learner_round, cached_pt, cached_js
             if l_meta is None:
                 return None, None, None
             if cached_pt is not None and cached_js is not None and cached_pt.is_file() and cached_js.is_file():
@@ -561,6 +622,9 @@ def sync_once(
                 pulled_meta = learner.pull_model_to_local(pt_c, js_c)
                 if pulled_meta is not None:
                     l_meta = pulled_meta
+                    learner_round = int(l_meta.get("round", 0))
+                    stats["learner_round"] = learner_round
+                    stats["learner_sha"] = str(l_meta.get("sha256", ""))
                     cached_pt, cached_js = pt_c, js_c
                     return l_meta, cached_pt, cached_js
                 return None, None, None
@@ -570,13 +634,17 @@ def sync_once(
             pulled_meta = learner.pull_model_to_local(pt_s, js_s)
             if pulled_meta is not None:
                 l_meta = pulled_meta
+                learner_round = int(l_meta.get("round", 0))
+                stats["learner_round"] = learner_round
+                stats["learner_sha"] = str(l_meta.get("sha256", ""))
                 cached_pt, cached_js = pt_s, js_s
                 return l_meta, cached_pt, cached_js
             return None, None, None
 
-        for label, actor in actors:
-            try:
-                if l_meta is not None:
+        # Phase 1: push model weights or lightweight metadata updates to all actors
+        if l_meta is not None:
+            for label, actor in actors:
+                try:
                     a_meta = actor.read_model_meta()
                     if _needs_model_push(l_meta, a_meta, min_model_round_step):
                         cur_meta, m_pt, m_js = _ensure_learner_model()
@@ -588,28 +656,57 @@ def sync_once(
                                 f"sha={str(cur_meta.get('sha256'))[:12]} -> {label}",
                                 flush=True,
                             )
+                    elif _needs_meta_only_push(l_meta, a_meta, min_model_round_step):
+                        actor.push_model_meta_only(l_meta, existing_meta=a_meta)
+                        stats["meta_pushed"] += 1
+                        print(
+                            f"[{_utc_now_iso()}][bridge] Refreshed model meta r={l_meta.get('round')} "
+                            f"tau={l_meta.get('tau_play')} -> {label}",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    err_msg = f"{label}: {exc}"
+                    stats["errors"].append(err_msg)
+                    print(f"[{_utc_now_iso()}][bridge:warn] Transient error on {err_msg}", flush=True)
 
-                if pending_cap > 0 and (stats["learner_pending_shards"] is None or learner_pending >= pending_cap):
-                    stats["shard_sync_paused"] = True
-                    continue
-
+        # Phase 2: prune stale shards per actor and gather global candidate queue
+        shard_lag_cap = max(0, int(max_actor_shard_lag))
+        all_candidates: list[tuple[int, str, int, str, SpoolEndpoint]] = []
+        for idx_actor, (label, actor) in enumerate(actors):
+            try:
                 for shard_name in actor.list_incoming_shards():
-                    if pending_cap > 0 and learner_pending >= pending_cap:
-                        stats["shard_sync_paused"] = True
-                        break
-                    staged_shard = stage_dir / shard_name
-                    actor.pull_shard_to_local(shard_name, staged_shard)
-                    learner.push_shard_from_local(shard_name, staged_shard)
-                    actor.remove_incoming_shard(shard_name)
-                    staged_shard.unlink(missing_ok=True)
-                    stats["shards_moved"] += 1
-                    learner_pending += 1
-                    stats["learner_pending_shards"] = learner_pending
-                    print(f"[{_utc_now_iso()}][bridge] Synced shard {shard_name} from {label} -> learner", flush=True)
+                    sr = _parse_shard_round(shard_name)
+                    if shard_lag_cap > 0 and learner_round is not None and sr is not None and (learner_round - sr) > shard_lag_cap:
+                        actor.remove_incoming_shard(shard_name)
+                        stats["stale_shards_pruned"] += 1
+                        continue
+                    all_candidates.append((sr if sr is not None else -1, shard_name, idx_actor, label, actor))
             except Exception as exc:
                 err_msg = f"{label}: {exc}"
                 stats["errors"].append(err_msg)
                 print(f"[{_utc_now_iso()}][bridge:warn] Transient error on {err_msg}", flush=True)
+
+        # Phase 3: pull globally newest-first across all actors up to pending_cap
+        all_candidates.sort(key=lambda it: (it[0], it[1], -it[2]), reverse=True)
+        for _sr, shard_name, _idx_actor, label, actor in all_candidates:
+            if pending_cap > 0 and (stats["learner_pending_shards"] is None or learner_pending >= pending_cap):
+                stats["shard_sync_paused"] = True
+                break
+            staged_shard = stage_dir / shard_name
+            try:
+                actor.pull_shard_to_local(shard_name, staged_shard)
+                learner.push_shard_from_local(shard_name, staged_shard)
+                actor.remove_incoming_shard(shard_name)
+                stats["shards_moved"] += 1
+                learner_pending += 1
+                stats["learner_pending_shards"] = learner_pending
+                print(f"[{_utc_now_iso()}][bridge] Synced shard {shard_name} from {label} -> learner", flush=True)
+            except Exception as exc:
+                err_msg = f"{label}: {exc}"
+                stats["errors"].append(err_msg)
+                print(f"[{_utc_now_iso()}][bridge:warn] Transient error on {err_msg}", flush=True)
+            finally:
+                staged_shard.unlink(missing_ok=True)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
     return stats
@@ -629,6 +726,12 @@ def main(argv: list[str] | None = None) -> int:
         default=20,
         help="Pause moving shards when Learner incoming/ reaches this count (0 disables).",
     )
+    ap.add_argument(
+        "--max-actor-shard-lag",
+        type=int,
+        default=32,
+        help="Prune actor shards older than (learner_round - lag) before download (0 disables).",
+    )
     ap.add_argument("--cache-dir", type=Path, default=None)
     ap.add_argument("--status-file", type=Path, default=None)
     ap.add_argument("--once", action="store_true")
@@ -646,18 +749,21 @@ def main(argv: list[str] | None = None) -> int:
         for spec_str in args.actor_colab
     ]
 
-    totals = {"cycles": 0, "models_pushed_total": 0, "shards_moved_total": 0}
+    totals = {"cycles": 0, "models_pushed_total": 0, "meta_pushed_total": 0, "shards_moved_total": 0, "stale_shards_pruned_total": 0}
 
     def _record_status(res: dict[str, Any]) -> None:
         totals["cycles"] += 1
         totals["models_pushed_total"] += int(res.get("models_pushed", 0))
+        totals["meta_pushed_total"] += int(res.get("meta_pushed", 0))
         totals["shards_moved_total"] += int(res.get("shards_moved", 0))
+        totals["stale_shards_pruned_total"] += int(res.get("stale_shards_pruned", 0))
         if args.status_file is not None:
             payload = {
                 "updated_at": _utc_now_iso(),
                 "actors": [lbl for lbl, _ in actors],
                 "min_model_round_step": int(args.min_model_round_step),
                 "max_learner_pending_shards": int(args.max_learner_pending_shards),
+                "max_actor_shard_lag": int(args.max_actor_shard_lag),
                 **totals,
                 "last_cycle": res,
             }
@@ -670,6 +776,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             min_model_round_step=int(args.min_model_round_step),
             max_learner_pending_shards=int(args.max_learner_pending_shards),
+            max_actor_shard_lag=int(args.max_actor_shard_lag),
         )
         _record_status(res)
         print(f"[bridge] --once summary: {res}", flush=True)
@@ -678,7 +785,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[bridge] Running continuous REST sync every {args.interval}s across {len(actors)} actor(s) "
         f"(min_model_round_step={args.min_model_round_step}, "
-        f"max_learner_pending_shards={args.max_learner_pending_shards})...",
+        f"max_learner_pending_shards={args.max_learner_pending_shards}, "
+        f"max_actor_shard_lag={args.max_actor_shard_lag})...",
         flush=True,
     )
     while True:
@@ -690,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             min_model_round_step=int(args.min_model_round_step),
             max_learner_pending_shards=int(args.max_learner_pending_shards),
+            max_actor_shard_lag=int(args.max_actor_shard_lag),
         )
         _record_status(res)
         time.sleep(max(1.0, float(args.interval)))

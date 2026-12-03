@@ -322,6 +322,8 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
     if ckpt_fp.exists() and meta_fp.exists():
         old_meta = json.loads(meta_fp.read_text(encoding="utf-8"))
         old_evals = int(old_meta.get("cum_nn_evals", 0))
+        old_migrated_at = int(old_meta.get("migrated_at_evals", 0))
+        old_ms_recs = old_meta.get("milestone_records") or {}
         if (
             int(old_meta.get("completed_rounds", 0)) >= target_rounds
             and (int(old_meta.get("swa_count", 0)) <= 0 or swa_fp.exists())
@@ -329,7 +331,9 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             missing_ms = [
                 int(m)
                 for m in milestones
-                if 0 < int(m) <= old_evals and not (save_dir / f"xiangqi_{save_tag}_e{int(m)}.pt").exists()
+                if 0 < int(m) <= old_evals
+                and (int(m) > old_migrated_at or str(int(m)) in old_ms_recs)
+                and not (save_dir / f"xiangqi_{save_tag}_e{int(m)}.pt").exists()
             ]
             if missing_ms:
                 raise ValueError(
@@ -338,11 +342,37 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             print(f"[xq_scale:train] skipping completed {args.arm} ({old_meta.get('cum_nn_evals')} evals)", flush=True)
             return 0
 
+    migrate_continual = bool(args.migrate_continual) or (args.migrate_from is not None)
+    if migrate_continual and not continual:
+        raise ValueError("--migrate-continual / --migrate-from requires --continual")
+    if continual and float(args.external_restart_prob) > 0.0:
+        print(
+            f"[WARN] --continual running with explicit external_restart_prob={args.external_restart_prob} (ablation override)",
+            flush=True,
+        )
     ext_prob = (
         max(0.0, float(args.external_restart_prob))
         if float(args.external_restart_prob) >= 0.0
         else (0.0 if continual else 0.50)
     )
+    migrate_from_resume: Path | None = None
+    target_resume = save_dir / f"xiangqi_{save_tag}_resume.pt"
+    if args.migrate_from is not None:
+        cand_src = Path(args.migrate_from)
+        if not cand_src.is_file():
+            raise FileNotFoundError(f"--migrate-from file not found: {cand_src}")
+        if target_resume.is_file() and target_resume.resolve() != cand_src.resolve():
+            raise FileExistsError(f"--migrate-from {cand_src} conflicts with existing target resume {target_resume}")
+        if not target_resume.is_file():
+            migrate_from_resume = cand_src
+    elif bool(args.migrate_continual) and not target_resume.is_file():
+        legacy_tag = save_tag_for(args.arm, seed=args.seed, continual=False)
+        cand_src = save_dir / f"xiangqi_{legacy_tag}_resume.pt"
+        if not cand_src.is_file():
+            raise FileNotFoundError(
+                f"--migrate-continual found neither {target_resume} nor legacy resume {cand_src}"
+            )
+        migrate_from_resume = cand_src
     train_openings = load_xq_train_restarts(Path(args.train_openings_file)) if ext_prob > 0.0 else []
     eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (250000 if continual else 500000)
     use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
@@ -370,7 +400,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         tau_schedule_evals=int(args.tau_schedule_evals),
         continual=continual,
         lr_decay_rounds=int(args.lr_decay_rounds),
-        migrate_continual=bool(args.migrate_continual),
+        migrate_continual=migrate_continual,
     )
 
     game = GAMES["xiangqi"]
@@ -382,7 +412,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         f"sched={cfg.lr_schedule}(wu={cfg.lr_warmup_rounds},decay={cfg.lr_decay_rounds}/tot={lr_total_rounds}), "
         f"M_full={cfg.n_evals_full}, ext_openings={len(train_openings)}@{ext_prob}, "
         f"rand_open={cfg.random_opening_max_plies}@{cfg.random_opening_prob}, rgsc={cfg.rgsc_prob}, "
-        f"win_c={cfg.replay_window_c}, buf_cap={cfg.root_buf_cap}, "
+        f"win_c={cfg.replay_window_c}, win_r0={cfg.replay_window_r0}, buf_cap={cfg.root_buf_cap}, "
         f"rounds={rounds}, stop_after={stop_after_round}, milestones={len(milestones)}x, "
         f"compile_eval={compile_eval}:{compile_eval_mode}, grad_ckpt={use_grad_ckpt}) ===",
         flush=True,
@@ -398,6 +428,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         ext_restarts: int,
         total_petaflops: float,
         wall_seconds: float,
+        migrated_at_evals: int = 0,
         milestone_records: dict | None,
         history: list | None,
         compile_eval_active: bool,
@@ -480,6 +511,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             ),
             "cum_nn_evals": int(cum_evals),
             "train_rows": int(train_rows),
+            "migrated_at_evals": int(migrated_at_evals),
             "milestone_records": dict(milestone_records or {}),
             "ext_restarts": int(ext_restarts),
             "total_petaflops": float(total_petaflops),
@@ -491,13 +523,14 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
         if cb_entry.get("new_milestone"):
             meta_live = _build_meta(
                 completed_rounds=int(r_done),
-                last_tau_play=0.0,
+                last_tau_play=float(cb_entry.get("tau_play", cfg.tau_play_start)),
                 cum_evals=int(cb_entry.get("cum_nn_evals", 0)),
                 train_rows=int(cb_entry.get("train_rows", 0)),
                 swa_count=int(cb_entry.get("swa_count", 0)),
                 ext_restarts=int(cb_entry.get("ext_restarts", 0)),
                 total_petaflops=float(cb_entry.get("total_petaflops", 0.0)),
                 wall_seconds=float(cb_entry.get("wall_seconds", 0.0)),
+                migrated_at_evals=int(cb_entry.get("migrated_at_evals", 0)),
                 milestone_records=cb_entry.get("milestone_records") or {},
                 history=cb_entry.get("history") or [],
                 compile_eval_active=bool(compile_eval),
@@ -526,6 +559,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             round_callback=_on_round_callback,
             actor_spool_dir=args.actor_spool_dir,
             max_model_lag_rounds=int(args.max_model_lag),
+            migrate_from_resume=migrate_from_resume,
         )
         meta = _build_meta(
             completed_rounds=int(res.get("completed_rounds", target_rounds)),
@@ -536,6 +570,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             ext_restarts=int(res.get("ext_restarts", 0)),
             total_petaflops=float(res["total_petaflops"]),
             wall_seconds=float(res["wall_seconds"]),
+            migrated_at_evals=int(res.get("migrated_at_evals", 0)),
             milestone_records=res.get("milestone_records"),
             history=res.get("history"),
             compile_eval_active=bool(res.get("compile_eval_active", False)),
@@ -917,6 +952,7 @@ def main() -> int:
     ap.add_argument("--continual", action="store_true", help="Enable horizon-free inv_sqrt LR, power-law replay window, and pure-rule openings.")
     ap.add_argument("--lr-decay-rounds", type=int, default=256)
     ap.add_argument("--migrate-continual", action="store_true", help="Allow migrating a legacy cosine resume checkpoint to continual mode.")
+    ap.add_argument("--migrate-from", type=Path, default=None, help="Explicit legacy *_resume.pt checkpoint path to migrate into continual mode.")
     ap.add_argument("--external-restart-prob", type=float, default=-1.0)
     ap.add_argument("--train-openings-file", default=str(REPO / "data" / "xiangqi_balanced_train.json"))
     ap.add_argument("--eval-openings-file", default=str(REPO / "data" / "xiangqi_balanced_eval_50.json"))

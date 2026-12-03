@@ -60,6 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     compile_eval, compile_eval_mode = _resolve_compile_eval(args.compile_eval)
     continual = bool(args.continual)
+    if continual and float(args.external_restart_prob) > 0.0:
+        print(
+            f"[WARN] --continual running with explicit external_restart_prob={args.external_restart_prob} (ablation override)",
+            flush=True,
+        )
 
     if args.game == "gomoku15_multirule":
         if args.arm not in GM_SPECS:

@@ -150,6 +150,7 @@ def publish_actor_model(
         "n_heads": int(cfg.n_heads),
         "depth": int(cfg.depth),
         "rule_cond_modes": int(getattr(raw, "rule_cond_modes", 0)),
+        "continual": bool(cfg.replay_window_enabled),
         "published_at": _utc_now_iso(),
     }
     if tau_play is not None:
@@ -311,6 +312,15 @@ def ingest_shards_for_round(
                     "expected": {"game_name": game_name, "arch": cfg.arch, "d_model": cfg.d_model, "depth": cfg.depth},
                     "got": {k: meta.get(k) for k in ("game_name", "arch", "d_model", "depth")},
                 },
+            )
+            continue
+
+        if bool(meta.get("continual", False)) != bool(cfg.replay_window_enabled):
+            _quarantine_shard(
+                spool,
+                path,
+                "continual_mode_mismatch",
+                {"expected": bool(cfg.replay_window_enabled), "got": bool(meta.get("continual", False))},
             )
             continue
 
@@ -491,21 +501,7 @@ class SelfPlayActorWorker:
         self.model, self.eval_model, _ = _build_gumbel_model_and_eval(game, cfg, device)
         self.model.eval()
         self.rgsc_pool = RegretStatePool(4096) if float(cfg.rgsc_prob) > 0.0 else None
-        self.sp_slots = [
-            _spawn_gumbel_sp_slot(
-                game,
-                external_restart_states=external_restart_states,
-                external_restart_prob=self.external_restart_prob,
-                rgsc_pool=self.rgsc_pool,
-                rgsc_prob=cfg.rgsc_prob,
-                allow_rgsc=False,
-                random_opening_prob=cfg.random_opening_prob,
-                random_opening_max_plies=cfg.random_opening_max_plies,
-                random_opening_box_margin=cfg.random_opening_box_margin,
-                rng=self.rng,
-            )[0]
-            for _ in range(cfg.n_parallel_sp)
-        ]
+        self.sp_slots: list[dict] = []
 
         self.loaded_sha256: str | None = None
         self.loaded_round: int = 0
@@ -567,7 +563,7 @@ class SelfPlayActorWorker:
             return False
 
         target_sha = str(meta.get("sha256", ""))
-        if not target_sha or target_sha == self.loaded_sha256:
+        if not target_sha:
             return False
 
         if (
@@ -575,11 +571,19 @@ class SelfPlayActorWorker:
             or str(meta.get("arch")) != str(self.cfg.arch)
             or int(meta.get("d_model", -1)) != int(self.cfg.d_model)
             or int(meta.get("depth", -1)) != int(self.cfg.depth)
+            or bool(meta.get("continual", False)) != bool(self.cfg.replay_window_enabled)
         ):
             raise ValueError(
                 f"Actor model spec mismatch: expected ({self.game.name}, {self.cfg.arch}, "
-                f"{self.cfg.d_model}, {self.cfg.depth}), got {meta}"
+                f"{self.cfg.d_model}, {self.cfg.depth}, continual={bool(self.cfg.replay_window_enabled)}), got {meta}"
             )
+
+        if target_sha == self.loaded_sha256:
+            self.loaded_round = int(meta.get("round", self.loaded_round))
+            self.loaded_cum_evals = int(meta.get("cum_evals", self.loaded_cum_evals))
+            if meta.get("tau_play") is not None:
+                self.loaded_tau_play = float(meta["tau_play"])
+            return False
 
         if meta.get("parts_dir") and (not pt_fp.is_file() or compute_file_sha256(pt_fp) != target_sha):
             if not self._maybe_assemble_chunked_model(meta, pt_fp, target_sha):
@@ -669,22 +673,89 @@ class SelfPlayActorWorker:
                     collected_batches.append(batch)
                     collected_tids.append(np.full((n_r,), local_tid_seq, dtype=np.int64))
 
-        st = collect_gumbel_selfplay_batch(
-            self.game,
-            self.cfg,
-            self.eval_model,
-            self.device,
-            self.amp_dtype,
-            self.sp_slots,
-            target_evals=self.evals_per_shard,
-            tau_play=eff_tau_play,
-            tau_m=float(tau_m),
-            rng=self.rng,
-            emit_trajectory=_emit_shard_trajectory,
-            external_restart_states=self.external_restart_states,
-            external_restart_prob=self.external_restart_prob,
-            rgsc_pool=self.rgsc_pool,
-        )
+        if not self.sp_slots:
+            init_evals: list[int] = []
+            self.sp_slots = []
+            for _ in range(self.cfg.n_parallel_sp):
+                sl_ev: list[int] = []
+                sl, _, _ = _spawn_gumbel_sp_slot(
+                    self.game,
+                    external_restart_states=self.external_restart_states,
+                    external_restart_prob=self.external_restart_prob,
+                    rgsc_pool=self.rgsc_pool,
+                    rgsc_prob=self.cfg.rgsc_prob,
+                    allow_rgsc=False,
+                    random_opening_prob=self.cfg.random_opening_prob,
+                    random_opening_max_plies=self.cfg.random_opening_max_plies,
+                    random_opening_box_margin=self.cfg.random_opening_box_margin,
+                    balanced_opening_prob=self.cfg.balanced_opening_prob,
+                    balanced_opening_candidates=self.cfg.balanced_opening_candidates,
+                    balanced_opening_draw_penalty=self.cfg.balanced_opening_draw_penalty,
+                    balanced_opening_temp=self.cfg.balanced_opening_temp,
+                    balanced_opening_eps=self.cfg.balanced_opening_eps,
+                    eval_model=self.eval_model,
+                    device=self.device,
+                    amp_dtype=self.amp_dtype,
+                    out_evals=sl_ev,
+                    rng=self.rng,
+                )
+                self.sp_slots.append(sl)
+                if sl_ev and int(sl_ev[0]) > 0:
+                    init_evals.append(int(sl_ev[0]))
+            init_ev = int(sum(init_evals))
+        else:
+            init_ev = 0
+
+        rem_shard_evals = max(0, int(self.evals_per_shard) - init_ev)
+        if rem_shard_evals > 0:
+            st = collect_gumbel_selfplay_batch(
+                self.game,
+                self.cfg,
+                self.eval_model,
+                self.device,
+                self.amp_dtype,
+                self.sp_slots,
+                target_evals=rem_shard_evals,
+                tau_play=eff_tau_play,
+                tau_m=float(tau_m),
+                rng=self.rng,
+                emit_trajectory=_emit_shard_trajectory,
+                external_restart_states=self.external_restart_states,
+                external_restart_prob=self.external_restart_prob,
+                rgsc_pool=self.rgsc_pool,
+            )
+        else:
+            st = {
+                "evals": 0,
+                "root_evals": 0,
+                "leaf_evals": 0,
+                "sp_trajs": 0,
+                "sp_vol_term": 0,
+                "sp_lt60": 0,
+                "sp_end_pieces": [],
+                "sp_lengths": [],
+                "sp_steps": 0,
+                "sp_fast_steps": 0,
+                "sp_vol_promos": 0,
+                "sp_vol_promo_pass_kept": 0,
+                "sp_vol_promo_evals": 0,
+                "sp_vol_promo_sec": 0.0,
+                "unc_slots": 0.0,
+                "unc_p_sum": 0.0,
+                "unc_h_sum": 0.0,
+                "unc_var_sum": 0.0,
+                "unc_td_sum": 0.0,
+                "dag_hits": 0,
+                "rgsc_restarts": 0,
+                "ext_restarts": 0,
+                "intra_trees_seen": 0,
+                "intra_valid_trees": 0,
+                "intra_n1_trees": 0,
+                "intra_w_sum": 0.0,
+                "intra_elig_sum": 0,
+            }
+        total_shard_evals = int(st["evals"]) + init_ev
+        total_shard_root_evals = int(st["root_evals"]) + init_ev
 
         if collected_batches:
             arr_keys = (
@@ -714,13 +785,14 @@ class SelfPlayActorWorker:
             "model_cum_evals": int(self.loaded_cum_evals),
             "model_sha256": str(self.loaded_sha256),
             "tau_play": float(eff_tau_play),
+            "continual": bool(self.cfg.replay_window_enabled),
             "game_name": str(self.game.name),
             "arch": str(self.cfg.arch),
             "d_model": int(self.cfg.d_model),
             "n_heads": int(self.cfg.n_heads),
             "depth": int(self.cfg.depth),
-            "evals": int(st["evals"]),
-            "root_evals": int(st["root_evals"]),
+            "evals": int(total_shard_evals),
+            "root_evals": int(total_shard_root_evals),
             "leaf_evals": int(st["leaf_evals"]),
             "n_trajs_added": int(total_trajs),
             "sp_vol_term": int(st["sp_vol_term"]),

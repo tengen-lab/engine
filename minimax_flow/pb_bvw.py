@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import tempfile
 import threading
@@ -27,7 +28,7 @@ import torch.nn.functional as F
 from minimax_flow.conservation import Trajectory, TransitionReplayBuffer, batch_iid_td1_loss
 from minimax_flow.games import Game
 from minimax_flow.model import BoardTransformer, RMSNorm, hl_gauss_loss, wdl_value_loss
-from minimax_flow.muon import build_hybrid_muon_adamw, collect_auto_gate_logit_param_ids
+from minimax_flow.muon import build_hybrid_muon_adamw, collect_auto_gate_logit_param_ids, split_muon_adamw_params
 from minimax_flow.rust_bridge import HAS_RUST, _serialize_forest_roots, _serialize_roots
 from minimax_flow.symmetry import maybe_d4_symmetry
 
@@ -342,6 +343,9 @@ def apply_continual_selfplay_preset(
     cfg.tau_play_start = 0.25
     cfg.tau_play_end = 0.25
     cfg.tau_schedule_evals = 0
+    cfg.fast_move_temp_early = 0.0
+    cfg.fast_move_temp_end = 0.0
+    cfg.fast_move_temp_halflife = 0.0
     cfg.balanced_opening_prob = float(op["balanced_opening_prob"])
     cfg.balanced_opening_candidates = 8
     cfg.balanced_opening_draw_penalty = 0.30
@@ -801,27 +805,18 @@ def _build_adamw_optimizer(
             })
         return torch.optim.AdamW(groups, lr=float(lr), weight_decay=float(weight_decay), betas=betas)
 
+    trunk_cand, other_cand, _, _ = split_muon_adamw_params(model)
     trunk_decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
     gate_params = []
-    seen_dec: set[int] = set()
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        pid = id(p)
-        if pid in seen_dec:
-            continue
-        seen_dec.add(pid)
-        if pid in gate_ids:
+    for p in trunk_cand:
+        if id(p) in gate_ids:
             gate_params.append(p)
-        elif (
-            (name.startswith("blocks.") or name.startswith("shared_block.") or name.startswith("outer_blocks."))
-            and p.ndim >= 2
-            and ("emb" not in name)
-            and ("rel_bias" not in name)
-            and ("cond_mod" not in name)
-        ):
+        else:
             trunk_decay_params.append(p)
+    for p in other_cand:
+        if id(p) in gate_ids:
+            gate_params.append(p)
         else:
             no_decay_params.append(p)
     groups = []
@@ -852,7 +847,7 @@ def _build_adamw_optimizer(
 class CompiledEvalWrapper:
     """Compiled self-play inference wrapper sharing live parameter tensors of `raw_model`."""
 
-    _BUCKETS = (1, 4, 16, 32, 64, 128, 256, 512, 1024)
+    _BUCKETS = (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 
     def __init__(self, raw_model: BoardTransformer, *, mode: str = "default") -> None:
         if mode not in ("default", "reduce-overhead", "max-autotune"):
@@ -1989,10 +1984,21 @@ class RegretStatePool:
         if expired or r > self._entries[min_idx][2]:
             self._entries[min_idx] = (state, int(ply), r, int(self._seq))
 
+    def valid_count(self) -> int:
+        return sum(1 for e in self._entries if (self._seq - int(e[3])) <= self.max_age_adds)
+
     def sample(self, rng: np.random.Generator) -> tuple[object, int]:
-        weights = np.array([max(1e-6, e[2]) for e in self._entries], dtype=np.float64)
+        if not self._entries:
+            raise ValueError("Cannot sample from empty RegretStatePool")
+        valid_idxs = [
+            i for i, e in enumerate(self._entries)
+            if (self._seq - int(e[3])) <= self.max_age_adds
+        ]
+        if not valid_idxs:
+            raise ValueError("Cannot sample from RegretStatePool with no unexpired entries")
+        weights = np.array([max(1e-6, float(self._entries[i][2])) for i in valid_idxs], dtype=np.float64)
         probs = weights / weights.sum()
-        idx = int(rng.choice(len(self._entries), p=probs))
+        idx = int(valid_idxs[int(rng.choice(len(valid_idxs), p=probs))])
         st, ply, w, seq = self._entries[idx]
         self._entries[idx] = (st, ply, w * 0.5, seq)
         return st, ply
@@ -2042,6 +2048,12 @@ class RootReplayBuffer:
         self.window_c = float(window_c)
         self.window_beta = float(window_beta)
         self.window_min = int(window_min)
+        if not math.isfinite(self.window_r0) or self.window_r0 < 0.0:
+            raise ValueError(f"window_r0 must be finite and >= 0.0, got {window_r0!r}")
+        if self.window_enabled and (not math.isfinite(self.window_beta) or self.window_beta <= 0.0):
+            raise ValueError(f"window_beta must be finite and > 0.0 when replay window is enabled, got {window_beta!r}")
+        if not self.window_enabled and self.window_c > 0.0 and (not math.isfinite(self.window_beta) or self.window_beta < 0.0):
+            raise ValueError(f"window_beta must be finite and >= 0.0 when window_c > 0, got {window_beta!r}")
         self.tokens = np.empty((maxlen, n_cells), dtype=np.uint8)
         self.masks = np.empty((maxlen, n_actions), dtype=bool)
         self.pi_tgt = np.empty((maxlen, n_actions), dtype=np.float32)
@@ -3010,6 +3022,23 @@ def _validate_gumbel_resume(
             raise ValueError(
                 f"Resume replay_window_enabled mismatch: checkpoint={ck['replay_window_enabled']!r} vs configured={cfg.replay_window_enabled!r}"
             )
+        if bool(cfg.replay_window_enabled):
+            for _wk in ("replay_window_r0", "replay_window_beta"):
+                if _wk in ck and not math.isclose(float(ck[_wk]), float(getattr(cfg, _wk)), rel_tol=1e-9, abs_tol=1e-12):
+                    raise ValueError(f"Resume {_wk} mismatch: checkpoint={ck[_wk]!r} vs configured={getattr(cfg, _wk)!r}")
+            if "replay_window_min" in ck and int(ck["replay_window_min"]) != int(cfg.replay_window_min):
+                raise ValueError(f"Resume replay_window_min mismatch: checkpoint={ck['replay_window_min']!r} vs configured={cfg.replay_window_min!r}")
+        elif float(cfg.replay_window_c) > 0.0:
+            for _wk in ("replay_window_c", "replay_window_beta"):
+                if _wk in ck and not math.isclose(float(ck[_wk]), float(getattr(cfg, _wk)), rel_tol=1e-9, abs_tol=1e-12):
+                    raise ValueError(f"Resume {_wk} mismatch: checkpoint={ck[_wk]!r} vs configured={getattr(cfg, _wk)!r}")
+            if "replay_window_min" in ck and int(ck["replay_window_min"]) != int(cfg.replay_window_min):
+                raise ValueError(f"Resume replay_window_min mismatch: checkpoint={ck['replay_window_min']!r} vs configured={cfg.replay_window_min!r}")
+        for _ft_k in ("fast_move_temp_early", "fast_move_temp_end", "fast_move_temp_halflife"):
+            if not math.isclose(float(ck.get(_ft_k, 0.0)), float(getattr(cfg, _ft_k)), rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError(
+                    f"Resume {_ft_k} mismatch: checkpoint={ck.get(_ft_k, 0.0)!r} vs configured={getattr(cfg, _ft_k)!r}"
+                )
     if "gate_min_floor" in ck and not math.isclose(float(ck["gate_min_floor"]), float(cfg.gate_min_floor), rel_tol=1e-9, abs_tol=1e-12):
         raise ValueError(f"Resume gate_min_floor mismatch: checkpoint={ck['gate_min_floor']!r} vs configured={cfg.gate_min_floor!r}")
     if "gate_weight_decay" in ck and not math.isclose(float(ck["gate_weight_decay"]), float(cfg.gate_weight_decay), rel_tol=1e-9, abs_tol=1e-12):
@@ -3035,11 +3064,6 @@ def _validate_gumbel_resume(
             f"Resume fast_search_add_gumbel mismatch: checkpoint={bool(ck.get('fast_search_add_gumbel', False))} "
             f"vs configured={bool(cfg.fast_search_add_gumbel)}"
         )
-    for _ft_k in ("fast_move_temp_early", "fast_move_temp_end", "fast_move_temp_halflife"):
-        if not math.isclose(float(ck.get(_ft_k, 0.0)), float(getattr(cfg, _ft_k)), rel_tol=1e-9, abs_tol=1e-12):
-            raise ValueError(
-                f"Resume {_ft_k} mismatch: checkpoint={ck.get(_ft_k, 0.0)!r} vs configured={getattr(cfg, _ft_k)!r}"
-            )
     if str(ck.get("p_full_mode", "uniform")) != str(cfg.p_full_mode):
         raise ValueError(
             f"Resume p_full_mode mismatch: checkpoint={str(ck.get('p_full_mode', 'uniform'))!r} "
@@ -3530,8 +3554,7 @@ def _select_wdl_balanced_opening(
         p_d = np.zeros_like(v_abs)
 
     cost = v_abs + float(draw_penalty) * p_d
-    ok = np.flatnonzero((v_abs <= 0.35) & (p_d <= 0.75))
-    pool_idxs = ok if len(ok) > 0 else np.arange(len(cand_pairs), dtype=np.int64)
+    pool_idxs = np.arange(len(cand_pairs), dtype=np.int64)
     logits = -cost[pool_idxs] / max(1e-3, float(temp))
     logits -= float(np.max(logits))
     w_b = np.exp(logits)
@@ -3575,16 +3598,18 @@ def _spawn_gumbel_sp_slot(
         if out_evals is not None:
             out_evals.append(0)
         return _new_sp_slot(es_state, int(es_ply)), True, False
-    if allow_rgsc and rgsc_pool is not None and len(rgsc_pool) >= 32 and float(rng.random()) < float(rgsc_prob):
+    if allow_rgsc and rgsc_pool is not None and len(rgsc_pool) >= 32 and rgsc_pool.valid_count() > 0 and float(rng.random()) < float(rgsc_prob):
         rs_state, rs_ply = rgsc_pool.sample(rng)
         if out_evals is not None:
             out_evals.append(0)
         return _new_sp_slot(rs_state, rs_ply), False, True
 
-    u_open = float(rng.random())
     bal_p = max(0.0, float(balanced_opening_prob))
     rand_p = max(0.0, float(random_opening_prob))
-    if eval_model is not None and bal_p > 0.0 and int(random_opening_max_plies) > 0 and u_open < bal_p:
+    eff_bal_p = bal_p if (eval_model is not None and bal_p > 0.0 and int(random_opening_max_plies) > 0) else 0.0
+    eff_rand_p = rand_p if (rand_p > 0.0 and int(random_opening_max_plies) > 0) else 0.0
+    u_open = float(rng.random()) if (eff_bal_p > 0.0 or eff_rand_p > 0.0) else 1.0
+    if eff_bal_p > 0.0 and u_open < eff_bal_p:
         st, ply, ev_used = _select_wdl_balanced_opening(
             game,
             eval_model=eval_model,
@@ -3604,7 +3629,7 @@ def _spawn_gumbel_sp_slot(
 
     st = game.sample_initial_state(rng)
     ply = 0
-    if rand_p > 0.0 and int(random_opening_max_plies) > 0 and u_open < (bal_p + rand_p):
+    if eff_rand_p > 0.0 and u_open < (eff_bal_p + eff_rand_p):
         n_open = int(rng.integers(1, int(random_opening_max_plies) + 1))
         for _ in range(n_open):
             acts = game.legal_actions(st)
@@ -4246,6 +4271,7 @@ def train_gumbel_az(
     round_callback=None,
     actor_spool_dir: Path | None = None,
     max_model_lag_rounds: int = 8,
+    migrate_from_resume: Path | None = None,
 ) -> dict:
     """Modern Gumbel AlphaZero / PB-Gumbel-DAG baseline: Sequential Halving + [L,U] pruning + DAG + EWS-Flow + RGSC + HL-Gauss."""
     _assert_dag_allowed(game, cfg.use_dag)
@@ -4271,7 +4297,7 @@ def train_gumbel_az(
     if str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2") and int(cfg.n_evals_fast) != 1:
         raise ValueError(f"p_full_mode='uncertainty' requires n_evals_fast == 1, got {cfg.n_evals_fast!r}")
     lr_horizon = int(cfg.lr_total_rounds) if int(cfg.lr_total_rounds) > 0 else int(rounds)
-    if lr_horizon < int(rounds):
+    if cfg.lr_schedule != "inv_sqrt" and lr_horizon < int(rounds):
         raise ValueError(f"lr_total_rounds={lr_horizon} must be >= rounds={rounds}")
     _compute_lr_multiplier(
         0,
@@ -4416,7 +4442,12 @@ def train_gumbel_az(
     rgsc_restarts = 0
     ext_restarts = 0
 
-    def _spawn_restart_slot(*, allow_rgsc: bool) -> dict:
+    def _spawn_restart_slot(
+        *,
+        allow_rgsc: bool,
+        use_bal_eval: bool = False,
+        out_evals: list[int] | None = None,
+    ) -> dict:
         nonlocal ext_restarts, rgsc_restarts
         sl, used_ext, used_rgsc = _spawn_gumbel_sp_slot(
             game,
@@ -4428,6 +4459,15 @@ def train_gumbel_az(
             random_opening_prob=cfg.random_opening_prob,
             random_opening_max_plies=cfg.random_opening_max_plies,
             random_opening_box_margin=cfg.random_opening_box_margin,
+            balanced_opening_prob=cfg.balanced_opening_prob,
+            balanced_opening_candidates=cfg.balanced_opening_candidates,
+            balanced_opening_draw_penalty=cfg.balanced_opening_draw_penalty,
+            balanced_opening_temp=cfg.balanced_opening_temp,
+            balanced_opening_eps=cfg.balanced_opening_eps,
+            eval_model=(eval_model if use_bal_eval else None),
+            device=(device if use_bal_eval else None),
+            amp_dtype=(amp_dtype if use_bal_eval else None),
+            out_evals=out_evals,
             rng=rng,
         )
         if used_ext:
@@ -4436,7 +4476,8 @@ def train_gumbel_az(
             rgsc_restarts += 1
         return sl
 
-    sp_slots = [_spawn_restart_slot(allow_rgsc=False) for _ in range(cfg.n_parallel_sp)]
+    sp_slots: list[dict] = []
+    sp_slots_loaded = False
     wall_start = perf_counter()
     history: list[dict] = []
     saved_milestones: set[int] = set()
@@ -4455,12 +4496,24 @@ def train_gumbel_az(
     prev_tau_play: float | None = None
 
     resume_fp = (save_dir / f"{game.name}_{arm_name}_resume.pt") if save_dir is not None else None
-    resumed = bool(resume and resume_fp is not None and resume_fp.exists())
+    mig_fp = Path(migrate_from_resume) if migrate_from_resume is not None else None
+    migrated_from_other_tag = False
+    migrated_at_evals = 0
+    actual_resume_fp: Path | None = None
+    if resume:
+        if resume_fp is not None and resume_fp.exists():
+            actual_resume_fp = resume_fp
+        elif mig_fp is not None and mig_fp.is_file():
+            if not cfg.allow_schedule_migration:
+                raise ValueError("migrate_from_resume requires cfg.allow_schedule_migration=True")
+            actual_resume_fp = mig_fp
+            migrated_from_other_tag = True
+    resumed = actual_resume_fp is not None
     ms_file_pat = re.compile(
         rf"^{re.escape(game.name)}_{re.escape(arm_name)}_e([0-9]+)(_swa)?\.pt$"
     )
-    if resumed and resume_fp is not None:
-        ck = torch.load(resume_fp, map_location=device, weights_only=False)
+    if resumed and actual_resume_fp is not None:
+        ck = torch.load(actual_resume_fp, map_location=device, weights_only=False)
         _validate_gumbel_resume(
             ck,
             cfg,
@@ -4478,7 +4531,12 @@ def train_gumbel_az(
         if "buf" in ck:
             buf.load_state_dict(ck["buf"], allow_resize=bool(cfg.allow_buf_resize))
             if cfg.allow_schedule_migration and "total_rows_added" not in ck["buf"]:
-                buf.total_rows_added = max(int(buf.size), ck_cum_evals // 35)
+                saved_size = int(ck["buf"].get("size", 0))
+                saved_maxlen = int(ck["buf"].get("maxlen", buf.maxlen))
+                if saved_size < saved_maxlen:
+                    buf.total_rows_added = max(int(buf.size), saved_size)
+                else:
+                    buf.total_rows_added = max(int(buf.size), saved_size, ck_cum_evals // 35)
         model.load_state_dict(ck["model"])
         ck_opt_names = [str(x) for x in ck["opt_group_names"]] if "opt_group_names" in ck else None
         ck_opt_counts = [int(x) for x in ck["opt_group_param_counts"]] if "opt_group_param_counts" in ck else None
@@ -4488,11 +4546,26 @@ def train_gumbel_az(
             and isinstance(ck.get("optimizer"), dict)
             and len(ck["optimizer"].get("param_groups", ())) == len(optimizer.param_groups)
         )
-        if opt_compatible:
+        ck_beta2 = float(ck.get("adam_beta2", 0.999))
+        beta2_same = math.isclose(ck_beta2, float(cfg.adam_beta2), rel_tol=1e-9, abs_tol=1e-12)
+        if opt_compatible and (not cfg.allow_schedule_migration or beta2_same):
+            target_pg_specs = [
+                (
+                    tuple(pg["betas"]) if "betas" in pg else (0.9, float(cfg.adam_beta2)),
+                    float(pg.get("weight_decay", 0.0)),
+                )
+                for pg in optimizer.param_groups
+            ]
             optimizer.load_state_dict(ck["optimizer"])
+            if cfg.allow_schedule_migration:
+                for pg, (tgt_betas, tgt_wd) in zip(optimizer.param_groups, target_pg_specs):
+                    if cfg.optimizer == "adamw":
+                        pg["betas"] = tgt_betas
+                    pg["weight_decay"] = float(tgt_wd)
         elif cfg.allow_schedule_migration:
             print(
-                f"[resume] optimizer param groups changed on migration ({ck_opt_names} -> {opt_group_names}); resetting optimizer moments",
+                f"[resume] optimizer groups or beta2 changed on migration "
+                f"(groups={ck_opt_names}->{opt_group_names}, beta2={ck_beta2}->{cfg.adam_beta2}); resetting optimizer moments",
                 flush=True,
             )
         else:
@@ -4503,6 +4576,7 @@ def train_gumbel_az(
             rgsc_pool.load_state_dict(ck["rgsc_pool"])
         if "sp_slots" in ck:
             sp_slots = ck["sp_slots"]
+            sp_slots_loaded = bool(sp_slots)
             for sl in sp_slots:
                 sl.setdefault("draw_raw", [0.0] * len(sl.get("vraw", ())))
         start_round = ck_round
@@ -4517,22 +4591,8 @@ def train_gumbel_az(
         rgsc_restarts = int(ck.get("rgsc_restarts", 0))
         ext_restarts = int(ck.get("ext_restarts", 0))
         history = list(ck.get("history", []))
+        migrated_at_evals = int(ck.get("migrated_at_evals", 0))
         saved_milestones = set(int(x) for x in ck.get("saved_milestones", []))
-        if milestone_evals:
-            missed_ms = sorted(
-                int(ms)
-                for ms in milestone_evals
-                if int(ms) > 0
-                and int(ms) <= cum_evals
-                and (
-                    int(ms) not in saved_milestones
-                    or (save_dir is not None and not (save_dir / f"{game.name}_{arm_name}_e{int(ms)}.pt").exists())
-                )
-            )
-            if missed_ms:
-                raise ValueError(
-                    f"Cannot retroactively request or recover missing milestone(s) {missed_ms} on resume at cum_evals={cum_evals}"
-                )
         latest_loss = float(ck.get("latest_loss", 0.0))
         intra_trees_seen = int(ck.get("intra_trees_seen", 0))
         intra_valid_trees = int(ck.get("intra_valid_trees", 0))
@@ -4570,8 +4630,8 @@ def train_gumbel_az(
         if isinstance(ck.get("milestone_records"), dict):
             milestone_records = {str(k): dict(v) for k, v in ck["milestone_records"].items()}
         if "saved_swa_milestones" in ck:
-            saved_swa_milestones = set(ck["saved_swa_milestones"])
-        elif swa_params is not None:
+            saved_swa_milestones = set(int(x) for x in ck["saved_swa_milestones"])
+        elif swa_params is not None and not migrated_from_other_tag:
             for ms in saved_milestones:
                 if not (save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt").exists():
                     continue
@@ -4586,6 +4646,49 @@ def train_gumbel_az(
                     saved_swa_milestones.add(ms)
                 else:
                     raise ValueError(f"Legacy checkpoint cannot establish SWA provenance at milestone {ms}")
+        if migrated_from_other_tag:
+            migrated_at_evals = max(migrated_at_evals, int(cum_evals))
+            old_prefix = (
+                mig_fp.name[: -len("_resume.pt")]
+                if (mig_fp is not None and mig_fp.name.endswith("_resume.pt"))
+                else None
+            )
+            if save_dir is not None:
+                for ms in list(saved_milestones):
+                    dst_ms = save_dir / f"{game.name}_{arm_name}_e{ms}.pt"
+                    if not dst_ms.exists() and old_prefix is not None and mig_fp is not None:
+                        src_ms = mig_fp.parent / f"{old_prefix}_e{ms}.pt"
+                        if src_ms.is_file():
+                            shutil.copy2(src_ms, dst_ms)
+                    if not dst_ms.exists():
+                        saved_milestones.discard(ms)
+                        saved_swa_milestones.discard(ms)
+                        milestone_records.pop(str(int(ms)), None)
+                        continue
+                    dst_swa = save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt"
+                    if not dst_swa.exists() and old_prefix is not None and mig_fp is not None:
+                        src_swa = mig_fp.parent / f"{old_prefix}_e{ms}_swa.pt"
+                        if src_swa.is_file():
+                            shutil.copy2(src_swa, dst_swa)
+                            saved_swa_milestones.add(int(ms))
+                    elif dst_swa.exists() and ("saved_swa_milestones" not in ck or int(ms) in saved_swa_milestones):
+                        saved_swa_milestones.add(int(ms))
+        if milestone_evals:
+            missed_ms = sorted(
+                int(ms)
+                for ms in milestone_evals
+                if int(ms) > 0
+                and int(ms) <= cum_evals
+                and (int(ms) > migrated_at_evals or int(ms) in saved_milestones)
+                and (
+                    int(ms) not in saved_milestones
+                    or (save_dir is not None and not (save_dir / f"{game.name}_{arm_name}_e{int(ms)}.pt").exists())
+                )
+            )
+            if missed_ms:
+                raise ValueError(
+                    f"Cannot retroactively request or recover missing milestone(s) {missed_ms} on resume at cum_evals={cum_evals}"
+                )
         if "torch_rng_state" in ck:
             torch.set_rng_state(ck["torch_rng_state"].cpu())
             if device.type == "cuda" and "cuda_rng_state" in ck:
@@ -4611,6 +4714,14 @@ def train_gumbel_az(
             f"evals={cum_evals} rows={train_rows} buf={buf.size}",
             flush=True,
         )
+
+    init_slot_evals_list: list[int] = []
+    if not resumed or not sp_slots_loaded:
+        sp_slots = [
+            _spawn_restart_slot(allow_rgsc=False, use_bal_eval=True, out_evals=init_slot_evals_list)
+            for _ in range(cfg.n_parallel_sp)
+        ]
+    pending_init_evals = int(sum(init_slot_evals_list))
 
     if save_dir is not None:
         prefix = f"{game.name}_{arm_name}"
@@ -4676,6 +4787,7 @@ def train_gumbel_az(
             "rgsc_restarts": int(rgsc_restarts),
             "ext_restarts": int(ext_restarts),
             "history": history,
+            "migrated_at_evals": int(migrated_at_evals),
             "saved_milestones": sorted(saved_milestones),
             "saved_swa_milestones": sorted(saved_swa_milestones),
             "train_steps": int(train_steps_per_round),
@@ -4834,8 +4946,8 @@ def train_gumbel_az(
             if cfg.tau_play_end <= cfg.tau_play_start and (resumed or r > start_round):
                 tau_play = min(cur_tau_play, float(tau_play))
         cur_tau_play = float(tau_play)
-        round_evals = 0
-        round_root_evals = 0
+        round_evals = pending_init_evals
+        round_root_evals = pending_init_evals
         round_leaf_evals = 0
         round_sp_trajs = 0
         round_sp_vol_term = 0
@@ -4855,7 +4967,8 @@ def train_gumbel_az(
         round_unc_td_sum = 0.0
         ingested_shards = 0
         ingested_evals = 0
-        local_sp_evals = 0
+        local_sp_evals = pending_init_evals
+        pending_init_evals = 0
         use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
         t_sp_loop0 = perf_counter()
 
@@ -4866,7 +4979,7 @@ def train_gumbel_az(
                 game_name=game.name,
                 cfg=cfg,
                 current_round=r,
-                target_evals=evals_per_round,
+                target_evals=max(0, evals_per_round - round_evals),
                 max_model_lag_rounds=int(max_model_lag_rounds),
                 traj_counter_start=traj_counter,
             )
@@ -4921,8 +5034,9 @@ def train_gumbel_az(
                 external_restart_prob=external_restart_prob,
                 rgsc_pool=rgsc_pool,
             )
-            local_sp_evals = int(sp_st["evals"])
-            round_evals += local_sp_evals
+            step_sp_evals = int(sp_st["evals"])
+            local_sp_evals += step_sp_evals
+            round_evals += step_sp_evals
             round_root_evals += int(sp_st["root_evals"])
             round_leaf_evals += int(sp_st["leaf_evals"])
             round_sp_trajs += int(sp_st["sp_trajs"])
@@ -4963,11 +5077,10 @@ def train_gumbel_az(
         losses = []
         round_steps_applied = 0
         if buf.size >= 16:
-            if float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0:
-                max_steps_by_buf = max(
-                    1,
-                    int(math.ceil(float(cfg.max_replay_per_round) * float(buf.size) / float(gumbel_batch_size))),
-                )
+            w_eff = buf.active_window_size()
+            if float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0 and w_eff > 0:
+                eff_bs = min(int(gumbel_batch_size), int(w_eff))
+                max_steps_by_buf = int((float(cfg.max_replay_per_round) * float(w_eff)) // float(eff_bs))
                 eff_train_steps = min(int(train_steps_per_round), max_steps_by_buf)
             else:
                 eff_train_steps = int(train_steps_per_round)
@@ -5010,7 +5123,7 @@ def train_gumbel_az(
         new_milestone_saved = False
         if save_dir is not None and milestone_evals:
             for ms in milestone_evals:
-                if ms not in saved_milestones and cum_evals >= ms:
+                if ms not in saved_milestones and cum_evals >= ms and int(ms) > migrated_at_evals:
                     saved_milestones.add(ms)
                     _save_ckpt(save_dir / f"{game.name}_{arm_name}_e{ms}.pt", model)
                     ms_swa_fp = save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt"
@@ -5117,6 +5230,7 @@ def train_gumbel_az(
                 "train_loss": float(latest_loss),
                 "wnorm": float(wnorm),
                 "lr": float(cur_lr),
+                "tau_play": float(cur_tau_play),
                 "swa_count": int(swa_count),
                 "intra_w_mean": float(intra_w_mean),
                 "intra_valid_frac": float(intra_valid_frac),
@@ -5160,6 +5274,7 @@ def train_gumbel_az(
                 cb_entry = {
                     **round_entry,
                     "new_milestone": bool(new_milestone_saved),
+                    "migrated_at_evals": int(migrated_at_evals),
                     "milestone_records": dict(milestone_records),
                     "ext_restarts": int(ext_restarts),
                     "history": history,
@@ -5169,8 +5284,10 @@ def train_gumbel_az(
                     "round": int(r + 1),
                     "cum_nn_evals": int(cum_evals),
                     "train_rows": int(train_rows),
+                    "tau_play": float(cur_tau_play),
                     "swa_count": int(swa_count),
                     "new_milestone": bool(new_milestone_saved),
+                    "migrated_at_evals": int(migrated_at_evals),
                     "milestone_records": dict(milestone_records),
                     "ext_restarts": int(ext_restarts),
                     "total_petaflops": float(flop_ledger.total_petaflops()),
@@ -5237,6 +5354,7 @@ def train_gumbel_az(
         "train_root_rows": int(runner.train_root_rows),
         "train_intra_rows": int(runner.train_intra_rows),
         "target_fwd_rows": 0,
+        "migrated_at_evals": int(migrated_at_evals),
         "milestone_records": dict(milestone_records),
         "loop_intra_dispatch_version": (int(_LOOP_INTRA_DISPATCH_VERSION) if (cfg.arch in _LOOP_ARCHS and cfg.intra_tree_policy) else None),
         "attempted_steps_by_iters": {str(k): int(v) for k, v in sorted(runner.attempted_steps_by_iters.items())} if runner.attempted_steps_by_iters else None,

@@ -1,6 +1,10 @@
-"""Unit tests for open-ended continual self-play v2 (inv_sqrt alpha, C1 window, decoupled AdamW, WDL openings, migration)."""
+"""Unit and CLI-integration tests for Continual Self-Play v2.1 invariants."""
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import json
 import math
 from pathlib import Path
 import sys
@@ -20,6 +24,7 @@ from minimax_flow.games import GAMES  # noqa: E402
 import minimax_flow.gomoku_multirule  # noqa: F401, E402
 from minimax_flow.pb_bvw import (  # noqa: E402
     CONTINUAL_DEFAULT_ROUNDS,
+    CompiledEvalWrapper,
     PBBVWConfig,
     RegretStatePool,
     RootReplayBuffer,
@@ -107,31 +112,113 @@ class ContinualOpenEndedTests(unittest.TestCase):
         self.assertAlmostEqual(m_far, 0.1, places=6)
         self.assertAlmostEqual(m11_alpha, 2.0 ** (-0.30), places=6)
 
-    def test_decoupled_adamw_groups_and_beta2(self) -> None:
-        g = GAMES["othello4"]
-        cfg = _mini_continual_cfg(decouple_wd_groups=True, adam_beta2=0.99, weight_decay=0.01)
-        model, _, _ = _build_gumbel_model_and_eval(g, cfg, torch.device("cpu"))
-        opt = _build_adamw_optimizer(
-            model,
-            lr=1e-3,
-            weight_decay=0.01,
-            gate_lr_mult=10.0,
-            gate_weight_decay=0.0,
-            decouple_wd_groups=True,
-            adam_beta2=0.99,
-        )
-        by_name = {pg["group_name"]: pg for pg in opt.param_groups}
-        self.assertIn("trunk_decay", by_name)
-        self.assertIn("no_decay", by_name)
-        self.assertAlmostEqual(float(by_name["trunk_decay"]["weight_decay"]), 0.01, places=12)
-        self.assertAlmostEqual(float(by_name["no_decay"]["weight_decay"]), 0.0, places=12)
-        for pg in opt.param_groups:
-            self.assertEqual(tuple(pg["betas"]), (0.9, 0.99))
-        total_in_groups = sum(len(pg["params"]) for pg in opt.param_groups)
-        trainable_count = sum(1 for p in model.parameters() if p.requires_grad)
-        self.assertEqual(total_in_groups, trainable_count)
+    def test_decoupled_adamw_groups_across_u_dw_ray_u_ray2_and_transformer(self) -> None:
+        configs = [
+            (
+                GAMES["xiangqi"],
+                _mini_continual_cfg(
+                    arch="u_dw_ray", d_model=64, n_heads=4, depth=2,
+                    n_outer_override=1, d_inner_override=32, ffn_hidden_override=96,
+                    edge_dist_k=9, cond_mode="sc_ada", stem_mode="none",
+                    decouple_wd_groups=True, adam_beta2=0.99, weight_decay=0.01,
+                ),
+            ),
+            (
+                GAMES["othello4"],
+                _mini_continual_cfg(
+                    arch="u_ray2", d_model=64, n_heads=4, depth=2,
+                    cond_mode="sc_ada", stem_mode="none",
+                    decouple_wd_groups=True, adam_beta2=0.99, weight_decay=0.01,
+                ),
+            ),
+            (
+                GAMES["othello4"],
+                _mini_continual_cfg(
+                    arch="transformer", d_model=32, n_heads=4, depth=2,
+                    decouple_wd_groups=True, adam_beta2=0.99, weight_decay=0.01,
+                ),
+            ),
+        ]
+        for game, cfg in configs:
+            model, _, _ = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))
+            opt = _build_adamw_optimizer(
+                model,
+                lr=1e-3,
+                weight_decay=0.01,
+                gate_lr_mult=10.0,
+                gate_weight_decay=0.0,
+                decouple_wd_groups=True,
+                adam_beta2=0.99,
+            )
+            by_name = {pg["group_name"]: pg for pg in opt.param_groups}
+            self.assertIn("trunk_decay", by_name)
+            self.assertIn("no_decay", by_name)
+            self.assertAlmostEqual(float(by_name["trunk_decay"]["weight_decay"]), 0.01, places=12)
+            self.assertAlmostEqual(float(by_name["no_decay"]["weight_decay"]), 0.0, places=12)
+            for pg in opt.param_groups:
+                self.assertEqual(tuple(pg["betas"]), (0.9, 0.99))
 
-    def test_inv_sqrt_resume_horizon_expansion_and_cosine_migration_with_decouple_and_empty_states(self) -> None:
+            pid_to_group: dict[int, str] = {}
+            for pg in opt.param_groups:
+                for p in pg["params"]:
+                    pid_to_group[id(p)] = str(pg["group_name"])
+            self.assertEqual(len(pid_to_group), len({id(p) for p in model.parameters() if p.requires_grad}))
+
+            for name, p in model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                grp = pid_to_group[id(p)]
+                is_non_matrix_in_no_decay = (
+                    name.endswith(".freqs")
+                    or ".w_a." in name
+                    or ".w_gates." in name
+                    or "dwconv" in name
+                    or "dw_conv" in name
+                    or "cond_mod" in name
+                    or "cls_pool" in name
+                    or "norm" in name
+                    or "emb" in name
+                    or "rel_bias" in name
+                    or name.endswith(".bias")
+                    or name.startswith(("v_head", "sigma_head", "field_head", "place_head", "move_", "value_head"))
+                )
+                if is_non_matrix_in_no_decay:
+                    self.assertEqual(grp, "no_decay", f"{cfg.arch}: {name} (shape={tuple(p.shape)}) leaked into {grp}")
+                elif (
+                    (name.startswith("blocks.") or name.startswith("shared_block.") or name.startswith("outer_blocks."))
+                    and p.ndim == 2
+                    and any(
+                        tok in name for tok in (
+                            ".qkv.weight", ".proj.weight", ".w13.weight", ".w2.weight",
+                            ".down_proj.weight", ".up_proj.weight", ".v_proj.weight",
+                            ".out_gate.weight", ".o_proj.weight", ".ffn.0.weight", ".ffn.2.weight",
+                        )
+                    )
+                ):
+                    self.assertEqual(grp, "trunk_decay", f"{cfg.arch}: trunk Linear {name} missed trunk_decay (got {grp})")
+
+    def test_apply_continual_preset_zeros_fast_temp_and_horizon_not_bound_to_lr(self) -> None:
+        base = PBBVWConfig(
+            arch="transformer", d_model=32, n_heads=4, depth=2, compile_eval=False,
+            fast_move_temp_early=0.5, fast_move_temp_end=0.15, fast_move_temp_halflife=10.0,
+        )
+        apply_continual_selfplay_preset(base, "xiangqi")
+        self.assertEqual(float(base.fast_move_temp_early), 0.0)
+        self.assertEqual(float(base.fast_move_temp_end), 0.0)
+        self.assertEqual(float(base.fast_move_temp_halflife), 0.0)
+        self.assertAlmostEqual(float(base.tau_play_start), 0.25, places=6)
+        self.assertAlmostEqual(float(base.tau_play_end), 0.25, places=6)
+        self.assertIn(8, CompiledEvalWrapper._BUCKETS)
+
+        # inv_sqrt is horizon-free: lr_total_rounds < rounds must still run cleanly
+        g = GAMES["othello4"]
+        cfg = _mini_continual_cfg(lr_total_rounds=2, swa_scale=0)
+        res = train_gumbel_az(
+            g, cfg, seed=3, rounds=3, evals_per_round=64, train_steps_per_round=1, device=torch.device("cpu"),
+        )
+        self.assertEqual(res["completed_rounds"], 3)
+
+    def test_inv_sqrt_resume_migration_same_group_beta2_and_missing_buf_total(self) -> None:
         g = GAMES["othello4"]
         dev = torch.device("cpu")
         with tempfile.TemporaryDirectory() as td:
@@ -149,8 +236,7 @@ class ContinualOpenEndedTests(unittest.TestCase):
             )
             self.assertEqual(res2["completed_rounds"], 5)
 
-            # Migrate legacy finite cosine checkpoint (single WD group, rgsc=0, different swa_scale)
-            # into decoupled AdamW + inv_sqrt + rgsc=0.15 + elastic buffer resize
+            # 1) Migrate legacy finite cosine checkpoint (single WD group -> decoupled, empty sl["states"], non-wrapped buf)
             d2 = Path(td) / "mig"
             cos_cfg = _mini_continual_cfg(
                 lr_schedule="cosine",
@@ -158,9 +244,11 @@ class ContinualOpenEndedTests(unittest.TestCase):
                 lr_warmup_rounds=1,
                 replay_window_enabled=False,
                 replay_window_c=0.0,
-                root_buf_cap=48,
+                root_buf_cap=512,
                 tau_play_start=0.55,
                 tau_play_end=0.12,
+                fast_move_temp_early=0.5,
+                fast_move_temp_end=0.15,
                 swa_scale=2,
                 swa_start_round=1,
                 decouple_wd_groups=False,
@@ -171,10 +259,10 @@ class ContinualOpenEndedTests(unittest.TestCase):
                 g, cos_cfg, seed=13, rounds=2, evals_per_round=160, train_steps_per_round=1,
                 device=dev, save_dir=d2, arm_name="ot4_mig", resume=False, checkpoint_every=1,
             )
-            # Simulate a legacy checkpoint with empty slot["states"] and missing buffer total_rows_added
             res_pt = d2 / "othello4_ot4_mig_resume.pt"
             self.assertTrue(res_pt.is_file())
             ck = torch.load(res_pt, map_location="cpu", weights_only=False)
+            saved_sz = int(ck["buf"]["size"])
             ck["buf"].pop("total_rows_added", None)
             if ck.get("sp_slots"):
                 ck["sp_slots"][0]["states"] = []
@@ -184,9 +272,11 @@ class ContinualOpenEndedTests(unittest.TestCase):
                 lr_schedule="inv_sqrt",
                 lr_power_alpha=0.30,
                 lr_total_rounds=0,
-                root_buf_cap=64,
+                root_buf_cap=512,
                 tau_play_start=0.25,
                 tau_play_end=0.25,
+                fast_move_temp_early=0.0,
+                fast_move_temp_end=0.0,
                 allow_schedule_migration=True,
                 allow_buf_resize=True,
                 swa_scale=4,
@@ -203,7 +293,173 @@ class ContinualOpenEndedTests(unittest.TestCase):
             self.assertEqual(res_mig["completed_rounds"], 5)
             self.assertAlmostEqual(float(res_mig["last_tau_play"]), 0.25, places=6)
 
-    def test_cold_start_max_replay_per_round_gates_early_steps(self) -> None:
+            # Check non-wrapped exact buf.total_rows_added preservation without cum_evals//35 over-estimate
+            ck_after = torch.load(res_pt, map_location="cpu", weights_only=False)
+            self.assertLess(int(ck_after["buf"]["size"]), 512)
+            self.assertGreaterEqual(int(ck_after["buf"]["total_rows_added"]), saved_sz)
+
+            # 2) Same-group ungrouped migration where beta2 & weight_decay change must update optimizer param_groups
+            d3 = Path(td) / "same_grp"
+            same1 = _mini_continual_cfg(
+                lr_schedule="cosine", lr_total_rounds=2, decouple_wd_groups=False,
+                weight_decay=1e-4, adam_beta2=0.999, swa_scale=0, rgsc_prob=0.0,
+                replay_window_enabled=False, replay_window_c=0.0,
+            )
+            train_gumbel_az(
+                g, same1, seed=21, rounds=2, evals_per_round=128, train_steps_per_round=1,
+                device=dev, save_dir=d3, arm_name="sg", resume=False, checkpoint_every=1,
+            )
+            same2 = _mini_continual_cfg(
+                lr_schedule="inv_sqrt", lr_total_rounds=0, decouple_wd_groups=False,
+                weight_decay=0.01, adam_beta2=0.99, swa_scale=0, rgsc_prob=0.0,
+                replay_window_enabled=False, replay_window_c=0.0, replay_window_beta=0.5,
+                allow_schedule_migration=True,
+            )
+            train_gumbel_az(
+                g, same2, seed=21, rounds=3, evals_per_round=128, train_steps_per_round=1,
+                device=dev, save_dir=d3, arm_name="sg", resume=True, checkpoint_every=1,
+            )
+            ck_sg = torch.load(d3 / "othello4_sg_resume.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(tuple(ck_sg["optimizer"]["param_groups"][0]["betas"]), (0.9, 0.99))
+            self.assertAlmostEqual(float(ck_sg["optimizer"]["param_groups"][0]["weight_decay"]), 0.01, places=9)
+
+            # Same-beta2 ungrouped migration changing only weight_decay (0.01 -> 0.02) must also persist
+            same2_sameb_wd = _mini_continual_cfg(
+                lr_schedule="inv_sqrt", lr_total_rounds=0, decouple_wd_groups=False,
+                weight_decay=0.02, adam_beta2=0.99, swa_scale=0, rgsc_prob=0.0,
+                replay_window_enabled=False, replay_window_c=0.0, replay_window_beta=0.5,
+                allow_schedule_migration=True,
+            )
+            train_gumbel_az(
+                g, same2_sameb_wd, seed=21, rounds=4, evals_per_round=128, train_steps_per_round=1,
+                device=dev, save_dir=d3, arm_name="sg", resume=True, checkpoint_every=1,
+            )
+            ck_sg2 = torch.load(d3 / "othello4_sg_resume.pt", map_location="cpu", weights_only=False)
+            self.assertAlmostEqual(float(ck_sg2["optimizer"]["param_groups"][0]["weight_decay"]), 0.02, places=9)
+
+            # Changing inactive replay_window_beta while window is disabled (enabled=False, c=0.0) must NOT fail strict resume
+            strict_inactive_ok = _mini_continual_cfg(
+                lr_schedule="inv_sqrt", lr_total_rounds=0, decouple_wd_groups=False,
+                weight_decay=0.02, adam_beta2=0.99, swa_scale=0, rgsc_prob=0.0,
+                replay_window_enabled=False, replay_window_c=0.0, replay_window_beta=0.72,
+                allow_schedule_migration=False,
+            )
+            res_inact = train_gumbel_az(
+                g, strict_inactive_ok, seed=21, rounds=5, evals_per_round=128, train_steps_per_round=1,
+                device=dev, save_dir=d3, arm_name="sg", resume=True, checkpoint_every=1,
+            )
+            self.assertEqual(int(res_inact["completed_rounds"]), 5)
+
+            # 3) Strict resume must reject replay_window_r0 change when window IS active
+            strict_cfg = _mini_continual_cfg(replay_window_r0=0.90, swa_scale=0, allow_schedule_migration=False)
+            with self.assertRaises(ValueError):
+                train_gumbel_az(
+                    g, strict_cfg, seed=11, rounds=6, evals_per_round=160, train_steps_per_round=1,
+                    device=dev, save_dir=d1, arm_name="ot4_cont", resume=True,
+                )
+
+    def test_cli_legacy_tag_migration_resolves_legacy_resume_and_validates(self) -> None:
+        import scripts.run_xiangqi_scale as xq_cli
+
+        tiny_spec = dict(xq_cli.XQ_SPECS["XQ_b3c320"])
+        tiny_spec.update({
+            "d_model": 32, "n_heads": 4, "depth": 2,
+            "n_outer_override": 1, "d_inner_override": 16, "n_heads_override": 4, "ffn_hidden_override": 32,
+            "lr_warmup_rounds": 1,
+        })
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(xq_cli.XQ_SPECS, {"XQ_b3c320": tiny_spec}):
+            save_dir = Path(td)
+            base_ns = dict(
+                mode="train",
+                arm="XQ_b3c320",
+                save_dir=str(save_dir),
+                seed=17,
+                rounds=4,
+                lr_total_rounds=4,
+                stop_after_round=1,
+                evals_per_round=64,
+                train_steps=1,
+                eval_every=1,
+                checkpoint_every=1,
+                n_parallel_sp=2,
+                n_evals_full=2,
+                milestones="64",
+                continual=False,
+                lr_decay_rounds=8,
+                migrate_continual=False,
+                migrate_from=None,
+                external_restart_prob=0.0,
+                train_openings_file=str(REPO / "data" / "xiangqi_balanced_train.json"),
+                eval_openings_file=str(REPO / "data" / "xiangqi_balanced_eval_50.json"),
+                grad_checkpoint="off",
+                compile_eval="off",
+                compile_train="off",
+                actor_spool_dir=None,
+                max_model_lag=8,
+                root_buf_cap=128,
+                tau_schedule_evals=0,
+                device="cpu",
+            )
+            # Fail loudly when migrate_continual has no source resume on disk
+            with self.assertRaises(FileNotFoundError):
+                xq_cli.run_train(
+                    argparse.Namespace(**{**base_ns, "continual": True, "migrate_continual": True, "stop_after_round": 2}),
+                    torch.device("cpu"),
+                )
+            # Explicit external_restart_prob > 0 under --continual is allowed as an ablation override (warns, no crash)
+            ext_dir = save_dir / "ext_override"
+            ext_buf = io.StringIO()
+            with contextlib.redirect_stdout(ext_buf):
+                xq_cli.run_train(
+                    argparse.Namespace(**{**base_ns, "save_dir": str(ext_dir), "continual": True, "external_restart_prob": 0.5}),
+                    torch.device("cpu"),
+                )
+            self.assertIn("[WARN]", ext_buf.getvalue())
+            ext_meta = json.loads((ext_dir / "xiangqi_XQ_b3c320_r6b_cont_s17_meta.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(float(ext_meta["external_restart_prob"]), 0.5, places=6)
+
+            # Produce round-1 legacy _bal_s17 checkpoint + _e64 milestone
+            xq_cli.run_train(argparse.Namespace(**base_ns), torch.device("cpu"))
+            leg_res = save_dir / "xiangqi_XQ_b3c320_r6b_bal_s17_resume.pt"
+            self.assertTrue(leg_res.is_file())
+            self.assertTrue((save_dir / "xiangqi_XQ_b3c320_r6b_bal_s17_e64.pt").is_file())
+
+            # CLI --continual --migrate-continual resolves legacy _bal_s17_resume.pt, inherits e64, ignores older e32, r=1 -> r=2
+            xq_cli.run_train(
+                argparse.Namespace(**{**base_ns, "continual": True, "migrate_continual": True, "stop_after_round": 2, "milestones": "32,64,250000"}),
+                torch.device("cpu"),
+            )
+            new_cont_res = save_dir / "xiangqi_XQ_b3c320_r6b_cont_s17_resume.pt"
+            self.assertTrue(new_cont_res.is_file())
+            self.assertTrue((save_dir / "xiangqi_XQ_b3c320_r6b_cont_s17_e64.pt").is_file())
+            self.assertFalse((save_dir / "xiangqi_XQ_b3c320_r6b_cont_s17_e32.pt").exists())
+            ck_cont = torch.load(new_cont_res, map_location="cpu", weights_only=False)
+            self.assertEqual(int(ck_cont["round"]), 2)
+            self.assertEqual(ck_cont["lr_schedule"], "inv_sqrt")
+            self.assertEqual(tuple(ck_cont["optimizer"]["param_groups"][0]["betas"]), (0.9, 0.99))
+            self.assertGreaterEqual(int(ck_cont.get("migrated_at_evals", 0)), 64)
+
+            # 2nd strict resume (migrate_continual=False) r=2 -> r=3 must succeed cleanly without rewriting e32
+            xq_cli.run_train(
+                argparse.Namespace(**{**base_ns, "continual": True, "migrate_continual": False, "stop_after_round": 3, "milestones": "32,64,250000"}),
+                torch.device("cpu"),
+            )
+            ck_cont3 = torch.load(new_cont_res, map_location="cpu", weights_only=False)
+            self.assertEqual(int(ck_cont3["round"]), 3)
+            self.assertFalse((save_dir / "xiangqi_XQ_b3c320_r6b_cont_s17_e32.pt").exists())
+
+            # Standalone --migrate-from (without --migrate-continual) into a separate directory
+            standalone_dir = save_dir / "standalone_from"
+            xq_cli.run_train(
+                argparse.Namespace(**{**base_ns, "save_dir": str(standalone_dir), "continual": True, "migrate_continual": False, "migrate_from": str(leg_res), "stop_after_round": 2, "milestones": "32,64,250000"}),
+                torch.device("cpu"),
+            )
+            self.assertEqual(int(torch.load(standalone_dir / "xiangqi_XQ_b3c320_r6b_cont_s17_resume.pt", map_location="cpu", weights_only=False)["round"]), 2)
+
+    def test_cold_start_floor_gating_on_active_window(self) -> None:
+        # Exact floor arithmetic matches audit specification (W=742, B=512, cap=8 -> 11 steps <= 8.0x)
+        self.assertEqual(int((8.0 * 742.0) // 512.0), 11)
+
         g = GAMES["othello4"]
         dev = torch.device("cpu")
         with tempfile.TemporaryDirectory() as td:
@@ -213,17 +469,17 @@ class ContinualOpenEndedTests(unittest.TestCase):
                 max_replay_per_round=1.0,
                 swa_scale=0,
                 rgsc_prob=0.0,
+                replay_window_enabled=True,
+                replay_window_min=16,
             )
             res = train_gumbel_az(
                 g, cfg, seed=19, rounds=1, evals_per_round=160, train_steps_per_round=10,
                 device=dev, save_dir=Path(td), arm_name="ot4_cold", resume=False,
             )
-            # With max_replay_per_round=1.0 and << 640 root rows after round 1, steps are gated below 10
             self.assertLess(int(res["train_rows"]), 10 * 64)
             self.assertGreater(int(res["train_rows"]), 0)
 
     def test_katago_c1_window_legacy_power_law_and_elastic_resize(self) -> None:
-        # 1) KataGo C1-anchored power-law window
         c1_buf = RootReplayBuffer(
             64, 4, 4, window_enabled=True, window_r0=0.40, window_beta=0.72, window_min=8,
         )
@@ -239,18 +495,35 @@ class ContinualOpenEndedTests(unittest.TestCase):
         self.assertGreaterEqual(w20, 8)
         self.assertLess(w20, 20)
 
-        c1_buf.size = 40
-        c1_buf.total_rows_added = 40
-        self.assertGreater(c1_buf.active_window_size(), w20)
-
-        c1_buf.size = 64
-        c1_buf.total_rows_added = 1_000_000
-        self.assertEqual(c1_buf.active_window_size(), 64)
-
-        # 2) Legacy window wraparound slicing + elastic resize
-        buf = RootReplayBuffer(16, 4, 4, window_enabled=False, window_c=2.0, window_beta=0.5, window_min=4)
+        # Wraparound sampling + two_fold_disjoint=True under KataGo C1 mode (window_enabled=True)
+        wrap_c1 = RootReplayBuffer(16, 4, 4, window_enabled=True, window_r0=0.40, window_beta=0.72, window_min=8)
         rng = np.random.default_rng(7)
-        for batch_idx in range(3):  # adds 3*10=30 rows; cursor wraps to 14; newest 10 rows have traj_id >= 20
+        for batch_idx in range(3):
+            k = 10
+            tok = np.zeros((k, 4), dtype=np.uint8)
+            msk = np.ones((k, 4), dtype=bool)
+            pi = np.full((k, 4), 0.25, dtype=np.float32)
+            v = np.zeros((k,), dtype=np.float32)
+            fld = np.zeros((k, 4), dtype=np.uint8)
+            tids = np.arange(batch_idx * k, (batch_idx + 1) * k, dtype=np.int64)
+            wrap_c1.add_batch(tok, msk, pi, v, fld, traj_id=tids)
+        w_wrap = wrap_c1.active_window_size()
+        self.assertGreater(w_wrap, 8)
+        self.assertLessEqual(w_wrap, 16)
+        min_expected_tid = 30 - w_wrap
+        drawn_2f = wrap_c1.sample(8, rng, two_fold_disjoint=True)
+        self.assertTrue(bool(drawn_2f["folds_disjoint"]))
+        self.assertGreaterEqual(int(drawn_2f["traj_ids"].min()), min_expected_tid)
+
+        # Legacy constant window (window_enabled=False, window_c > 0, window_beta=0.0) must be accepted
+        const_buf = RootReplayBuffer(16, 4, 4, window_enabled=False, window_c=100.0, window_beta=0.0, window_min=4)
+        const_buf.size = 16
+        const_buf.total_rows_added = 64
+        self.assertEqual(const_buf.active_window_size(), 16)
+
+        # Legacy window wraparound slicing + elastic resize
+        buf = RootReplayBuffer(16, 4, 4, window_enabled=False, window_c=2.0, window_beta=0.5, window_min=4)
+        for batch_idx in range(3):
             k = 10
             tok = np.zeros((k, 4), dtype=np.uint8)
             msk = np.ones((k, 4), dtype=bool)
@@ -301,7 +574,7 @@ class ContinualOpenEndedTests(unittest.TestCase):
 
         def _all_draw_logits(tok: torch.Tensor, _msk: torch.Tensor) -> torch.Tensor:
             out = torch.zeros((tok.shape[0], 3), dtype=torch.float32)
-            out[:, 1] = 20.0  # p_D ~= 1.0, p_W - p_L = 0.0
+            out[:, 1] = 20.0
             return out
 
         eval_wrap = _OverrideWDLWrapper(base_m, _all_draw_logits)
@@ -310,7 +583,6 @@ class ContinualOpenEndedTests(unittest.TestCase):
         slots = [_new_sp_slot(st, 0)]
         emitted: list[dict] = []
 
-        # Run until at least one game terminates cleanly and emits root rows
         collect_gumbel_selfplay_batch(
             g, cfg, eval_wrap, dev, None, slots,
             target_evals=120, tau_play=0.25, tau_m=1.0, rng=rng,
@@ -319,16 +591,14 @@ class ContinualOpenEndedTests(unittest.TestCase):
         batches = [t["batch"] for t in emitted if t.get("batch") is not None]
         self.assertGreater(len(batches), 0)
         dps = np.concatenate([b["draw_probs"] for b in batches])
-        # First move root always sees draw_raw ~= 1.0 and vmix ~= 0.0:
-        # non-draw game -> ~0.50 (>0); draw game -> ~1.0 (uncapped at 0.50).
         self.assertTrue(np.all(dps >= 0.45), f"expected draw_probs >= 0.45 under mix50 WDL, got min={dps.min()}")
 
-    def test_wdl_balanced_opening_avoids_draw_sink_and_charges_evals(self) -> None:
+    def test_wdl_balanced_opening_continuous_and_initial_slot_eval_billing(self) -> None:
         g = GAMES["othello4"]
         dev = torch.device("cpu")
         cfg = _mini_continual_cfg(
             value_bins=3,
-            n_parallel_sp=1,
+            n_parallel_sp=2,
             n_evals_full=2,
             n_evals_fast=1,
             p_full_search=1.0,
@@ -341,24 +611,30 @@ class ContinualOpenEndedTests(unittest.TestCase):
             balanced_opening_temp=0.02,
             balanced_opening_eps=0.0,
             rgsc_prob=0.0,
+            swa_scale=0,
         )
         base_m, _, _ = _build_gumbel_model_and_eval(g, cfg, dev)
 
         st0 = g.initial_state()
         legal0 = g.legal_actions(st0)
-        dead_draw_tok = torch.from_numpy(g.encode_tokens(g.step(st0, int(legal0[0]))).copy())
+        high_v_sharp_tok = torch.from_numpy(g.encode_tokens(g.step(st0, int(legal0[0]))).copy())
 
-        def _avoid_dead_draw_logits(tok: torch.Tensor, _msk: torch.Tensor) -> torch.Tensor:
+        # Candidate 0 has |V| ~ 0.36, p_D ~ 0.0 -> cost = 0.36
+        # Others have |V| ~ 0.30, p_D ~ 0.50 -> cost = 0.45
+        # Continuous objective must prefer cost=0.36 (NOT zero it out at |V|>0.35!)
+        def _sharp_logits(tok: torch.Tensor, _msk: torch.Tensor) -> torch.Tensor:
             out = torch.empty((tok.shape[0], 3), dtype=torch.float32)
             for idx in range(tok.shape[0]):
-                if torch.equal(tok[idx].cpu(), dead_draw_tok):
-                    out[idx] = torch.tensor([0.0, 12.0, 0.0])  # V=0, p_D~=1 -> dead draw sink
+                if torch.equal(tok[idx].cpu(), high_v_sharp_tok):
+                    p_l, p_d, p_w = 0.68, 0.0001, 0.3199  # |V|=0.3601, cost~0.3601
                 else:
-                    out[idx] = torch.tensor([1.4, -2.5, 1.5])  # |V|~0.05, p_D~=0.02 -> healthy balanced
+                    p_l, p_d, p_w = 0.10, 0.50, 0.40     # |V|=0.30, p_D=0.50, cost=0.45
+                out[idx] = torch.log(torch.tensor([p_l, p_d, p_w]))
             return out
 
-        eval_wrap = _OverrideWDLWrapper(base_m, _avoid_dead_draw_logits)
+        eval_wrap = _OverrideWDLWrapper(base_m, _sharp_logits)
         rng = np.random.default_rng(101)
+        picked_sharp = 0
         for _ in range(15):
             st_picked, ply, ev = _select_wdl_balanced_opening(
                 g,
@@ -369,42 +645,60 @@ class ContinualOpenEndedTests(unittest.TestCase):
                 box_margin=0,
                 n_candidates=4,
                 draw_penalty=0.30,
-                temp=0.02,
+                temp=0.005,
                 eps=0.0,
                 rng=rng,
             )
             self.assertEqual(ply, 1)
             self.assertGreaterEqual(ev, 2)
-            self.assertFalse(
-                np.array_equal(g.encode_tokens(st_picked), dead_draw_tok.numpy()),
-                "WDL balanced opening picked the dead-draw V=0, p_D=1 sink instead of avoiding high p_D",
+            if np.array_equal(g.encode_tokens(st_picked), high_v_sharp_tok.numpy()):
+                picked_sharp += 1
+        self.assertEqual(picked_sharp, 15, "Continuous WDL cost must not drop |V|=0.36 candidate when its cost is lowest")
+
+        # Initial train_gumbel_az slot spawn uses balanced opening and charges init evals to round 1
+        with mock.patch("minimax_flow.pb_bvw._select_wdl_balanced_opening", wraps=_select_wdl_balanced_opening) as open_spy:
+            res = train_gumbel_az(
+                g, cfg, seed=77, rounds=1, evals_per_round=64, train_steps_per_round=1, device=dev,
             )
+            self.assertGreaterEqual(open_spy.call_count, 2)
+            self.assertGreaterEqual(int(res["cum_nn_evals"]), 64)
 
-        # Verify collect_gumbel_selfplay_batch invokes _spawn_gumbel_sp_slot with eval_model & charges open_ev
-        slots = [_new_sp_slot(st0, 0)]
-        emitted: list[dict] = []
-        with mock.patch(
-            "minimax_flow.pb_bvw._select_wdl_balanced_opening", wraps=_select_wdl_balanced_opening,
-        ) as open_spy:
-            st = collect_gumbel_selfplay_batch(
-                g, cfg, eval_wrap, dev, None, slots,
-                target_evals=120, tau_play=0.25, tau_m=1.0, rng=rng,
-                emit_trajectory=emitted.append,
+        # Fallback random_opening_prob must NOT inflate when eval_model is None
+        r_hits = 0
+        rng_fb = np.random.default_rng(9)
+        for _ in range(400):
+            sl, _, _ = _spawn_gumbel_sp_slot(
+                g, balanced_opening_prob=0.35, random_opening_prob=0.15,
+                random_opening_max_plies=1, eval_model=None, rng=rng_fb,
             )
-            self.assertGreaterEqual(open_spy.call_count, 1)
-            self.assertGreaterEqual(int(st["evals"]), 120)
-            self.assertGreaterEqual(int(st["root_evals"]), int(open_spy.call_count) * 2)
+            if int(sl["start_ply"]) > 0:
+                r_hits += 1
+        self.assertLess(r_hits, 95, f"expected ~15% random openings (<=95/400), got {r_hits}/400")
 
-    def test_regret_state_pool_age_eviction_and_legacy_load(self) -> None:
-        pool = RegretStatePool(max_size=8, max_age_adds=10)
-        for i in range(8):
-            pool.add(f"old_{i}", i, 10.0)
-        for j in range(12):  # advances _seq well past max_age_adds=10 for old_0..old_7
-            pool.add(f"new_{j}", j, 1.0)
-        states_kept = {e[0] for e in pool._entries}
-        self.assertTrue(any(str(s).startswith("new_") for s in states_kept))
+    def test_regret_state_pool_excludes_expired_entries_on_sample(self) -> None:
+        pool = RegretStatePool(max_size=16, max_age_adds=16)
+        pool.add("expired_boss", 1, 1000.0)
+        for j in range(17):  # _seq advances 1 -> 18, age of expired_boss is 17 > 16
+            pool.add(f"fresh_{j}", j, 1.0)
+        rng = np.random.default_rng(0)
+        for _ in range(50):
+            st, _ = pool.sample(rng)
+            self.assertNotEqual(st, "expired_boss", "RegretStatePool.sample drew an expired entry")
 
-        # Backward compatibility with legacy 3-tuple state_dict entries
+        legacy_sd = {"entries": [("leg_s", 3, 2.5)], "cursor": 0, "max_age_adds": 1}
+        pool_exp = RegretStatePool(max_size=16, max_age_adds=1)
+        pool_exp.load_state_dict({"entries": [("leg_s", 3, 2.5, 0)], "cursor": 0, "seq": 10})
+        self.assertEqual(pool_exp.valid_count(), 0)
+        with self.assertRaises(ValueError):
+            pool_exp.sample(rng)
+
+        # _spawn_gumbel_sp_slot must ignore expired RGSC pool and fall back cleanly
+        sl_fb, _, used_rgsc_fb = _spawn_gumbel_sp_slot(
+            GAMES["othello4"], rgsc_pool=pool_exp, rgsc_prob=1.0, allow_rgsc=True, rng=rng,
+        )
+        self.assertFalse(used_rgsc_fb)
+        self.assertEqual(int(sl_fb["start_ply"]), 0)
+
         legacy_sd = {"entries": [("leg_s", 3, 2.5)], "cursor": 0}
         pool.load_state_dict(legacy_sd)
         self.assertEqual(len(pool), 1)
@@ -435,11 +729,8 @@ class ContinualOpenEndedTests(unittest.TestCase):
 
         if "gomoku15_multirule" in GAMES:
             g_mr = GAMES["gomoku15_multirule"]
-            try:
-                seen_rules = {g_mr.state_rule(g_mr.sample_initial_state(rng)) for _ in range(30)}
-                self.assertEqual(seen_rules, {0, 1, 2})
-            except RuntimeError:
-                pass
+            seen_rules = {g_mr.state_rule(g_mr.sample_initial_state(rng)) for _ in range(30)}
+            self.assertEqual(seen_rules, {0, 1, 2})
 
     def test_actor_worker_rgsc_tau_default_and_evaluator_daemon_continual(self) -> None:
         g = GAMES["othello4"]
