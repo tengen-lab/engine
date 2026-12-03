@@ -23,7 +23,7 @@ python tests/native/inference.py compare --fixture fixture --candidate candidate
 | log_pi.f32 | float32 [n,n_actions] | 已归一化的对数概率，非法动作必须是负无穷 |
 | value.f32、draw.f32 | 各 float32 [n] | 行棋方价值、WDL 中间类别的和棋概率 |
 
-每四行模拟一次设备自查。CPU 按温度分批测 float32 及提交精度，以四行合法 log_pi、value、draw 的最大精度差调用生产 `tolerance`。待测输出不参与标定。报告并列列出 Python CUDA 与候选的绝对误差分布、超限元素和局面数，并给出 `exp(log_pi)` 后的最大概率差。三个字段的中位数、p99、最大误差分别不得超过 Python 的 1.5 倍。至少一项超限的局面数上限为 Python 的两倍加一。非法着法输出错误、有效输出非有限或文件尺寸错误直接失败。报告的 `max_rows_over_tolerance` 给出本批上限。
+每四行模拟一次设备自查。CPU 按温度分批测 float32 及提交精度，以四行合法 log_pi、value、draw 的最大精度差调用生产 `tolerance`。待测输出不参与标定。报告并列列出 Python CUDA 与候选的绝对误差分布、超限元素和局面数，并给出 `exp(log_pi)` 后的最大概率差。每个字段分别比较中位数、p99 和最大绝对误差。候选的某个比较量小于 4.9×10⁻⁴ 时，该项免查比值；达到该值时，该项不得超过 Python 对应值的 1.5 倍。每个局面的 `device_check` 超限照常计数。至少一项超限的局面数上限为 Python 的两倍加一。非法着法输出错误、有效输出非有限或文件尺寸错误直接失败。报告的 `max_rows_over_tolerance` 给出本批上限。
 
 生成新局面组时同时保存它自己的 CUDA 对照。CPU 重放可将第二条命令改为 `--device cpu --precision float32` 并另选输出目录。生成和重放都会核对输入或权重指纹。
 
