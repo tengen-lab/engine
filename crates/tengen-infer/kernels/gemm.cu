@@ -25,7 +25,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm(F *out, F *a, F *w, F *bi
 #include <mma.h>
 #include <math_constants.h>
 using namespace nvcuda;
-extern "C" __global__ void tiled_attention(float *y, const float *qkv, int n, int seq, int d,
+extern "C" __global__ void tiled_attention(half *y, const half *qkv, int n, int seq, int d,
                                            int heads) {
     // A block handles 16 queries of one head. The current Xiangqi models have 32 channels per head.
     constexpr int L = 112, D = 32;
@@ -36,12 +36,12 @@ extern "C" __global__ void tiled_attention(float *y, const float *qkv, int n, in
     int end = (seq + 15) / 16 * 16, offset = b * seq * 3 * d + h * D;
     for (int i = tid; i < end * D; i += blockDim.x) {
         int row = i / D, j = i % D;
-        k[row][j] = __float2half_rn(row < seq ? qkv[offset + row * 3 * d + d + j] : 0);
-        v[row][j] = __float2half_rn(row < seq ? qkv[offset + row * 3 * d + 2 * d + j] : 0);
+        k[row][j] = (row < seq ? qkv[offset + row * 3 * d + d + j] : __float2half_rn(0));
+        v[row][j] = (row < seq ? qkv[offset + row * 3 * d + 2 * d + j] : __float2half_rn(0));
     }
     for (int i = tid; i < 16 * D; i += blockDim.x) {
         int row = begin + i / D, j = i % D;
-        q[i / D][j] = __float2half_rn(row < seq ? qkv[offset + row * 3 * d + j] : 0);
+        q[i / D][j] = (row < seq ? qkv[offset + row * 3 * d + j] : __float2half_rn(0));
     }
     __syncthreads();
     for (int t = warp * 16; t < end; t += blockDim.x / 32 * 16) {
@@ -101,6 +101,6 @@ extern "C" __global__ void tiled_attention(float *y, const float *qkv, int n, in
         int row = begin + i / D;
         if (row < seq)
             y[(b * seq + row) * d + h * D + i % D] =
-                __half2float(__float2half_rn(result[i / D][i % D]));
+                __float2half_rn(result[i / D][i % D]);
     }
 }

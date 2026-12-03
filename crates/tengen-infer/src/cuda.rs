@@ -25,33 +25,27 @@ impl DeviceWeights {
 }
 
 struct Scratch {
-    // One allocation is divided into live activation slots and the two GEMM conversion buffers.
+    // Nonoverlapping activation lifetimes reuse the same device storage.
     _buffer: Buffer,
     capacity: usize,
     slots: Vec<u64>,
-    pack: u64,
-    product: u64,
     tokens: u64,
     legal: u64,
 }
 impl Scratch {
-    fn new(ctx: &Arc<ContextHandle>, m: &Model, capacity: usize) -> Result<Self> {
+    fn new(ctx: &Arc<ContextHandle>, m: &Model, half: &[bool], capacity: usize) -> Result<Self> {
         let mut bytes = 0;
         let mut reserve = |size: usize| {
             let start = bytes;
             bytes += (size * capacity).next_multiple_of(256);
             start as u64
         };
-        let offsets: Vec<_> = m.sizes.iter().map(|&s| reserve(s * 4)).collect();
-        let linear = m.nodes.iter().filter(|n| matches!(n.op, Op::Linear { .. }));
-        let packed_size = linear
-            .clone()
-            .map(|n| n.rows * m.nodes[n.inputs[0]].cols)
-            .max()
-            .unwrap();
-        let product_size = linear.map(|n| n.rows * n.cols).max().unwrap();
-        let pack = reserve(packed_size * 2);
-        let product = reserve(product_size * 2);
+        let mut sizes = vec![0; m.sizes.len()];
+        for (i, node) in m.nodes.iter().enumerate() {
+            let bytes = node.rows * node.cols * if half[i] { 2 } else { 4 };
+            sizes[m.slots[i]] = sizes[m.slots[i]].max(bytes);
+        }
+        let offsets: Vec<_> = sizes.into_iter().map(&mut reserve).collect();
         let tokens = reserve(N_CELLS);
         let legal = reserve(N_ACTIONS);
         let buffer = ctx.allocate(bytes)?;
@@ -60,8 +54,6 @@ impl Scratch {
             _buffer: buffer,
             capacity,
             slots: offsets.into_iter().map(|o| base + o).collect(),
-            pack: base + pack,
-            product: base + product,
             tokens: base + tokens,
             legal: base + legal,
         })
@@ -72,6 +64,7 @@ pub(crate) struct Cuda {
     ctx: Arc<ContextHandle>,
     model: Model,
     weights: DeviceWeights,
+    half: Vec<bool>,
     moves: Buffer,
     kernels: HashMap<&'static str, *mut c_void>,
     scratch: Option<Scratch>,
@@ -94,8 +87,6 @@ impl Cuda {
         for name in [
             "embed",
             "rms",
-            "pack",
-            "unpack",
             "narrow_linear",
             "slice_rows",
             "residual",
@@ -131,11 +122,31 @@ impl Cuda {
             .collect();
         let moves = ctx.allocate(2 * indices.len())?;
         ctx.upload(moves.ptr, &indices)?;
+        let mut linear_only = vec![true; model.nodes.len()];
+        for node in &model.nodes {
+            if !matches!(node.op, Op::Linear { .. }) {
+                for &input in &node.inputs {
+                    linear_only[input] = false;
+                }
+            }
+        }
+        let mut half = Vec::with_capacity(model.nodes.len());
+        for (i, node) in model.nodes.iter().enumerate() {
+            // Fold the input cast of linear layers into the producer, preserving FP32 outer residuals.
+            half.push(match node.op {
+                Op::Norm { low, .. } => low || linear_only[i],
+                Op::Slice { .. } => half[node.inputs[0]] || linear_only[i],
+                Op::Residual { low, .. } => low,
+                Op::Embed { .. } | Op::Pool | Op::Policy => false,
+                _ => i != model.wdl,
+            });
+        }
         drop(bound);
         Ok(Self {
             ctx,
             model,
             weights,
+            half,
             moves,
             kernels,
             scratch: None,
@@ -176,25 +187,22 @@ impl Cuda {
                     launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),n,r,c)
                 }
                 Op::Norm { gain, low } => {
-                    launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low)
+                    launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low,self.half[i])
                 }
                 Op::Linear { w, bias } => {
                     let k = src(0).cols;
                     if c % 8 != 0 || k % 8 != 0 {
-                        launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k);
+                        launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k,self.half[i]);
                     } else {
-                        let count = rows * k;
-                        launch!("pack",grid(count,256),THREADS,0;s.pack,inp(0),count);
                         if ctx.sm >= 75 {
-                            launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;s.product,s.pack,h(w),bias.map_or(0,h),rows,c,k);
+                            launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         } else {
-                            launch!("simt",[rows.div_ceil(16) as u32,c.div_ceil(16) as u32,1],[16,16,1],0;s.product,s.pack,h(w),bias.map_or(0,h),rows,c,k);
+                            launch!("simt",[rows.div_ceil(16) as u32,c.div_ceil(16) as u32,1],[16,16,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         }
-                        launch!("unpack",g,THREADS,0;out,s.product,len);
                     }
                 }
                 Op::Slice { start } => {
-                    launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start)
+                    launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start,self.half[node.inputs[0]],self.half[i])
                 }
                 Op::Residual {
                     start,
@@ -276,7 +284,12 @@ impl Inference for Cuda {
             let n = (batch.n - start).min(256);
             if self.scratch.as_ref().is_none_or(|s| s.capacity < n) {
                 drop(self.scratch.take());
-                self.scratch = Some(Scratch::new(&self.ctx, &self.model, n.next_power_of_two())?);
+                self.scratch = Some(Scratch::new(
+                    &self.ctx,
+                    &self.model,
+                    &self.half,
+                    n.next_power_of_two(),
+                )?);
             }
             let end = start + n;
             let out = self.forward(

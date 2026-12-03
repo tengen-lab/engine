@@ -12,6 +12,13 @@ __device__ inline float warp_sum(float v) {
         v += __shfl_down_sync(0xffffffff, v, s);
     return __shfl_sync(0xffffffff, v, 0);
 }
+__device__ inline float read_value(const void *p, int i, bool fp16) {
+    return fp16 ? __half2float(static_cast<const half *>(p)[i]) : static_cast<const float *>(p)[i];
+}
+__device__ inline void write_value(void *p, int i, float v, bool fp16) {
+    if (fp16) static_cast<half *>(p)[i] = __float2half_rn(v);
+    else static_cast<float *>(p)[i] = v;
+}
 KERNEL void embed(float *y, const unsigned char *tokens, const float *table, const float *pos,
                   int n, int rows, int d) {
     int i = index1();
@@ -21,82 +28,72 @@ KERNEL void embed(float *y, const unsigned char *tokens, const float *table, con
     y[i] = pos[row * d + ch] +
            ((row >= 1 && row <= 90) ? table[tokens[(i / d / rows) * 90 + row - 1] * d + ch] : 0);
 }
-KERNEL void rms(float *y, const float *x, const float *w, int rows, int d, int half_input) {
+KERNEL void rms(void *y, const void *x, const float *w, int rows, int d, int half_input, int half_output) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= rows)
         return;
     float sum = 0;
     for (int j = threadIdx.x; j < d; j += 32) {
-        float v = x[row * d + j];
+        float v = read_value(x, row * d + j, half_input);
         sum += v * v;
     }
     float inv = rsqrtf(warp_sum(sum) / d + 1.e-6f);
     for (int j = threadIdx.x; j < d; j += 32) {
-        float z = x[row * d + j] * inv;
-        y[row * d + j] = half_input ? low(low(z) * low(w[j])) : z * w[j];
+        float z = read_value(x, row * d + j, half_input) * inv;
+        write_value(y,row*d+j,half_input ? low(z)*low(w[j]) : z*w[j],half_output);
     }
 }
-KERNEL void pack(half *y, const float *x, int len) {
-    int i = index1();
-    if (i < len)
-        y[i] = __float2half_rn(x[i]);
-}
-KERNEL void unpack(float *y, const half *x, int len) {
-    int i = index1();
-    if (i < len)
-        y[i] = __half2float(x[i]);
-}
-KERNEL void narrow_linear(float *y, const float *x, const half *w, const float *bias, int m, int n,
-                          int k) {
+KERNEL void narrow_linear(void *y, const half *x, const half *w, const float *bias, int m, int n,
+                          int k, int half_output) {
     int row = blockIdx.x, col = blockIdx.y * blockDim.y + threadIdx.y;
     if (row >= m || col >= n)
         return;
     float v = 0;
     for (int j = threadIdx.x; j < k; j += 32)
-        v = fmaf(low(x[row * k + j]), __half2float(w[col * k + j]), v);
+        v = fmaf(__half2float(x[row * k + j]), __half2float(w[col * k + j]), v);
     v = warp_sum(v);
     if (threadIdx.x == 0)
-        y[row * n + col] = low(v + (bias ? low(bias[col]) : 0));
+        write_value(y,row*n+col,low(v + (bias ? low(bias[col]) : 0)),half_output);
 }
-KERNEL void slice_rows(float *y, const float *x, int len, int inrows, int outrows, int c,
-                       int start) {
+KERNEL void slice_rows(void *y, const void *x, int len, int inrows, int outrows, int c,
+                       int start,int half_input,int half_output) {
     int i = index1();
     if (i < len)
-        y[i] = x[(i / (outrows * c) * inrows + start) * c + i % (outrows * c)];
+        write_value(y,i,read_value(x,(i/(outrows*c)*inrows+start)*c+i%(outrows*c),half_input),half_output);
 }
-KERNEL void residual(float *y, const float *x, const float *delta, const float *ctl, int len,
+KERNEL void residual(void *y, const void *x, const half *delta, const half *ctl, int len,
                      int rows, int c, int start, int span, int fp16) {
     int i = index1();
     if (i >= len)
         return;
     int row = i / c % rows, b = i / c / rows;
-    float v = x[i];
+    float v = read_value(x,i,fp16);
     if (row >= start && row < start + span) {
         float z = delta[(b * span + row - start) * c + i % c];
         if (ctl)
-            z = low(low(1 + ctl[(b * 3 + 2) * c + i % c]) * z);
+            z = low(low(1.f + __half2float(ctl[(b * 3 + 2) * c + i % c])) * z);
         v += z;
     }
-    y[i] = fp16 ? low(v) : v;
+    write_value(y,i,v,fp16);
 }
-KERNEL void modulate(float *y, const float *x, const float *ctl, int len, int rows, int c) {
+KERNEL void modulate(half *y, const float *x, const half *ctl, int len, int rows, int c) {
     int i = index1();
     if (i >= len)
         return;
     int j = (i / c / rows) * 3 * c + i % c;
-    y[i] = x[i] * low(1 + ctl[j]) + ctl[j + c];
+    y[i] = __float2half_rn(x[i] * low(1.f + __half2float(ctl[j])) + __half2float(ctl[j+c]));
 }
-KERNEL void activation(float *y, const float *x, int len, int c, int gate) {
+KERNEL void activation(half *y, const half *x, int len, int c, int gate) {
     int i = index1();
     if (i >= len)
         return;
     if (gate) {
         int j = (i / c) * 2 * c + i % c;
-        y[i] = low(low(siluf(x[j])) * x[j + c]);
+        y[i] = __float2half_rn(low(siluf(x[j])) * __half2float(x[j + c]));
     } else
-        y[i] = low(siluf(x[i]));
+        y[i] = __float2half_rn(siluf(x[i]));
 }
-KERNEL void rope(float *y, const float *x, const float *gain_q, const float *gain_k,
+KERNEL void rope(half *y, const half *x, const float *gain_q, const float *gain_k,
                  const float *angles, int rows, int seq, int d, int heads) {
     int hrow = blockIdx.x * blockDim.y + threadIdx.y;
     if (hrow >= rows * heads)
@@ -121,7 +118,7 @@ KERNEL void rope(float *y, const float *x, const float *gain_q, const float *gai
     y[base + d + j] = k;
     y[base + 2 * d + j] = x[base + 2 * d + j];
 }
-KERNEL void attention(float *y, const float *x, int n, int seq, int d, int heads) {
+KERNEL void attention(half *y, const half *x, int n, int seq, int d, int heads) {
     // One block stages the keys and values of one head for all its queries.
     extern __shared__ float kv[];
     int b = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, warp = threadIdx.y;
@@ -144,7 +141,7 @@ KERNEL void attention(float *y, const float *x, int n, int seq, int d, int heads
         y[(b * seq + row) * d + h * dh + lane] = low(acc / den);
     }
 }
-KERNEL void depthwise(float *y, const float *att, const float *qkv, const float *w, int len, int s,
+KERNEL void depthwise(half *y, const half *att, const half *qkv, const float *w, int len, int s,
                       int d) {
     int i = index1();
     if (i >= len)
@@ -164,7 +161,7 @@ KERNEL void depthwise(float *y, const float *att, const float *qkv, const float 
     }
     y[i] = v;
 }
-KERNEL void ray(float *y, const float *v, const float *gate, const float *decay, int len, int d,
+KERNEL void ray(half *y, const half *v, const half *gate, const half *decay, int len, int d,
                 int groups) {
     int i = index1();
     if (i >= len)
@@ -177,7 +174,7 @@ KERNEL void ray(float *y, const float *v, const float *gate, const float *decay,
     while (unsigned(r) < 10 && unsigned(c) < 9) {
         int prev = (b * 90 + r * 9 + c);
         sum = fmaf(factor, v[prev * d + ch], sum);
-        factor *= 1.f / (1.f + expf(-decay[prev * 8 * groups + group]));
+        factor *= 1.f / (1.f + expf(-__half2float(decay[prev * 8 * groups + group])));
         r -= dr[dir];
         c -= dc[dir];
     }
@@ -196,7 +193,7 @@ KERNEL void pool(float *y, const float *cells, int len, int d) {
     }
     y[i] = i / d % 2 ? mx : sum / 90.f;
 }
-KERNEL void policy(float *y, const float *q, const float *k, const unsigned char *legal,
+KERNEL void policy(float *y, const half *q, const half *k, const unsigned char *legal,
                    const unsigned short *moves, int n, int actions, int d) {
     int i = blockIdx.x * blockDim.y + threadIdx.y;
     if (i >= n * actions)
