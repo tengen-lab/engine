@@ -73,6 +73,27 @@ const start = (name, key, extra = []) => {
 const detail = async () => (await req("/api/v1/admin/state", { cookie: admin.cookie })).d;
 const runRow = async () => (await detail()).runs.find((r) => r.id === run.id);
 const until = async (what, f, sec = 180, interval = 1500) => { const e = Date.now() + sec * 1000; while (Date.now() < e) { const v = await f(); if (v) { log("reached:", what); return v; } await sleep(interval); } log("FAIL timeout:", what); process.exitCode = 1; for (const n of ["alice", "bob"]) try { console.log("--", n, "\n" + readFileSync(DIR + "/" + n + ".log", "utf8").split("\n").slice(-12).join("\n")); } catch {} throw new Error("timeout " + what); };
+async function exportTelemetry(firstRound) {
+  const exported = (await req("/api/v1/admin/runs/"+run.id+"/telemetry?from="+firstRound+"&to="+(firstRound+9)+"&format=json",{cookie:admin.cookie})).d;
+  ok(exported.rounds.length===10,"ten rounds exported");
+  writeFileSync(join(DIR,"telemetry.json"),JSON.stringify(exported,null,2));
+  const first=exported.rounds[0].learner.timings;
+  ok(first.load_model>0 && first.self_check>0,"first learning session measured model setup and verifier self-check");
+  for (const row of exported.rounds) {
+    const t=row.learner.timings;
+    const v=Object.values(t.verify).reduce((a,b)=>a+(b??0),0);
+    const transfer=["download","decompress","compress","upload_grant","upload"].reduce((a,k)=>a+(t[k]??0),0);
+    const stages=["load_model","compile","run","train","self_check","publish"].reduce((a,k)=>a+(t[k]??0),0)+v+transfer+t.other;
+    ok(Math.abs(stages-t.total)<=0.05*t.total,"timings balance for round "+row.round);
+    log("telemetry_round",JSON.stringify({round:row.round,total:t.total,verify:row.phases.verify,train:row.phases.train,transfer:row.phases.transfer,other:row.phases.other,
+        before:row.phases.wait,actor_nodes:row.actors.length,bytes:Buffer.byteLength(JSON.stringify({learner:row.learner,actors:row.actors}))}));
+  }
+  const csv=await req("/api/v1/admin/runs/"+run.id+"/telemetry?from="+firstRound+"&to="+(firstRound+9)+"&format=csv",{cookie:admin.cookie});
+  ok(csv.s===200 && csv.d.split("\n").length===12,"CSV export has ten rows");
+  writeFileSync(join(DIR,"telemetry.csv"),csv.d);
+  const tasks=(await req("/api/v1/admin/telemetry/tasks?run="+run.id+"&kind=self_play_batch",{cookie:admin.cookie})).d.tasks;
+  ok(tasks.some(t=>t.status==="completed" && t.timings?.run>0 && t.versions?.engine_commit),"actor task timings and versions exported");
+}
 if (process.env.IMPORT_DIR) {
   const sourceDir=process.env.IMPORT_DIR;
   const history=JSON.parse(readFileSync(join(sourceDir,"import-spec.json"),"utf8"));
@@ -111,6 +132,7 @@ if (process.env.IMPORT_DIR) {
   ok(metrics.length===10 && metrics.some(m=>m.samples_trained>0),"ten new metrics with verified training");
   log("imported",history.round,"finished",(await runRow()).current_round,"trained",metrics.reduce((a,m)=>a+m.samples_trained,0));
   await checkShards(run.id);
+  await exportTelemetry(history.round+1);
   process.exit();
 }
 let a = start("alice", ak);
@@ -170,25 +192,7 @@ a.kill("SIGINT"); b.kill("SIGINT");
 await until("both clients exit cleanly", async () => a.exitCode === 0 && b.exitCode === 0, 30, 250);
 ok(noExecutors(children), "no orphan executor after kill, restart and Ctrl+C");
 await checkShards(run.id);
-const exported = (await req("/api/v1/admin/runs/"+run.id+"/telemetry?from=1&to=10&format=json",{cookie:admin.cookie})).d;
-ok(exported.rounds.length===10,"ten rounds exported");
-writeFileSync(join(DIR,"telemetry.json"),JSON.stringify(exported,null,2));
-const first=exported.rounds[0].learner.timings;
-ok(first.load_model>0 && first.self_check>0,"bootstrap measured model setup and verifier self-check");
-for (const row of exported.rounds) {
-  const t=row.learner.timings;
-  const v=Object.values(t.verify).reduce((a,b)=>a+(b??0),0);
-  const transfer=["download","decompress","compress","upload_grant","upload"].reduce((a,k)=>a+(t[k]??0),0);
-  const stages=["load_model","compile","run","train","self_check","publish"].reduce((a,k)=>a+(t[k]??0),0)+v+transfer+t.other;
-  ok(Math.abs(stages-t.total)<=0.05*t.total,"timings balance for round "+row.round);
-  log("telemetry_round",JSON.stringify({round:row.round,total:t.total,verify:row.phases.verify,train:row.phases.train,transfer:row.phases.transfer,other:row.phases.other,
-      before:row.phases.wait,actor_nodes:row.actors.length,bytes:Buffer.byteLength(JSON.stringify({learner:row.learner,actors:row.actors}))}));
-}
-const csv=await req("/api/v1/admin/runs/"+run.id+"/telemetry?from=1&to=10&format=csv",{cookie:admin.cookie});
-ok(csv.s===200 && csv.d.split("\n").length===12,"CSV export has ten rows");
-writeFileSync(join(DIR,"telemetry.csv"),csv.d);
-const tasks=(await req("/api/v1/admin/telemetry/tasks?run="+run.id+"&kind=self_play_batch",{cookie:admin.cookie})).d.tasks;
-ok(tasks.some(t=>t.status==="completed" && t.timings?.run>0 && t.versions?.engine_commit),"actor task timings and versions exported");
+await exportTelemetry(1);
 
 r = await runRow(); log("final round", r.current_round, "epoch", r.epoch);
 // Keep four independent contributors active on the same open-ended line.
