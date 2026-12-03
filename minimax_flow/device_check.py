@@ -17,9 +17,12 @@ _current = ContextVar("root_diagnostics", default=None)
 
 
 class DeviceCheckFailed(ValueError):
-    def __init__(self, reason, rows):
+    def __init__(self, reason, rows, cfg):
         super().__init__(reason)
         self.rows = rows
+        self.network = dict(
+            d_model=cfg.d_model, depth=cfg.depth, value_bins=cfg.value_bins
+        )
 
     def save(self, logs, task, weights):
         logs = Path(logs)
@@ -31,6 +34,9 @@ class DeviceCheckFailed(ValueError):
             run_id=task["run"]["id"],
             round=task.get("model_round", task.get("milestone")),
             kind=task["kind"],
+            game=task["run"].get("game"),
+            arm=task["run"].get("arm"),
+            network=self.network,
             model_raw_sha256=raw_digest,
             model_artifact_sha256=task.get("model_digest"),
             reason=str(self),
@@ -130,9 +136,9 @@ def _check_cpu(samples, model, cfg):
     model.eval()
     groups = {}
     for sample in samples:
-        groups.setdefault((sample[2], sample[3]), []).append(sample)
+        groups.setdefault((sample[2], sample[3] or torch.float32), []).append(sample)
     rows = []
-    failures = []
+    measured = {}
     for (tau, precision), group in groups.items():
         tok = torch.from_numpy(np.stack([row[0] for row in group]))
         masks = np.stack([row[1] for row in group])
@@ -157,7 +163,7 @@ def _check_cpu(samples, model, cfg):
             low_draw = torch.softmax(low["v_logits"].float(), -1)[:, 1]
             differences.append((high_draw - low_draw).abs().max().item())
         delta = float(np.max(differences))
-        tol = tolerance(delta, cfg, precision)
+        measured[precision] = float(np.maximum(measured.get(precision, 0.0), delta))
         for i, (_, _, _, _, lp, v) in enumerate(group):
             high_lp = reference["log_pi"][i].float().numpy()[masks[i]]
             high_v = reference["v"][i].item()
@@ -165,9 +171,9 @@ def _check_cpu(samples, model, cfg):
                 (
                     dict(
                         tau=float(tau),
-                        precision=str(precision),
-                        measured=delta if np.isfinite(delta) else None,
-                        tolerance=float(tol) if np.isfinite(tol) else None,
+                        precision=str(precision or torch.float32).removeprefix(
+                            "torch."
+                        ),
                     ),
                     dict(
                         tokens=tok[i].numpy(),
@@ -178,16 +184,33 @@ def _check_cpu(samples, model, cfg):
                         cpu_value=high_v,
                         cpu_low_log_pi=low["log_pi"][i].float().numpy()[masks[i]],
                         cpu_low_value=low["v"][i].item(),
+                        **(
+                            {
+                                "cpu_draw": high_draw[i].item(),
+                                "cpu_low_draw": low_draw[i].item(),
+                            }
+                            if cfg.value_bins == 3
+                            else {}
+                        ),
                     ),
                 )
             )
-            for field, diff in (
-                ("log_pi", np.max(abs(high_lp - lp))),
-                ("v", abs(high_v - v)),
-            ):
-                if not np.isfinite(diff) or not np.isfinite(tol) or diff > tol:
-                    failures.append(
-                        f"device_self_check_failed {field} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}"
-                    )
+    failures = []
+    for info, values in rows:
+        precision = getattr(torch, info["precision"])
+        delta = measured[precision]
+        tol = tolerance(delta, cfg, precision)
+        info.update(
+            measured=delta if np.isfinite(delta) else None,
+            tolerance=float(tol) if np.isfinite(tol) else None,
+        )
+        for field, diff in (
+            ("log_pi", np.max(abs(values["cpu_log_pi"] - values["gpu_log_pi"]))),
+            ("v", abs(values["cpu_value"] - values["gpu_value"])),
+        ):
+            if not np.isfinite(diff) or not np.isfinite(tol) or diff > tol:
+                failures.append(
+                    f"device_self_check_failed {field} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}"
+                )
     if failures:
-        raise DeviceCheckFailed(failures[0], rows)
+        raise DeviceCheckFailed(failures[0], rows, cfg)

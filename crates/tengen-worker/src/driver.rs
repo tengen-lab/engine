@@ -436,6 +436,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
         let report_out = output_dir.join("eval_report.json");
         let spec = json!({
             "kind": "eval_milestone",
+            "lease_id":lease.lease_id,
             "run": run,
             "node_id": self.node_id,
             "device": self.device,
