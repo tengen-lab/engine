@@ -1,0 +1,196 @@
+"""Loopback release mirror and Hub used by the clean-container acceptance test."""
+
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import time
+
+root = Path(sys.argv[1])
+declared = {}
+objects = {}
+reports = []
+mirror_bytes = 0
+first_lease = {}
+run = dict(
+    id="clean",
+    title="clean",
+    game="othello8",
+    arm="mini",
+    seed=17,
+    status="active",
+    epoch=0,
+    current_round=0,
+    target_rounds=0,
+    samples_per_round=512,
+    reuse=4,
+    sample_credit=0,
+    milestone_interval=8,
+    max_model_lag_rounds=32,
+    total_evals=0,
+    total_games=0,
+    total_rows=0,
+)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def payload(self, data, status=200):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        global mirror_bytes
+        if self.path == "/":
+            return self.payload({"ok": True})
+        if self.path.startswith("/objects/"):
+            data = objects[self.path.rsplit("/", 1)[1]]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if self.path == "/state":
+            return self.payload(
+                {
+                    "reports": reports,
+                    "mirror_bytes": mirror_bytes,
+                    "first_lease": first_lease,
+                }
+            )
+        parts = self.path.strip("/").split("/")
+        if len(parts) != 3 or parts[1] not in ("download", "v1", "v2"):
+            return self.send_error(404)
+        version = (
+            (root / "latest").read_text().strip()
+            if parts[:2] == ["latest", "download"]
+            else parts[1][1:]
+        )
+        if version not in ("1", "2") or not parts[2] or parts[2] in (".", ".."):
+            return self.send_error(404)
+        path = root / version / parts[2]
+        if not path.is_file():
+            return self.send_error(404)
+        size = path.stat().st_size
+        mirror_bytes += size
+        self.send_response(200)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with path.open("rb") as f:
+            shutil.copyfileobj(f, self.wfile)
+
+    def do_PUT(self):
+        key = self.path.rsplit("/", 1)[1]
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        assert hashlib.sha256(data).hexdigest() == key
+        objects[key] = data
+        self.payload({"ok": True})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.headers.get("Authorization") != "Bearer local-acceptance":
+            return self.payload({}, 401)
+        if self.path.endswith("/register"):
+            return self.payload(
+                dict(
+                    node_id="node",
+                    owner_user_id="user",
+                    owner_name="test",
+                    approval_status="approved",
+                    can_learn=True,
+                    can_evaluate=True,
+                    allowed_roles=["actor", "learner", "evaluator"],
+                )
+            )
+        if self.path.endswith("/lease"):
+            if not first_lease:
+                rx = Path("/sys/class/net/eth0/statistics/rx_bytes")
+                first_lease.update(
+                    at=time.monotonic(),
+                    mirror_bytes=mirror_bytes,
+                    rx=int(rx.read_text()) if rx.exists() else 0,
+                )
+            if (root / "refuse-once").exists():
+                (root / "refuse-once").unlink()
+                (root / "latest").write_text("2")
+                return self.payload({"error": "client_outdated"}, 426)
+            if not reports:
+                task = dict(
+                    kind="learn_round",
+                    from_round=0,
+                    target_round=1,
+                    shards=[],
+                    verify_models=[],
+                    is_milestone=False,
+                    upload_resume=True,
+                    session_id=None,
+                    resume_download=None,
+                )
+            else:
+                run["current_round"] = 1
+                sha = next(
+                    k
+                    for k, v in declared.items()
+                    if k in objects and v["kind"] == "actor_model"
+                )
+                task = dict(
+                    kind="self_play_batch",
+                    model_round=1,
+                    target_evals=256,
+                    model_download=dict(
+                        url="/objects/" + sha,
+                        sha256=sha,
+                        size_bytes=len(objects[sha]),
+                        filename="actor.zst",
+                    ),
+                )
+            task.update(
+                run=run,
+                config_overrides=dict(
+                    n_parallel_sp=2, n_evals_full=4, compile_eval="off"
+                ),
+            )
+            return self.payload(
+                dict(
+                    lease=dict(
+                        lease_id="lease" + str(len(reports)),
+                        run_id="clean",
+                        heartbeat_interval_sec=120,
+                        expires_at=(
+                            datetime.now(timezone.utc) + timedelta(minutes=10)
+                        ).isoformat(),
+                        payload=task,
+                    ),
+                    retry_after_sec=15,
+                    reason=None,
+                )
+            )
+        if self.path.endswith("/uploads"):
+            key = body["sha256"]
+            declared[key] = body
+            return self.payload(
+                dict(
+                    url="/objects/" + key,
+                    headers={"Content-Length": str(body["size_bytes"])},
+                    expires_in=60,
+                )
+            )
+        if self.path.endswith("/complete"):
+            reports.append(body["report"])
+            (root / "results.json").write_text(json.dumps(reports))
+            return self.payload(dict(ok=True, next=None, quarantined_shards=[]))
+        if self.path.endswith("/fail"):
+            (root / "failure").write_text(body["error"])
+            return self.payload(dict(ok=True))
+        return self.send_error(404)
+
+
+ThreadingHTTPServer(("127.0.0.1", 18763), Handler).serve_forever()

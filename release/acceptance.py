@@ -1,0 +1,229 @@
+"""Build two test-key releases and exercise intact and damaged updates in clean Linux containers."""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import uuid
+
+from sign import sign
+
+HERE = Path(__file__).resolve().parent
+UBUNTU = "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+ALPINE = "alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+
+
+def cmd(*args, **kw):
+    return subprocess.check_output(args, text=True, **kw).strip()
+
+
+def container_test(root, official, os_name, image, driver):
+    prefix = "tengen-test-" + uuid.uuid4().hex[:12]
+    server = prefix + "-hub"
+    test = prefix + "-client"
+    for name in ("results.json", "failure", "refuse-once"):
+        (root / name).unlink(missing_ok=True)
+    (root / "latest").write_text("1")
+    docker = lambda *args: cmd("docker", *args)
+
+    def inside(script, *, ok=True, user="65534"):
+        p = subprocess.run(
+            ["docker", "exec", "-u", user, test, "sh", "-eu", "-c", script],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        print(p.stdout, flush=True)
+        if ok != (p.returncode == 0):
+            raise AssertionError((script, p.returncode))
+        return p.stdout.strip()
+
+    try:
+        docker(
+            "run",
+            "-d",
+            "--name",
+            server,
+            "-v",
+            f"{root}:/fixture",
+            "-v",
+            f"{HERE}:/test:ro",
+            "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89",
+            "python",
+            "/test/acceptance_hub.py",
+            "/fixture",
+        )
+        docker(
+            "run",
+            "-d",
+            "--network",
+            "container:" + server,
+            "--name",
+            test,
+            "-v",
+            f"{official}:/official:ro",
+            "--tmpfs",
+            "/scarce:rw,exec,mode=1777,size=1m",
+            "-e",
+            "HOME=/tmp/test-user",
+            "-e",
+            "TENGEN_RELEASE_BASE=http://127.0.0.1:18763",
+            "-e",
+            "OMP_NUM_THREADS=1",
+            "-e",
+            "NO_PROXY=127.0.0.1,localhost",
+            image,
+            "sleep",
+            "7200",
+        )
+        inside("mkdir -p /tmp/test-user; chown 65534 /tmp/test-user", user="0")
+        if driver == "pytorch":
+            inside(
+                "apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates",
+                user="0",
+            )
+        inside(
+            'for x in python python3 rustc cargo cc gcc nvcc; do ! command -v "$x" || exit 1; done'
+        )
+        version = json.loads((official / "manifest.json").read_bytes())
+        assert (
+            inside("/official/tengen-x86_64-unknown-linux-musl release-info")
+            == f"{version['release']} {version['client_version']}"
+        )
+        start = time.monotonic()
+        net = lambda: int(inside("cat /sys/class/net/eth0/statistics/rx_bytes"))
+        before = net()
+        get = "curl -fsSL" if driver == "pytorch" else "wget -qO-"
+        install = get + " http://127.0.0.1:18763/latest/download/install.sh | sh"
+        inside(install)
+        cli = '"$HOME/.local/bin/tengen"'
+        inside(cli + " login --hub http://127.0.0.1:18763 --token local-acceptance")
+        once = cli + " join --driver " + driver + " --device cpu --once"
+        inside(once)
+        inside(once)
+        elapsed = time.monotonic() - start
+        results = json.loads((root / "results.json").read_text())
+        assert [r["kind"] for r in results] == [
+            "learn_done",
+            "self_play_done",
+        ] and results[-1]["games_count"] > 0
+        size = net() - before
+        snapshot = json.loads(
+            docker(
+                "exec",
+                server,
+                "python",
+                "-c",
+                "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:18763/state').read().decode())",
+            )
+        )
+        lease = snapshot["first_lease"]
+        print(
+            f"PASS {os_name} cold install to first lease {lease['at'] - start:.2f}s, "
+            f"{lease['rx'] - before} external network bytes and {lease['mirror_bytes']} signed release mirror bytes; "
+            f"first game finished at {elapsed:.2f}s ({size} external bytes)",
+            flush=True,
+        )
+        inside(install)
+        running = 'readlink "$HOME/.local/share/tengen/current"'
+        old = inside(running)
+        (root / "latest").write_text("2")
+        signed = root / "2/latest.json"
+        original = signed.read_bytes()
+        damaged = json.loads(original)
+        damaged["signature"] = base64.b64encode(bytes(64)).decode()
+        signed.write_text(json.dumps(damaged))
+        setup = cli + " setup --driver " + driver + " --device cpu"
+        try:
+            err = inside(setup, ok=False)
+            assert "signature" in err.lower() and inside(running) == old
+        finally:
+            signed.write_bytes(original)
+        asset = (
+            root
+            / "2"
+            / (
+                "engine-2.tar.zst"
+                if driver == "pytorch"
+                else "tengen-x86_64-unknown-linux-musl"
+            )
+        )
+        with asset.open("r+b") as f:
+            first = f.read(1)
+            f.seek(0)
+            f.write(bytes([first[0] ^ 1]))
+        try:
+            err = inside(setup, ok=False)
+            assert "SHA-256" in err and inside(running) == old
+            inside(once)
+        finally:
+            with asset.open("r+b") as f:
+                f.write(first)
+        inside(
+            'mkdir -p /scarce/home; ln -s "$(readlink "$HOME/.local/share/tengen/current")" /scarce/home/current'
+        )
+        err = inside("TENGEN_HOME=/scarce/home " + setup, ok=False)
+        assert (
+            "Insufficient disk space" in err
+            and inside("readlink /scarce/home/current") == old
+        )
+        (root / "latest").write_text("1")
+        (root / "refuse-once").touch()
+        inside(once)
+        assert (
+            inside(running) != old and inside(cli + " release-info").split()[0] == "2"
+        )
+        assert inside('readlink -f "$HOME/.local/share/tengen/previous"') == old
+        assert json.loads((root / "results.json").read_text())[-1]["games_count"] > 0
+        inside(cli + " doctor --device cpu")
+        print(
+            f"PASS {os_name} signature rejection, damaged package and low-disk rollback, HTTP 426 update and next task",
+            flush=True,
+        )
+    finally:
+        subprocess.run(
+            ["docker", "rm", "-f", test, server],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def main():
+    # The throwaway signing key exists only in this process. The workflow has no production key.
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("unsigned_release", type=Path)
+    official = parser.parse_args().unsigned_release.resolve()
+    candidate = json.loads((official / "manifest.json").read_bytes())
+    secret = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+    der = subprocess.check_output(
+        ["openssl", "pkey", "-pubout", "-outform", "DER"], input=secret
+    )
+    key = base64.b64encode(der[-32:])
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        public = root / "test.pub"
+        public.write_bytes(key)
+        for version in (1, 2):
+            out = root / str(version)
+            subprocess.run(
+                ["bash", str(HERE / "build.sh"), str(version), str(out)],
+                env={**os.environ, "TENGEN_BUILD_KEY_FILE": str(public)},
+                check=True,
+            )
+            built = json.loads((out / "manifest.json").read_bytes())
+            assert built["engine"]["sha256"] == candidate["engine"]["sha256"], (
+                "engine package differs across clean builds"
+            )
+            (out / "latest.json").write_text(
+                json.dumps(sign(out / "manifest.json", secret, key))
+            )
+        for spec in (("Ubuntu", UBUNTU, "pytorch"), ("Alpine", ALPINE, "rust-rollout")):
+            container_test(root, official, *spec)
+
+
+if __name__ == "__main__":
+    main()

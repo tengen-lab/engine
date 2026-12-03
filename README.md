@@ -15,6 +15,16 @@
 - **旁路评测守护进程**（`scripts/run_evaluator_daemon.py`）：独立监听里程碑权重 `_e{M}.pt` 并执行天梯与外部引擎对局，训练卡零停顿直冲 16M。
 - **跨卡 Actor–Learner 协同**（`--actor-spool-dir` + `scripts/run_actor_worker.py` + `scripts/colab_actor_bridge.py`）：多张 GPU（含可抢占 Colab 卡）并行产棋谱回传，Learner 在每轮开头按严格回放比锁死消费、本地兜底补齐余量。
 
+## 安装发布版
+
+Linux x86_64 和 WSL2 用户可在发布后用以下命令安装、登录并领取任务。把 YOUR_HUB 换成训练服务的地址。
+
+```sh
+curl -fsSL https://github.com/tengen-lab/engine/releases/latest/download/install.sh | sh -s -- --hub YOUR_HUB
+```
+
+程序装入当前用户的 ~/.local/bin，首次运行使用 uv 准备固定版本的 Python 和 PyTorch。NVIDIA 节点只需已有驱动。查看 CPU、Alpine、镜像、修复和离线签名说明。[安装与发布](docs/releases.md)
+
 ## Hub 分布式任务
 
 客户端 `tengen` 从 Hub 领取自对弈、学习、评测与评测校验任务。Rust 二进制和 Python 仓库使用同一个 `hub_client_version`，升级后需重新编译。分片字段、统计证据和结论见 [Hub 数据校验](docs/hub-data-verification.md)。
