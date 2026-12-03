@@ -1,6 +1,7 @@
 [package]
 name = "tengen-games"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "Pure-Rust board game kernels, symmetry groups, MCTS forests, and GameSpec trait"
 
