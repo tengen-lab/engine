@@ -1,3 +1,6 @@
+mod cpu;
+mod model;
+
 use anyhow::{bail, ensure, Result};
 use std::path::Path;
 
@@ -48,8 +51,8 @@ pub fn open(backend: Backend, _device: usize, _weights: &Path) -> Result<Box<dyn
     bail!("{backend:?} backend is not included in this build")
 }
 
-pub fn reference(_weights: &Path, _precision: Precision) -> Result<Box<dyn Inference>> {
-    bail!("CPU reference is not available in this interface-only build")
+pub fn reference(weights: &Path, precision: Precision) -> Result<Box<dyn Inference>> {
+    Ok(Box::new(cpu::Cpu(model::Model::load(weights, precision)?)))
 }
 
 /// A uniform policy for search fixtures. It never loads learned weights.

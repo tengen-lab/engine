@@ -1,0 +1,508 @@
+use anyhow::{ensure, Context, Result};
+use half::{bf16, f16};
+use safetensors::{Dtype, SafeTensors};
+use serde::Deserialize;
+use std::path::Path;
+use tengen_games::xiangqi::{COLS, N_ACTIONS, N_CELLS, ROWS};
+
+use crate::{Batch, Output, Precision};
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub(crate) struct Config {
+    arch: String,
+    d_model: usize,
+    n_heads: usize,
+    depth: usize,
+    n_outer_override: usize,
+    d_inner_override: usize,
+    ffn_hidden_override: usize,
+    cond_mode: String,
+    cond_start_layer: usize,
+    cond_norm: bool,
+    edge_dist_k: usize,
+    pos_mode: String,
+    stem_mode: String,
+    loop_mid_iters: usize,
+    value_bins: usize,
+}
+
+pub(crate) fn rounded(x: f32, p: Precision) -> f32 {
+    match p {
+        Precision::Float32 => x,
+        Precision::Float16 => f16::from_f32(x).to_f32(),
+        Precision::BFloat16 => bf16::from_f32(x).to_f32(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Op {
+    Embed {
+        token: usize,
+        pos: usize,
+    },
+    Norm {
+        gain: usize,
+        low: bool,
+    },
+    Linear {
+        w: usize,
+        bias: Option<usize>,
+    },
+    Slice {
+        start: usize,
+    },
+    Residual {
+        start: usize,
+        low: bool,
+        modulated: bool,
+    },
+    Modulate,
+    Silu,
+    SwiGlu,
+    Rope {
+        q: usize,
+        k: usize,
+        angles: usize,
+        heads: usize,
+    },
+    Attention {
+        heads: usize,
+    },
+    Depthwise {
+        w: usize,
+    },
+    Ray {
+        groups: usize,
+    },
+    Pool,
+    Policy,
+}
+
+pub(crate) struct Node {
+    pub op: Op,
+    pub inputs: Vec<usize>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+pub(crate) struct Model {
+    pub config: Config,
+    pub precision: Precision,
+    pub weights: Vec<f32>,
+    pub nodes: Vec<Node>,
+    pub wdl: usize,
+    pub logits: usize,
+    pub slots: Vec<usize>,
+    pub sizes: Vec<usize>,
+}
+
+struct Builder<'a> {
+    tensors: SafeTensors<'a>,
+    model: Model,
+}
+
+impl Builder<'_> {
+    fn read(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        let t = self
+            .tensors
+            .tensor(key)
+            .with_context(|| format!("missing weight {key}"))?;
+        ensure!(
+            t.shape() == shape && t.dtype() == Dtype::BF16,
+            "{key}: expected BF16 {shape:?}, got {:?} {:?}",
+            t.dtype(),
+            t.shape()
+        );
+        Ok(t.data()
+            .chunks_exact(2)
+            .map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16))
+            .collect())
+    }
+
+    fn store(&mut self, data: Vec<f32>) -> usize {
+        let buf = &mut self.model.weights;
+        buf.resize(buf.len().next_multiple_of(8), 0.0);
+        let offset = buf.len();
+        buf.extend(data);
+        offset
+    }
+
+    fn weight(&mut self, key: &str, shape: &[usize]) -> Result<usize> {
+        let data = self.read(key, shape)?;
+        Ok(self.store(data))
+    }
+
+    fn op(&mut self, op: Op, inputs: &[usize], rows: usize, cols: usize) -> usize {
+        self.model.nodes.push(Node {
+            op,
+            inputs: inputs.into(),
+            rows,
+            cols,
+        });
+        self.model.nodes.len() - 1
+    }
+
+    fn shape(&self, x: usize) -> (usize, usize) {
+        let t = &self.model.nodes[x];
+        (t.rows, t.cols)
+    }
+
+    fn norm(&mut self, x: usize, key: &str, low: bool) -> Result<usize> {
+        let (r, c) = self.shape(x);
+        let gain = self.weight(&format!("{key}.weight"), &[c])?;
+        Ok(self.op(Op::Norm { gain, low }, &[x], r, c))
+    }
+
+    fn linear(&mut self, x: usize, key: &str, out: usize, with_bias: bool) -> Result<usize> {
+        let (r, k) = self.shape(x);
+        let w = self.weight(&format!("{key}.weight"), &[out, k])?;
+        let bias = if with_bias {
+            Some(self.weight(&format!("{key}.bias"), &[out])?)
+        } else {
+            None
+        };
+        Ok(self.op(Op::Linear { w, bias }, &[x], r, out))
+    }
+
+    fn slice(&mut self, x: usize, start: usize, rows: usize) -> usize {
+        self.op(Op::Slice { start }, &[x], rows, self.shape(x).1)
+    }
+
+    fn embedding(&mut self) -> Result<usize> {
+        let d = self.model.config.d_model;
+        let max = self.model.config.edge_dist_k;
+        let token = self.weight("token_emb.weight", &[15, d])?;
+        let regs = self.tensors.tensor("registers")?.shape().to_vec();
+        ensure!(
+            regs.len() == 3 && regs[1] <= 16,
+            "invalid register shape {regs:?}"
+        );
+        let mut pos = self.read("cls_token", &[1, 1, d])?;
+        let edges = ["top", "bot", "left", "right"]
+            .map(|s| self.read(&format!("pos_emb.e_{s}.weight"), &[max + 1, d]))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        for i in 0..N_CELLS {
+            let r = i / COLS;
+            let c = i % COLS;
+            let idx = [r, ROWS - 1 - r, c, COLS - 1 - c].map(|v| v.min(max) * d);
+            pos.extend((0..d).map(|j| {
+                edges[0][idx[0] + j]
+                    + edges[1][idx[1] + j]
+                    + edges[2][idx[2] + j]
+                    + edges[3][idx[3] + j]
+            }));
+        }
+        pos.extend(self.read("registers", &[1, regs[1], d])?);
+        let rows = pos.len() / d;
+        let pos = self.store(pos);
+        Ok(self.op(Op::Embed { token, pos }, &[], rows, d))
+    }
+
+    fn attention(&mut self, x: usize, key: &str) -> Result<usize> {
+        let (rows, d) = self.shape(x);
+        let heads = self.model.config.n_heads;
+        let dh = d / heads;
+        let qkv = self.linear(x, &format!("{key}.qkv"), 3 * d, false)?;
+        let q = self.weight(&format!("{key}.q_norm.weight"), &[dh])?;
+        let k = self.weight(&format!("{key}.k_norm.weight"), &[dh])?;
+        let freqs = self.read(&format!("{key}.freqs"), &[heads, dh / 2, 2])?;
+        let mut angles = Vec::with_capacity(N_CELLS * d);
+        let p = self.model.precision;
+        for cell in 0..N_CELLS {
+            let r = cell as i32 / COLS as i32;
+            let c = cell % COLS;
+            for pair in freqs.chunks_exact(2) {
+                let a = rounded(
+                    (r as f32 - 4.5) * rounded(pair[0], p) + (c as f32 - 4.0) * rounded(pair[1], p),
+                    p,
+                );
+                angles.extend([rounded(a.cos(), p), rounded(a.sin(), p)]);
+            }
+        }
+        let angles = self.store(angles);
+        let rot = self.op(
+            Op::Rope {
+                q,
+                k,
+                angles,
+                heads,
+            },
+            &[qkv],
+            rows,
+            3 * d,
+        );
+        let att = self.op(Op::Attention { heads }, &[rot], rows, d);
+        let w = self.weight(&format!("{key}.v_dwconv.weight"), &[d, 1, 3, 3])?;
+        let combined = self.op(Op::Depthwise { w }, &[att, qkv], rows, d);
+        self.linear(combined, &format!("{key}.proj"), d, false)
+    }
+
+    fn ray(&mut self, x: usize, key: &str) -> Result<usize> {
+        let d = self.shape(x).1;
+        let cells = self.slice(x, 1, N_CELLS);
+        let v = self.linear(cells, &format!("{key}.v_proj"), d, false)?;
+        let gate = self.linear(cells, &format!("{key}.out_gate"), d, false)?;
+        let width = self
+            .tensors
+            .tensor(&format!("{key}.w_a.bias"))?
+            .data()
+            .len()
+            / 2;
+        ensure!(
+            width > 0 && width % 8 == 0 && d % width == 0,
+            "invalid ray gate width {width}"
+        );
+        let decay = self.linear(cells, &format!("{key}.w_a"), width, true)?;
+        let mixed = self.op(Op::Ray { groups: width / 8 }, &[v, gate, decay], N_CELLS, d);
+        self.linear(mixed, &format!("{key}.o_proj"), d, false)
+    }
+
+    fn build(&mut self) -> Result<()> {
+        let mut x = self.embedding()?;
+        let (s, d) = self.shape(x);
+        let inner = self.model.config.d_inner_override;
+        let hidden = self.model.config.ffn_hidden_override;
+        for i in 0..self.model.config.n_outer_override {
+            let block = format!("outer_blocks.{i}");
+            let mut norm = self.norm(x, &format!("{block}.pre_norm"), false)?;
+            let mut conditioning = None;
+            if i >= self.model.config.cond_start_layer {
+                let cls = self.slice(x, 0, 1);
+                let h = (d / 2).clamp(32, 128);
+                let fc = self.linear(cls, &format!("{block}.cond_mod.fc1"), h, true)?;
+                let fc = self.op(Op::Silu, &[fc], 1, h);
+                let ctl = self.linear(fc, &format!("{block}.cond_mod.fc2"), 3 * d, true)?;
+                norm = self.op(Op::Modulate, &[norm, ctl], s, d);
+                conditioning = Some(ctl);
+            }
+            let mut u = self.linear(norm, &format!("{block}.down_proj"), inner, false)?;
+            for j in 0..3 {
+                let key = format!("{block}.inner{j}");
+                let norm = self.norm(u, &format!("{key}.norm1"), true)?;
+                let mixer = format!("{key}.attn");
+                let (delta, start) = if j == 1 {
+                    (self.ray(norm, &mixer)?, 1)
+                } else {
+                    (self.attention(norm, &mixer)?, 0)
+                };
+                u = self.op(
+                    Op::Residual {
+                        start,
+                        low: true,
+                        modulated: false,
+                    },
+                    &[u, delta],
+                    s,
+                    inner,
+                );
+                let n = self.norm(u, &format!("{key}.norm2"), true)?;
+                let uv = self.linear(n, &format!("{key}.ffn.w13"), 2 * hidden, false)?;
+                let act = self.op(Op::SwiGlu, &[uv], s, hidden);
+                let delta = self.linear(act, &format!("{key}.ffn.w2"), inner, false)?;
+                u = self.op(
+                    Op::Residual {
+                        start: 0,
+                        low: true,
+                        modulated: false,
+                    },
+                    &[u, delta],
+                    s,
+                    inner,
+                );
+            }
+            let norm = self.norm(u, &format!("{block}.post_norm"), true)?;
+            let up = self.linear(norm, &format!("{block}.up_proj"), d, false)?;
+            let mut xs = vec![x, up];
+            xs.extend(conditioning);
+            x = self.op(
+                Op::Residual {
+                    start: 0,
+                    low: false,
+                    modulated: conditioning.is_some(),
+                },
+                &xs,
+                s,
+                d,
+            );
+        }
+        let cells = self.slice(x, 1, N_CELLS);
+        let pool = self.op(Op::Pool, &[cells], 1, 2 * d);
+        let pool = self.norm(pool, "cls_pool.norm", false)?;
+        let hidden = (d / 4).max(16);
+        let pool = self.linear(pool, "cls_pool.down", hidden, false)?;
+        let pool = self.op(Op::Silu, &[pool], 1, hidden);
+        let pool = self.linear(pool, "cls_pool.up", d, false)?;
+        let cls = self.slice(x, 0, 1);
+        let cls = self.op(
+            Op::Residual {
+                start: 0,
+                low: false,
+                modulated: false,
+            },
+            &[cls, pool],
+            1,
+            d,
+        );
+        let cls = self.norm(cls, "final_norm", false)?;
+        self.model.wdl = self.linear(cls, "v_head", 3, true)?;
+        let cells = self.norm(cells, "final_norm", false)?;
+        let q = self.linear(cells, "move_q", d, true)?;
+        let k = self.linear(cells, "move_k", d, true)?;
+        self.model.logits = self.op(Op::Policy, &[q, k], 1, N_ACTIONS);
+        Ok(())
+    }
+}
+
+impl Model {
+    pub fn load(path: &Path, precision: Precision) -> Result<Self> {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
+        let (_, meta) = SafeTensors::read_metadata(&bytes)?;
+        let meta = meta.metadata().as_ref().context("missing actor metadata")?;
+        ensure!(
+            meta.get("format").is_some_and(|s| s == "tengen-actor-1"),
+            "unsupported weight format"
+        );
+        ensure!(
+            meta.get("game").is_some_and(|s| s == "xiangqi"),
+            "expected game=xiangqi"
+        );
+        let cfg: Config = serde_json::from_str(meta.get("config").context("missing config")?)?;
+        ensure!(cfg.arch == "u_dw_ray", "unsupported arch {}", cfg.arch);
+        ensure!(
+            cfg.stem_mode == "none" && cfg.pos_mode == "edge_dist",
+            "unsupported stem_mode or pos_mode"
+        );
+        ensure!(
+            cfg.cond_mode == "sc_ada" && !cfg.cond_norm,
+            "unsupported cond_mode or cond_norm"
+        );
+        ensure!(
+            cfg.loop_mid_iters == 1 && cfg.value_bins == 3,
+            "unsupported loop_mid_iters or value_bins"
+        );
+        ensure!(
+            (1..=32).contains(&cfg.n_outer_override) && cfg.depth == 3 * cfg.n_outer_override,
+            "invalid depth or n_outer_override"
+        );
+        ensure!(
+            (1..=2048).contains(&cfg.d_model)
+                && (1..=2048).contains(&cfg.d_inner_override)
+                && (1..=8192).contains(&cfg.ffn_hidden_override)
+                && cfg.edge_dist_k <= 90,
+            "invalid d_model, d_inner_override, ffn_hidden_override or edge_dist_k"
+        );
+        ensure!(
+            (1..=64).contains(&cfg.n_heads) && cfg.d_inner_override % (2 * cfg.n_heads) == 0,
+            "invalid n_heads for d_inner_override"
+        );
+        let mut builder = Builder {
+            tensors: SafeTensors::deserialize(&bytes)?,
+            model: Self {
+                config: cfg,
+                precision,
+                weights: vec![],
+                nodes: vec![],
+                wdl: 0,
+                logits: 0,
+                slots: vec![],
+                sizes: vec![],
+            },
+        };
+        builder.build()?;
+        let mut m = builder.model;
+        let len = m.nodes.len();
+        let mut last: Vec<_> = (0..len).collect();
+        for (i, op) in m.nodes.iter().enumerate() {
+            for &arg in &op.inputs {
+                last[arg] = i;
+            }
+        }
+        last[m.wdl] = len;
+        let mut busy = Vec::<usize>::new();
+        for (i, node) in m.nodes.iter().enumerate() {
+            let elements = node.rows * node.cols;
+            let available = busy
+                .iter()
+                .enumerate()
+                .filter(|&(_, end)| *end < i)
+                .min_by_key(|&(s, _)| m.sizes[s].abs_diff(elements))
+                .map(|(s, _)| s);
+            let slot = available.unwrap_or_else(|| {
+                busy.push(0);
+                m.sizes.push(0);
+                busy.len() - 1
+            });
+            busy[slot] = last[i];
+            m.sizes[slot] = m.sizes[slot].max(elements);
+            m.slots.push(slot);
+        }
+        Ok(m)
+    }
+}
+
+pub(crate) fn validate(batch: &Batch, tau: f32) -> Result<()> {
+    ensure!(tau.is_finite() && tau > 0.0, "temperature must be positive");
+    ensure!(
+        batch.n.checked_mul(N_CELLS) == Some(batch.tokens.len())
+            && batch.n.checked_mul(N_ACTIONS) == Some(batch.legal.len()),
+        "invalid Xiangqi batch dimensions"
+    );
+    ensure!(
+        batch.tokens.iter().all(|&x| x < 15),
+        "invalid Xiangqi piece token"
+    );
+    ensure!(
+        batch
+            .legal
+            .chunks_exact(N_ACTIONS)
+            .all(|row| row.iter().any(|&v| v != 0)),
+        "position has no legal moves"
+    );
+    Ok(())
+}
+
+pub(crate) fn finish(mut logits: Vec<f32>, wdl: &[f32], mask: &[u8], tau: f32) -> Output {
+    for (row, legal) in logits
+        .chunks_exact_mut(N_ACTIONS)
+        .zip(mask.chunks_exact(N_ACTIONS))
+    {
+        let max = row
+            .iter()
+            .zip(legal)
+            .filter(|(_, m)| **m != 0)
+            .map(|(v, _)| *v / tau)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = row
+            .iter()
+            .zip(legal)
+            .filter(|(_, m)| **m != 0)
+            .map(|(v, _)| (*v / tau - max).exp())
+            .sum();
+        let lse = tau * (max + sum.ln());
+        for (v, &m) in row.iter_mut().zip(legal) {
+            *v = if m != 0 {
+                (*v - lse) / tau
+            } else {
+                f32::NEG_INFINITY
+            };
+        }
+    }
+    let mut value = Vec::with_capacity(wdl.len() / 3);
+    let mut draw = Vec::with_capacity(wdl.len() / 3);
+    for l in wdl.chunks_exact(3) {
+        let max = l[0].max(l[1]).max(l[2]);
+        let loss = (l[0] - max).exp();
+        let tie = (l[1] - max).exp();
+        let win = (l[2] - max).exp();
+        let sum = loss + tie + win;
+        value.push((win - loss) / sum);
+        draw.push(tie / sum);
+    }
+    Output {
+        log_pi: logits,
+        value,
+        draw,
+    }
+}
