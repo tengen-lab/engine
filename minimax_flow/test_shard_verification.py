@@ -478,6 +478,58 @@ class ShardChecks(unittest.TestCase):
             f"biased_fast_detected={detected}"
         )
 
+    def test_self_check_recalibrates_current_weights_and_keeps_five_failure_records(self):
+        from minimax_flow.device_check import check_device, DeviceCheckFailed, tolerance
+        g, model = self.game, self.model
+        states = []
+        state = g.initial_state()
+        for _ in range(4):
+            states.append(state)
+            state = g.step(state,g.legal_actions(state)[0])
+        tok = torch.tensor(np.stack([g.encode_tokens(s) for s in states]))
+        masks = torch.tensor(np.stack([g.legal_mask(s) for s in states]))
+        def predictions():
+            with torch.no_grad():
+                high = model(tok,masks,tau=0.25)
+                with torch.autocast("cpu",dtype=torch.float16):
+                    low = model(tok,masks,tau=0.25)
+            delta = max((high["log_pi"][masks]-low["log_pi"][masks]).abs().max().item(),
+                        (high["v"]-low["v"]).abs().max().item())
+            rows = [(t.numpy(),m.numpy(),0.25,torch.float16,lp[m].float().numpy(),v.item())
+                    for t,m,lp,v in zip(tok,masks,low["log_pi"],low["v"])]
+            return rows, delta
+        with torch.no_grad():
+            for parameter in model.parameters():
+                if parameter is model.place_head.weight or parameter is model.v_head.weight:
+                    parameter.zero_()
+        first, delta0 = predictions()
+        check_device(first,model,self.cfg)
+        with torch.no_grad():
+            model.place_head.weight.normal_(0,1.0)
+            model.v_head.weight.normal_(0,0.15)
+        second, delta1 = predictions()
+        self.assertGreater(delta1,tolerance(delta0,self.cfg,torch.float16))
+        check_device(second,model,self.cfg)
+        corrupted = list(second)
+        corrupted[0] = (*second[0][:-1], second[0][-1]+1)
+        with self.assertRaisesRegex(DeviceCheckFailed,"device_self_check_failed v") as caught:
+            check_device(corrupted,model,self.cfg)
+        path = Path(self.tmp.name)/"model.pt"
+        torch.save(model.state_dict(),path)
+        logs = path.parent/"logs"
+        for _ in range(6):
+            saved=caught.exception.save(logs,dict(kind="self_play_batch",model_round=2,run={"id":"test"}),path)
+        self.assertEqual(len(list(logs.iterdir())),5)
+        self.assertLessEqual(saved.stat().st_size,512*1024)
+        with np.load(saved,allow_pickle=False) as record:
+            m=json.loads(record["metadata"].tobytes())
+            self.assertEqual(len(m["samples"]),4)
+            self.assertEqual(len(m["model_raw_sha256"]),64)
+            self.assertEqual(m["round"],2)
+            self.assertIn("0_cpu_low_log_pi",record.files)
+            np.testing.assert_array_equal(record["0_tokens"],tok[0].numpy())
+            self.assertGreater(abs(record["0_gpu_value"]-record["0_cpu_value"]), 0.5)
+
     def test_self_check_failures_are_local(self):
         from minimax_flow.device_check import check_device, sample_roots, DeviceCheckFailed
         from minimax_flow.shard_verification import verifier_self_test, VerifierSelfTestFailed

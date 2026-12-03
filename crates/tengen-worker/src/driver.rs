@@ -342,6 +342,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "model_round": model_round,
             "target_evals": target_evals,
             "model_path": model_path, "model_digest":model_download.sha256,
+            "diagnostics_dir":work_dir.join("logs"),
             "output_shard_path": shard_out,
             "config_overrides": config_overrides,
         });
@@ -440,6 +441,7 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "device": self.device,
             "milestone": milestone,
             "checkpoint_path": ckpt_path, "model_digest":checkpoint_download.sha256,
+            "diagnostics_dir":work_dir.join("logs"),
             "output_report_path": report_out,
             "config_overrides": config_overrides,
         });

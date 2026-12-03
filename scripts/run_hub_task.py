@@ -41,7 +41,7 @@ import scripts.run_gomoku15_multirule_scale as gm_scale
 import scripts.run_xiangqi_scale as xq_scale
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
 from minimax_flow.shard_verification import verifier_self_test
-from minimax_flow.device_check import check_device, sample_roots
+from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
 from minimax_flow.games import GAMES, Game
 from minimax_flow.idea30_kit import read_ckpt_state_dict_with_sha, save_json_atomic
 from minimax_flow.pb_bvw import (
@@ -713,6 +713,12 @@ def main():
                     )
                 response = dict(event="result", data=result)
             except Exception as exc:
+                if isinstance(exc, DeviceCheckFailed) and task.get("diagnostics_dir"):
+                    try:
+                        saved = exc.save(task["diagnostics_dir"],task,task.get("model_path") or task["checkpoint_path"])
+                        print(f"[device_check] evidence saved to {saved}",file=sys.stderr,flush=True)
+                    except (OSError,ValueError) as record_error:
+                        print(f"[device_check] could not save evidence: {record_error}",file=sys.stderr,flush=True)
                 traceback.print_exc(file=sys.stderr)
                 response = dict(event="error", error=str(exc))
             try:

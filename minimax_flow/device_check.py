@@ -2,17 +2,63 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
 from time import perf_counter
 
 import numpy as np
 import torch
 
-_rounding = {}
 _current = ContextVar("root_diagnostics", default=None)
 
 
 class DeviceCheckFailed(ValueError):
-    pass
+    def __init__(self, reason, rows):
+        super().__init__(reason)
+        self.rows = rows
+
+    def save(self, logs, task, weights):
+        logs = Path(logs)
+        logs.mkdir(parents=True, exist_ok=True)
+        with Path(weights).open("rb") as stream:
+            raw_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        meta = dict(
+            lease_id=task.get("lease_id"),
+            run_id=task["run"]["id"],
+            round=task.get("model_round", task.get("milestone")),
+            kind=task["kind"],
+            model_raw_sha256=raw_digest,
+            model_artifact_sha256=task.get("model_digest"),
+            reason=str(self),
+            samples=[],
+        )
+        arrays = {}
+        for i, (info, values) in enumerate(self.rows):
+            meta["samples"].append(info)
+            arrays.update({f"{i}_{name}": value for name, value in values.items()})
+        arrays["metadata"] = np.frombuffer(
+            json.dumps(meta, allow_nan=False).encode(), np.uint8
+        )
+        with tempfile.NamedTemporaryFile(
+            dir=logs, prefix=".device-check-", delete=False
+        ) as f:
+            tmp = Path(f.name)
+        try:
+            with tmp.open("wb") as stream:
+                np.savez_compressed(stream, **arrays)
+            if tmp.stat().st_size > 512 * 1024:
+                raise ValueError("device check record exceeds 512 KiB")
+            dst = logs / f"device-check-{time.time_ns()}-{tmp.name[-8:]}.npz"
+            os.replace(tmp, dst)
+            for old in sorted(logs.glob("device-check-*.npz"))[:-5]:
+                old.unlink(missing_ok=True)
+            return dst
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -85,6 +131,8 @@ def _check_cpu(samples, model, cfg):
     groups = {}
     for sample in samples:
         groups.setdefault((sample[2], sample[3]), []).append(sample)
+    rows = []
+    failures = []
     for (tau, precision), group in groups.items():
         tok = torch.from_numpy(np.stack([row[0] for row in group]))
         masks = np.stack([row[1] for row in group])
@@ -93,34 +141,53 @@ def _check_cpu(samples, model, cfg):
         if cfg.adaptive_loop_root_iters is not None:
             kw["n_iters"] = cfg.adaptive_loop_root_iters
         reference = model(tok, mask, **kw)
-        cache_key = (repr(cfg), tok.shape[1], mask.shape[1], tau, precision)
-        if precision in (torch.float16, torch.bfloat16) and cache_key not in _rounding:
+        low = reference
+        if precision in (torch.float16, torch.bfloat16):
             with torch.autocast("cpu", dtype=precision):
                 low = model(tok, mask, **kw)
-            delta = max(
-                (reference["log_pi"][mask].float() - low["log_pi"][mask].float())
-                .abs()
-                .max()
-                .item(),
-                (reference["v"].float() - low["v"].float()).abs().max().item(),
-            )
-            if not np.isfinite(delta):
-                raise DeviceCheckFailed(
-                    "device_self_check_failed non-finite CPU calibration"
-                )
-            _rounding[cache_key] = delta
-        delta = _rounding.get(cache_key, 0.0)
+        differences = [
+            (reference["log_pi"][mask].float() - low["log_pi"][mask].float())
+            .abs()
+            .max()
+            .item(),
+            (reference["v"].float() - low["v"].float()).abs().max().item(),
+        ]
+        if cfg.value_bins == 3:
+            high_draw = torch.softmax(reference["v_logits"].float(), -1)[:, 1]
+            low_draw = torch.softmax(low["v_logits"].float(), -1)[:, 1]
+            differences.append((high_draw - low_draw).abs().max().item())
+        delta = float(np.max(differences))
         tol = tolerance(delta, cfg, precision)
         for i, (_, _, _, _, lp, v) in enumerate(group):
-            differences = (
+            high_lp = reference["log_pi"][i].float().numpy()[masks[i]]
+            high_v = reference["v"][i].item()
+            rows.append(
                 (
-                    "log_pi",
-                    np.max(abs(reference["log_pi"][i].float().numpy()[masks[i]] - lp)),
-                ),
-                ("v", abs(reference["v"][i].item() - v)),
+                    dict(
+                        tau=float(tau),
+                        precision=str(precision),
+                        measured=delta if np.isfinite(delta) else None,
+                        tolerance=float(tol) if np.isfinite(tol) else None,
+                    ),
+                    dict(
+                        tokens=tok[i].numpy(),
+                        legal=np.flatnonzero(masks[i]),
+                        gpu_log_pi=lp,
+                        gpu_value=v,
+                        cpu_log_pi=high_lp,
+                        cpu_value=high_v,
+                        cpu_low_log_pi=low["log_pi"][i].float().numpy()[masks[i]],
+                        cpu_low_value=low["v"][i].item(),
+                    ),
+                )
             )
-            for field, diff in differences:
-                if not np.isfinite(diff) or diff > tol:
-                    raise DeviceCheckFailed(
+            for field, diff in (
+                ("log_pi", np.max(abs(high_lp - lp))),
+                ("v", abs(high_v - v)),
+            ):
+                if not np.isfinite(diff) or not np.isfinite(tol) or diff > tol:
+                    failures.append(
                         f"device_self_check_failed {field} difference={diff:.8g}, measured={delta:.8g}, tolerance={tol:.8g}"
                     )
+    if failures:
+        raise DeviceCheckFailed(failures[0], rows)
