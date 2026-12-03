@@ -3803,7 +3803,7 @@ def collect_gumbel_selfplay_batch(
     amp_dtype: torch.dtype | None,
     sp_slots: list[dict],
     *,
-    target_evals: int,
+    target_evals: int | None,
     tau_play: float,
     tau_m: float,
     rng: np.random.Generator,
@@ -3814,7 +3814,7 @@ def collect_gumbel_selfplay_batch(
     external_restart_prob: float = 0.0,
     rgsc_pool: RegretStatePool | None = None,
 ) -> dict[str, Any]:
-    """Run Gumbel-AZ + Playout Cap Randomization self-play up to `target_evals` and emit completed games."""
+    """Play to the evaluation budget, or finish exactly the supplied slots when no budget is given."""
     sp_evals = 0
     sp_root_evals = 0
     sp_leaf_evals = 0
@@ -3843,7 +3843,7 @@ def collect_gumbel_selfplay_batch(
     intra_w_sum = 0.0
     intra_elig_sum = 0
 
-    budget = int(target_evals)
+    budget = math.inf if target_evals is None else int(target_evals)
     if budget <= 0:
         return {
             "evals": 0, "root_evals": 0, "leaf_evals": 0,
@@ -3861,10 +3861,14 @@ def collect_gumbel_selfplay_batch(
     use_fast_temp = float(cfg.fast_move_temp_early) > 0.0 or float(cfg.fast_move_temp_end) > 0.0
     track_draw_raw = int(cfg.value_bins) == 3
 
-    while sp_evals < budget:
+    while sp_slots and sp_evals < budget:
         rem = budget - sp_evals
-        slot_cap = rem if int(cfg.n_evals_fast) <= 1 else max(1, (rem + int(cfg.n_evals_fast) - 1) // int(cfg.n_evals_fast))
-        batch_slots = sp_slots[:min(len(sp_slots), slot_cap)]
+        if target_evals is None:
+            batch_slots = sp_slots
+        else:
+            slot_cap = rem if cfg.n_evals_fast <= 1 else max(1, (rem + cfg.n_evals_fast - 1) // cfg.n_evals_fast)
+            batch_slots = sp_slots[:slot_cap]
+        ended = []
         cur_states = [sl["state"] for sl in batch_slots]
         sp_steps += len(batch_slots)
 
@@ -4225,6 +4229,9 @@ def collect_gumbel_selfplay_batch(
                     "vol_term": vol_term,
                     "end_pieces": end_pieces,
                 })
+                if target_evals is None:
+                    ended.append(i)
+                    continue
                 bal_evals: list[int] = []
                 can_bal_eval = (
                     float(cfg.balanced_opening_prob) > 0.0
@@ -4263,6 +4270,8 @@ def collect_gumbel_selfplay_batch(
                 sp_slots[i] = new_slot
             else:
                 sl["state"] = nxt
+        for i in reversed(ended):
+            del sp_slots[i]
 
     return {
         "evals": int(sp_evals),

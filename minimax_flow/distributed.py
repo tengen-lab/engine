@@ -350,7 +350,7 @@ def ingest_shards_for_round(
         )
         verdicts[path.name] = verdict
         try:
-            meta, arrays = read_shard(path, game, cfg, lease.get("target_evals", max(1, target_evals)))
+            meta, arrays = read_shard(path, game, cfg, lease.get("target_evals", max(1, target_evals)), complete=bool(lease))
             if lease and meta["epoch"] != lease["producer_epoch"]:
                 raise ValueError("record epoch differs from original actor lease")
             for k, expected in (
@@ -373,6 +373,8 @@ def ingest_shards_for_round(
                 or any(t > r for t in rounds)
             ):
                 raise ValueError("invalid producing round")
+            if lease and rounds != [r]:
+                raise ValueError("Hub games must use only the leased model round")
             if lease and meta["evals"] != lease["evals_spent"]:
                 raise ValueError("reported evaluations differ from leased shard")
             if current_round - r > max_model_lag_rounds or any(t not in verify_models for t in rounds):
@@ -608,37 +610,67 @@ class SelfPlayActorWorker:
         self.loaded_tau_play = float(meta["tau_play"]) if meta.get("tau_play") is not None else None
         return True
 
-    def save_unfinished_games(self, path: Path) -> None:
-        """Persist in-flight games and the regret pool so the next process continues them instead of dropping them."""
-        _save_torch_atomic(
-            Path(path),
-            {
-                "schema_version": 2, "epoch": self.epoch,
-                "game_name": str(self.game.name),
-                "n_parallel_sp": int(self.cfg.n_parallel_sp),
-                "model_round": int(self.loaded_round),
-                "sp_slots": self.sp_slots,
-                "rgsc_pool": self.rgsc_pool.state_dict() if self.rgsc_pool is not None else None,
-            },
-        )
+    def _open_games(self, count, *, complete):
+        slots = []
+        cost = 0
+        for _ in range(count):
+            sl_ev: list[int] = []
+            sl, _, _ = _spawn_gumbel_sp_slot(
+                self.game, model_round=self.loaded_round,
+                external_restart_states=self.external_restart_states,
+                external_restart_prob=self.external_restart_prob,
+                rgsc_pool=self.rgsc_pool,
+                rgsc_prob=self.cfg.rgsc_prob,
+                allow_rgsc=complete,
+                random_opening_prob=self.cfg.random_opening_prob,
+                random_opening_max_plies=self.cfg.random_opening_max_plies,
+                random_opening_box_margin=self.cfg.random_opening_box_margin,
+                balanced_opening_prob=self.cfg.balanced_opening_prob,
+                balanced_opening_candidates=self.cfg.balanced_opening_candidates,
+                balanced_opening_draw_penalty=self.cfg.balanced_opening_draw_penalty,
+                balanced_opening_temp=self.cfg.balanced_opening_temp,
+                balanced_opening_eps=self.cfg.balanced_opening_eps,
+                eval_model=self.eval_model,
+                device=self.device,
+                amp_dtype=self.amp_dtype,
+                out_evals=sl_ev,
+                rng=self.rng,
+            )
+            slots.append(sl)
+            if complete and sl["source"] == "rgsc":
+                # The inherited moves are a fixed opening; this lease did not search them.
+                sl["rounds"] = [-1] * sl["start_ply"]
+            cost += sum(sl_ev)
+        return slots, cost
 
-    def load_unfinished_games(self, path: Path, *, current_round: int, max_model_lag_rounds: int) -> bool:
-        """Resume games saved by `save_unfinished_games`; ignore them when they exceed the shard freshness limit."""
-        path = Path(path)
-        if not path.is_file():
-            return False
-        # Written by this machine's previous actor task; never downloaded.
-        sd = torch.load(path, map_location="cpu", weights_only=False)
-        if (
-            sd.get("epoch") != self.epoch or sd.get("schema_version") != 2 or str(sd.get("game_name")) != str(self.game.name)
-            or int(sd.get("n_parallel_sp", -1)) != int(self.cfg.n_parallel_sp)
-            or not 0 <= int(current_round) - int(sd["model_round"]) <= int(max_model_lag_rounds)
-        ):
-            return False
-        self.sp_slots = list(sd["sp_slots"])
-        if self.rgsc_pool is not None and sd.get("rgsc_pool") is not None:
-            self.rgsc_pool.load_state_dict(sd["rgsc_pool"])
-        return True
+    def run_complete_shard(self, estimated_cost):
+        """Keep each Hub lease on one model and drain each cohort before opening another."""
+        records = []
+        rows = evals = roots = 0
+        cold = not estimated_cost
+
+        def emit(traj):
+            nonlocal rows
+            if traj["batch"] is not None:
+                rows += len(traj["batch"]["tokens"])
+
+        while evals < self.evals_per_shard:
+            remaining = self.evals_per_shard - evals
+            wanted = max(1, round(remaining / estimated_cost)) if estimated_cost else 1
+            count = min(self.cfg.n_parallel_sp, wanted)
+            slots, opening_cost = self._open_games(count, complete=True)
+            st = collect_gumbel_selfplay_batch(
+                self.game, self.cfg, self.eval_model, self.device, self.amp_dtype, slots,
+                target_evals=None, model_round=self.loaded_round, out_records=records,
+                tau_play=self.resolve_tau_play(), tau_m=1.0, rng=self.rng,
+                rgsc_pool=self.rgsc_pool, emit_trajectory=emit,
+            )
+            evals += opening_cost + st["evals"]
+            roots += opening_cost + st["root_evals"]
+            estimated_cost = evals / len(records)
+            if not cold and count == wanted:
+                break
+        return self._publish_shard(records, rows, evals, roots, self.resolve_tau_play()), estimated_cost
 
     def resolve_tau_play(self, tau_play: float | None = None) -> float:
         if tau_play is None or float(tau_play) < 0.0:
@@ -664,38 +696,9 @@ class SelfPlayActorWorker:
             if traj["batch"] is not None:
                 row_count += len(traj["batch"]["tokens"])
 
+        init_ev = 0
         if not self.sp_slots:
-            init_evals: list[int] = []
-            self.sp_slots = []
-            for _ in range(self.cfg.n_parallel_sp):
-                sl_ev: list[int] = []
-                sl, _, _ = _spawn_gumbel_sp_slot(
-                    self.game, model_round=self.loaded_round,
-                    external_restart_states=self.external_restart_states,
-                    external_restart_prob=self.external_restart_prob,
-                    rgsc_pool=self.rgsc_pool,
-                    rgsc_prob=self.cfg.rgsc_prob,
-                    allow_rgsc=False,
-                    random_opening_prob=self.cfg.random_opening_prob,
-                    random_opening_max_plies=self.cfg.random_opening_max_plies,
-                    random_opening_box_margin=self.cfg.random_opening_box_margin,
-                    balanced_opening_prob=self.cfg.balanced_opening_prob,
-                    balanced_opening_candidates=self.cfg.balanced_opening_candidates,
-                    balanced_opening_draw_penalty=self.cfg.balanced_opening_draw_penalty,
-                    balanced_opening_temp=self.cfg.balanced_opening_temp,
-                    balanced_opening_eps=self.cfg.balanced_opening_eps,
-                    eval_model=self.eval_model,
-                    device=self.device,
-                    amp_dtype=self.amp_dtype,
-                    out_evals=sl_ev,
-                    rng=self.rng,
-                )
-                self.sp_slots.append(sl)
-                if sl_ev and int(sl_ev[0]) > 0:
-                    init_evals.append(int(sl_ev[0]))
-            init_ev = int(sum(init_evals))
-        else:
-            init_ev = 0
+            self.sp_slots, init_ev = self._open_games(self.cfg.n_parallel_sp, complete=False)
 
         rem_shard_evals = max(0, int(self.evals_per_shard) - init_ev)
         if rem_shard_evals > 0:
@@ -717,12 +720,15 @@ class SelfPlayActorWorker:
             )
         else:
             st = {"evals": 0, "root_evals": 0, "leaf_evals": 0}
+        return self._publish_shard(records, row_count, st["evals"] + init_ev, st["root_evals"] + init_ev, eff_tau_play)
+
+    def _publish_shard(self, records, row_count, evals, roots, eff_tau_play):
         self.shard_seq += 1
         rounds = sorted({r for record in records for r in record["rounds"].tolist() if r >= 0})
         meta = dict(schema_version=2, epoch=self.epoch, actor_id=self.actor_id, seq=self.shard_seq, model_round=self.loaded_round,
                     model_rounds=rounds, game_name=self.game.name, arch=self.cfg.arch, d_model=self.cfg.d_model,
                     depth=self.cfg.depth, continual=bool(self.cfg.replay_window_enabled), tau_play=eff_tau_play,
-                    evals=st["evals"]+init_ev, root_evals=st["root_evals"]+init_ev, rows=row_count, n_trajs_added=len(records))
+                    evals=evals, root_evals=roots, rows=row_count, n_trajs_added=len(records))
         return write_selfplay_shard(self.spool.root, meta=meta, records=records)
 
     def run_loop(

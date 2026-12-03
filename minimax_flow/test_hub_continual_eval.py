@@ -160,7 +160,7 @@ def _selfplay_task(root: Path, run: dict, model: Path, lease_id: str, **kw) -> d
     return {
         "kind": "self_play_batch", "lease_id": lease_id, "run": run, "node_id": "n", "device": "cpu", "model_round": 1,
         "target_evals": 16000, "model_path": str(model), "output_shard_path": str(root / lease_id / "shard.npz"),
-        "actor_state_dir": None, "config_overrides": {}, **kw,
+        "config_overrides": {}, **kw,
     }  # fmt: skip
 
 
@@ -240,50 +240,27 @@ class HubSelfPlayLearnTests(unittest.TestCase):
         with np.load(fp, allow_pickle=False) as z:
             return {"moves": z["moves"].copy(), "meta": json.loads(bytes(z["meta_json"].tobytes()))}
 
-    def test_unfinished_games_continue_across_leases_and_seeds_differ(self) -> None:
+    def test_complete_leases_use_one_model_even_with_regret_openings(self):
         run = _run_meta("othello8", "mini")
-        ov = {"n_parallel_sp": 16, "n_evals_full": 8}
-        setup = hub.resolve_run_setup(run, ov, CPU)
-        torch.manual_seed(0)
+        opts = {"n_parallel_sp": 4, "n_evals_full": 8}
+        setup = hub.resolve_run_setup(run, opts, CPU)
         model = self.root / "m.pt"
         torch.save(_build_gumbel_model_and_eval(setup.game, setup.cfg, CPU)[0].state_dict(), model)
-
-        def play(lease: str, state_dir: Path | None, **kw) -> tuple[dict, dict]:
-            t = _selfplay_task(self.root, run, model, lease, target_evals=480, config_overrides=ov,
-                               actor_state_dir=str(state_dir) if state_dir else None, **kw)  # fmt: skip
-            return hub._handle_selfplay(t, CPU), self._shard(t["output_shard_path"])
-
-        # 480 evaluations over 16 slots never reach the end of an Othello game, so a stateless actor produces nothing.
-        for i in range(4):
-            res, _ = play(f"stateless{i}", None)
-            self.assertEqual((res["games_count"], res["rows_count"]), (0, 0))
-
-        state = self.root / "games"
-        results = [play(f"kept{i}", state) for i in range(8)]
-        self.assertGreater(sum(r["games_count"] for r, _ in results), 0)
-        self.assertGreater(sum(r["rows_count"] for r, _ in results), 0)
-        for r, sh in results:
-            self.assertTrue(sh["meta"]["continual"])
-            self.assertEqual(sh["meta"]["tau_play"], 0.25)
-            sig = json.loads(r["signature_json"])
-            self.assertEqual((sig["continual"], sig["n_evals_full"]), (True, 8))
-
-        # A second concurrent actor of the same run must not touch the first one's games.
-        with hub._claim_unfinished_games(str(state)) as a, hub._claim_unfinished_games(str(state)) as b:
-            self.assertNotEqual(a, b)
-
-        # Games older than the shard freshness limit are dropped instead of being labelled with fresh weights.
-        worker = hub.SelfPlayActorWorker(setup.game, setup.cfg, spool_dir=self.root / "sp", device=CPU)
-        games_fp = state / "actor_0.games"
-        self.assertTrue(worker.load_unfinished_games(games_fp, current_round=33, max_model_lag_rounds=32))
-        self.assertFalse(worker.load_unfinished_games(games_fp, current_round=34, max_model_lag_rounds=32))
-        replacement = hub.SelfPlayActorWorker(setup.game,setup.cfg,spool_dir=self.root/"new_epoch",device=CPU,epoch=1)
-        self.assertFalse(replacement.load_unfinished_games(games_fp,current_round=1,max_model_lag_rounds=32))
-        self.assertEqual(replacement.sp_slots,[])
-        self.assertEqual(len(replacement.rgsc_pool),0)
-
-        seeds = {hub._task_seed(_selfplay_task(self.root, run, model, f"l{i}")) for i in range(4)}
-        self.assertEqual(len(seeds), 4)
+        state = hub.HubExecutor()
+        token = hub._active.set(state)
+        self.addCleanup(hub._active.reset, token)
+        for epoch, r in [(0, 1), (0, 30), (1, 1)]:
+            run["epoch"] = epoch
+            task = _selfplay_task(self.root, run, model, f"e{epoch}r{r}", target_evals=480,
+                                  config_overrides=opts, model_round=r)
+            result = hub._handle_selfplay(task, CPU)
+            self.assertGreater(result["games_count"], 0)
+            self.assertEqual(result["model_rounds"], [r])
+            with np.load(task["output_shard_path"], allow_pickle=False) as z:
+                self.assertEqual(set(z["rounds"]) - {-1}, {r})
+                self.assertTrue(all(g["length"] > g["start"] for g in z["games"]))
+            self.assertEqual(state.actor_history[run["id"]][0], epoch)
+        self.assertEqual(len({hub._task_seed(_selfplay_task(self.root, run, model, f"l{i}")) for i in range(4)}), 4)
 
     def test_open_ended_learning_reports_real_per_round_numbers(self) -> None:
         run = _run_meta("othello4", "mini", evals_per_round=320, evals_per_shard=170)
@@ -328,7 +305,7 @@ class HubSelfPlayLearnTests(unittest.TestCase):
             shards = []
             for i in range(2):
                 t = _selfplay_task(d, run, model, f"s{i}", model_round=r, target_evals=170, config_overrides=ov,
-                                   actor_state_dir=str(self.root / "games"))  # fmt: skip
+                                   )  # fmt: skip
                 sp = hub._handle_selfplay(t, CPU)
                 shards.append({"shard_id": f"r{r}_{i}", "path": t["output_shard_path"], "model_round": r,
                                "rows": sp["rows_count"], "evals_spent": sp["evals_spent"], "model_rounds":sp["model_rounds"], "target_evals":170, "producer_epoch":0})  # fmt: skip

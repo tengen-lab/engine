@@ -13,7 +13,6 @@ from time import perf_counter
 _IMPORTED_AT = perf_counter()
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import math
@@ -29,7 +28,7 @@ import traceback
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import numpy as np
 import torch
@@ -58,6 +57,7 @@ class HubExecutor:
     def __init__(self):
         self.sessions = {}
         self.actors = {}
+        self.actor_history = {}
         self.models = {}
         self.load_sec = 0.0
         self.peak_working_bytes = {}
@@ -213,26 +213,6 @@ def _task_seed(task: dict[str, Any]) -> int:
     return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big")
 
 
-@contextlib.contextmanager
-def _claim_unfinished_games(state_dir: str | None) -> Iterator[Path | None]:
-    """Lock one unfinished-games file for this process (one file per concurrently running actor of the run)."""
-    if not state_dir:
-        yield None
-        return
-    root = Path(state_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    idx = 0
-    while True:
-        with (root / f"actor_{idx}.lock").open("a") as fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                idx += 1
-                continue
-            yield root / f"actor_{idx}.games"
-            return
-
-
 def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
@@ -263,10 +243,12 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
     worker.spool = ActorSpool(spool_dir)
     worker.evals_per_shard = int(task["target_evals"])
     worker.rng = np.random.default_rng(_task_seed(task))
-    # Each server uses the same lock and local continuation file as a fresh actor.
-    worker.sp_slots = []
-    if worker.rgsc_pool is not None:
-        worker.rgsc_pool = type(worker.rgsc_pool)(worker.rgsc_pool.max_size)
+    history = state.actor_history.get(run["id"]) if state else None
+    if history and history[0] == run["epoch"]:
+        _, worker.rgsc_pool, estimated_cost = history
+    else:
+        games = run["total_games"]
+        estimated_cost = run["total_evals"] / games if games else None
     digest = _active_digest.get()
     if not digest or getattr(worker, "wire_digest", None) != digest:
         began = perf_counter()
@@ -285,20 +267,13 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
         if state:
             state.load_sec += perf_counter() - began
     worker.loaded_round = model_round
-    with _claim_unfinished_games(task.get("actor_state_dir")) as games_fp:
-        if games_fp is not None:
-            worker.load_unfinished_games(
-                games_fp, current_round=model_round, max_model_lag_rounds=int(run["max_model_lag_rounds"])
-            )
-        with sample_roots() as samples:
-            shard_fp = worker.run_one_shard()
-        check_started = perf_counter()
-        check_device(samples, _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu")), cfg)
-        self_check_sec = perf_counter() - check_started
-        if shard_fp is None:
-            raise RuntimeError("SelfPlayActorWorker did not emit a shard")
-        if games_fp is not None:
-            worker.save_unfinished_games(games_fp)
+    with sample_roots() as samples:
+        shard_fp, cost = worker.run_complete_shard(estimated_cost)
+    check_started = perf_counter()
+    check_device(samples, _load_eval_model(setup, Path(task["model_path"]), torch.device("cpu")), cfg)
+    self_check_sec = perf_counter() - check_started
+    if state:
+        state.actor_history[run["id"]] = (run["epoch"], worker.rgsc_pool, cost)
     shutil.move(str(shard_fp), str(out_shard))
 
     with np.load(out_shard, allow_pickle=False) as z:
@@ -603,7 +578,7 @@ def execute(task):
         setup = resolve_run_setup(task["run"], task["config_overrides"], device)
         res = {
             "limits": [
-                sum(limits(setup.game, setup.cfg, n)[1].values()) + 256 * len(DTYPES) + 22 for n in task["targets"]
+                sum(limits(setup.game, setup.cfg, n, complete=True)[1].values()) + 256 * len(DTYPES) + 22 for n in task["targets"]
             ]
         }
     elif kind == "self_play_batch":

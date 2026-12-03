@@ -109,7 +109,6 @@ class HubSessions(unittest.TestCase):
                         target_evals=48,
                         model_digest="unchanged",
                         config_overrides=opts,
-                        actor_state_dir=str(root / "games"),
                     )
                     process.stdin.write(json.dumps({"id": i, "task": t}) + "\n")
                     process.stdin.flush()
@@ -180,10 +179,9 @@ class HubSessions(unittest.TestCase):
                         target_evals=n,
                         model_round=r,
                         config_overrides=opts,
-                        actor_state_dir=str(root / "games"),
                     )
 
-                self.assertEqual(request(p, play(1, 2, "a"))["data"]["games_count"], 0)
+                self.assertEqual(request(p, play(1, 2, "a"))["data"]["games_count"], 1)
             finally:
                 stop(p)
             p = start()
@@ -210,6 +208,6 @@ class HubSessions(unittest.TestCase):
                 self.assertNotEqual(restored["data"]["session_id"], sid)
                 path = root / "r2" / "actor.pt"
                 result = request(p, play(2, 80, "b"))
-                self.assertEqual(result["data"]["model_rounds"], [1, 2])
+                self.assertEqual(result["data"]["model_rounds"], [2])
             finally:
                 stop(p)

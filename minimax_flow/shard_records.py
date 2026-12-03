@@ -97,7 +97,7 @@ def encode(meta, records):
     }
 
 
-def limits(game, cfg, target):
+def limits(game, cfg, target, *, complete=False):
     parallel = cfg.n_parallel_sp
     search = max(cfg.n_evals_full, cfg.n_evals_fast)
     # Last fast batch can promote every slot and every resulting new game can balance its opening.
@@ -107,9 +107,16 @@ def limits(game, cfg, target):
     )
     steps = spent + parallel * plies
     moves = steps + spent * max(plies, cfg.random_opening_max_plies)
+    games = spent
+    if complete:
+        # Every earlier cohort spent less than target. The last can play to the rule limit.
+        games = target + parallel
+        steps = target + parallel * plies
+        moves = games * plies
+        spent = target + parallel * (plies * (search + 1) + max(2, cfg.balanced_opening_candidates))
     counts = dict(
         meta_json=4096 + parallel * 32,
-        games=spent,
+        games=games,
         moves=moves,
         rounds=moves,
         steps=steps,
@@ -119,17 +126,17 @@ def limits(game, cfg, target):
     return spent, {k: n * DTYPES[k].itemsize + 1024 for k, n in counts.items()}
 
 
-def read_shard(path, game, cfg, target):
+def read_shard(path, game, cfg, target, *, complete=False):
     try:
-        return _read_shard(path, game, cfg, target)
+        return _read_shard(path, game, cfg, target, complete)
     except (struct.error, NotImplementedError, EOFError) as exc:
         raise zipfile.BadZipFile(f"unreadable shard directory: {exc}") from exc
     except (KeyError, RecursionError, UnicodeError, OverflowError, TypeError) as exc:
         raise ValueError(f"invalid schema-2 record: {exc}") from exc
 
 
-def _read_shard(path, game, cfg, target):
-    spent, caps = limits(game, cfg, target)
+def _read_shard(path, game, cfg, target, complete):
+    spent, caps = limits(game, cfg, target, complete=complete)
     # NumPy writes a comment-free single-disk archive. Bound the central directory
     # before ZipFile constructs one ZipInfo object per member, including ZIP64.
     with open(path, "rb") as raw:

@@ -334,8 +334,6 @@ impl RuntimeDriver for PyTorchEngineDriver {
             "target_evals": target_evals,
             "model_path": model_path, "model_digest":model_download.sha256,
             "output_shard_path": shard_out,
-            // Games still in progress at the end of a shard continue in this node's next shard of the same run.
-            "actor_state_dir": work_dir.join("actor_games").join(&run.id),
             "config_overrides": config_overrides,
         });
 

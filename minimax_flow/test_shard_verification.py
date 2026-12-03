@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -245,11 +246,9 @@ class ShardChecks(unittest.TestCase):
             costs = []
             for seq in range(60):
                 if seq == 30:
-                    file = self.spool.root / "pending.games"
-                    actor.save_unfinished_games(file)
-                    first = actor.model
-                    actor = self.worker(round_idx=2, budget=4)
-                    self.assertTrue(actor.load_unfinished_games(file, current_round=2, max_model_lag_rounds=4))
+                    first = deepcopy(actor.model)
+                    self.worker(round_idx=2, budget=4)
+                    actor.maybe_reload_model()
                     models = {1: first, 2: actor.model}
                 path = actor.run_one_shard()
                 meta, arrays = read_shard(path, g, cfg, 4)
@@ -291,6 +290,58 @@ class ShardChecks(unittest.TestCase):
         self.assertGreater(empty, 360)
         self.assertLessEqual(mean - ci, 1.0)
         self.assertLess(cusum_max, math.log(1e6))
+
+    def test_complete_tasks_preserve_game_length_distribution(self):
+        cfg = self.cfg
+        cfg.n_parallel_sp = 8
+        cfg.rgsc_prob = 0
+        actor = self.worker(budget=160)
+        actor.maybe_reload_model()
+        # Independent games with the same opening and search policy, all started at once.
+        slots, _ = actor._open_games(256, complete=True)
+        reference = []
+        collect_gumbel_selfplay_batch(
+            self.game, cfg, actor.eval_model, self.device, actor.amp_dtype, slots, target_evals=None,
+            tau_play=actor.resolve_tau_play(), tau_m=1.0, rng=actor.rng, emit_trajectory=lambda t: reference.append(t["abs_len"]),
+        )
+        self.assertEqual((len(slots), len(reference)), (0, 256))
+        lengths = []
+        estimated = None
+        while len(lengths) < len(reference):
+            path, estimated = actor.run_complete_shard(estimated)
+            meta, arrays = read_shard(path, self.game, cfg, 160, complete=True)
+            self.assertEqual(meta["model_rounds"], [1])
+            lengths.extend(arrays["games"]["length"].tolist())
+            path.unlink()
+        support = np.unique(reference + lengths)
+        cdf = lambda x: np.searchsorted(np.sort(x), support, side="right") / len(x)
+        distance = float(np.max(abs(cdf(reference) - cdf(lengths))))
+        critical = math.sqrt(-math.log(0.01 / 2) / 2 * (1 / len(reference) + 1 / len(lengths)))
+        self.assertGreater(len(support), 2)
+        self.assertLess(distance, critical)
+        print(f"[complete lengths] n={len(lengths)}/{len(reference)} means={np.mean(lengths):.3f}/{np.mean(reference):.3f} KS={distance:.4f} critical={critical:.4f}")
+
+    def test_regret_restart_uses_previous_round_as_fixed_opening(self):
+        cfg = self.cfg
+        cfg.rgsc_prob = 1
+        cfg.n_parallel_sp = 8
+        actor = self.worker(budget=1500)
+        actor.maybe_reload_model()
+        _, cost = actor.run_complete_shard(None)
+        self.assertGreaterEqual(actor.rgsc_pool.valid_count(), 32)
+        self.worker(round_idx=18, budget=1500)
+        actor.maybe_reload_model()
+        path, _ = actor.run_complete_shard(cost)
+        meta, arrays = read_shard(path, self.game, cfg, 1500, complete=True)
+        self.assertEqual(meta["model_rounds"], [18])
+        offset = 0
+        for g in arrays["games"]:
+            self.assertEqual(g["source"], 4)
+            n, start = int(g["length"]), int(g["start"])
+            rounds = arrays["rounds"][offset:offset + n]
+            self.assertTrue((rounds[:start] == -1).all())
+            self.assertTrue((rounds[start:] == 18).all())
+            offset += n
 
     def test_numeric_and_statistical_evidence(self):
         rng = np.random.default_rng(300)
