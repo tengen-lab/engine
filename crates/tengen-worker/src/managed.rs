@@ -566,22 +566,44 @@ pub async fn handle_required_update(
 pub async fn doctor(cfg: &crate::config::WorkerConfig, device: &str) -> Result<()> {
     let root = root()?;
     fs::create_dir_all(&root)?;
-    eprintln!(
-        "Driver: {}",
-        match backend(device) {
-            Ok(b) => format!("{b} selected"),
-            Err(e) => e.to_string(),
+    let driver = backend(device);
+    match &driver {
+        Ok(flavor) => eprintln!("Driver: {flavor} selected"),
+        Err(e) => eprintln!("Driver: {e}"),
+    }
+    if device == "cpu" || matches!(driver, Ok("cpu")) {
+        eprintln!("GPU memory: CPU selected");
+    } else {
+        let python = root.join("current/venv/bin/python");
+        let probe = crate::config::probe_torch(python.to_string_lossy().as_ref(), device);
+        if let (Some(name), Some(mb)) = (probe.name, probe.vram_mib) {
+            eprintln!("GPU memory: {name}, {mb} MiB available to CUDA");
+        } else {
+            let inventory = Command::new(crate::config::nvidia_smi())
+                .args([
+                    "--query-gpu=index,name,memory.total",
+                    "--format=csv,noheader",
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+                .filter(|s| !s.is_empty());
+            eprintln!(
+                "GPU inventory: {}",
+                inventory
+                    .as_deref()
+                    .unwrap_or("unavailable, check nvidia-smi or use --device cpu")
+            );
         }
-    );
-    let python = root.join("current/venv/bin/python");
-    let vram = crate::config::probe_torch(python.to_string_lossy().as_ref(), device).vram_mib;
-    eprintln!(
-        "GPU memory: {}",
-        vram.map(|mb| format!("{mb} MiB"))
-            .unwrap_or_else(|| "not detected; use CPU or check nvidia-smi".into())
-    );
+    }
     let free = available(&root)?;
-    match disk_check(free, 0, Some(backend(device).unwrap_or("cpu"))) {
+    match disk_check(free, 0, Some(driver.unwrap_or("cpu"))) {
         Ok(()) => eprintln!(
             "Disk: {:.2} GiB available in {}",
             free as f64 / (1u64 << 30) as f64,
