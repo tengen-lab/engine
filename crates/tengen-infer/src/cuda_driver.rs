@@ -8,13 +8,23 @@ use std::{
 };
 
 type Handle = *mut c_void;
+const DRIVER_MINIMUM: &str = "CUDA 11.8 requires an NVIDIA R520 driver or later (Linux 520.61.05+); RTX 50 series requires R570 or later";
+
+fn driver_install_hint() -> &'static str {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    if release.to_ascii_lowercase().contains("microsoft") {
+        "On WSL2, install or update the NVIDIA Windows host driver and use its WSL-provided libcuda.so.1"
+    } else {
+        "Install or update the Linux NVIDIA driver, including libcuda.so.1 and its PTX JIT compiler"
+    }
+}
 macro_rules! driver {
     ($($field:ident: $name:literal ($($arg:ty),*)),* $(,)?)=>{
         struct Api { _lib: Library, $( $field: unsafe extern "C" fn($($arg),*)->c_int, )* }
         impl Api {
             fn load()->Result<Self>{
-                let lib=unsafe{Library::new("libcuda.so.1")}.context("NVIDIA driver not found: install a Linux NVIDIA driver providing libcuda.so.1")?;
-                unsafe {Ok(Self{$($field:*lib.get(concat!($name,"\0").as_bytes()).context(concat!("NVIDIA driver lacks ",$name))?,)* _lib:lib})}
+                let lib=unsafe{Library::new("libcuda.so.1")}.with_context(||format!("NVIDIA driver not found (libcuda.so.1). {}",driver_install_hint()))?;
+                unsafe {Ok(Self{$($field:*lib.get(concat!($name,"\0").as_bytes()).with_context(||format!("NVIDIA driver lacks {}. {DRIVER_MINIMUM}. {}",$name,driver_install_hint()))?,)* _lib:lib})}
             }
         }
     }
@@ -48,7 +58,26 @@ impl Api {
         if code == 2 {
             bail!("{action}: insufficient GPU memory ({msg})");
         }
-        bail!("{action}: {msg} (CUDA error {code})");
+        match code {
+            34 => bail!(
+                "{action}: found a CUDA stub instead of the NVIDIA driver. {}",
+                driver_install_hint()
+            ),
+            35 | 36 | 222 => bail!(
+                "{action}: NVIDIA driver is too old ({msg}). {DRIVER_MINIMUM}. {}",
+                driver_install_hint()
+            ),
+            100 => bail!("{action}: no NVIDIA GPU visible ({msg}); check CUDA_VISIBLE_DEVICES and device support. {DRIVER_MINIMUM}. {}",driver_install_hint()),
+            221 => bail!(
+                "{action}: NVIDIA driver PTX JIT compiler is missing ({msg}). {}",
+                driver_install_hint()
+            ),
+            803 => bail!(
+                "{action}: incompatible NVIDIA driver components ({msg}). {DRIVER_MINIMUM}. {}",
+                driver_install_hint()
+            ),
+            _ => bail!("{action}: {msg} (CUDA error {code})"),
+        }
     }
     fn describe(&self, ordinal: usize) -> Result<(DeviceInfo, i32, i32)> {
         unsafe {
@@ -58,7 +87,11 @@ impl Api {
                 (self.version)(&mut version),
                 "reading CUDA driver API version",
             )?;
-            ensure!(version>=11080,"CUDA driver API {version} is too old; this PTX build requires CUDA 11.8 (Linux 520.61.05 or later)");
+            ensure!(
+                version >= 11080,
+                "NVIDIA driver is too old (CUDA API {version}). {DRIVER_MINIMUM}. {}",
+                driver_install_hint()
+            );
             let mut dev = 0;
             self.check(
                 (self.device)(&mut dev, ordinal.try_into()?),
@@ -120,10 +153,6 @@ impl Api {
     }
 }
 
-pub fn probe(index: usize) -> Result<DeviceInfo> {
-    Ok(ContextHandle::create(index)?.info.clone())
-}
-
 pub(crate) struct ContextHandle {
     api: Api,
     ctx: Handle,
@@ -154,7 +183,7 @@ impl ContextHandle {
             .check(unsafe { (self.api.push)(self.ctx) }, "binding CUDA context")?;
         Ok(Current(self))
     }
-    pub fn module(&self, ptx: &str) -> Result<Handle> {
+    pub fn module(&self, name: &str, ptx: &str) -> Result<Handle> {
         let image = CString::new(ptx)?;
         let mut module = ptr::null_mut();
         self.api.check(
@@ -167,7 +196,7 @@ impl ContextHandle {
                     ptr::null_mut(),
                 )
             },
-            "compiling embedded CUDA PTX",
+            &format!("loading embedded {name}.ptx"),
         )?;
         Ok(module)
     }

@@ -5,7 +5,12 @@ use std::{collections::HashMap, path::Path};
 use tengen_games::xiangqi::{N_ACTIONS, N_CELLS};
 use tengen_infer::{reference, Batch, Precision};
 
-fn fixture(path: &Path, win_logit: u16, omit_last_bias: bool) -> Result<()> {
+fn fixture(
+    path: &Path,
+    win_logit: u16,
+    omit_last_bias: bool,
+    fields: serde_json::Value,
+) -> Result<()> {
     let mut tensors = HashMap::new();
     let mut add = |name: &str, shape: &[usize]| {
         let len = shape.iter().product::<usize>();
@@ -64,9 +69,12 @@ fn fixture(path: &Path, win_logit: u16, omit_last_bias: bool) -> Result<()> {
         add("move_k.bias", &[32]);
     }
     tensors.get_mut("v_head.bias").unwrap().1[4..].copy_from_slice(&win_logit.to_le_bytes());
-    let config = json!({"arch":"u_dw_ray","d_model":32,"n_heads":1,"depth":3,"n_outer_override":1,
+    let mut config = json!({"arch":"u_dw_ray","d_model":32,"n_heads":1,"depth":3,"n_outer_override":1,
         "d_inner_override":32,"ffn_hidden_override":32,"cond_mode":"sc_ada","cond_start_layer":1,
         "cond_norm":false,"edge_dist_k":9,"pos_mode":"edge_dist","stem_mode":"none","loop_mid_iters":1,"value_bins":3});
+    for (key, value) in fields.as_object().unwrap() {
+        config[key] = value.clone();
+    }
     let metadata = HashMap::from([
         ("format".into(), "tengen-actor-1".into()),
         ("game".into(), "xiangqi".into()),
@@ -85,7 +93,7 @@ fn fixture(path: &Path, win_logit: u16, omit_last_bias: bool) -> Result<()> {
 fn failed_weight_update_preserves_the_last_complete_model() -> Result<()> {
     let files = tempfile::tempdir()?;
     let path = files.path().join("actor.safetensors");
-    fixture(&path, 0, false)?;
+    fixture(&path, 0, false, json!({}))?;
     let mut engine = reference(&path, Precision::Float32)?;
     let mut mask = vec![0; N_ACTIONS];
     mask[3] = 1;
@@ -101,7 +109,7 @@ fn failed_weight_update_preserves_the_last_complete_model() -> Result<()> {
     assert_eq!(first.log_pi[3], -2f32.ln());
     assert!(first.log_pi[2].is_infinite() && first.log_pi[2].is_sign_negative());
 
-    fixture(&path, 0x3f80, false)?; // BF16 1.0 in the win logit.
+    fixture(&path, 0x3f80, false, json!({}))?; // BF16 1.0 in the win logit.
     engine.load(&path)?;
     let next = engine.run(&batch, 1.)?;
     let denominator = 1.0f32.exp() + 2.;
@@ -109,12 +117,89 @@ fn failed_weight_update_preserves_the_last_complete_model() -> Result<()> {
     assert!((next.draw[0] - 1. / denominator).abs() < 1e-6);
     assert_eq!(next.log_pi, first.log_pi);
 
-    fixture(&path, 0, true)?;
+    fixture(&path, 0, true, json!({}))?;
     let err = engine.load(&path).unwrap_err();
     assert!(err.to_string().contains("move_k.bias"));
     let after = engine.run(&batch, 1.)?;
     assert_eq!(after.value, next.value);
     assert_eq!(after.draw, next.draw);
     assert_eq!(after.log_pi, next.log_pi);
+    Ok(())
+}
+
+#[test]
+fn nonfinite_weights_are_rejected_before_first_load_and_replacement() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("actor.safetensors");
+    fixture(&path, 0, false, json!({}))?;
+    let mut engine = reference(&path, Precision::Float16)?;
+    let mask = vec![1; N_ACTIONS];
+    let batch = Batch {
+        n: 1,
+        tokens: &[0; N_CELLS],
+        legal: &mask,
+    };
+    for bits in [0x7fc1, 0x7f80, 0xff80, 0x4780] {
+        fixture(&path, bits, false, json!({}))?;
+        assert!(reference(&path, Precision::Float16)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("v_head.bias"));
+        assert!(engine
+            .load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("v_head.bias"));
+        assert_eq!(engine.run(&batch, 1.)?.value, [0.]);
+    }
+    // 65536 is finite when this checkpoint is used by the FP32 reference.
+    assert!(reference(&path, Precision::Float32).is_ok());
+    Ok(())
+}
+
+#[test]
+fn declared_network_semantics_must_match_the_actor_graph() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("actor.safetensors");
+    fixture(&path, 0, false, json!({}))?;
+    let mut model = reference(&path, Precision::Float32)?;
+    fixture(
+        &path,
+        0,
+        false,
+        json!({"agg_mode":"softmax","geom_mode":"rope_2d","slot2_full_tokens":false,
+        "use_cls_pool":true,"n_registers":2,"d_outer_override":32,"n_heads_override":1}),
+    )?;
+    model.load(&path)?;
+    for (field, value) in [
+        ("agg_mode", json!("fixed_sum")),
+        ("geom_mode", json!("none")),
+        ("slot2_full_tokens", json!(true)),
+        ("use_cls_pool", json!(false)),
+        ("n_registers", json!(3)),
+        ("rule_cond_modes", json!(2)),
+        ("cond_norm", json!(true)),
+        ("d_outer_override", json!(64)),
+        ("n_heads_override", json!(8)),
+        ("action_mode", json!("place")),
+        ("slot2", json!("ray2")),
+        ("inner_v_dwconv", json!(false)),
+        ("static_decay", json!(true)),
+    ] {
+        fixture(&path, 0, false, json!({field: value.clone()}))?;
+        for msg in [
+            model.load(&path).unwrap_err().to_string(),
+            reference(&path, Precision::Float32)
+                .err()
+                .unwrap()
+                .to_string(),
+        ] {
+            assert!(
+                msg.contains(field) && msg.contains(&value.to_string()),
+                "{msg}"
+            );
+        }
+    }
     Ok(())
 }

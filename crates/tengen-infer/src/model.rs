@@ -89,6 +89,7 @@ pub(crate) struct Node {
 pub(crate) struct Model {
     pub config: Config,
     pub precision: Precision,
+    angle_precision: Precision,
     pub weights: Vec<f32>,
     parameters: Vec<Parameter>,
     pub nodes: Vec<Node>,
@@ -136,13 +137,20 @@ fn read(tensors: &SafeTensors, key: &str, shape: &[usize]) -> Result<Vec<f32>> {
         .collect())
 }
 impl Parameter {
-    fn append(&self, tensors: &SafeTensors, p: Precision, buffer: &mut Vec<f32>) -> Result<usize> {
+    fn append(
+        &self,
+        tensors: &SafeTensors,
+        linear_precision: Precision,
+        angle_precision: Precision,
+        buffer: &mut Vec<f32>,
+    ) -> Result<usize> {
         let data = match self {
             Self::Tensor { key, shape, linear } => {
                 let mut data = read(tensors, key, shape)?;
-                if *linear && p == Precision::Float16 {
+                if *linear && linear_precision == Precision::Float16 {
                     for v in &mut data {
-                        *v = rounded(*v, p);
+                        *v = rounded(*v, linear_precision);
+                        ensure!(v.is_finite(), "weight {key} overflows float16");
                     }
                 }
                 data
@@ -168,6 +176,7 @@ impl Parameter {
                 pos
             }
             Self::Angles { key, heads, dh } => {
+                let p = angle_precision;
                 let (heads, dh) = (*heads, *dh);
                 let d = heads * dh;
                 let freqs = read(tensors, key, &[heads, dh / 2, 2])?;
@@ -196,7 +205,12 @@ impl Parameter {
 }
 impl Builder<'_> {
     fn parameter(&mut self, source: Parameter) -> Result<usize> {
-        let offset = source.append(&self.tensors, self.model.precision, &mut self.model.weights)?;
+        let offset = source.append(
+            &self.tensors,
+            self.model.precision,
+            self.model.angle_precision,
+            &mut self.model.weights,
+        )?;
         self.model.parameters.push(source);
         Ok(offset)
     }
@@ -236,7 +250,11 @@ impl Builder<'_> {
             linear: true,
         })?;
         let bias = if with_bias {
-            Some(self.weight(&format!("{key}.bias"), &[out])?)
+            Some(self.parameter(Parameter::Tensor {
+                key: format!("{key}.bias"),
+                shape: vec![out],
+                linear: true,
+            })?)
         } else {
             None
         };
@@ -412,7 +430,7 @@ impl Builder<'_> {
     }
 }
 
-fn read_config(bytes: &[u8]) -> Result<Config> {
+fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
     let (_, meta) = SafeTensors::read_metadata(bytes)?;
     let meta = meta.metadata().as_ref().context("missing actor metadata")?;
     ensure!(
@@ -423,45 +441,99 @@ fn read_config(bytes: &[u8]) -> Result<Config> {
         meta.get("game").is_some_and(|s| s == "xiangqi"),
         "expected game=xiangqi"
     );
-    let cfg: Config = serde_json::from_str(meta.get("config").context("missing config")?)?;
+    let raw: serde_json::Value =
+        serde_json::from_str(meta.get("config").context("missing config")?)?;
+    // PBBVWConfig omits optional BoardTransformer constructor arguments when the defaults apply.
+    use serde_json::json;
+    for (key, expected) in [
+        ("arch", json!("u_dw_ray")),
+        ("agg_mode", json!("softmax")),
+        ("geom_mode", json!("rope_2d")),
+        ("pos_mode", json!("edge_dist")),
+        ("stem_mode", json!("none")),
+        ("cond_mode", json!("sc_ada")),
+        ("cond_norm", json!(false)),
+        ("value_bins", json!(3)),
+        ("loop_mid_iters", json!(1)),
+        ("use_cls_pool", json!(true)),
+        ("slot2_full_tokens", json!(false)),
+        ("slot2", json!("ray")),
+        ("inner_v_dwconv", json!(true)),
+        ("static_decay", json!(false)),
+        ("action_mode", json!("move_table")),
+    ] {
+        if let Some(actual) = raw.get(key).filter(|v| !v.is_null()) {
+            ensure!(
+                actual == &expected,
+                "unsupported {key}={actual} (expected {expected})"
+            );
+        }
+    }
+    if let Some(v) = raw.get("rule_cond_modes").filter(|v| !v.is_null()) {
+        ensure!(
+            matches!(v.as_u64(), Some(0 | 1)),
+            "unsupported rule_cond_modes={v} (expected 0 or 1)"
+        );
+    }
+    for (key, base) in [
+        ("d_outer_override", "d_model"),
+        ("n_heads_override", "n_heads"),
+    ] {
+        if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
+            ensure!(
+                Some(v) == raw.get(base),
+                "unsupported {key}={v} (expected {base}={})",
+                raw[base]
+            );
+        }
+    }
+    let tensors = SafeTensors::deserialize(bytes)?;
+    if let Some(v) = raw.get("n_registers").filter(|v| !v.is_null()) {
+        let stored = tensors
+            .tensor("registers")
+            .ok()
+            .and_then(|t| t.shape().get(1).copied());
+        ensure!(
+            v.as_u64()
+                .is_some_and(|n| n <= 16 && Some(n as usize) == stored),
+            "unsupported n_registers={v} (must match the registers tensor, up to 16)"
+        );
+    }
+    let cfg: Config = serde_json::from_value(raw)?;
     ensure!(
         meta.get("arm").is_some_and(|s| !s.is_empty()),
         "missing arm"
     );
-    Ok(cfg)
+    for (name, tensor) in tensors.iter() {
+        if tensor.dtype() == Dtype::BF16 {
+            let finite = tensor
+                .data()
+                .chunks_exact(2)
+                .all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7f80 != 0x7f80);
+            ensure!(finite, "weight {name} contains a non-finite BF16 value");
+        }
+    }
+    Ok((cfg, tensors))
 }
 impl Model {
     pub fn replacement_weights(&self, path: &Path) -> Result<Vec<f32>> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
+        let (cfg, tensors) = read_checkpoint(&bytes)?;
         ensure!(
-            read_config(&bytes)? == self.config,
+            cfg == self.config,
             "new weights use a different network specification"
         );
-        let tensors = SafeTensors::deserialize(&bytes)?;
         let mut weights = Vec::new();
         for param in &self.parameters {
-            param.append(&tensors, self.precision, &mut weights)?;
+            param.append(&tensors, self.precision, self.angle_precision, &mut weights)?;
         }
         Ok(weights)
     }
-    pub fn load(path: &Path, precision: Precision) -> Result<Self> {
+    pub fn load(path: &Path, precision: Precision, angle_precision: Precision) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
-        let cfg = read_config(&bytes)?;
-        ensure!(cfg.arch == "u_dw_ray", "unsupported arch {}", cfg.arch);
-        ensure!(
-            cfg.stem_mode == "none" && cfg.pos_mode == "edge_dist",
-            "unsupported stem_mode or pos_mode"
-        );
-        ensure!(
-            cfg.cond_mode == "sc_ada" && !cfg.cond_norm,
-            "unsupported cond_mode or cond_norm"
-        );
-        ensure!(
-            cfg.loop_mid_iters == 1 && cfg.value_bins == 3,
-            "unsupported loop_mid_iters or value_bins"
-        );
+        let (cfg, tensors) = read_checkpoint(&bytes)?;
         ensure!(
             (1..=32).contains(&cfg.n_outer_override) && cfg.depth == 3 * cfg.n_outer_override,
             "invalid depth or n_outer_override"
@@ -478,10 +550,11 @@ impl Model {
             "invalid n_heads for d_inner_override"
         );
         let mut builder = Builder {
-            tensors: SafeTensors::deserialize(&bytes)?,
+            tensors,
             model: Self {
                 config: cfg,
                 precision,
+                angle_precision,
                 weights: vec![],
                 parameters: vec![],
                 nodes: vec![],
