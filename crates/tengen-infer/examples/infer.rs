@@ -15,8 +15,6 @@ use tengen_infer::{open, reference, Backend, Batch, Inference, Output, Precision
 #[derive(Clone, Copy, ValueEnum)]
 enum Driver {
     Cuda,
-    OrtWebgpu,
-    OrtCuda,
     Reference,
 }
 #[derive(Clone, Copy, ValueEnum)]
@@ -108,8 +106,6 @@ fn main() -> Result<()> {
     let mut engine: Box<dyn Inference> = match args.backend {
         Driver::Reference => reference(&args.weights, precision),
         Driver::Cuda => open(Backend::Cuda, args.device, &args.weights),
-        Driver::OrtWebgpu => open(Backend::OrtWebGpu, args.device, &args.weights),
-        Driver::OrtCuda => open(Backend::OrtCuda, args.device, &args.weights),
     }?;
     let load = start.elapsed();
     let mut first = None;

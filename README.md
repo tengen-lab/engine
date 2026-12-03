@@ -25,7 +25,7 @@ tengen login --hub YOUR_HUB
 tengen join
 ```
 
-程序装到当前用户的 `~/.local/bin`。`tengen join` 默认使用 `--driver auto`，支持的 GPU 可直接领取象棋自对弈任务。原生节点只需显卡驱动。已装 Python 引擎的机器也可领取其他棋种、学习和评测任务，具体取决于账号权限。学习机和评测机用 `tengen setup --with-learner` 安装托管环境，也可以用 `--engine-dir` 和 `--python` 指定现有环境。查看 CPU、镜像、修复和离线签名说明。[安装与发布](docs/releases.md)
+程序装到当前用户的 `~/.local/bin`。`tengen join` 默认使用 `--driver auto`，支持的 GPU 可直接领取象棋自对弈任务。原生节点只需显卡驱动。已装 Python 引擎的机器也可领取其他棋种、学习和评测任务，具体取决于账号权限。学习机和评测机用 `tengen setup --with-learner` 安装托管环境，也可以用 `--engine-dir` 和 `--python` 指定现有环境。系统要求、镜像、修复及离线签名见[安装与发布](docs/releases.md)。原生数值与棋谱的复测方法见[原生客户端验收](docs/native-acceptance.md)。
 
 ## Hub 分布式任务
 

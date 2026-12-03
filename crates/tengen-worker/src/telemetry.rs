@@ -132,7 +132,7 @@ pub async fn sample_gpu(record: Shared, index: String) {
     let mut power = 0.;
     let mut powers = 0.;
     loop {
-        let native = record.lock().is_ok_and(|r| r.values["actor_backend"].as_str().is_some_and(|s| matches!(s,"native-cuda"|"ort-cuda"|"ort-webgpu")));
+        let native = record.lock().is_ok_and(|r| r.values["actor_backend"]=="native-cuda");
         if native {
             if let Ok(output) = tokio::process::Command::new(crate::config::nvidia_smi())
                 .args(["-i",&index,"--query-compute-apps=pid,used_gpu_memory","--format=csv,noheader,nounits"])

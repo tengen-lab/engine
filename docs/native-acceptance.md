@@ -1,10 +1,10 @@
 # 原生象棋客户端验收
 
-标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](../../docs/hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy、safetensors 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向学习机发布的 1,600 万评估 BF16 safetensors 权重。
+标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy、safetensors 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向学习机发布的 1,600 万评估 BF16 safetensors 权重。
 
 ## 推理
 
-`data/xiangqi-512.json.gz` 包含 512 个不重复的真实自对弈输入、行棋记录指纹和手数、合法着法上的 CPU float32 输出、容差和 Python CUDA float16 对照结果。标准数据对应 XQ_b4c384，权重 SHA-256 为 `491744a3d403d3ce3b0d8367f9365ddae60c5cf5db19086b6b3c9cc07497ae46`。两个温度 1 和 0.25 各占一半。107 个局面在前 12 手，182 个在 12 手后且棋子多于 14 枚，223 个最多剩 14 枚棋子，170 个正在被将军，184 个至多有 3 个合法着法。类别有重叠。
+`tests/native/data/xiangqi-512.json.gz` 包含 512 个不重复的真实自对弈输入、行棋记录指纹和手数、合法着法上的 CPU float32 输出、容差和 Python CUDA float16 对照结果。标准数据对应 XQ_b4c384，权重 SHA-256 为 `491744a3d403d3ce3b0d8367f9365ddae60c5cf5db19086b6b3c9cc07497ae46`。两个温度 1 和 0.25 各占一半。107 个局面在前 12 手，182 个在 12 手后且棋子多于 14 枚，223 个最多剩 14 枚棋子，170 个正在被将军，184 个至多有 3 个合法着法。类别有重叠。
 
 ```sh
 python tests/native/fixture.py unpack tests/native/data/xiangqi-512.json.gz fixture
@@ -23,7 +23,7 @@ python tests/native/inference.py compare --fixture fixture --candidate candidate
 | log_pi.f32 | float32 [n,n_actions] | 已归一化的对数概率，非法动作必须是负无穷 |
 | value.f32、draw.f32 | 各 float32 [n] | 行棋方价值、WDL 中间类别的和棋概率 |
 
-每四行模拟一次设备自查。CPU 按温度分批测 float32 及提交精度，以四行合法 log_pi、value、draw 的最大精度差调用生产 `tolerance`。待测输出不参与标定。报告并列列出 Python CUDA 与候选的绝对误差分布、超限元素和局面数，并给出 `exp(log_pi)` 后的最大概率差。三个字段的中位数、p99、最大误差分别不得超过 Python 的 1.5 倍。至少一项超限的局面数上限为 Python 的两倍加一。非法着法输出错误、有效输出非有限或文件尺寸错误直接失败。报告的 `max_rows_over_tolerance` 给出本批上限。
+冻结的推理对照按每四行一组标定历史容差。生产自查的抽样规则见设备误报率一节。CPU 按温度分批测 float32 及提交精度，以四行合法 log_pi、value、draw 的最大精度差调用生产 `tolerance`。待测输出不参与标定。报告并列列出 Python CUDA 与候选的绝对误差分布、超限元素和局面数，并给出 `exp(log_pi)` 后的最大概率差。三个字段的中位数、p99、最大误差分别不得超过 Python 的 1.5 倍。至少一项超限的局面数上限为 Python 的两倍加一。非法着法输出错误、有效输出非有限或文件尺寸错误直接失败。报告的 `max_rows_over_tolerance` 给出本批上限。
 
 生成新局面组时同时保存它自己的 CUDA 对照。CPU 重放可将第二条命令改为 `--device cpu --precision float32` 并另选输出目录。生成和重放都会核对输入或权重指纹。
 
@@ -76,6 +76,6 @@ python tests/native/device_trials.py --fixture new-fixture --cuda cuda-output \
 python tests/native/device_rates.py device-errors.json.gz --report replay.json
 ```
 
-已发布的逐局面容差及四种故障误差保存在 `data/device-errors.json.gz`。直接运行 `python tests/native/device_rates.py tests/native/data/device-errors.json.gz --report replay.json` 可在 CPU 上复算十万组和精确概率。
+已发布的逐局面容差及四种故障误差保存在 `tests/native/data/device-errors.json.gz`。直接运行 `python tests/native/device_rates.py tests/native/data/device-errors.json.gz --report replay.json` 可在 CPU 上复算十万组和精确概率。
 
 正式 BF16 权重上的 8 抽 2，在十万组中有 3 组正常推理被判失败。对固定 512 局面计算全部组合，误报率为 1.2917×10⁻⁵。四种故障的十万组检出率分别为随机置零单个嵌入通道 94.528%、错用一层投影权重 100%、价值反号 99.929%、仅保留三位尾数 98.171%。1,546 组抽到非有限输出，全部立即失败。验收使用 8 抽 2。

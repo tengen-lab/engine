@@ -22,8 +22,6 @@ impl std::error::Error for Unsupported {}
 pub fn name(backend: Backend) -> &'static str {
     match backend {
         Backend::Cuda => "native-cuda",
-        Backend::OrtCuda => "ort-cuda",
-        Backend::OrtWebGpu => "ort-webgpu",
     }
 }
 
@@ -33,14 +31,11 @@ pub fn detect(device: &str) -> Result<(Backend, usize, DeviceInfo)> {
         v if v.starts_with("cuda:") => v[5..].parse().context("Invalid CUDA device index")?,
         _ => bail!("Native Xiangqi inference requires a GPU, device={device}"),
     };
-    let mut reasons = vec![];
-    for backend in [Backend::Cuda, Backend::OrtCuda, Backend::OrtWebGpu] {
-        match tengen_infer::probe(backend, index) {
-            Ok(info) => return Ok((backend, index, info)),
-            Err(e) => reasons.push(format!("{}: {e:#}", name(backend))),
-        }
-    }
-    bail!("{}", reasons.join(", "))
+    Ok((
+        Backend::Cuda,
+        index,
+        tengen_infer::probe(Backend::Cuda, index)?,
+    ))
 }
 
 #[derive(Default)]

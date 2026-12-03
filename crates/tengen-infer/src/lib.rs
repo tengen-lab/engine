@@ -45,20 +45,16 @@ pub trait Inference: Send {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Cuda,
-    OrtWebGpu,
-    OrtCuda,
 }
 
 pub fn probe(backend: Backend, device: usize) -> Result<DeviceInfo> {
     match backend {
         Backend::Cuda => cuda_driver::probe(device),
-        other => bail!("{other:?} backend is not included in this build"),
     }
 }
 pub fn open(backend: Backend, device: usize, weights: &Path) -> Result<Box<dyn Inference>> {
     match backend {
         Backend::Cuda => Ok(Box::new(cuda::Cuda::open(device, weights)?)),
-        other => bail!("{other:?} backend is not included in this build"),
     }
 }
 
