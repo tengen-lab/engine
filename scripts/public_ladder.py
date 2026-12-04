@@ -101,12 +101,12 @@ def next_opening(records: list[dict], pair: tuple[str, str], pending: set[int], 
     return next(i for i in range(count) if i not in pending and not (i in done[0] and i in done[1]))
 
 
-def retired(checkpoints: list[dict]) -> set[str]:
-    """Checkpoints that newer ones of the same run have replaced."""
+def retired(checkpoints: list[dict], archived=frozenset()) -> set[str]:
+    """Checkpoints of archived runs, and those that newer ones of the same run have replaced."""
     runs: dict[str, list[dict]] = {}
     for c in sorted(checkpoints, key=lambda c: -c["milestone"]):
         runs.setdefault(c["run_id"], []).append(c)
-    return {p["id"] for entered in runs.values() for p in checkpoint_players(entered[ACTIVE_CHECKPOINTS:])}
+    return {p["id"] for run, entered in runs.items() for p in checkpoint_players(entered[0 if run in archived else ACTIVE_CHECKPOINTS:])}
 
 
 def choose(ids, played, pending, cap, blocked=frozenset(), resting=frozenset()) -> tuple[str, str] | None:
@@ -169,6 +169,7 @@ class Hub:
         worker = json.loads(config.read_text())
         self.url, self.token = worker["hub_url"].rstrip("/"), worker["api_token"]
         self.unusable: set[str] = set()
+        self.archived: set[str] = set()
 
     def call(self, path: str, body: dict | None = None) -> dict:
         request = urllib.request.Request(
@@ -184,7 +185,9 @@ class Hub:
     def admit_checkpoints(self, out: Path, checkpoints: list[dict], evals: list[int], check: Callable[[dict], None]) -> None:
         """Enter a run's newest checkpoint once it is far enough ahead of the last one that entered."""
         now = datetime.now(timezone.utc)
-        for offer in self.call(f"checkpoints/{GAME}")["checkpoints"]:
+        reply = self.call(f"checkpoints/{GAME}")
+        self.archived = set(reply["archived"])
+        for offer in reply["checkpoints"]:
             last = max((c["milestone"] for c in checkpoints if c["run_id"] == offer["run_id"]), default=None)
             if offer["sha256"] in self.unusable or (last is not None and offer["milestone"] < last + ROUNDS_APART):
                 continue
@@ -339,7 +342,7 @@ def main() -> None:
             while len(jobs) < args.workers and started < args.games:
                 played = tally(records)
                 blocked = {p for p, n in failures.items() if n >= MAX_FAILURES}
-                pair = choose(ids, played, {p: 2 * len(o) for p, o in pending.items()}, 2 * len(openings), blocked, retired(checkpoints))
+                pair = choose(ids, played, {p: 2 * len(o) for p, o in pending.items()}, 2 * len(openings), blocked, retired(checkpoints, hub.archived if hub else ()))
                 if pair is None:
                     break
                 opening_id = next_opening(records, pair, pending.setdefault(pair, set()), len(openings))

@@ -197,6 +197,7 @@ class PublicLadderTests(unittest.TestCase):
         entry = lambda run, milestone: dict(run_id=run, title="X", arm="XQ_b6c512", milestone=milestone, evals=[64])
         resting = retired([entry("a", 64), entry("a", 192), entry("b", 64), entry("a", 128)])
         assert resting == {"a:r64@e64"}
+        assert retired([entry("a", 64), entry("b", 64)], {"a"}) == {"a:r64@e64"}
         assert choose(["a:r64@e64", "x", "y"], {}, {}, 100, resting=resting) == ("x", "y")
         assert choose(["a:r64@e64", "x"], {}, {}, 100, resting=resting) is None
 
@@ -208,9 +209,10 @@ class PublicLadderTests(unittest.TestCase):
         offer = dict(run_id="a", title="X", arm="XQ_b6c512", seed=1, sha256=hashlib.sha256(b"weights").hexdigest(), download=(tmp_path / "blob").as_uri())
         hub, entered = Hub(config), []
         for milestone in (800, 848, 864, 912, 928):
-            self.enterContext(mock.patch.object(hub, "call", lambda path, m=milestone: {"checkpoints": [offer | {"milestone": m}]}))
+            self.enterContext(mock.patch.object(hub, "call", lambda path, m=milestone: {"archived": ["b"], "checkpoints": [offer | {"milestone": m}]}))
             hub.admit_checkpoints(tmp_path, entered, [64], lambda entry: None)
         assert [c["milestone"] for c in entered] == [800, 864, 928]
+        assert hub.archived == {"b"}
 
 
 if __name__ == "__main__":
