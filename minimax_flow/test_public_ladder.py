@@ -7,8 +7,11 @@ import numpy as np
 import pytest
 
 from minimax_flow.xiangqi import XiangqiGame
-from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, play_game, shift_ranks
-from scripts.public_ladder import ELO, Hub, checkpoint_players, choose, fit, load_engines, tally
+from minimax_flow.ladder_network import NetworkPool
+from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, play_game, shift_ranks
+from scripts.public_ladder import (
+    ELO, Hub, checkpoint_players, choose, fit, load_engines, next_opening, play_pair, read_records, tally, unique,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -20,7 +23,10 @@ for line in sys.stdin:
     words = line.split()
     if words == [protocol]: print(protocol + "ok", flush=True)
     elif words == ["isready"]: print("readyok", flush=True)
-    elif words[0] == "position": played = len(words) - words.index("moves") - 1 if "moves" in words else 0; last = words[-1]
+    elif words[0] == "position":
+        if "moves" in words: played, last = len(words) - words.index("moves") - 1, words[-1]
+        elif words[2:3] and " w " not in line: last = ""
+        else: played, last = 0, ""
     elif words[0] == "go":
         reply = replies[played // 2] if played // 2 < len(replies) else ""
         if played and shift and "0" in (last[1], last[3:4]) and "10" not in last: reply = "a0a0"
@@ -51,6 +57,32 @@ def test_players_speak_both_protocols_and_a_missing_move_resigns():
     for move, action in zip(result["moves"], result["actions"], strict=True):
         assert game.uci_to_action(state, move) == action
         state = game.step(state, action)
+
+
+def test_the_board_after_a_game_prefix_matches_the_referee():
+    game, state = XiangqiGame(max_moves=0), None
+    opening = ["h2e2", "h9g7", "h0g2", "i9h9", "e2e6", "g7e6"]
+    for n in range(len(opening) + 1):
+        state = game.initial_state()
+        for move in opening[:n]:
+            state = game.step(state, game.uci_to_action(state, move))
+        rebuilt = game.from_fen(board_fen(opening[:n]))
+        assert np.array_equal(game.encode_tokens(state), game.encode_tokens(rebuilt))
+        assert set(game.legal_actions(state)) == set(game.legal_actions(rebuilt))
+
+
+def test_a_ucci_engine_that_calls_its_own_draw_is_asked_again():
+    class Player(EnginePlayer):
+        def __init__(self):
+            self.spec, self.asked = EngineSpec(["x"], "nodes 1", "ucci"), []
+
+        def _search(self, position):
+            self.asked.append(position)
+            return None if "moves" in position else "a3a4"
+
+    player = Player()
+    assert player.best_move(["h2e2", "h9g7"]) == "a3a4"
+    assert player.asked[1] == f"position fen {board_fen(['h2e2', 'h9g7'])}"
 
 
 def test_an_illegal_move_forfeits():
@@ -84,6 +116,57 @@ def test_pairing_introduces_everyone_then_prefers_informative_games():
 def test_tally_counts_both_colours():
     games = [dict(red="b", black="a", red_score=1.0), dict(red="a", black="b", red_score=0.5)]
     assert tally(games) == {("a", "b"): (0.5, 2)}
+
+
+def test_a_restart_fills_the_gap_left_by_games_that_finished_out_of_order():
+    game = lambda red, black, opening, score=1.0: dict(red=red, black=black, opening=opening, red_score=score)
+    records = [game("a", "b", 1), game("b", "a", 1), game("a", "b", 0)]
+    assert next_opening(records, ("a", "b"), set(), 50) == 0
+    assert next_opening(records, ("a", "b"), {0}, 50) == 2
+    assert unique([*records, game("a", "b", 1, 0.0)]) == records
+
+
+def test_a_cut_off_last_line_is_dropped(tmp_path):
+    log, record = tmp_path / "games.jsonl", dict(red="a", black="b", opening=0)
+    log.write_text(json.dumps(record) + "\n" + '{"red":"b","bl')
+    assert read_records(log) == [record]
+    assert log.read_text() == json.dumps(record) + "\n"
+    assert read_records(tmp_path / "missing") == []
+
+
+def test_a_crashing_engine_keeps_the_finished_game():
+    played = []
+
+    def open_player(name):
+        if name == "b" and played:
+            raise RuntimeError("exited")
+        return EnginePlayer(spec(["h2e2", "h0g2"] if name == "a" else ["h9g7"]))
+
+    records, error = play_pair(open_player, ("a", "b"), 3, [])
+    assert error is None and [(r["red"], r["opening"]) for r in records] == [("a", 3), ("b", 3)]
+    played.append(1)
+    assert isinstance(play_pair(open_player, ("a", "b"), 3, [])[1], RuntimeError)
+    assert choose(["a", "b"], {}, {}, 100, {("a", "b")}) is None
+
+
+def test_the_network_pool_evicts_only_idle_checkpoints():
+    closed = []
+
+    class Server:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            closed.append(self.name)
+
+    pool = NetworkPool(Server, limit=2)
+    with pool.player("a"), pool.player("b"):
+        with pool.player("c"):
+            assert closed == []
+    with pool.player("d"):
+        assert len(closed) == 2
+    with pool.player("d") as player:
+        assert player.server.name == "d"
 
 
 def test_engine_list_is_complete_and_ids_are_unique():

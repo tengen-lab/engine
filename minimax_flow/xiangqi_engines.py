@@ -24,6 +24,16 @@ def shift_ranks(move: str, delta: int) -> str:
     return f"{a}{int(b) + delta}{c}{int(d) + delta}"
 
 
+def board_fen(moves: list[str]) -> str:
+    """FEN after `moves` from the start position, with the counters reset."""
+    rows = [list(re.sub(r"\d", lambda m: "." * int(m[0]), row)) for row in START_FEN.split()[0].split("/")]
+    for x0, y0, x1, y1 in moves:
+        source, target = (9 - int(y0), ord(x0) - ord("a")), (9 - int(y1), ord(x1) - ord("a"))
+        rows[target[0]][target[1]], rows[source[0]][source[1]] = rows[source[0]][source[1]], "."
+    board = "/".join(re.sub(r"\.+", lambda m: str(len(m[0])), "".join(row)) for row in rows)
+    return f"{board} {'wb'[len(moves) % 2]} - - 0 1"
+
+
 @dataclass(frozen=True)
 class EngineSpec:
     """How to start one engine and how much it may search per move."""
@@ -70,16 +80,20 @@ class EnginePlayer(PikafishUCIPlayer):
 
     def best_move(self, moves: list[str]) -> str | None:
         """Best move after `moves` from the start position, or None when the engine resigns."""
-        shift = self.spec.first_rank
-        position = "position startpos" if self.spec.protocol == "uci" else f"position fen {START_FEN}"
-        if moves:
-            position += " moves " + " ".join(shift_ranks(m, shift) if shift else m for m in moves)
+        if self.spec.protocol == "uci":
+            shift = self.spec.first_rank
+            history = " ".join(shift_ranks(m, shift) if shift else m for m in moves)
+            move = self._search(f"position startpos moves {history}" if moves else "position startpos")
+            return shift_ranks(move, -shift) if move and shift else move
+        move = self._search(f"position fen {START_FEN}" + (" moves " + " ".join(moves) if moves else ""))
+        # ElephantEye stops moving when its own rules call a draw. The referee decides draws, so ask again without history.
+        return move or self._search(f"position fen {board_fen(moves)}")
+
+    def _search(self, position: str) -> str | None:
         self._send(position)
         self._send(f"go {self.spec.limit}")
         words = self._read_until_prefix(("bestmove", "nobestmove"), cmd=f"go {self.spec.limit}")[-1].split()
-        if words[0] == "nobestmove" or len(words) < 2 or _MOVE.fullmatch(words[1]) is None:
-            return None
-        return shift_ranks(words[1], -shift) if shift else words[1]
+        return words[1] if words[0] == "bestmove" and len(words) > 1 and _MOVE.fullmatch(words[1]) else None
 
 
 def play_game(game: XiangqiGame, red: EnginePlayer, black: EnginePlayer, opening: list[str]) -> dict:

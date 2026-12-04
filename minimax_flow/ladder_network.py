@@ -4,7 +4,10 @@ from __future__ import annotations
 import queue
 import subprocess
 import threading
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +19,7 @@ from minimax_flow.xiangqi import XiangqiGame
 
 _SHUFFLE_BLOCK = 65536  # crates/tengen-worker/src/artifacts.rs
 _MAX_CACHED_MOVES = 100_000
+_MOVE_TIMEOUT = 300.0
 
 
 def read_hub_weights(path: Path) -> bytes:
@@ -46,15 +50,15 @@ class NetworkServer:
             self.game, model.to(device).eval(), device, budget_evals=evals, max_considered_actions=16, use_proof_bounds=True,
         )
         self.max_batch = max_batch
-        self._requests: queue.Queue[tuple[bytes, Future]] = queue.Queue()
+        self._requests: queue.Queue[tuple[bytes, Future] | None] = queue.Queue()
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self) -> None:
-        while True:
-            batch = [self._requests.get()]
+        while (request := self._requests.get()) is not None:
+            batch = [request]
             try:
-                while len(batch) < self.max_batch:
-                    batch.append(self._requests.get(timeout=0.003))
+                while len(batch) < self.max_batch and (request := self._requests.get(timeout=0.003)) is not None:
+                    batch.append(request)
             except queue.Empty:
                 pass
             try:
@@ -71,7 +75,34 @@ class NetworkServer:
     def select(self, state: bytes) -> int:
         future: Future = Future()
         self._requests.put((state, future))
-        return future.result()
+        return future.result(timeout=_MOVE_TIMEOUT)
+
+    def close(self) -> None:
+        self._requests.put(None)
+
+
+class NetworkPool:
+    """Loads checkpoints when a game needs them and keeps the most recently used ones on the GPU."""
+
+    def __init__(self, load: Callable[[str], NetworkServer], limit: int = 4) -> None:
+        self._load, self._limit, self._lock = load, limit, threading.Lock()
+        self._servers: OrderedDict[str, NetworkServer] = OrderedDict()
+        self._users: Counter[str] = Counter()
+
+    @contextmanager
+    def player(self, name: str) -> Iterator[NetworkPlayer]:
+        with self._lock:
+            if name not in self._servers:
+                for old in [n for n in self._servers if not self._users[n]][: max(0, len(self._servers) - self._limit + 1)]:
+                    self._servers.pop(old).close()
+                self._servers[name] = self._load(name)
+            self._servers.move_to_end(name)
+            self._users[name] += 1
+        try:
+            yield NetworkPlayer(self._servers[name])
+        finally:
+            with self._lock:
+                self._users[name] -= 1
 
 
 class NetworkPlayer:
@@ -89,9 +120,3 @@ class NetworkPlayer:
             self.state = game.step(self.state, game.uci_to_action(self.state, move))
         self.played = len(moves)
         return game.action_to_uci(self.state, self.server.select(self.state))
-
-    def __enter__(self) -> NetworkPlayer:
-        return self
-
-    def __exit__(self, *args) -> None:
-        pass

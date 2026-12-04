@@ -14,6 +14,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
@@ -33,6 +35,7 @@ GAME = "xiangqi"
 CHECKPOINT_EVERY = timedelta(hours=24)
 SYNC_SECONDS = 60
 UPLOAD_GAMES = 40
+MAX_FAILURES = 3  # then leave that pair alone until the next start
 
 ELO = 400 / math.log(10)
 
@@ -83,10 +86,24 @@ def tally(records: list[dict]) -> dict[tuple[str, str], tuple[float, int]]:
     return out
 
 
-def choose(ids, played, pending, cap) -> tuple[str, str] | None:
+def unique(records: list[dict]) -> list[dict]:
+    """Keep the first record of each game, so a replayed opening never counts twice."""
+    kept: dict = {}
+    for r in records:
+        kept.setdefault((r["red"], r["black"], r["opening"]), r)
+    return list(kept.values())
+
+
+def next_opening(records: list[dict], pair: tuple[str, str], pending: set[int], count: int) -> int:
+    """First opening this pair has not finished with both colours."""
+    done = [{r["opening"] for r in records if (r["red"], r["black"]) == order} for order in (pair, pair[::-1])]
+    return next(i for i in range(count) if i not in pending and not (i in done[0] and i in done[1]))
+
+
+def choose(ids, played, pending, cap, blocked=frozenset()) -> tuple[str, str] | None:
     """Pick the pairing whose next games shrink the rating errors most. Everyone meets once first."""
     counts = {p: played.get(p, (0, 0))[1] + pending.get(p, 0) for p in combinations(ids, 2)}
-    open_pairs = [p for p, n in counts.items() if n < cap]
+    open_pairs = [p for p, n in counts.items() if n < cap and p not in blocked]
     if not open_pairs:
         return None
     unmet = [p for p in open_pairs if counts[p] == 0]
@@ -142,41 +159,49 @@ class Hub:
     def __init__(self, config: Path) -> None:
         worker = json.loads(config.read_text())
         self.url, self.token = worker["hub_url"].rstrip("/"), worker["api_token"]
+        self.unusable: set[str] = set()
 
     def call(self, path: str, body: dict | None = None) -> dict:
         request = urllib.request.Request(
             f"{self.url}/api/v1/ladder-runner/{path}", data=None if body is None else json.dumps(body).encode(),
             headers={"authorization": f"Bearer {self.token}", "content-type": "application/json", "user-agent": "tengen-ladder/1"},
         )
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            raise ConnectionError(f"{path}: HTTP {error.code} {error.read(300).decode(errors='replace')}") from None
 
-    def admit_checkpoints(self, out: Path, checkpoints: list[dict], evals: list[int]) -> bool:
+    def admit_checkpoints(self, out: Path, checkpoints: list[dict], evals: list[int], check: Callable[[dict], None]) -> None:
         """Enter a run's newest checkpoint once the previous one has been on the ladder for a day."""
-        now, added = datetime.now(timezone.utc), False
+        now = datetime.now(timezone.utc)
         for offer in self.call(f"checkpoints/{GAME}")["checkpoints"]:
             entered = [c for c in checkpoints if c["run_id"] == offer["run_id"]]
-            if any(c["milestone"] >= offer["milestone"] for c in entered):
+            if offer["sha256"] in self.unusable or any(c["milestone"] >= offer["milestone"] for c in entered):
                 continue
             if entered and now - max(datetime.fromisoformat(c["entered_at"]) for c in entered) < CHECKPOINT_EVERY:
                 continue
             with urllib.request.urlopen(offer["download"], timeout=600) as response:
                 blob = response.read()
             if hashlib.sha256(blob).hexdigest() != offer["sha256"]:
-                raise ValueError(f"Checkpoint {offer['run_id']} r{offer['milestone']} does not match its fingerprint")
-            file = f"{offer['run_id']}_r{offer['milestone']}.pt.zst"
-            (out / file).write_bytes(blob)
-            checkpoints.append({k: offer[k] for k in ("run_id", "title", "arm", "seed", "milestone", "sha256")}
-                               | {"file": file, "evals": evals, "entered_at": now.isoformat(timespec="seconds")})
-            added = True
-        if added:
+                raise ConnectionError(f"{offer['run_id']} r{offer['milestone']} does not match its fingerprint")
+            entry = {k: offer[k] for k in ("run_id", "title", "arm", "seed", "milestone", "sha256")} | {
+                "file": f"{offer['run_id']}_r{offer['milestone']}.pt.zst", "evals": evals, "entered_at": now.isoformat(timespec="seconds"),
+            }
+            (out / entry["file"]).write_bytes(blob)
+            try:
+                check(entry)
+            except Exception as error:
+                self.unusable.add(offer["sha256"])
+                print(f"Cannot use {entry['file']}: {error!r}", flush=True)
+                continue
+            checkpoints.append(entry)
             save_json(out / "checkpoints.json", checkpoints)
-        return added
 
     def upload(self, out: Path, records: list[dict], players: list[dict], conditions: dict) -> None:
         """Send finished games that the Hub has not confirmed. Resending a game is harmless."""
-        marker = out / "uploaded"
-        done = int(marker.read_text()) if marker.exists() else 0
+        marker = out / "uploaded.json"
+        done = json.loads(marker.read_text()) if marker.exists() else 0
         while done < len(records):
             batch = records[done : done + UPLOAD_GAMES]
             names = {r[side] for r in batch for side in ("red", "black")}
@@ -188,7 +213,7 @@ class Hub:
                 } for r in batch],
             })
             done += len(batch)
-            marker.write_text(str(done))
+            save_json(marker, done)
 
 
 def save_json(path: Path, value) -> None:
@@ -197,14 +222,28 @@ def save_json(path: Path, value) -> None:
     temp.replace(path)
 
 
-def play_pair(open_player, pair, opening_id, opening) -> list[dict]:
+def read_records(log: Path) -> list[dict]:
+    """Read finished games and drop a last line that was cut off when the runner stopped."""
+    if not log.exists():
+        return []
+    lines = log.read_text().split("\n")
+    if lines.pop():
+        log.write_text("".join(f"{line}\n" for line in lines))
+    return unique([json.loads(line) for line in lines])
+
+
+def play_pair(open_player, pair, opening_id, opening) -> tuple[list[dict], Exception | None]:
+    """Play one opening with both colours. A failed engine ends the pair but keeps the game that finished."""
     game, out = XiangqiGame(max_moves=0), []
-    with open_player(pair[0]) as a, open_player(pair[1]) as b:
-        for red, black, names in ((a, b, pair), (b, a, pair[::-1])):
-            result = play_game(game, red, black, opening)
-            out.append({"red": names[0], "black": names[1], "opening": opening_id, **result,
-                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-    return out
+    try:
+        with open_player(pair[0]) as a, open_player(pair[1]) as b:
+            for red, black, names in ((a, b, pair), (b, a, pair[::-1])):
+                result = play_game(game, red, black, opening)
+                out.append({"red": names[0], "black": names[1], "opening": opening_id, **result,
+                            "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    except Exception as error:
+        return out, error
+    return out, None
 
 
 def show(ids, records) -> None:
@@ -238,78 +277,97 @@ def main() -> None:
     specs, engine_players = load_engines(args.engines, args.root)
     args.out.mkdir(parents=True, exist_ok=True)
     log, entries = args.out / "games.jsonl", args.out / "checkpoints.json"
-    records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    records = read_records(log)
     checkpoints = json.loads(entries.read_text()) if entries.exists() else []
-    players = engine_players + checkpoint_players(checkpoints)
     if args.show:
-        return show(sorted(p["id"] for p in players), records)
+        return show(sorted(p["id"] for p in engine_players + checkpoint_players(checkpoints)), records)
 
     hub = Hub(args.worker_config) if args.worker_config else None
     _, openings = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
     conditions = {"cpu": cpu_name(), "gpu": None, "threads": 1, "hash_mb": 64, "openings": len(openings)}
-    servers: dict = {}
 
-    def open_player(name: str):
-        if name in specs:
-            return EnginePlayer(specs[name])
-        from minimax_flow.ladder_network import NetworkPlayer
-
-        return NetworkPlayer(servers[name])
-
-    def load_checkpoints() -> None:
+    def load_network(entry: dict, evals: int):
         import torch
 
         from minimax_flow.ladder_network import NetworkServer
 
         device = torch.device("cuda")
         conditions["gpu"] = torch.cuda.get_device_name(device)
-        for c in checkpoints:
-            for player in checkpoint_players([c]):
-                if player["id"] not in servers:
-                    servers[player["id"]] = NetworkServer(
-                        args.out / c["file"], arm=c["arm"], seed=c["seed"], evals=int(player["search_limit"].split()[1]), device=device,
-                    )
+        return NetworkServer(args.out / entry["file"], arm=entry["arm"], seed=entry["seed"], evals=evals, device=device)
 
-    if checkpoints:
-        load_checkpoints()
-    pending: dict[tuple[str, str], int] = {}
-    started, next_sync = 0, 0.0
-    with ThreadPoolExecutor(args.workers) as pool, log.open("a") as sink:
-        jobs = {}
+    def load_player(name: str):
+        entry, player = next((c, p) for c in checkpoints for p in checkpoint_players([c]) if p["id"] == name)
+        return load_network(entry, int(player["search_limit"].split()[1]))
+
+    networks = None
+
+    def open_player(name: str):
+        return EnginePlayer(specs[name]) if name in specs else networks.player(name)
+
+    def sync() -> None:
+        # Results do not wait for a checkpoint download, and a bad checkpoint does not hold back results.
+        for step in (
+            lambda: hub.upload(args.out, list(records), engine_players + checkpoint_players(checkpoints), conditions),
+            lambda: hub.admit_checkpoints(args.out, checkpoints, args.evals, lambda entry: load_network(entry, 1).close()),
+        ):
+            try:
+                step()
+            except (OSError, ValueError) as error:
+                print(f"Hub sync failed, retrying in {SYNC_SECONDS}s: {error}", flush=True)
+
+    if checkpoints or hub:
+        from minimax_flow.ladder_network import NetworkPool
+
+        networks = NetworkPool(load_player)
+    pending: dict[tuple[str, str], set[int]] = {}
+    failures: Counter[tuple[str, str]] = Counter()
+    started, next_sync, failed_in_a_row = 0, 0.0, 0
+    with ThreadPoolExecutor(args.workers) as pool, ThreadPoolExecutor(1) as background, log.open("a") as sink:
+        jobs, syncing = {}, None
         while True:
-            if hub and time.monotonic() >= next_sync:
+            if hub and time.monotonic() >= next_sync and (syncing is None or syncing.done()):
+                syncing = background.submit(sync)
                 next_sync = time.monotonic() + SYNC_SECONDS
-                try:
-                    if hub.admit_checkpoints(args.out, checkpoints, args.evals):
-                        load_checkpoints()
-                        players = engine_players + checkpoint_players(checkpoints)
-                    hub.upload(args.out, records, players, conditions)
-                except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-                    print(f"Hub sync failed, retrying in {SYNC_SECONDS}s: {error}", flush=True)
-            ids = sorted(p["id"] for p in players)
+            ids = sorted(p["id"] for p in engine_players + checkpoint_players(checkpoints))
             while len(jobs) < args.workers and started < args.games:
                 played = tally(records)
-                pair = choose(ids, played, pending, 2 * len(openings))
+                blocked = {p for p, n in failures.items() if n >= MAX_FAILURES}
+                pair = choose(ids, played, {p: 2 * len(o) for p, o in pending.items()}, 2 * len(openings), blocked)
                 if pair is None:
                     break
-                opening_id = (played.get(pair, (0, 0))[1] + pending.get(pair, 0)) // 2
-                pending[pair] = pending.get(pair, 0) + 2
+                opening_id = next_opening(records, pair, pending.setdefault(pair, set()), len(openings))
+                pending[pair].add(opening_id)
                 started += 2
-                jobs[pool.submit(play_pair, open_player, pair, opening_id, openings[opening_id])] = pair
+                jobs[pool.submit(play_pair, open_player, pair, opening_id, openings[opening_id])] = (pair, opening_id)
             if not jobs:
                 if hub is None or started >= args.games:
-                    return
+                    break
                 time.sleep(SYNC_SECONDS)
                 continue
             for job in wait(jobs, timeout=SYNC_SECONDS, return_when=FIRST_COMPLETED).done:
-                pair = jobs.pop(job)
-                pending[pair] -= 2
-                for record in job.result():
+                pair, opening_id = jobs.pop(job)
+                pending[pair].discard(opening_id)
+                seen = {(r["red"], r["black"]) for r in records if r["opening"] == opening_id}
+                finished, error = job.result()
+                for record in finished:
+                    if (record["red"], record["black"]) in seen:
+                        continue
                     records.append(record)
                     sink.write(json.dumps(record, separators=(",", ":")) + "\n")
                     print(f"{record['red']} - {record['black']} {record['red_score']:g} {record['end']} "
                           f"{len(record['moves'])} plies {record['red_ms']:g}/{record['black_ms']:g} ms", flush=True)
                 sink.flush()
+                failures[pair] = failures[pair] + 1 if error else 0
+                failed_in_a_row = failed_in_a_row + 1 if error else 0
+                if error:
+                    print(f"{pair[0]} - {pair[1]} opening {opening_id} failed: {error!r}", flush=True)
+                if failed_in_a_row >= 3 * args.workers:
+                    print("Every recent game failed; exiting so that a supervisor can restart the runner", flush=True)
+                    os._exit(1)  # a stuck engine or GPU call would keep a normal exit waiting
+        if hub:
+            if syncing:
+                syncing.result()
+            hub.upload(args.out, records, engine_players + checkpoint_players(checkpoints), conditions)
 
 
 if __name__ == "__main__":
