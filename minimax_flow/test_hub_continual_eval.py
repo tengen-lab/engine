@@ -582,7 +582,7 @@ class HubExternalEvalTests(unittest.TestCase):
         ladder["games"]["xiangqi"].update(pairs=1, our_evals=4, early_stop=False)
         with mock.patch.dict(xq_scale.XQ_SPECS, {"XQ_b3c320": _tiny_spec(xq_scale.XQ_SPECS["XQ_b3c320"])}):
             res = self._evaluate("xiangqi", "XQ_b3c320", ladder)
-        samples = self._check(res, "pikafish_rows", 5, 1)
+        samples = self._check(res, "pikafish_rows", 4, 1)
         self.assertEqual([r["pikafish_nodes"] for r in res["pikafish_rows"]], [10, 100, 500, 2000])
         game = XiangqiGame(max_moves=0)
         for s in samples:
