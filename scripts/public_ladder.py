@@ -17,7 +17,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 
@@ -32,7 +32,8 @@ from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, play_game
 from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 
 GAME = "xiangqi"
-CHECKPOINT_EVERY = timedelta(hours=24)
+ROUNDS_APART = 64  # a run's next checkpoint enters this many training rounds later
+ACTIVE_CHECKPOINTS = 2  # per run; older ones keep their rating and play no new games
 SYNC_SECONDS = 60
 UPLOAD_GAMES = 40
 MAX_FAILURES = 3  # then leave that pair alone until the next start
@@ -100,10 +101,18 @@ def next_opening(records: list[dict], pair: tuple[str, str], pending: set[int], 
     return next(i for i in range(count) if i not in pending and not (i in done[0] and i in done[1]))
 
 
-def choose(ids, played, pending, cap, blocked=frozenset()) -> tuple[str, str] | None:
+def retired(checkpoints: list[dict]) -> set[str]:
+    """Checkpoints that newer ones of the same run have replaced."""
+    runs: dict[str, list[dict]] = {}
+    for c in sorted(checkpoints, key=lambda c: -c["milestone"]):
+        runs.setdefault(c["run_id"], []).append(c)
+    return {p["id"] for entered in runs.values() for p in checkpoint_players(entered[ACTIVE_CHECKPOINTS:])}
+
+
+def choose(ids, played, pending, cap, blocked=frozenset(), resting=frozenset()) -> tuple[str, str] | None:
     """Pick the pairing whose next games shrink the rating errors most. Everyone meets once first."""
     counts = {p: played.get(p, (0, 0))[1] + pending.get(p, 0) for p in combinations(ids, 2)}
-    open_pairs = [p for p, n in counts.items() if n < cap and p not in blocked]
+    open_pairs = [p for p, n in counts.items() if n < cap and p not in blocked and resting.isdisjoint(p)]
     if not open_pairs:
         return None
     unmet = [p for p in open_pairs if counts[p] == 0]
@@ -173,13 +182,11 @@ class Hub:
             raise ConnectionError(f"{path}: HTTP {error.code} {error.read(300).decode(errors='replace')}") from None
 
     def admit_checkpoints(self, out: Path, checkpoints: list[dict], evals: list[int], check: Callable[[dict], None]) -> None:
-        """Enter a run's newest checkpoint once the previous one has been on the ladder for a day."""
+        """Enter a run's newest checkpoint once it is far enough ahead of the last one that entered."""
         now = datetime.now(timezone.utc)
         for offer in self.call(f"checkpoints/{GAME}")["checkpoints"]:
-            entered = [c for c in checkpoints if c["run_id"] == offer["run_id"]]
-            if offer["sha256"] in self.unusable or any(c["milestone"] >= offer["milestone"] for c in entered):
-                continue
-            if entered and now - max(datetime.fromisoformat(c["entered_at"]) for c in entered) < CHECKPOINT_EVERY:
+            last = max((c["milestone"] for c in checkpoints if c["run_id"] == offer["run_id"]), default=None)
+            if offer["sha256"] in self.unusable or (last is not None and offer["milestone"] < last + ROUNDS_APART):
                 continue
             with urllib.request.urlopen(offer["download"], timeout=600) as response:
                 blob = response.read()
@@ -332,7 +339,7 @@ def main() -> None:
             while len(jobs) < args.workers and started < args.games:
                 played = tally(records)
                 blocked = {p for p, n in failures.items() if n >= MAX_FAILURES}
-                pair = choose(ids, played, {p: 2 * len(o) for p, o in pending.items()}, 2 * len(openings), blocked)
+                pair = choose(ids, played, {p: 2 * len(o) for p, o in pending.items()}, 2 * len(openings), blocked, retired(checkpoints))
                 if pair is None:
                     break
                 opening_id = next_opening(records, pair, pending.setdefault(pair, set()), len(openings))

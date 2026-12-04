@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import sys
@@ -12,7 +13,7 @@ from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.ladder_network import NetworkPool
 from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, play_game, shift_ranks
 from scripts.public_ladder import (
-    ELO, Hub, checkpoint_players, choose, fit, load_engines, next_opening, play_pair, read_records, tally, unique,
+    ELO, Hub, checkpoint_players, choose, fit, load_engines, next_opening, play_pair, read_records, retired, tally, unique,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -191,6 +192,25 @@ class PublicLadderTests(unittest.TestCase):
     def test_each_search_budget_of_a_checkpoint_is_a_player(self):
         entry = dict(run_id="run_x", title="X", arm="XQ_b6c512", milestone=752, evals=[64, 800])
         assert [p["id"] for p in checkpoint_players([entry])] == ["run_x:r752@e64", "run_x:r752@e800"]
+
+    def test_only_the_newest_checkpoints_of_a_run_keep_playing(self):
+        entry = lambda run, milestone: dict(run_id=run, title="X", arm="XQ_b6c512", milestone=milestone, evals=[64])
+        resting = retired([entry("a", 64), entry("a", 192), entry("b", 64), entry("a", 128)])
+        assert resting == {"a:r64@e64"}
+        assert choose(["a:r64@e64", "x", "y"], {}, {}, 100, resting=resting) == ("x", "y")
+        assert choose(["a:r64@e64", "x"], {}, {}, 100, resting=resting) is None
+
+    def test_a_checkpoint_enters_once_it_is_far_enough_ahead(self):
+        tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = tmp_path / "worker.json"
+        config.write_text(json.dumps({"hub_url": "http://hub/", "api_token": "secret"}))
+        (tmp_path / "blob").write_bytes(b"weights")
+        offer = dict(run_id="a", title="X", arm="XQ_b6c512", seed=1, sha256=hashlib.sha256(b"weights").hexdigest(), download=(tmp_path / "blob").as_uri())
+        hub, entered = Hub(config), []
+        for milestone in (800, 848, 864, 912, 928):
+            self.enterContext(mock.patch.object(hub, "call", lambda path, m=milestone: {"checkpoints": [offer | {"milestone": m}]}))
+            hub.admit_checkpoints(tmp_path, entered, [64], lambda entry: None)
+        assert [c["milestone"] for c in entered] == [800, 864, 928]
 
 
 if __name__ == "__main__":
