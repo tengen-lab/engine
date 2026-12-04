@@ -8,6 +8,7 @@ use std::{
 };
 
 const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+const LEARNER_FIELDS: &str = "first_wins draws first_losses game_length_p10 game_length_p50 game_length_p90 fresh_loss_policy fresh_loss_value fresh_policy_top1 fresh_value_accuracy fresh_positions policy_top1";
 pub type Shared = Arc<Mutex<Record>>;
 pub struct Record {
     started: Instant,
@@ -139,11 +140,17 @@ pub fn measurements(data: &Value) {
                                 r.values[k][field] = json!(n);
                             }
                         }
-                    } else if r.values.get(k).is_some()
-                        && v.is_number()
-                        && v.as_f64().is_some_and(f64::is_finite)
-                    {
-                        r.values[k] = v.clone();
+                    } else if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+                        let learner_field =
+                            LEARNER_FIELDS.split_whitespace().any(|field| field == k);
+                        let valid = if learner_field {
+                            n >= 0.0
+                        } else {
+                            r.values.get(k).is_some()
+                        };
+                        if valid {
+                            r.values[k] = v.clone();
+                        }
                     }
                 }
             }
@@ -423,6 +430,29 @@ mod tests {
             assert!(snapshot(&data)["run"].is_null());
             add("run", 0.25);
             assert_eq!(snapshot(&data)["run"], 0.25);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn learner_measurements_preserve_counts_and_rates() {
+        let data = new(None);
+        TASK.scope(data.clone(), async {
+            measurements(&json!({"first_wins": null, "policy_top1": -1}));
+            assert!(snapshot(&data).get("first_wins").is_none());
+            assert!(snapshot(&data).get("policy_top1").is_none());
+            let sample = json!({
+                "first_wins": 4, "draws": 0, "first_losses": 3,
+                "game_length_p10": 12.6, "game_length_p50": 15.0, "game_length_p90": 20.4,
+                "fresh_loss_policy": 2.25, "fresh_loss_value": 1.25, "fresh_policy_top1": 0.5,
+                "fresh_value_accuracy": 0.375, "fresh_positions": 512, "policy_top1": 0.625,
+            });
+            measurements(&sample);
+            let reported = snapshot(&data);
+            for (key, value) in sample.as_object().unwrap() {
+                assert_eq!(&reported[key], value, "{key}");
+            }
+            assert_eq!(reported["fresh_positions"].as_u64(), Some(512));
         })
         .await;
     }

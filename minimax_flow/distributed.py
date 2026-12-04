@@ -258,6 +258,7 @@ def _zero_ingest_stats(traj_counter: int) -> dict[str, Any]:
         "sp_lt60": 0,
         "sp_end_pieces": [],
         "sp_lengths": [],
+        "replay_games": [],
         "sp_vol_promos": 0,
         "sp_vol_promo_pass_kept": 0,
         "sp_vol_promo_evals": 0,
