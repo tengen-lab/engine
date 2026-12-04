@@ -1,0 +1,316 @@
+"""Run the public engine ladder: engines and our checkpoints play each other in pairs of games, close matches first.
+
+The runner keeps every game in `games.jsonl`, so it can be stopped and restarted at any time. With `--worker-config`
+it also fetches our latest evaluated checkpoint from the Hub once a day and uploads results as they finish.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timedelta, timezone
+from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from minimax_flow.xiangqi import XiangqiGame
+from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, play_game
+from minimax_flow.xiangqi_recipe import load_xq_eval_openings
+
+GAME = "xiangqi"
+CHECKPOINT_EVERY = timedelta(hours=24)
+SYNC_SECONDS = 60
+UPLOAD_GAMES = 40
+
+ELO = 400 / math.log(10)
+
+
+def fit(ids: list[str], games: dict[tuple[str, str], tuple[float, int]]) -> tuple[np.ndarray, np.ndarray]:
+    """Bradley-Terry ratings and their covariance, centred on the mean of the pool.
+
+    Each player also gets one virtual draw spread over its opponents, which keeps clean sweeps finite.
+    """
+    index = {name: i for i, name in enumerate(ids)}
+    total = np.zeros(len(ids))
+    for (a, b), (_, n) in games.items():
+        total[index[a]] += n
+        total[index[b]] += n
+    rows = []
+    for (a, b), (score, n) in games.items():
+        if n:
+            i, j = index[a], index[b]
+            prior = n / total[i] + n / total[j]
+            rows.append((i, j, score + prior / 2, n + prior))
+    theta = np.zeros(len(ids))
+    centre = np.ones((len(ids), len(ids))) / len(ids)
+    for _ in range(200):
+        gradient, info = np.zeros(len(ids)), centre.copy()
+        for i, j, score, n in rows:
+            p = 1 / (1 + math.exp(theta[j] - theta[i]))
+            gradient[i] += score - n * p
+            gradient[j] -= score - n * p
+            h = n * p * (1 - p)
+            info[i, i] += h
+            info[j, j] += h
+            info[i, j] -= h
+            info[j, i] -= h
+        step = np.linalg.solve(info + 1e-9 * np.eye(len(ids)), gradient)
+        theta += step / max(1.0, np.abs(step).max())
+        if np.abs(step).max() < 1e-9:
+            break
+    covariance = np.linalg.inv(info + 1e-9 * np.eye(len(ids))) - centre
+    return theta - theta.mean(), covariance
+
+
+def tally(records: list[dict]) -> dict[tuple[str, str], tuple[float, int]]:
+    out: dict[tuple[str, str], tuple[float, int]] = {}
+    for r in records:
+        a, b = sorted((r["red"], r["black"]))
+        score, n = out.get((a, b), (0.0, 0))
+        out[a, b] = (score + (r["red_score"] if r["red"] == a else 1 - r["red_score"]), n + 1)
+    return out
+
+
+def choose(ids, played, pending, cap) -> tuple[str, str] | None:
+    """Pick the pairing whose next games shrink the rating errors most. Everyone meets once first."""
+    counts = {p: played.get(p, (0, 0))[1] + pending.get(p, 0) for p in combinations(ids, 2)}
+    open_pairs = [p for p, n in counts.items() if n < cap]
+    if not open_pairs:
+        return None
+    unmet = [p for p in open_pairs if counts[p] == 0]
+    if unmet:
+        return unmet[0]
+    theta, cov = fit(ids, {p: (played.get(p, (0.0, 0))[0] + pending.get(p, 0) / 2, n) for p, n in counts.items()})
+    index = {name: i for i, name in enumerate(ids)}
+
+    def gain(pair):
+        i, j = index[pair[0]], index[pair[1]]
+        p = 1 / (1 + math.exp(theta[j] - theta[i]))
+        return p * (1 - p) * float(np.sum((cov[:, i] - cov[:, j]) ** 2))
+
+    return max(open_pairs, key=gain)
+
+
+def limit_tag(limit: str) -> str:
+    kind, amount = limit.split()
+    return f"{kind[0]}{amount}"
+
+
+def load_engines(path: Path, root: Path) -> tuple[dict[str, EngineSpec], list[dict]]:
+    """Read the engine list. Each search limit of an engine is a separate player."""
+    specs, players = {}, []
+    for engine in json.loads(path.read_text())["engines"]:
+        home = root.resolve() / engine["dir"]
+        command = [part.replace("{dir}", str(home)).replace("{python}", sys.executable) for part in engine["command"]]
+        options = {k: v.replace("{dir}", str(home)) for k, v in engine.get("options", {}).items()}
+        for limit in engine["limits"]:
+            name = f"{engine['id']}@{limit_tag(limit)}"
+            specs[name] = EngineSpec(
+                command=command, limit=limit, protocol=engine.get("protocol", "uci"), options=options,
+                first_rank=engine.get("first_rank", 0), cwd=str(home),
+            )
+            players.append({
+                "id": name, "engine": engine["id"], "name": engine["name"], "version": engine["version"], "search_limit": limit,
+                "run_id": None, "milestone": None, "details": {k: engine[k] for k in ("author", "source", "license", "method")},
+            })
+    return specs, players
+
+
+def checkpoint_players(checkpoints: list[dict]) -> list[dict]:
+    return [{
+        "id": f"{c['run_id']}:r{c['milestone']}@e{evals}", "engine": c["run_id"], "name": c["title"],
+        "version": str(c["milestone"]), "search_limit": f"evals {evals}", "run_id": c["run_id"], "milestone": c["milestone"],
+        "details": {"method": c["arm"]},
+    } for c in checkpoints for evals in c["evals"]]
+
+
+class Hub:
+    """The Hub as seen by a worker key that may evaluate."""
+
+    def __init__(self, config: Path) -> None:
+        worker = json.loads(config.read_text())
+        self.url, self.token = worker["hub_url"].rstrip("/"), worker["api_token"]
+
+    def call(self, path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            f"{self.url}/api/v1/ladder-runner/{path}", data=None if body is None else json.dumps(body).encode(),
+            headers={"authorization": f"Bearer {self.token}", "content-type": "application/json", "user-agent": "tengen-ladder/1"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.load(response)
+
+    def admit_checkpoints(self, out: Path, checkpoints: list[dict], evals: list[int]) -> bool:
+        """Enter a run's newest checkpoint once the previous one has been on the ladder for a day."""
+        now, added = datetime.now(timezone.utc), False
+        for offer in self.call(f"checkpoints/{GAME}")["checkpoints"]:
+            entered = [c for c in checkpoints if c["run_id"] == offer["run_id"]]
+            if any(c["milestone"] >= offer["milestone"] for c in entered):
+                continue
+            if entered and now - max(datetime.fromisoformat(c["entered_at"]) for c in entered) < CHECKPOINT_EVERY:
+                continue
+            with urllib.request.urlopen(offer["download"], timeout=600) as response:
+                blob = response.read()
+            if hashlib.sha256(blob).hexdigest() != offer["sha256"]:
+                raise ValueError(f"Checkpoint {offer['run_id']} r{offer['milestone']} does not match its fingerprint")
+            file = f"{offer['run_id']}_r{offer['milestone']}.pt.zst"
+            (out / file).write_bytes(blob)
+            checkpoints.append({k: offer[k] for k in ("run_id", "title", "arm", "seed", "milestone", "sha256")}
+                               | {"file": file, "evals": evals, "entered_at": now.isoformat(timespec="seconds")})
+            added = True
+        if added:
+            save_json(out / "checkpoints.json", checkpoints)
+        return added
+
+    def upload(self, out: Path, records: list[dict], players: list[dict], conditions: dict) -> None:
+        """Send finished games that the Hub has not confirmed. Resending a game is harmless."""
+        marker = out / "uploaded"
+        done = int(marker.read_text()) if marker.exists() else 0
+        while done < len(records):
+            batch = records[done : done + UPLOAD_GAMES]
+            names = {r[side] for r in batch for side in ("red", "black")}
+            self.call("results", {
+                "game": GAME, "conditions": conditions, "players": [p for p in players if p["id"] in names],
+                "games": [{
+                    "first": r["red"], "second": r["black"], "opening": r["opening"], "first_score": r["red_score"],
+                    "ending": r["end"], "moves": r["actions"], "first_ms": r["red_ms"], "second_ms": r["black_ms"], "played_at": r["at"],
+                } for r in batch],
+            })
+            done += len(batch)
+            marker.write_text(str(done))
+
+
+def save_json(path: Path, value) -> None:
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=1))
+    temp.replace(path)
+
+
+def play_pair(open_player, pair, opening_id, opening) -> list[dict]:
+    game, out = XiangqiGame(max_moves=0), []
+    with open_player(pair[0]) as a, open_player(pair[1]) as b:
+        for red, black, names in ((a, b, pair), (b, a, pair[::-1])):
+            result = play_game(game, red, black, opening)
+            out.append({"red": names[0], "black": names[1], "opening": opening_id, **result,
+                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    return out
+
+
+def show(ids, records) -> None:
+    played = tally(records)
+    theta, cov = fit(ids, played)
+    for i in np.argsort(-theta):
+        n = sum(c for p, (_, c) in played.items() if ids[i] in p)
+        ms = [r[f"{s}_ms"] for r in records for s in ("red", "black") if r[s] == ids[i]]
+        print(f"{ids[i]:34s} {ELO * theta[i]:8.0f} ±{2 * ELO * math.sqrt(max(0, cov[i, i])):5.0f}  n={n:4d}  {np.mean(ms) if ms else 0:8.1f} ms")
+
+
+def cpu_name() -> str:
+    for line in Path("/proc/cpuinfo").read_text().splitlines():
+        if line.startswith("model name"):
+            return " ".join(line.split(":", 1)[1].replace("(R)", "").replace("(TM)", "").split("@")[0].replace("CPU", "").split())
+    return "unknown"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--engines", type=Path, default=REPO / "data" / "public_ladder_xiangqi.json")
+    parser.add_argument("--root", type=Path, required=True, help="directory that holds the engine builds")
+    parser.add_argument("--out", type=Path, required=True, help="directory for games, checkpoints and upload progress")
+    parser.add_argument("--worker-config", type=Path, help="worker.json of a node that may evaluate; enables Hub sync")
+    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    parser.add_argument("--evals", type=int, nargs="+", default=[64], help="evaluations per move for our checkpoints")
+    parser.add_argument("--games", type=int, default=10**9, help="stop after this many new games")
+    parser.add_argument("--show", action="store_true", help="print the current ratings and exit")
+    args = parser.parse_args()
+
+    specs, engine_players = load_engines(args.engines, args.root)
+    args.out.mkdir(parents=True, exist_ok=True)
+    log, entries = args.out / "games.jsonl", args.out / "checkpoints.json"
+    records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    checkpoints = json.loads(entries.read_text()) if entries.exists() else []
+    players = engine_players + checkpoint_players(checkpoints)
+    if args.show:
+        return show(sorted(p["id"] for p in players), records)
+
+    hub = Hub(args.worker_config) if args.worker_config else None
+    _, openings = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
+    conditions = {"cpu": cpu_name(), "gpu": None, "threads": 1, "hash_mb": 64, "openings": len(openings)}
+    servers: dict = {}
+
+    def open_player(name: str):
+        if name in specs:
+            return EnginePlayer(specs[name])
+        from minimax_flow.ladder_network import NetworkPlayer
+
+        return NetworkPlayer(servers[name])
+
+    def load_checkpoints() -> None:
+        import torch
+
+        from minimax_flow.ladder_network import NetworkServer
+
+        device = torch.device("cuda")
+        conditions["gpu"] = torch.cuda.get_device_name(device)
+        for c in checkpoints:
+            for player in checkpoint_players([c]):
+                if player["id"] not in servers:
+                    servers[player["id"]] = NetworkServer(
+                        args.out / c["file"], arm=c["arm"], seed=c["seed"], evals=int(player["search_limit"].split()[1]), device=device,
+                    )
+
+    if checkpoints:
+        load_checkpoints()
+    pending: dict[tuple[str, str], int] = {}
+    started, next_sync = 0, 0.0
+    with ThreadPoolExecutor(args.workers) as pool, log.open("a") as sink:
+        jobs = {}
+        while True:
+            if hub and time.monotonic() >= next_sync:
+                next_sync = time.monotonic() + SYNC_SECONDS
+                try:
+                    if hub.admit_checkpoints(args.out, checkpoints, args.evals):
+                        load_checkpoints()
+                        players = engine_players + checkpoint_players(checkpoints)
+                    hub.upload(args.out, records, players, conditions)
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                    print(f"Hub sync failed, retrying in {SYNC_SECONDS}s: {error}", flush=True)
+            ids = sorted(p["id"] for p in players)
+            while len(jobs) < args.workers and started < args.games:
+                played = tally(records)
+                pair = choose(ids, played, pending, 2 * len(openings))
+                if pair is None:
+                    break
+                opening_id = (played.get(pair, (0, 0))[1] + pending.get(pair, 0)) // 2
+                pending[pair] = pending.get(pair, 0) + 2
+                started += 2
+                jobs[pool.submit(play_pair, open_player, pair, opening_id, openings[opening_id])] = pair
+            if not jobs:
+                if hub is None or started >= args.games:
+                    return
+                time.sleep(SYNC_SECONDS)
+                continue
+            for job in wait(jobs, timeout=SYNC_SECONDS, return_when=FIRST_COMPLETED).done:
+                pair = jobs.pop(job)
+                pending[pair] -= 2
+                for record in job.result():
+                    records.append(record)
+                    sink.write(json.dumps(record, separators=(",", ":")) + "\n")
+                    print(f"{record['red']} - {record['black']} {record['red_score']:g} {record['end']} "
+                          f"{len(record['moves'])} plies {record['red_ms']:g}/{record['black_ms']:g} ms", flush=True)
+                sink.flush()
+
+
+if __name__ == "__main__":
+    main()

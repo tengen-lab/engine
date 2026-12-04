@@ -1,0 +1,141 @@
+{
+ "game": "xiangqi",
+ "engines": [
+  {
+   "id": "pikafish-20260906",
+   "name": "Pikafish",
+   "version": "2026-09-06",
+   "author": "Pikafish 开发者",
+   "source": "https://github.com/official-pikafish/Pikafish",
+   "license": "GPL-3.0",
+   "dir": "pikafish-20260906",
+   "command": [
+    "{dir}/pikafish"
+   ],
+   "options": {
+    "Threads": "1",
+    "Hash": "64",
+    "EvalFile": "{dir}/pikafish.nnue"
+   },
+   "limits": [
+    "nodes 10",
+    "nodes 300",
+    "nodes 1000",
+    "nodes 3000",
+    "nodes 10000",
+    "nodes 50000",
+    "nodes 500000"
+   ],
+   "method": "alpha-beta + NNUE"
+  },
+  {
+   "id": "fairy-stockfish-14.0.1",
+   "name": "Fairy-Stockfish",
+   "version": "14.0.1 XQ",
+   "author": "Fabian Fichter 等",
+   "source": "https://github.com/fairy-stockfish/Fairy-Stockfish",
+   "license": "GPL-3.0",
+   "dir": "fairy-stockfish-14.0.1",
+   "command": [
+    "{dir}/fairy-stockfish"
+   ],
+   "first_rank": 1,
+   "options": {
+    "UCI_Variant": "xiangqi",
+    "Threads": "1",
+    "Hash": "64",
+    "Use NNUE": "true",
+    "EvalFile": "{dir}/xiangqi-83f16c17fe26.nnue"
+   },
+   "limits": [
+    "nodes 1000",
+    "nodes 400000"
+   ],
+   "method": "alpha-beta + NNUE"
+  },
+  {
+   "id": "eleeye-3.31",
+   "name": "象眼",
+   "version": "3.31",
+   "author": "象棋百科全书网",
+   "source": "https://github.com/xqbase/eleeye",
+   "license": "LGPL-2.1",
+   "dir": "eleeye-3.31",
+   "command": [
+    "{dir}/eleeye"
+   ],
+   "protocol": "ucci",
+   "options": {
+    "usebook": "false",
+    "hashsize": "64"
+   },
+   "limits": [
+    "nodes 10000",
+    "nodes 5000000"
+   ],
+   "method": "alpha-beta + 手写评估"
+  },
+  {
+   "id": "pikafish-hce",
+   "name": "Pikafish-HCE",
+   "version": "2024-11-03",
+   "author": "skystarspython",
+   "source": "https://github.com/skystarspython/Pikafish-HCE",
+   "license": "GPL-3.0",
+   "dir": "pikafish-hce",
+   "command": [
+    "{dir}/pikafish-hce"
+   ],
+   "options": {
+    "Threads": "1",
+    "Hash": "64"
+   },
+   "limits": [
+    "nodes 100",
+    "nodes 1000",
+    "nodes 1000000"
+   ],
+   "method": "alpha-beta + 手写评估"
+  },
+  {
+   "id": "wukong-1.0",
+   "name": "悟空",
+   "version": "2021-03-27",
+   "author": "Maksym Korzh",
+   "source": "https://github.com/maksimKorzh/wukong-xiangqi",
+   "license": "MIT",
+   "dir": "wukong-1.0",
+   "command": [
+    "{dir}/node",
+    "{dir}/uci.js"
+   ],
+   "options": {
+    "Hash": "64"
+   },
+   "limits": [
+    "depth 2",
+    "depth 4",
+    "depth 6"
+   ],
+   "method": "alpha-beta + 手写评估"
+  },
+  {
+   "id": "elephantfish",
+   "name": "elephantfish",
+   "version": "2025-01-27",
+   "author": "bupticybee",
+   "source": "https://github.com/bupticybee/elephantfish",
+   "license": "GPL-3.0",
+   "dir": "elephantfish",
+   "command": [
+    "{python}",
+    "{dir}/elephantfish_uci.py"
+   ],
+   "limits": [
+    "depth 2",
+    "depth 4"
+   ],
+   "method": "alpha-beta + 手写评估"
+  }
+ ]
+}
