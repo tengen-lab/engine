@@ -2095,13 +2095,17 @@ class GumbelSearchAgent:
             self.stats_total_call_wall_s += float(perf_counter() - t_call0)
 
     @torch.no_grad()
-    def select_actions_batch(self, states: list, *, max_batch: int = 128) -> list[int]:
+    def select_actions_batch(
+        self, states: list, *, max_batch: int = 128, synchronize: bool = True,
+    ) -> list[int]:
         """Select deterministic actions for a batch of non-terminal states.
 
         Note: `max_batch=1` matches `select_action` bit-for-bit; `max_batch > 1`
         batches neural forward passes for throughput and is deterministic at a
         fixed `max_batch`, differing from `batch=1` only when IEEE-754 GEMM
         reduction rounding flips near-tied policy logits or composite search scores.
+        Callers can skip device-wide timing barriers when readback already waits
+        for every forward on the current stream.
         """
         if not states:
             return []
@@ -2135,7 +2139,7 @@ class GumbelSearchAgent:
                 step = max(1, int(max_batch))
                 was_training = self.model.training
                 self.model.eval()
-                if self.device.type == "cuda":
+                if self.device.type == "cuda" and synchronize:
                     torch.cuda.synchronize(self.device)
                 t0 = perf_counter()
                 nn_rows_call = 0
@@ -2180,7 +2184,7 @@ class GumbelSearchAgent:
                         for st, act in zip(chunk, best_acts):
                             self._cache[st] = int(act)
                 finally:
-                    if self.device.type == "cuda":
+                    if self.device.type == "cuda" and synchronize:
                         torch.cuda.synchronize(self.device)
                     self.stats_wall_s += float(perf_counter() - t0)
                     self.stats_nn_rows += nn_rows_call
