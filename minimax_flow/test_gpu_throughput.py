@@ -2170,8 +2170,9 @@ class AdaptiveGPUTierAndCUDAGraphTests(unittest.TestCase):
                         nf = [p for p in tp if id(p) not in fids]
                         fh = [p for p in mdl.field_head.parameters() if p.requires_grad]
                         with mock.patch("torch.cuda.get_device_properties") as m_props:
+                            # Simulate 16GB consumer Ada card (~15.99 GiB after VBIOS carveout) hitting >= 15 GiB tier.
                             m_props.return_value = SimpleNamespace(
-                                major=major, minor=minor, total_memory=40 * (1024 ** 3),
+                                major=major, minor=minor, total_memory=int(15.9 * (1024 ** 3)),
                             )
                             return _GumbelStepRunner(
                                 model=mdl, optimizer=opt, scaler=sc, cfg=c_use, device=dev,

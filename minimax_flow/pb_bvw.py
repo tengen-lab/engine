@@ -3795,7 +3795,7 @@ class _GumbelStepRunner:
                 self._compiled_suite = _CompiledTrainSuite(model, cfg, need_field_logits=need_fld_logits)
                 self._can_cudagraph = bool(
                     int(major) >= 8
-                    and total_mem >= 20 * (1024 ** 3)
+                    and total_mem >= 15 * (1024 ** 3)
                     and not use_scaler
                     and amp_dtype in (torch.float16, torch.bfloat16)
                     and not (use_field and not is_iface_mode and cfg.field_balance_mode == "grad_norm")
