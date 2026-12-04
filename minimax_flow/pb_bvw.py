@@ -490,9 +490,12 @@ def _unilateral_proj_upper_bound(
     f_cells: torch.Tensor,
     r_full: torch.Tensor,
     rho: float | torch.Tensor,
+    *,
+    r_norm: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Zero-eps unilateral projection of cell aux grad onto main cell grad scaled to <= rho * ||r_full||_2."""
-    r_norm = torch.linalg.vector_norm(r_full.detach().float())
+    if r_norm is None:
+        r_norm = torch.linalg.vector_norm(r_full.detach().float())
     s = _safe_unit_dir(p_cells)
     u = _safe_unit_dir(f_cells)
     cos_pf = (s * u).sum()
@@ -540,6 +543,81 @@ def _private_field_forward_and_grad(
     return fld_loss_priv, f_cells
 
 
+def _build_sub_half_weights_np(sub_half_arr: np.ndarray, fold_split: int) -> np.ndarray | None:
+    """Precompute FP32 half-difference weights (+1/n_a, -1/n_b per fold) on CPU, or None when degenerate."""
+    bsz = int(sub_half_arr.shape[0])
+    if not (0 < fold_split < bsz):
+        return None
+    sh = np.asarray(sub_half_arr, dtype=bool)
+    m1a = sh[:fold_split]
+    m2a = sh[fold_split:]
+    n1a = int(np.count_nonzero(m1a))
+    n1b = fold_split - n1a
+    n2a = int(np.count_nonzero(m2a))
+    n2b = (bsz - fold_split) - n2a
+    if n1a <= 0 or n1b <= 0 or n2a <= 0 or n2b <= 0:
+        return None
+    w = np.empty((bsz,), dtype=np.float32)
+    w[:fold_split] = np.where(m1a, np.float32(1.0 / n1a), np.float32(-1.0 / n1b))
+    w[fold_split:] = np.where(m2a, np.float32(1.0 / n2a), np.float32(-1.0 / n2b))
+    return w
+
+
+def _unpack_interface_hook_state(
+    vals: list[float],
+    *,
+    balance_mode: str,
+    metrics_out: dict[str, float],
+    pending_ema_out: dict[str, float] | None,
+    pending_fold_dirs_out: dict[str, torch.Tensor] | None,
+    cand_u_a1: torch.Tensor | None,
+    cand_u_a2: torch.Tensor | None,
+) -> None:
+    """Populate interface hook metrics, pending EMA values, and pending fold directions from a packed float list."""
+    (
+        finite_v,
+        cc_valid_v,
+        rho_v,
+        cc_v,
+        rn_v,
+        nc_v,
+        rn_valid_v,
+        hd_v,
+        nc_hd_v,
+        hd_valid_v,
+        cos_pf_v,
+        ratio_v,
+    ) = vals
+    if finite_v <= 0.5:
+        metrics_out["finite"] = 0.0
+        metrics_out["cross_cos_valid"] = 0.0
+        metrics_out["rho_null_valid"] = 0.0
+        metrics_out["rho_null_halfdiff_valid"] = 0.0
+        return
+    metrics_out["finite"] = 1.0
+    metrics_out["cross_cos_valid"] = 1.0 if cc_valid_v > 0.5 else 0.0
+    metrics_out["rho"] = float(rho_v)
+    metrics_out["cross_cos"] = float(cc_v)
+    metrics_out["rho_null"] = float(rn_v)
+    metrics_out["null_cos"] = float(nc_v)
+    metrics_out["rho_null_valid"] = 1.0 if rn_valid_v > 0.5 else 0.0
+    metrics_out["rho_null_halfdiff"] = float(hd_v)
+    metrics_out["null_cos_halfdiff"] = float(nc_hd_v)
+    metrics_out["rho_null_halfdiff_valid"] = 1.0 if hd_valid_v > 0.5 else 0.0
+    metrics_out["cos_pf"] = float(cos_pf_v)
+    metrics_out["ratio"] = float(ratio_v)
+    if pending_fold_dirs_out is not None and cc_valid_v > 0.5 and cand_u_a1 is not None and cand_u_a2 is not None:
+        pending_fold_dirs_out["u_a1"] = cand_u_a1.clone()
+        pending_fold_dirs_out["u_a2"] = cand_u_a2.clone()
+    if pending_ema_out is not None and balance_mode == "rmsnorm_cos_ema":
+        if cc_valid_v > 0.5:
+            pending_ema_out["cos"] = float(cc_v)
+        if rn_valid_v > 0.5:
+            pending_ema_out["null_cos"] = float(nc_v)
+        if hd_valid_v > 0.5:
+            pending_ema_out["null_cos_hd"] = float(nc_hd_v)
+
+
 def _make_interface_grad_hook(
     *,
     f_cells: torch.Tensor,
@@ -550,33 +628,60 @@ def _make_interface_grad_hook(
     fixed_rho: float,
     metrics_out: dict[str, float],
     sub_half: np.ndarray | torch.Tensor | None = None,
+    sub_half_w: torch.Tensor | None = None,
     ema_state: dict[str, float] | None = None,
     ema_beta: float = 0.90,
     persistent_ok: bool = False,
     pending_ema_out: dict[str, float] | None = None,
     prev_fold_dirs: dict[str, torch.Tensor] | None = None,
     pending_fold_dirs_out: dict[str, torch.Tensor] | None = None,
+    deferred_out: dict[str, Any] | None = None,
 ):
     """Build backward hook on H performing symmetric 2-fold RMSNorm gain cosine gating, cross-batch null calibration, and unilateral cell projection."""
+    eff_sub_half_w = sub_half_w
+    eff_sub_half_valid_t: torch.Tensor | None = None
+    if eff_sub_half_w is None and sub_half is not None:
+        if isinstance(sub_half, np.ndarray):
+            w_np = _build_sub_half_weights_np(sub_half, fold_split)
+            if w_np is not None:
+                eff_sub_half_w = torch.from_numpy(w_np).to(device=f_cells.device)
+        elif isinstance(sub_half, torch.Tensor):
+            if sub_half.device.type == "cpu":
+                w_np = _build_sub_half_weights_np(sub_half.detach().numpy(), fold_split)
+                if w_np is not None:
+                    eff_sub_half_w = torch.from_numpy(w_np).to(device=f_cells.device)
+            elif 0 < fold_split < int(sub_half.shape[0]):
+                sh_b = sub_half.to(device=f_cells.device, dtype=torch.bool)
+                m1a = sh_b[:fold_split]
+                m2a = sh_b[fold_split:]
+                n1a = m1a.sum().to(torch.float32)
+                n1b = (~m1a).sum().to(torch.float32)
+                n2a = m2a.sum().to(torch.float32)
+                n2b = (~m2a).sum().to(torch.float32)
+                eff_sub_half_valid_t = (n1a > 0) & (n1b > 0) & (n2a > 0) & (n2b > 0)
+                w1 = torch.where(m1a, 1.0 / n1a.clamp(min=1.0), -1.0 / n1b.clamp(min=1.0))
+                w2 = torch.where(m2a, 1.0 / n2a.clamp(min=1.0), -1.0 / n2b.clamp(min=1.0))
+                eff_sub_half_w = torch.cat((w1, w2), dim=0)
+
     def _iface_hook(r_grad: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             r_fp32 = r_grad.detach().float()
-            r_norm_val = float(torch.linalg.vector_norm(r_fp32).item())
-            if not math.isfinite(r_norm_val):
-                metrics_out["finite"] = 0.0
-                metrics_out["cross_cos_valid"] = 0.0
-                metrics_out["rho_null_valid"] = 0.0
-                metrics_out["rho_null_halfdiff_valid"] = 0.0
-                return r_grad
-            bsz_h = r_fp32.shape[0]
-            cross_cos_val = 0.0
-            cross_cos_valid = False
-            null_cos_val = 0.0
-            rho_null_val = 0.0
-            rho_null_valid = False
-            null_cos_hd_val = 0.0
-            rho_null_hd_val = 0.0
-            rho_null_hd_valid = False
+            dev = r_fp32.device
+            zero = r_fp32.new_zeros(())
+            r_norm = torch.linalg.vector_norm(r_fp32)
+            r_finite = torch.isfinite(r_norm)
+
+            bsz_h = int(r_fp32.shape[0])
+            cross_cos_t = zero
+            cross_cos_valid_t = r_fp32.new_zeros((), dtype=torch.bool)
+            null_cos_t = zero
+            rho_null_t = zero
+            rho_null_valid_t = r_fp32.new_zeros((), dtype=torch.bool)
+            null_cos_hd_t = zero
+            rho_null_hd_t = zero
+            rho_null_hd_valid_t = r_fp32.new_zeros((), dtype=torch.bool)
+            cand_u_a1: torch.Tensor | None = None
+            cand_u_a2: torch.Tensor | None = None
 
             if folds_disjoint and h_z_det is not None and 0 < fold_split < bsz_h:
                 g1 = (h_z_det[:fold_split] * r_fp32[:fold_split]).sum(dim=(0, 1))
@@ -589,126 +694,129 @@ def _make_interface_grad_hook(
                 u_a2 = _safe_unit_dir(a2)
                 c12 = (u_g1 * u_a2).sum()
                 c21 = (u_g2 * u_a1).sum()
-                cross_cos_cand = float((0.5 * (c12 + c21)).item())
-                if math.isfinite(cross_cos_cand):
-                    cross_cos_val = cross_cos_cand
-                    cross_cos_valid = True
-                    if pending_fold_dirs_out is not None:
-                        pending_fold_dirs_out["u_a1"] = u_a1.detach().clone()
-                        pending_fold_dirs_out["u_a2"] = u_a2.detach().clone()
-                    if prev_fold_dirs is not None and "u_a1" in prev_fold_dirs and "u_a2" in prev_fold_dirs:
-                        pa1 = prev_fold_dirs["u_a1"].to(device=u_g1.device, dtype=torch.float32)
-                        pa2 = prev_fold_dirs["u_a2"].to(device=u_g1.device, dtype=torch.float32)
-                        cb12 = (u_g1 * pa2).sum()
-                        cb21 = (u_g2 * pa1).sum()
-                        cb_cand = float((0.5 * (cb12 + cb21)).item())
-                        if math.isfinite(cb_cand):
-                            null_cos_val = cb_cand
-                            rho_null_val = max(0.0, cb_cand)
-                            rho_null_valid = True
+                cross_cos_cand = 0.5 * (c12 + c21)
+                cross_cos_valid_t = r_finite & torch.isfinite(cross_cos_cand)
+                cross_cos_t = torch.where(cross_cos_valid_t, cross_cos_cand, zero)
+                cand_u_a1 = u_a1.detach()
+                cand_u_a2 = u_a2.detach()
 
-                if sub_half is not None:
-                    sh_t = (
-                        sub_half.to(device=r_fp32.device, dtype=torch.bool)
-                        if isinstance(sub_half, torch.Tensor)
-                        else torch.as_tensor(sub_half, device=r_fp32.device, dtype=torch.bool)
-                    )
-                    m1a = sh_t[:fold_split]
-                    m1b = ~m1a
-                    m2a = sh_t[fold_split:]
-                    m2b = ~m2a
-                    if (
-                        bool(m1a.any().item())
-                        and bool(m1b.any().item())
-                        and bool(m2a.any().item())
-                        and bool(m2b.any().item())
-                    ):
-                        g_per = (h_z_det * r_fp32).sum(dim=1)
-                        a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
-                        dg1 = g_per[:fold_split][m1a].mean(dim=0) - g_per[:fold_split][m1b].mean(dim=0)
-                        dg2 = g_per[fold_split:][m2a].mean(dim=0) - g_per[fold_split:][m2b].mean(dim=0)
-                        da1 = a_per[:fold_split][m1a].mean(dim=0) - a_per[:fold_split][m1b].mean(dim=0)
-                        da2 = a_per[fold_split:][m2a].mean(dim=0) - a_per[fold_split:][m2b].mean(dim=0)
-                        nc12 = (_safe_unit_dir(dg1) * _safe_unit_dir(da2)).sum()
-                        nc21 = (_safe_unit_dir(dg2) * _safe_unit_dir(da1)).sum()
-                        nc_cand = float((0.5 * (nc12 + nc21)).item())
-                        if math.isfinite(nc_cand):
-                            null_cos_hd_val = nc_cand
-                            rho_null_hd_val = max(0.0, nc_cand)
-                            rho_null_hd_valid = True
+                if prev_fold_dirs is not None and "u_a1" in prev_fold_dirs and "u_a2" in prev_fold_dirs:
+                    pa1 = prev_fold_dirs["u_a1"].to(device=dev, dtype=torch.float32)
+                    pa2 = prev_fold_dirs["u_a2"].to(device=dev, dtype=torch.float32)
+                    cb12 = (u_g1 * pa2).sum()
+                    cb21 = (u_g2 * pa1).sum()
+                    cb_cand = 0.5 * (cb12 + cb21)
+                    rho_null_valid_t = cross_cos_valid_t & torch.isfinite(cb_cand)
+                    null_cos_t = torch.where(rho_null_valid_t, cb_cand, zero)
+                    rho_null_t = torch.where(rho_null_valid_t, torch.clamp(cb_cand, min=0.0), zero)
+
+                if eff_sub_half_w is not None and int(eff_sub_half_w.shape[0]) == bsz_h:
+                    w_sh = eff_sub_half_w.to(device=dev, dtype=torch.float32)
+                    g_per = (h_z_det * r_fp32).sum(dim=1)
+                    a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
+                    w1 = w_sh[:fold_split, None]
+                    w2 = w_sh[fold_split:, None]
+                    dg1 = (w1 * g_per[:fold_split]).sum(dim=0)
+                    dg2 = (w2 * g_per[fold_split:]).sum(dim=0)
+                    da1 = (w1 * a_per[:fold_split]).sum(dim=0)
+                    da2 = (w2 * a_per[fold_split:]).sum(dim=0)
+                    nc12 = (_safe_unit_dir(dg1) * _safe_unit_dir(da2)).sum()
+                    nc21 = (_safe_unit_dir(dg2) * _safe_unit_dir(da1)).sum()
+                    nc_cand = 0.5 * (nc12 + nc21)
+                    hd_ok = r_finite & torch.isfinite(nc_cand)
+                    if eff_sub_half_valid_t is not None:
+                        hd_ok = hd_ok & eff_sub_half_valid_t.to(device=dev)
+                    rho_null_hd_valid_t = hd_ok
+                    null_cos_hd_t = torch.where(rho_null_hd_valid_t, nc_cand, zero)
+                    rho_null_hd_t = torch.where(rho_null_hd_valid_t, torch.clamp(nc_cand, min=0.0), zero)
 
             if balance_mode == "rmsnorm_cos":
-                rho_val = max(0.0, cross_cos_val) if cross_cos_valid else 0.0
+                rho_t = torch.where(cross_cos_valid_t, torch.clamp(cross_cos_t, min=0.0), zero)
             elif balance_mode == "rmsnorm_cos_ema":
                 beta = min(0.999, max(0.0, float(ema_beta)))
-                prev_cos = float((ema_state or {}).get("cos", 0.0))
-                if cross_cos_valid:
-                    next_cos = beta * prev_cos + (1.0 - beta) * cross_cos_val
-                    cross_cos_val = next_cos
-                    rho_val = max(0.0, next_cos)
-                    if pending_ema_out is not None:
-                        pending_ema_out["cos"] = next_cos
-                elif ema_state is not None and "cos" in ema_state:
-                    cross_cos_val = prev_cos
-                    rho_val = max(0.0, prev_cos)
-                else:
-                    cross_cos_val = 0.0
-                    rho_val = 0.0
+                has_prev_cos = ema_state is not None and "cos" in ema_state
+                prev_cos_t = r_fp32.new_tensor(float((ema_state or {}).get("cos", 0.0)), dtype=torch.float32)
+                next_cos_t = beta * prev_cos_t + (1.0 - beta) * cross_cos_t
+                cross_cos_t = torch.where(
+                    cross_cos_valid_t,
+                    next_cos_t,
+                    prev_cos_t if has_prev_cos else zero,
+                )
+                rho_t = torch.clamp(cross_cos_t, min=0.0)
 
-                prev_null = float((ema_state or {}).get("null_cos", 0.0))
-                if rho_null_valid:
-                    next_null = beta * prev_null + (1.0 - beta) * null_cos_val
-                    null_cos_val = next_null
-                    rho_null_val = max(0.0, next_null)
-                    if pending_ema_out is not None:
-                        pending_ema_out["null_cos"] = next_null
-                elif ema_state is not None and "null_cos" in ema_state:
-                    null_cos_val = prev_null
-                    rho_null_val = max(0.0, prev_null)
+                has_prev_null = ema_state is not None and "null_cos" in ema_state
+                prev_null_t = r_fp32.new_tensor(float((ema_state or {}).get("null_cos", 0.0)), dtype=torch.float32)
+                next_null_t = beta * prev_null_t + (1.0 - beta) * null_cos_t
+                null_cos_t = torch.where(
+                    rho_null_valid_t,
+                    next_null_t,
+                    prev_null_t if has_prev_null else zero,
+                )
+                rho_null_t = torch.where(
+                    rho_null_valid_t,
+                    torch.clamp(next_null_t, min=0.0),
+                    torch.clamp(prev_null_t, min=0.0) if has_prev_null else zero,
+                )
 
-                prev_null_hd = float((ema_state or {}).get("null_cos_hd", 0.0))
-                if rho_null_hd_valid:
-                    next_null_hd = beta * prev_null_hd + (1.0 - beta) * null_cos_hd_val
-                    null_cos_hd_val = next_null_hd
-                    rho_null_hd_val = max(0.0, next_null_hd)
-                    if pending_ema_out is not None:
-                        pending_ema_out["null_cos_hd"] = next_null_hd
-                elif ema_state is not None and "null_cos_hd" in ema_state:
-                    null_cos_hd_val = prev_null_hd
-                    rho_null_hd_val = max(0.0, prev_null_hd)
+                has_prev_null_hd = ema_state is not None and "null_cos_hd" in ema_state
+                prev_null_hd_t = r_fp32.new_tensor(float((ema_state or {}).get("null_cos_hd", 0.0)), dtype=torch.float32)
+                next_null_hd_t = beta * prev_null_hd_t + (1.0 - beta) * null_cos_hd_t
+                null_cos_hd_t = torch.where(
+                    rho_null_hd_valid_t,
+                    next_null_hd_t,
+                    prev_null_hd_t if has_prev_null_hd else zero,
+                )
+                rho_null_hd_t = torch.where(
+                    rho_null_hd_valid_t,
+                    torch.clamp(next_null_hd_t, min=0.0),
+                    torch.clamp(prev_null_hd_t, min=0.0) if has_prev_null_hd else zero,
+                )
             else:
-                rho_val = max(0.0, float(fixed_rho))
+                rho_t = r_fp32.new_tensor(max(0.0, float(fixed_rho)), dtype=torch.float32)
 
             e_cells, cos_pf_t, ratio_t = _unilateral_proj_upper_bound(
-                r_fp32[:, 1:, :], f_cells, r_fp32, rho_val,
+                r_fp32[:, 1:, :], f_cells, r_fp32, rho_t, r_norm=r_norm,
             )
-            cos_pf_val = float(cos_pf_t.item())
-            ratio_val = float(ratio_t.item())
-            if not (
-                math.isfinite(rho_val)
-                and math.isfinite(cos_pf_val)
-                and math.isfinite(ratio_val)
-                and bool(torch.isfinite(e_cells).all().item())
-            ):
-                metrics_out["finite"] = 0.0
-                metrics_out["cross_cos_valid"] = 0.0
-                metrics_out["rho_null_valid"] = 0.0
-                metrics_out["rho_null_halfdiff_valid"] = 0.0
-                return r_grad
-            metrics_out["finite"] = 1.0
-            metrics_out["cross_cos_valid"] = 1.0 if cross_cos_valid else 0.0
-            metrics_out["rho"] = float(rho_val)
-            metrics_out["cross_cos"] = float(cross_cos_val)
-            metrics_out["rho_null"] = float(rho_null_val)
-            metrics_out["null_cos"] = float(null_cos_val)
-            metrics_out["rho_null_valid"] = 1.0 if rho_null_valid else 0.0
-            metrics_out["rho_null_halfdiff"] = float(rho_null_hd_val)
-            metrics_out["null_cos_halfdiff"] = float(null_cos_hd_val)
-            metrics_out["rho_null_halfdiff_valid"] = 1.0 if rho_null_hd_valid else 0.0
-            metrics_out["cos_pf"] = float(cos_pf_val)
-            metrics_out["ratio"] = float(ratio_val)
-            out_grad = r_grad.clone()
-            out_grad[:, 1:, :] = out_grad[:, 1:, :] + e_cells.to(r_grad.dtype)
+            step_finite_t = (
+                r_finite
+                & torch.isfinite(rho_t)
+                & torch.isfinite(cos_pf_t)
+                & torch.isfinite(ratio_t)
+                & torch.isfinite(e_cells).all()
+            )
+            safe_r_cells = torch.where(step_finite_t, r_grad[:, 1:, :], torch.zeros_like(r_grad[:, 1:, :]))
+            safe_e_cells = torch.where(step_finite_t, e_cells, torch.zeros_like(e_cells)).to(r_grad.dtype)
+            cand_grad = torch.cat((r_grad[:, :1, :], safe_r_cells + safe_e_cells), dim=1)
+            out_grad = torch.where(step_finite_t, cand_grad, r_grad)
+
+            packed_hook = torch.stack((
+                step_finite_t.to(torch.float32),
+                (step_finite_t & cross_cos_valid_t).to(torch.float32),
+                torch.where(step_finite_t, rho_t, zero),
+                torch.where(step_finite_t, cross_cos_t, zero),
+                torch.where(step_finite_t, rho_null_t, zero),
+                torch.where(step_finite_t, null_cos_t, zero),
+                (step_finite_t & rho_null_valid_t).to(torch.float32),
+                torch.where(step_finite_t, rho_null_hd_t, zero),
+                torch.where(step_finite_t, null_cos_hd_t, zero),
+                (step_finite_t & rho_null_hd_valid_t).to(torch.float32),
+                torch.where(step_finite_t, cos_pf_t, zero),
+                torch.where(step_finite_t, ratio_t, zero),
+            ))
+            if deferred_out is not None:
+                deferred_out["packed_hook"] = packed_hook
+                deferred_out["cand_u_a1"] = cand_u_a1
+                deferred_out["cand_u_a2"] = cand_u_a2
+            else:
+                _unpack_interface_hook_state(
+                    packed_hook.cpu().tolist(),
+                    balance_mode=balance_mode,
+                    metrics_out=metrics_out,
+                    pending_ema_out=pending_ema_out,
+                    pending_fold_dirs_out=pending_fold_dirs_out,
+                    cand_u_a1=cand_u_a1,
+                    cand_u_a2=cand_u_a2,
+                )
             return out_grad
 
     return _iface_hook
@@ -2677,6 +2785,13 @@ def _stage_train_batch(
         staged["draw_prob"] = _to_cpu_tensor(b["draw_prob"])
     if use_field:
         staged["field_tgt"] = _to_cpu_tensor(b["field_tgt"])
+        sub_half_raw = b.get("sub_half")
+        w_np = (
+            _build_sub_half_weights_np(sub_half_raw, int(staged["fold_split"]))
+            if isinstance(sub_half_raw, np.ndarray)
+            else None
+        )
+        staged["_sub_half_w"] = _to_cpu_tensor(w_np) if w_np is not None else None
     if cfg.use_ews_flow and cfg.ews_weight > 0.0 and has_any_pi:
         staged["log_work_tgt"] = _to_cpu_tensor(b["log_work_tgt"])
     if cfg.enable_aux_heads:
@@ -3043,6 +3158,7 @@ class _GumbelStepRunner:
         hook_metrics: dict[str, float],
         pending_ema: dict[str, float],
         pending_fold_dirs: dict[str, torch.Tensor],
+        deferred_hook: dict[str, Any] | None = None,
     ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         tok_b = _to_device(b["tokens"], self.device)
         msk_b = _to_device(b["masks"], self.device)
@@ -3065,22 +3181,43 @@ class _GumbelStepRunner:
                 fld_loss_priv, f_cells = _private_field_forward_and_grad(
                     out_b["h"][:, 1:, :], fld_b, self.model.field_head,
                 )
+                fold_split = int(b.get("fold_split", 0))
+                sub_half_w_dev: torch.Tensor | None = None
+                sub_half_pass: np.ndarray | torch.Tensor | None = None
+                if "_sub_half_w" in b:
+                    sh_w_raw = b["_sub_half_w"]
+                    if sh_w_raw is not None:
+                        sub_half_w_dev = _to_device(sh_w_raw, self.device)
+                else:
+                    sh_raw = b.get("sub_half")
+                    if isinstance(sh_raw, np.ndarray):
+                        w_np = _build_sub_half_weights_np(sh_raw, fold_split)
+                        if w_np is not None:
+                            sub_half_w_dev = torch.from_numpy(w_np).to(self.device)
+                    elif isinstance(sh_raw, torch.Tensor) and sh_raw.device.type == "cpu":
+                        w_np = _build_sub_half_weights_np(sh_raw.detach().numpy(), fold_split)
+                        if w_np is not None:
+                            sub_half_w_dev = torch.from_numpy(w_np).to(self.device)
+                    else:
+                        sub_half_pass = sh_raw
                 hook_handle = out_b["h"].register_hook(
                     _make_interface_grad_hook(
                         f_cells=f_cells,
                         h_z_det=out_b["h_z"].detach().float() if "h_z" in out_b else None,
-                        fold_split=int(b.get("fold_split", 0)),
+                        fold_split=fold_split,
                         folds_disjoint=bool(b.get("folds_disjoint", False)),
                         balance_mode=self.cfg.field_balance_mode,
                         fixed_rho=float(self.cfg.field_grad_target),
                         metrics_out=hook_metrics,
-                        sub_half=b.get("sub_half"),
+                        sub_half=sub_half_pass,
+                        sub_half_w=sub_half_w_dev,
                         ema_state=self.iface_tracker.ema_state,
                         ema_beta=float(self.cfg.field_balance_ema),
                         persistent_ok=bool(b.get("persistent_ok", False)),
                         pending_ema_out=pending_ema,
                         prev_fold_dirs=self.iface_tracker.prev_fold_dirs,
                         pending_fold_dirs_out=pending_fold_dirs,
+                        deferred_out=deferred_hook,
                     )
                 )
             else:
@@ -3250,9 +3387,10 @@ class _GumbelStepRunner:
             hook_metrics = {}
             pending_ema = {}
             pending_fold_dirs = {}
+            deferred_hook: dict[str, Any] = {}
             try:
                 root_bsz, root_loss_t, pi_loss_t, v_loss_t, priv_ce_t = self._backward_root(
-                    b, step_n_iters, tau_m, hook_metrics, pending_ema, pending_fold_dirs,
+                    b, step_n_iters, tau_m, hook_metrics, pending_ema, pending_fold_dirs, deferred_hook,
                 )
                 intra_loss_t, intra_rows = self._backward_intra(b, intra_n_iters, tau_m, root_bsz)
                 break
@@ -3265,6 +3403,7 @@ class _GumbelStepRunner:
             self.model._compiled_train_outer = None
             self.model.use_grad_checkpoint = True
             pending_fold_dirs.clear()
+            deferred_hook.clear()
             torch.cuda.empty_cache()
             print("[training] CUDA activation memory exhausted, retrying the same batch with gradient checkpointing", flush=True)
         self.train_root_rows += int(root_bsz)
@@ -3281,7 +3420,7 @@ class _GumbelStepRunner:
         if self.is_iface_mode:
             norm_nf = torch.nn.utils.clip_grad_norm_(self.non_field_params, 1.0)
             norm_f = torch.nn.utils.clip_grad_norm_(self.field_head_params, 1.0)
-            packed = torch.stack((
+            base_vec = torch.stack((
                 root_loss_t,
                 pi_loss_t,
                 v_loss_t,
@@ -3289,8 +3428,25 @@ class _GumbelStepRunner:
                 priv_t,
                 norm_nf.detach().to(device=root_loss_t.device, dtype=torch.float32),
                 norm_f.detach().to(device=root_loss_t.device, dtype=torch.float32),
-            )).cpu().tolist()
-            root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, priv_ce_raw, nf_val, f_val = packed
+            ))
+            packed_hook_t = deferred_hook.get("packed_hook")
+            if packed_hook_t is not None:
+                packed_all = torch.cat(
+                    (base_vec, packed_hook_t.to(device=root_loss_t.device, dtype=torch.float32)),
+                    dim=0,
+                ).cpu().tolist()
+                root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, priv_ce_raw, nf_val, f_val = packed_all[:7]
+                _unpack_interface_hook_state(
+                    packed_all[7:],
+                    balance_mode=self.cfg.field_balance_mode,
+                    metrics_out=hook_metrics,
+                    pending_ema_out=pending_ema,
+                    pending_fold_dirs_out=pending_fold_dirs,
+                    cand_u_a1=deferred_hook.get("cand_u_a1"),
+                    cand_u_a2=deferred_hook.get("cand_u_a2"),
+                )
+            else:
+                root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, priv_ce_raw, nf_val, f_val = base_vec.cpu().tolist()
             grads_finite = bool(math.isfinite(nf_val) and math.isfinite(f_val))
             self.last_grad_norm = math.hypot(nf_val, f_val)
         else:

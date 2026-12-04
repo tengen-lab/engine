@@ -726,7 +726,6 @@ def _verify_games(
             ),
         ):
             out[i] = value
-            shard_delta[prec] = max(shard_delta.get(prec, 0.0), value[3])
         leaf_positions += len(batch)
         tree_seconds += perf_counter() - started
         batch.clear()
@@ -764,40 +763,42 @@ def _verify_games(
 
     def measure_remaining_deltas():
         nonlocal root_seconds
-        fallback_batches = defaultdict(list)
+        shard_delta.clear()
+        fb_chunk = []
 
-        def flush_fallback(key):
+        def flush_fb():
             nonlocal root_seconds
-            batch = fallback_batches[key]
-            if not batch:
+            if not fb_chunk:
                 return
             started = perf_counter()
-            r, precision = key
-            outputs = forward(
-                game,
-                cfg,
-                load_model(r),
-                batch,
-                precision,
-                fixed_batch=True,
-                measure_delta=True,
-            )
-            for _, _, _, delta in outputs:
-                shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
-            batch.clear()
+            for key in dict.fromkeys((s[0], s[5]) for s in fb_chunk):
+                r, precision = key
+                if precision == "float32":
+                    continue
+                indices = [i for i, s in enumerate(fb_chunk) if (s[0], s[5]) == key]
+                outputs = forward(
+                    game,
+                    cfg,
+                    load_model(r),
+                    [fb_chunk[i][1] for i in indices],
+                    precision,
+                    fixed_batch=True,
+                    measure_delta=True,
+                )
+                for _, _, _, delta in outputs:
+                    shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
+            fb_chunk.clear()
             root_seconds += perf_counter() - started
 
         idx = 0
         for steps, *_ in unpack_games(arrays, game, cfg):
             for step in steps:
-                if unmeasured_roots[idx]:
-                    key = (step[0], step[5])
-                    fallback_batches[key].append(step[1])
-                    if len(fallback_batches[key]) == 256:
-                        flush_fallback(key)
+                if selected[idx]:
+                    fb_chunk.append(step)
+                    if len(fb_chunk) == 256:
+                        flush_fb()
                 idx += 1
-        for key in list(fallback_batches):
-            flush_fallback(key)
+        flush_fb()
 
     check_rng_state = copy.deepcopy(rng.bit_generator.state)
     batches, outcomes, digests = [], Counter(), []

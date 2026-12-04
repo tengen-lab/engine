@@ -31,9 +31,13 @@ from minimax_flow.pb_bvw import (
     _GumbelStepRunner,
     _build_gumbel_model_and_eval,
     _iter_prefetched_train_batches,
+    _make_interface_grad_hook,
+    _safe_unit_dir,
     _stage_train_batch,
+    _unilateral_proj_upper_bound,
     compute_root_losses,
 )
+import minimax_flow.pb_bvw as pb_bvw_mod
 from minimax_flow.shard_records import read_shard
 import minimax_flow.shard_verification as sv
 from minimax_flow.symmetry import maybe_d4_symmetry
@@ -303,6 +307,168 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
         self.assertEqual(sb_single["max_numeric_ratio"], sb_full["max_numeric_ratio"])
         self.assertEqual(sb_single["trees_recomputed"], sb_full["trees_recomputed"])
 
+    def test_leaf_delta_does_not_leak_into_root_shard_delta(self) -> None:
+        # Use p_full_search=0.5 so shard contains audited trees (with leaves), non-audited full roots, AND fast steps.
+        self.cfg.p_full_search = 0.5
+        self.cfg.n_evals_full = 4
+        model, arrays = self._make_bf16_shard(budget=420)
+        real_forward = sv.forward
+
+        # Probe which states are measured (audited|fast_sample) vs unmeasured roots for seed=888.
+        measured_states: set = set()
+        unmeasured_states: set = set()
+
+        def _probe(*args, **kwargs):
+            if not kwargs.get("leaf", False):
+                if kwargs.get("measure_delta", True):
+                    measured_states.update(args[3])
+                else:
+                    unmeasured_states.update(args[3])
+            return real_forward(*args, **kwargs)
+
+        with mock.patch.object(sv, "forward", side_effect=_probe):
+            sv.verify_games(
+                arrays,
+                self.game,
+                self.cfg,
+                lambda _: model,
+                {},
+                check_level="normal",
+                tau_play=self.cfg.tau_play_start,
+                rng=np.random.default_rng(888),
+            )
+
+        exclusively_unmeasured = unmeasured_states - measured_states
+        self.assertTrue(exclusively_unmeasured)
+
+        non_audited_idx = None
+        fast_sampled_idx = None
+        fast_sampled_state = None
+        fast_sampled_act = None
+        idx = 0
+        for steps, *_ in sv.unpack_games(arrays, self.game, self.cfg):
+            for step in steps:
+                st, act, mode = step[1], step[2], step[4]
+                if non_audited_idx is None and mode != 0 and st in exclusively_unmeasured:
+                    non_audited_idx = idx
+                if fast_sampled_idx is None and mode == 0 and st in measured_states:
+                    fast_sampled_idx = idx
+                    fast_sampled_state = st
+                    fast_sampled_act = act
+                idx += 1
+        self.assertIsNotNone(non_audited_idx)
+        self.assertIsNotNone(fast_sampled_idx)
+        assert non_audited_idx is not None and fast_sampled_idx is not None
+        assert fast_sampled_state is not None and fast_sampled_act is not None
+
+        def _make_leaf_vs_root_forward(*, leaf_delta: float, leaf_v_bias: float = 0.0, fast_gap_state=None, fast_gap_act=None):
+            def _wrapped(game, cfg, mdl, states, precision, *, leaf=False, fixed_batch=False, measure_delta=True):
+                base = real_forward(
+                    game, cfg, mdl, states, precision,
+                    leaf=leaf, fixed_batch=fixed_batch, measure_delta=False,
+                )
+                out = []
+                for st, (lp, raw, draw, _) in zip(states, base):
+                    if leaf:
+                        v_eff = float(np.clip(raw + leaf_v_bias, -1.0, 1.0))
+                        out.append((lp, v_eff, draw, leaf_delta if measure_delta else 0.0))
+                    else:
+                        lp_eff = lp
+                        if fast_gap_state is not None and st == fast_gap_state and len(lp) >= 2:
+                            acts = np.flatnonzero(game.legal_mask(st))
+                            k_played = int(np.searchsorted(acts, fast_gap_act))
+                            lp_eff = lp.copy()
+                            # Make another legal action exceed played action by 0.02 (> tol(1e-4) ~0.0039, < tol(0.25) ~0.50).
+                            other = 0 if k_played != 0 else 1
+                            lp_eff[:] = lp_eff[k_played] - 1.0
+                            lp_eff[k_played] = 0.0
+                            lp_eff[other] = 0.02
+                        out.append((lp_eff, raw, draw, 1e-4 if measure_delta else 0.0))
+                return out
+            return _wrapped
+
+        # 1. Leaf delta=0.25 affects audited tree.backup ONLY (tolerates leaf_v_bias=0.05),
+        #    while non-audited root max_numeric_ratio uses root delta=1e-4 (identical to leaf_delta=1e-4).
+        small_shift_arrays = {k: v.copy() for k, v in arrays.items()}
+        orig_v = float(small_shift_arrays["steps"]["value"][non_audited_idx])
+        shift_small = 0.002 if orig_v <= 0.5 else -0.002
+        small_shift_arrays["steps"]["value"][non_audited_idx] = np.float32(orig_v + shift_small)
+
+        with mock.patch.object(sv, "forward", side_effect=_make_leaf_vs_root_forward(leaf_delta=0.25, leaf_v_bias=0.05)):
+            _, _, _, st_big_leaf = sv.verify_games(
+                small_shift_arrays,
+                self.game,
+                self.cfg,
+                lambda _: model,
+                {},
+                check_level="normal",
+                tau_play=self.cfg.tau_play_start,
+                rng=np.random.default_rng(888),
+            )
+        with mock.patch.object(sv, "forward", side_effect=_make_leaf_vs_root_forward(leaf_delta=1e-4, leaf_v_bias=0.0)):
+            _, _, _, st_small_leaf = sv.verify_games(
+                small_shift_arrays,
+                self.game,
+                self.cfg,
+                lambda _: model,
+                {},
+                check_level="normal",
+                tau_play=self.cfg.tau_play_start,
+                rng=np.random.default_rng(888),
+            )
+
+        self.assertIsNone(st_big_leaf["numeric_error"], st_big_leaf)
+        self.assertIsNone(st_small_leaf["numeric_error"], st_small_leaf)
+        self.assertGreater(st_big_leaf["trees_recomputed"], 0)
+        # Non-audited root shift=0.002 drives max_numeric_ratio (~0.51), proving leaf delta=0.25 did not dilute it.
+        self.assertGreater(st_big_leaf["max_numeric_ratio"], 0.4)
+        self.assertEqual(st_big_leaf["max_numeric_ratio"], st_small_leaf["max_numeric_ratio"])
+
+        # 2. Non-audited root shift=0.02 (> tol(1e-4) ~0.0039, < tol(0.25) ~0.50) MUST be rejected with measured=0.0001.
+        med_shift_arrays = {k: v.copy() for k, v in arrays.items()}
+        shift_med = 0.02 if orig_v <= 0.5 else -0.02
+        med_shift_arrays["steps"]["value"][non_audited_idx] = np.float32(orig_v + shift_med)
+        with mock.patch.object(sv, "forward", side_effect=_make_leaf_vs_root_forward(leaf_delta=0.25)):
+            _, _, _, st_med = sv.verify_games(
+                med_shift_arrays,
+                self.game,
+                self.cfg,
+                lambda _: model,
+                {},
+                check_level="normal",
+                tau_play=self.cfg.tau_play_start,
+                rng=np.random.default_rng(888),
+            )
+        self.assertIsNotNone(st_med["numeric_error"])
+        self.assertIn("measured=0.0001", st_med["numeric_error"])
+
+        # 3. Greedy fast_p check (tau=0.0) MUST use root delta=1e-4, NOT leaked leaf delta=0.25.
+        fast_cfg = deepcopy(self.cfg)
+        fast_cfg.fast_move_temp_early = 0.0
+        fast_cfg.fast_move_temp_end = 0.0
+        with mock.patch.object(
+            sv,
+            "forward",
+            side_effect=_make_leaf_vs_root_forward(
+                leaf_delta=0.25,
+                fast_gap_state=fast_sampled_state,
+                fast_gap_act=fast_sampled_act,
+            ),
+        ):
+            _, _, _, st_fast = sv.verify_games(
+                arrays,
+                self.game,
+                fast_cfg,
+                lambda _: model,
+                {},
+                check_level="normal",
+                tau_play=0.0,
+                rng=np.random.default_rng(888),
+            )
+        self.assertIsNotNone(st_fast["numeric_error"])
+        self.assertIn("greedy fast move", st_fast["numeric_error"])
+        self.assertIn("measured=0.0001", st_fast["numeric_error"])
+
 
 class RootReplayBufferSamplingTests(unittest.TestCase):
     def _fill_rows(self, buf: RootReplayBuffer, n: int, *, base_tid: int = 1, sw: np.ndarray | None = None) -> None:
@@ -477,7 +643,14 @@ class RootReplayBufferSamplingTests(unittest.TestCase):
 
 
 class IntraBucketPaddingAndZeroSyncTests(unittest.TestCase):
-    def _make_runner(self, model: BoardTransformer, cfg: PBBVWConfig) -> _GumbelStepRunner:
+    def _make_runner(
+        self,
+        model: BoardTransformer,
+        cfg: PBBVWConfig,
+        *,
+        is_iface_mode: bool = False,
+        use_field: bool = False,
+    ) -> _GumbelStepRunner:
         device = torch.device("cpu")
         opt = build_hybrid_muon_adamw(model, muon_lr=1e-3, adamw_lr=1e-3)
         scaler = torch.amp.GradScaler("cpu", enabled=False)
@@ -493,8 +666,8 @@ class IntraBucketPaddingAndZeroSyncTests(unittest.TestCase):
             device=device,
             amp_dtype=None,
             use_scaler=False,
-            is_iface_mode=False,
-            use_field=False,
+            is_iface_mode=is_iface_mode,
+            use_field=use_field,
             trunk_params=trunk_params,
             non_field_params=non_field_params,
             field_head_params=field_head_params,
@@ -645,6 +818,305 @@ class IntraBucketPaddingAndZeroSyncTests(unittest.TestCase):
                 pi_ref = v_s.new_zeros(())
             self.assertTrue(torch.allclose(pi_s, pi_ref, atol=1e-6))
             self.assertTrue(torch.allclose(main_s, cfg.value_loss_weight * v_s + pi_ref, atol=1e-6))
+
+    def test_interface_grad_hook_zero_sync_and_exact_parity(self) -> None:
+        g = GAMES["othello4"]
+        rng_data = np.random.default_rng(2027)
+        states = []
+        st = g.initial_state()
+        for _ in range(96):
+            if g.terminal_value(st) is not None:
+                st = g.initial_state()
+            states.append(st)
+            acts = g.legal_actions(st)
+            st = g.step(st, int(acts[int(rng_data.integers(0, len(acts)))]))
+
+        def _make_raw_batch(seed_idx: int, bsz: int = 16) -> dict:
+            brng = np.random.default_rng(5000 + seed_idx)
+            tok = np.zeros((bsz, g.n_cells), dtype=np.int64)
+            msk = np.zeros((bsz, g.n_actions), dtype=bool)
+            pi = np.zeros((bsz, g.n_actions), dtype=np.float32)
+            fld = brng.integers(0, 3, size=(bsz, g.n_cells), dtype=np.int64)
+            itok = np.zeros((bsz, g.n_cells), dtype=np.int64)
+            imsk = np.zeros((bsz, g.n_actions), dtype=bool)
+            ipi = np.zeros((bsz, g.n_actions), dtype=np.float32)
+            iw = np.zeros((bsz,), dtype=np.float32)
+            for i in range(bsz):
+                s = states[(seed_idx * 17 + i) % len(states)]
+                tok[i] = g.encode_tokens(s).astype(np.int64)
+                lm = g.legal_mask(s)
+                msk[i] = lm
+                legal_idx = np.flatnonzero(lm)
+                pi[i, legal_idx] = brng.dirichlet(np.ones(len(legal_idx))).astype(np.float32)
+                if i % 2 == 0:
+                    s_in = states[(seed_idx * 17 + i + 5) % len(states)]
+                    itok[i] = g.encode_tokens(s_in).astype(np.int64)
+                    ilm = g.legal_mask(s_in)
+                    imsk[i] = ilm
+                    il = np.flatnonzero(ilm)
+                    ipi[i, il] = brng.dirichlet(np.ones(len(il))).astype(np.float32)
+                    iw[i] = float(brng.uniform(0.3, 1.5))
+            sub_half = np.zeros((bsz,), dtype=bool)
+            sub_half[:4] = True
+            sub_half[8:12] = True
+            return {
+                "tokens": tok,
+                "masks": msk,
+                "pi_tgt": pi,
+                "v_tgt": brng.uniform(-0.8, 0.8, size=(bsz,)).astype(np.float32),
+                "field_tgt": fld,
+                "has_pi": np.ones((bsz,), dtype=bool),
+                "draw_prob": brng.uniform(0.0, 0.3, size=(bsz,)).astype(np.float32),
+                "fold_split": 8,
+                "folds_disjoint": True,
+                "persistent_ok": False,
+                "sub_half": sub_half,
+                "intra_tokens": itok,
+                "intra_masks": imsk,
+                "intra_pi_tgt": ipi,
+                "intra_w": iw,
+            }
+
+        def _make_legacy_scalar_hook(
+            *,
+            f_cells: torch.Tensor,
+            h_z_det: torch.Tensor | None,
+            fold_split: int,
+            folds_disjoint: bool,
+            balance_mode: str,
+            fixed_rho: float,
+            metrics_out: dict[str, float],
+            sub_half: np.ndarray | torch.Tensor | None = None,
+            sub_half_w: torch.Tensor | None = None,
+            ema_state: dict[str, float] | None = None,
+            ema_beta: float = 0.90,
+            persistent_ok: bool = False,
+            pending_ema_out: dict[str, float] | None = None,
+            prev_fold_dirs: dict[str, torch.Tensor] | None = None,
+            pending_fold_dirs_out: dict[str, torch.Tensor] | None = None,
+            deferred_out=None,
+        ):
+            def _hook(r_grad: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    r_fp32 = r_grad.detach().float()
+                    r_norm_val = float(torch.linalg.vector_norm(r_fp32).item())
+                    if not math.isfinite(r_norm_val):
+                        metrics_out["finite"] = 0.0
+                        metrics_out["cross_cos_valid"] = 0.0
+                        metrics_out["rho_null_valid"] = 0.0
+                        metrics_out["rho_null_halfdiff_valid"] = 0.0
+                        return r_grad
+                    bsz_h = r_fp32.shape[0]
+                    cross_cos_val = 0.0
+                    cross_cos_valid = False
+                    null_cos_val = 0.0
+                    rho_null_val = 0.0
+                    rho_null_valid = False
+                    null_cos_hd_val = 0.0
+                    rho_null_hd_val = 0.0
+                    rho_null_hd_valid = False
+                    if folds_disjoint and h_z_det is not None and 0 < fold_split < bsz_h:
+                        g1 = (h_z_det[:fold_split] * r_fp32[:fold_split]).sum(dim=(0, 1))
+                        g2 = (h_z_det[fold_split:] * r_fp32[fold_split:]).sum(dim=(0, 1))
+                        a1 = (h_z_det[:fold_split, 1:, :] * f_cells[:fold_split]).sum(dim=(0, 1))
+                        a2 = (h_z_det[fold_split:, 1:, :] * f_cells[fold_split:]).sum(dim=(0, 1))
+                        u_g1 = _safe_unit_dir(g1)
+                        u_g2 = _safe_unit_dir(g2)
+                        u_a1 = _safe_unit_dir(a1)
+                        u_a2 = _safe_unit_dir(a2)
+                        cross_cos_cand = float((0.5 * ((u_g1 * u_a2).sum() + (u_g2 * u_a1).sum())).item())
+                        if math.isfinite(cross_cos_cand):
+                            cross_cos_val = cross_cos_cand
+                            cross_cos_valid = True
+                            if pending_fold_dirs_out is not None:
+                                pending_fold_dirs_out["u_a1"] = u_a1.detach().clone()
+                                pending_fold_dirs_out["u_a2"] = u_a2.detach().clone()
+                            if prev_fold_dirs is not None and "u_a1" in prev_fold_dirs and "u_a2" in prev_fold_dirs:
+                                pa1 = prev_fold_dirs["u_a1"].to(device=u_g1.device, dtype=torch.float32)
+                                pa2 = prev_fold_dirs["u_a2"].to(device=u_g1.device, dtype=torch.float32)
+                                cb_cand = float((0.5 * ((u_g1 * pa2).sum() + (u_g2 * pa1).sum())).item())
+                                if math.isfinite(cb_cand):
+                                    null_cos_val = cb_cand
+                                    rho_null_val = max(0.0, cb_cand)
+                                    rho_null_valid = True
+                        if sub_half is not None:
+                            sh_t = torch.as_tensor(sub_half, device=r_fp32.device, dtype=torch.bool)
+                            m1a, m1b = sh_t[:fold_split], ~sh_t[:fold_split]
+                            m2a, m2b = sh_t[fold_split:], ~sh_t[fold_split:]
+                            if bool(m1a.any().item()) and bool(m1b.any().item()) and bool(m2a.any().item()) and bool(m2b.any().item()):
+                                g_per = (h_z_det * r_fp32).sum(dim=1)
+                                a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
+                                dg1 = g_per[:fold_split][m1a].mean(dim=0) - g_per[:fold_split][m1b].mean(dim=0)
+                                dg2 = g_per[fold_split:][m2a].mean(dim=0) - g_per[fold_split:][m2b].mean(dim=0)
+                                da1 = a_per[:fold_split][m1a].mean(dim=0) - a_per[:fold_split][m1b].mean(dim=0)
+                                da2 = a_per[fold_split:][m2a].mean(dim=0) - a_per[fold_split:][m2b].mean(dim=0)
+                                nc_cand = float((0.5 * ((_safe_unit_dir(dg1) * _safe_unit_dir(da2)).sum() + (_safe_unit_dir(dg2) * _safe_unit_dir(da1)).sum())).item())
+                                if math.isfinite(nc_cand):
+                                    null_cos_hd_val = nc_cand
+                                    rho_null_hd_val = max(0.0, nc_cand)
+                                    rho_null_hd_valid = True
+                    if balance_mode == "rmsnorm_cos":
+                        rho_val = max(0.0, cross_cos_val) if cross_cos_valid else 0.0
+                    elif balance_mode == "rmsnorm_cos_ema":
+                        beta = min(0.999, max(0.0, float(ema_beta)))
+                        prev_cos = float((ema_state or {}).get("cos", 0.0))
+                        if cross_cos_valid:
+                            next_cos = beta * prev_cos + (1.0 - beta) * cross_cos_val
+                            cross_cos_val = next_cos
+                            rho_val = max(0.0, next_cos)
+                            if pending_ema_out is not None:
+                                pending_ema_out["cos"] = next_cos
+                        elif ema_state is not None and "cos" in ema_state:
+                            cross_cos_val = prev_cos
+                            rho_val = max(0.0, prev_cos)
+                        else:
+                            cross_cos_val = 0.0
+                            rho_val = 0.0
+                        prev_null = float((ema_state or {}).get("null_cos", 0.0))
+                        if rho_null_valid:
+                            next_null = beta * prev_null + (1.0 - beta) * null_cos_val
+                            null_cos_val = next_null
+                            rho_null_val = max(0.0, next_null)
+                            if pending_ema_out is not None:
+                                pending_ema_out["null_cos"] = next_null
+                        elif ema_state is not None and "null_cos" in ema_state:
+                            null_cos_val = prev_null
+                            rho_null_val = max(0.0, prev_null)
+                        prev_null_hd = float((ema_state or {}).get("null_cos_hd", 0.0))
+                        if rho_null_hd_valid:
+                            next_null_hd = beta * prev_null_hd + (1.0 - beta) * null_cos_hd_val
+                            null_cos_hd_val = next_null_hd
+                            rho_null_hd_val = max(0.0, next_null_hd)
+                            if pending_ema_out is not None:
+                                pending_ema_out["null_cos_hd"] = next_null_hd
+                        elif ema_state is not None and "null_cos_hd" in ema_state:
+                            null_cos_hd_val = prev_null_hd
+                            rho_null_hd_val = max(0.0, prev_null_hd)
+                    else:
+                        rho_val = max(0.0, float(fixed_rho))
+                    e_cells, cos_pf_t, ratio_t = _unilateral_proj_upper_bound(r_fp32[:, 1:, :], f_cells, r_fp32, rho_val)
+                    cos_pf_val = float(cos_pf_t.item())
+                    ratio_val = float(ratio_t.item())
+                    if not (math.isfinite(rho_val) and math.isfinite(cos_pf_val) and math.isfinite(ratio_val) and bool(torch.isfinite(e_cells).all().item())):
+                        metrics_out["finite"] = 0.0
+                        metrics_out["cross_cos_valid"] = 0.0
+                        metrics_out["rho_null_valid"] = 0.0
+                        metrics_out["rho_null_halfdiff_valid"] = 0.0
+                        return r_grad
+                    metrics_out["finite"] = 1.0
+                    metrics_out["cross_cos_valid"] = 1.0 if cross_cos_valid else 0.0
+                    metrics_out["rho"] = float(rho_val)
+                    metrics_out["cross_cos"] = float(cross_cos_val)
+                    metrics_out["rho_null"] = float(rho_null_val)
+                    metrics_out["null_cos"] = float(null_cos_val)
+                    metrics_out["rho_null_valid"] = 1.0 if rho_null_valid else 0.0
+                    metrics_out["rho_null_halfdiff"] = float(rho_null_hd_val)
+                    metrics_out["null_cos_halfdiff"] = float(null_cos_hd_val)
+                    metrics_out["rho_null_halfdiff_valid"] = 1.0 if rho_null_hd_valid else 0.0
+                    metrics_out["cos_pf"] = float(cos_pf_val)
+                    metrics_out["ratio"] = float(ratio_val)
+                    out_grad = r_grad.clone()
+                    out_grad[:, 1:, :] = out_grad[:, 1:, :] + e_cells.to(r_grad.dtype)
+                    return out_grad
+            return _hook
+
+        for mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema"):
+            with self.subTest(balance_mode=mode):
+                cfg = _mini_cfg(n_parallel_sp=1)
+                cfg.arch = "u_dw_ray"
+                cfg.d_model = 32
+                cfg.depth = 2
+                cfg.field_balance_mode = mode
+                cfg.field_grad_target = 0.25
+                cfg.field_balance_ema = 0.80
+                cfg.intra_tree_policy = True
+                cfg.use_ews_flow = False
+
+                torch.manual_seed(3030)
+                m_opt = _build_gumbel_model_and_eval(g, cfg, torch.device("cpu"))[0].train()
+                m_ref = deepcopy(m_opt).train()
+                r_opt = self._make_runner(m_opt, cfg, is_iface_mode=True, use_field=True)
+                r_ref = self._make_runner(m_ref, cfg, is_iface_mode=True, use_field=True)
+
+                raw_batches = [_make_raw_batch(s) for s in range(3)]
+                staged_batches = [
+                    _stage_train_batch(rb, cfg=cfg, use_field=True, pin_memory=False)
+                    for rb in raw_batches
+                ]
+
+                # Run optimized path with strict guard: ZERO Tensor.item() calls and <=1 Tensor.tolist() call per step.
+                orig_tolist = torch.Tensor.tolist
+                for step_i, sb in enumerate(staged_batches):
+                    tolist_calls = 0
+
+                    def _forbid_item(self_t):
+                        raise AssertionError("Unexpected mid-step Tensor.item() sync")
+
+                    def _count_tolist(self_t):
+                        nonlocal tolist_calls
+                        tolist_calls += 1
+                        return orig_tolist(self_t)
+
+                    with (
+                        mock.patch.object(torch.Tensor, "item", _forbid_item),
+                        mock.patch.object(torch.Tensor, "tolist", _count_tolist),
+                    ):
+                        loss_o, rows_o, ok_o = r_opt.train_step(sb, np.random.default_rng(step_i), 1.0)
+                    self.assertTrue(ok_o)
+                    self.assertEqual(tolist_calls, 1, msg=f"mode={mode} step={step_i} tolist_calls={tolist_calls}")
+                    self.assertGreater(rows_o, 16)
+                    self.assertTrue(math.isfinite(loss_o))
+
+                # Run legacy scalar reference hook on identical raw batches (passing sub_half directly).
+                def _legacy_wrapper(**kw):
+                    kw["sub_half"] = cur_sub_half
+                    kw["deferred_out"] = None
+                    return _make_legacy_scalar_hook(**kw)
+
+                with mock.patch.object(pb_bvw_mod, "_make_interface_grad_hook", side_effect=_legacy_wrapper):
+                    for step_i, rb in enumerate(raw_batches):
+                        cur_sub_half = rb["sub_half"]
+                        loss_r, rows_r, ok_r = r_ref.train_step(rb, np.random.default_rng(step_i), 1.0)
+                        self.assertTrue(ok_r)
+
+                # Compare model parameters, tracker summary, ema_state, and prev_fold_dirs.
+                for (nm, po), (_, pr) in zip(m_opt.named_parameters(), m_ref.named_parameters(), strict=True):
+                    self.assertTrue(
+                        torch.allclose(po, pr, atol=1e-6),
+                        msg=f"mode={mode} param={nm} max_diff={(po - pr).abs().max().item()}",
+                    )
+                sum_o = r_opt.iface_tracker.summary()
+                sum_r = r_ref.iface_tracker.summary()
+                self.assertEqual(set(sum_o.keys()), set(sum_r.keys()))
+                self.assertEqual(sum_o["iface_steps"], 3)
+                self.assertEqual(sum_o["iface_rho_null_steps"], 2)
+                self.assertEqual(sum_o["iface_rho_null_hd_steps"], 3)
+                for k in sum_o:
+                    if isinstance(sum_o[k], int):
+                        self.assertEqual(sum_o[k], sum_r[k], msg=f"{mode}.{k}")
+                    else:
+                        self.assertAlmostEqual(sum_o[k], sum_r[k], delta=1e-6, msg=f"{mode}.{k}")
+                self.assertEqual(set(r_opt.iface_tracker.ema_state.keys()), set(r_ref.iface_tracker.ema_state.keys()))
+                for k in r_opt.iface_tracker.ema_state:
+                    self.assertAlmostEqual(
+                        r_opt.iface_tracker.ema_state[k],
+                        r_ref.iface_tracker.ema_state[k],
+                        delta=1e-6,
+                        msg=f"{mode}.ema.{k}",
+                    )
+                self.assertEqual(
+                    set(r_opt.iface_tracker.prev_fold_dirs.keys()),
+                    set(r_ref.iface_tracker.prev_fold_dirs.keys()),
+                )
+                for k in r_opt.iface_tracker.prev_fold_dirs:
+                    self.assertTrue(
+                        torch.allclose(
+                            r_opt.iface_tracker.prev_fold_dirs[k],
+                            r_ref.iface_tracker.prev_fold_dirs[k],
+                            atol=1e-6,
+                        ),
+                        msg=f"{mode}.prev_fold_dirs.{k}",
+                    )
 
 
 class _ScalarReferenceHybridMuonAdamW(torch.optim.Optimizer):
