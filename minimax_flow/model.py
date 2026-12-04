@@ -615,6 +615,16 @@ class BoardTransformer(nn.Module):
                         d_model, 1, n_experts=self.n_experts, rank=self.lora_rank,
                     )
 
+    def _move_table_scores(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        """Score every move by q[src] · k[dst] in float32.
+
+        Picking moves out of the cell-pair matrix keeps memory at B × cells²; gathering features per move first needs
+        B × moves × d_model and dominates learner memory for wide xiangqi networks.
+        """
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            pairs = (q @ k.transpose(-1, -2)).flatten(1)
+        return pairs.index_select(1, self.move_src_idx * self.n_cells + self.move_dst_idx) / math.sqrt(self.d_model)
+
     def _run_block(self, blk: nn.Module, *args: torch.Tensor) -> torch.Tensor:
         """Execute a block with optional activation checkpointing during training."""
         if self.training and self.use_grad_checkpoint:
@@ -866,7 +876,7 @@ class BoardTransformer(nn.Module):
             q_m = self.move_q(h_cells).float()
             k_m = self.move_k(h_cells).float()
             if self.action_mode == "move_table":
-                u = (q_m[:, self.move_src_idx, :] * k_m[:, self.move_dst_idx, :]).sum(dim=-1) / math.sqrt(self.d_model)
+                u = self._move_table_scores(q_m, k_m)
             else:
                 u = (q_m @ k_m.transpose(-1, -2)) / math.sqrt(self.d_model)
                 u = u.reshape(bsz, self.n_cells * self.n_cells)
@@ -954,7 +964,7 @@ class BoardTransformer(nn.Module):
             elif self.action_mode == "move_table":
                 oq = self.opp_move_q(h_cells).float()
                 ok = self.opp_move_k(h_cells).float()
-                opp_logits = (oq[:, self.move_src_idx, :] * ok[:, self.move_dst_idx, :]).sum(dim=-1) / math.sqrt(self.d_model)
+                opp_logits = self._move_table_scores(oq, ok)
                 if m2_cells is not None:
                     opp_valid = m2_cells[:, self.move_src_idx] & m2_cells[:, self.move_dst_idx]
                     opp_logits = opp_logits.masked_fill(~opp_valid, neg_inf)

@@ -397,6 +397,23 @@ class SymmetrySDPAIIDTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_RUST, "pgrm_core extension not installed")
+class MoveTableHeadTests(unittest.TestCase):
+    def test_scores_and_gradients_match_per_move_dot_products(self) -> None:
+        torch.manual_seed(0)
+        m = BoardTransformer(GAMES["xiangqi"], d_model=32, n_heads=4, depth=1)
+        q, k = (torch.randn(3, m.n_cells, 32, requires_grad=True) for _ in range(2))
+        want = (q[:, m.move_src_idx] * k[:, m.move_dst_idx]).sum(dim=-1) / math.sqrt(32)
+        weights = torch.randn_like(want)
+        want_grads = torch.autograd.grad((want * weights).sum(), (q, k))
+        for dtype in (None, torch.bfloat16):
+            with torch.autocast("cpu", dtype=dtype, enabled=dtype is not None):
+                got = m._move_table_scores(q, k)
+            self.assertEqual(got.dtype, torch.float32)
+            torch.testing.assert_close(got, want, rtol=0, atol=1e-5)
+            for grad, expected in zip(torch.autograd.grad((got * weights).sum(), (q, k)), want_grads):
+                torch.testing.assert_close(grad, expected, rtol=0, atol=1e-5)
+
+
 class PBBVWTests(unittest.TestCase):
     def test_pb_search_gomoku15_forced_win_and_m1_parity(self) -> None:
         g15 = GAMES["gomoku15"]
