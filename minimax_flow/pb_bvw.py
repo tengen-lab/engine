@@ -2821,7 +2821,8 @@ def _iter_prefetched_train_batches(
     buf: RootReplayBuffer,
     *,
     batch_size: int,
-    step_rngs: list[np.random.Generator],
+    rng: np.random.Generator,
+    n_steps: int,
     d4,
     cfg: PBBVWConfig,
     use_field: bool,
@@ -2833,6 +2834,7 @@ def _iter_prefetched_train_batches(
     """Yield sampled & staged batches from a single background thread with bounded pinned buffers."""
     q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(1, int(queue_depth)))
     stop_event = threading.Event()
+    total_steps = max(0, int(n_steps))
 
     def _put(item: tuple[str, Any]) -> bool:
         while not stop_event.is_set():
@@ -2845,12 +2847,12 @@ def _iter_prefetched_train_batches(
 
     def _worker() -> None:
         try:
-            for step_rng in step_rngs:
+            for _ in range(total_steps):
                 if stop_event.is_set():
                     return
                 raw_b = buf.sample(
                     batch_size,
-                    step_rng,
+                    rng,
                     d4=d4,
                     surprise_frac=cfg.policy_surprise_weight,
                     two_fold_disjoint=use_two_fold,
@@ -5816,12 +5818,11 @@ def train_gumbel_rounds(
                 eff_train_steps = int(train_steps_per_round)
             with buf.frozen_sampling_window():
                 if device.type == "cuda" and eff_train_steps > 1:
-                    step_seeds = rng.integers(0, 2**63 - 1, size=eff_train_steps, dtype=np.int64)
-                    step_rngs = [np.random.default_rng(int(s)) for s in step_seeds]
                     batch_iter = _iter_prefetched_train_batches(
                         buf,
                         batch_size=gumbel_batch_size,
-                        step_rngs=step_rngs,
+                        rng=rng,
+                        n_steps=eff_train_steps,
                         d4=d4,
                         cfg=cfg,
                         use_field=use_field,

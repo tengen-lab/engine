@@ -93,6 +93,10 @@ class Hub(BaseHTTPRequestHandler):
                 )
             )
         elif self.path.endswith("/lease"):
+            with store.lock:
+                store.lease_snapshots.setdefault(node, []).append(
+                    (list(data.get("live_sessions", [])), set(store.committed_resumes.keys()))
+                )
             if node == "cancel-execute" and endpoint_count == 2:
                 store.cancel_sent.wait()
                 store.done[node].put({"cancelled": True})
@@ -191,6 +195,13 @@ class Hub(BaseHTTPRequestHandler):
             if endpoint_count == 1:
                 assert times["wait_before"] is None
 
+            if node == "complete-abort":
+                store.complete_503_entered.set()
+                self.send_response(503)
+                self.send_header("Retry-After", "60")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if node == "fail-conflict" and endpoint_count == 1:
                 self.send_json({"error": "invalid_completion"}, 400)
                 return
@@ -380,6 +391,8 @@ def main():
         hub.resume_upload_conflicts, hub.resume_commit_conflicts = set(), set()
         hub.resume_commit_faults = {}
         hub.resume_conflicts_seen = []
+        hub.lease_snapshots = {}
+        hub.complete_503_entered = threading.Event()
         hub.put_gates = {}
         hub.active_resume_puts, hub.max_concurrent_resume_puts = 0, 0
         hub.get_delays = {}
@@ -731,8 +744,96 @@ def main():
             finally:
                 err_release.set()
 
+            # 5. Verify dropped session flushes pending resume BEFORE polling /tasks/lease.
+            drop_entered, drop_release = threading.Event(), threading.Event()
+            hub.put_gates["drop_r1"] = (drop_entered, drop_release)
+            dr1 = learn(1, None, "drop-flush", upload_resume=True, test_tag="drop_r1")
+            lease_drop = hub.tag_to_lease["drop_r1"]
+            # Chain round 2 onto round 1's /complete with a mismatched session_id so round 2 fails
+            # and discards the live learning session while round 1's resume PUT is still gated.
+            run["current_round"] = 1
+            hub.jobs["drop-flush"].put(
+                dict(
+                    run=run.copy(),
+                    config_overrides=overrides,
+                    kind="learn_round",
+                    from_round=1,
+                    target_round=2,
+                    shards=[],
+                    verify_models=[],
+                    is_milestone=False,
+                    upload_resume=False,
+                    session_id="mismatch-forces-failure",
+                    resume_download=None,
+                )
+            )
+            assert drop_entered.wait(timeout=15), "drop-flush resume PUT never started"
+            dr2_fail = hub.done["drop-flush"].get(timeout=30)
+            assert "error" in dr2_fail, dr2_fail
+            # Queue an idle reply for the upcoming 2nd /tasks/lease poll.
+            hub.jobs["drop-flush"].put(("idle", 60))
+            time.sleep(0.25)
+            with hub.lock:
+                lease_polls_while_gated = hub.counts[("drop-flush", "lease")]
+                committed_while_gated = lease_drop in hub.committed_resumes
+            assert lease_polls_while_gated == 1, f"polled /tasks/lease before flushing dropped session: {lease_polls_while_gated}"
+            assert not committed_while_gated
+            drop_release.set()
+            deadline = time.monotonic() + 15
+            while True:
+                with hub.lock:
+                    snaps = list(hub.lease_snapshots.get("drop-flush", []))
+                if len(snaps) >= 2:
+                    break
+                assert time.monotonic() < deadline, "worker never sent 2nd /tasks/lease after drop flush"
+                time.sleep(0.02)
+            live_at_poll, committed_at_poll = snaps[1]
+            assert live_at_poll == [], f"expected empty live_sessions after failure, got {live_at_poll}"
+            assert lease_drop in committed_at_poll, (
+                f"expected {lease_drop} committed before /tasks/lease reported dropped session, got {committed_at_poll}"
+            )
+            deadline = time.monotonic() + 10
+            while "目前没有适合这台机器的任务" not in (base / "drop-flush" / "worker.log").read_text():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            procs["drop-flush"].send_signal(signal.SIGINT)
+            assert procs["drop-flush"].wait(timeout=15) == 0
+            assert pending_resume_files("drop-flush") == [], pending_resume_files("drop-flush")
+
+            # 6. Verify 2nd SIGINT breaks a stuck 503 /complete retry loop promptly without hanging on /fail.
+            spawn_worker("complete-abort")
+            run["current_round"] = 0
+            hub.jobs["complete-abort"].put(
+                dict(
+                    run=run.copy(),
+                    config_overrides=overrides,
+                    kind="learn_round",
+                    from_round=0,
+                    target_round=1,
+                    shards=[],
+                    verify_models=[],
+                    is_milestone=False,
+                    upload_resume=True,
+                    session_id=None,
+                    resume_download=None,
+                )
+            )
+            assert hub.complete_503_entered.wait(timeout=15), "complete-abort never reached 503 /complete"
+            procs["complete-abort"].send_signal(signal.SIGINT)
+            deadline = time.monotonic() + 10
+            while "Received Ctrl+C, shutting down cleanly..." not in (base / "complete-abort" / "worker.log").read_text():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            time.sleep(0.2)
+            assert procs["complete-abort"].poll() is None, "1st SIGINT should not abort /complete delivery"
+            procs["complete-abort"].send_signal(signal.SIGINT)
+            rc = procs["complete-abort"].wait(timeout=5)
+            assert rc != 0, "expected non-zero exit when 2nd SIGINT aborts stuck /complete"
+            assert hub.counts[("complete-abort", "fail")] == 0, hub.counts
+            assert pending_resume_files("complete-abort") == [], pending_resume_files("complete-abort")
+
             print(
-                "[deferred-resume] non-blocking learn_done, 1st/2nd SIGINT flush+abort, error abort, --once flush and cleanup passed"
+                "[deferred-resume] non-blocking learn_done, drop-session pre-lease flush, 1st/2nd SIGINT flush+abort, stuck /complete abort, error abort, --once flush and cleanup passed"
             )
         elif mode == "resume-supersede":
             entered, release = threading.Event(), threading.Event()

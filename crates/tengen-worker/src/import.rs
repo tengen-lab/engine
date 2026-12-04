@@ -1,6 +1,6 @@
 use crate::driver::{AnyDriver, ProgressSample, NetworkDriver};
 use crate::engines::EnginePaths;
-use crate::worker::{report_fail, run_leased_task, TaskEnd};
+use crate::worker::{report_fail, run_leased_task, spawn_shutdown_signals, TaskEnd};
 use crate::{auth, cache, config, connection, telemetry};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Client;
@@ -61,11 +61,7 @@ pub async fn command(
         node_id: reg.node_id.clone(),
         resume_uploader: Default::default(),
     });
-    let (tx, rx) = watch::channel(false);
-    let signal = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = tx.send(true);
-    });
+    let (shutdown_rx, force_abort_rx, signal) = spawn_shutdown_signals();
     telemetry::lease(Some(&lease.lease_id));
     let stats = telemetry::new(None);
     let result = telemetry::TASK
@@ -77,7 +73,8 @@ pub async fn command(
                 &reg.node_id,
                 &driver,
                 &lease,
-                rx,
+                shutdown_rx,
+                force_abort_rx.clone(),
                 None,
                 Some((&source, meta.as_deref())),
             ),
@@ -100,15 +97,17 @@ pub async fn command(
         "result":if result.is_ok(){"completed"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)}),
     );
     if let Err(e) = result {
-        report_fail(
-            &client,
-            &cfg,
-            &reg.node_id,
-            &lease.lease_id,
-            &e.to_string(),
-            Some(timings),
-        )
-        .await?;
+        if !*force_abort_rx.borrow() {
+            report_fail(
+                &client,
+                &cfg,
+                &reg.node_id,
+                &lease.lease_id,
+                &e.to_string(),
+                Some(timings),
+            )
+            .await?;
+        }
         return Err(e);
     }
     println!(

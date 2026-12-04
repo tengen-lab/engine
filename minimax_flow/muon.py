@@ -7,6 +7,7 @@ gates, positional encoders, and readout heads on AdamW (100% invariant to attrib
 """
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Iterable
 
@@ -38,11 +39,17 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5, *, use_bf16: bo
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.t()
-    X = X / (X.norm() + 1e-7)
-    for _ in range(int(steps)):
-        A = X @ X.t()
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+    ctx = (
+        torch.amp.autocast(device_type=X.device.type, enabled=False)
+        if dt == torch.float32
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        X = X / (X.norm() + 1e-7)
+        for _ in range(int(steps)):
+            A = X @ X.t()
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
     if transposed:
         X = X.t()
     return X.to(dtype=G.dtype)
@@ -65,11 +72,17 @@ def zeropower_via_newtonschulz5_batched(
     transposed = X.size(1) > X.size(2)
     if transposed:
         X = X.transpose(1, 2).contiguous()
-    X = X / (X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7)
-    for _ in range(int(steps)):
-        A = torch.bmm(X, X.transpose(1, 2))
-        B = b * A + c * torch.bmm(A, A)
-        X = a * X + torch.bmm(B, X)
+    ctx = (
+        torch.amp.autocast(device_type=X.device.type, enabled=False)
+        if dt == torch.float32
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        X = X / (X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7)
+        for _ in range(int(steps)):
+            A = torch.bmm(X, X.transpose(1, 2))
+            B = b * A + c * torch.bmm(A, A)
+            X = a * X + torch.bmm(B, X)
     if transposed:
         X = X.transpose(1, 2).contiguous()
     return X.to(dtype=G_batch.dtype)

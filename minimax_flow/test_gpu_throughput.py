@@ -907,13 +907,15 @@ class RootReplayBufferSamplingTests(unittest.TestCase):
             traj_id=np.arange(1, n + 1, dtype=np.int64),
         )
 
-        seeds = [101, 202, 303, 404]
+        rng1 = np.random.default_rng(101)
+        rng2 = np.random.default_rng(101)
         with buf.frozen_sampling_window():
-            prefetched = list(
+            with contextlib.closing(
                 _iter_prefetched_train_batches(
                     buf,
                     batch_size=16,
-                    step_rngs=[np.random.default_rng(s) for s in seeds],
+                    rng=rng1,
+                    n_steps=4,
                     d4=d4,
                     cfg=cfg,
                     use_field=False,
@@ -922,18 +924,20 @@ class RootReplayBufferSamplingTests(unittest.TestCase):
                     pin_memory=False,
                     queue_depth=2,
                 )
-            )
+            ) as prefetched_iter:
+                prefetched = list(prefetched_iter)
             direct = [
                 _stage_train_batch(
-                    buf.sample(16, np.random.default_rng(s), d4=d4, surprise_frac=cfg.policy_surprise_weight),
+                    buf.sample(16, rng2, d4=d4, surprise_frac=cfg.policy_surprise_weight),
                     cfg=cfg,
                     use_field=False,
                     pin_memory=False,
                 )
-                for s in seeds
+                for _ in range(4)
             ]
 
         self.assertEqual(len(prefetched), len(direct))
+        self.assertEqual(rng1.bit_generator.state, rng2.bit_generator.state)
         for p_b, d_b in zip(prefetched, direct, strict=True):
             self.assertEqual(set(p_b.keys()), set(d_b.keys()))
             for k in p_b:
@@ -1528,6 +1532,17 @@ class HybridMuonAdamWTests(unittest.TestCase):
             )
         empty = torch.empty((0, 16, 16), dtype=torch.float32)
         self.assertEqual(zeropower_via_newtonschulz5_batched(empty, use_bf16=False).shape, (0, 16, 16))
+
+        # Strict FP32 Newton-Schulz must ignore an outer BF16 autocast scope.
+        g2d = torch.randn(16, 32, dtype=torch.float32)
+        g3d = torch.randn(3, 16, 32, dtype=torch.float32)
+        ref_2d = zeropower_via_newtonschulz5(g2d, steps=5, use_bf16=False)
+        ref_3d = zeropower_via_newtonschulz5_batched(g3d, steps=5, use_bf16=False)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            ac_2d = zeropower_via_newtonschulz5(g2d, steps=5, use_bf16=False)
+            ac_3d = zeropower_via_newtonschulz5_batched(g3d, steps=5, use_bf16=False)
+        self.assertTrue(torch.equal(ac_2d, ref_2d))
+        self.assertTrue(torch.equal(ac_3d, ref_3d))
 
     def test_default_strict_fp32_even_on_cuda_and_explicit_ns_bf16_opt_in(self) -> None:
         # Default signature must be strict IEEE FP32 (use_bf16=False).

@@ -237,6 +237,12 @@ impl AnyDriver {
     pub fn is_session_saved(&self, run_id: &str, epoch: i64, round: i64) -> bool {
         self.resume_uploader().is_session_saved(run_id, epoch, round)
     }
+    pub fn has_pending_uploads(&self) -> bool {
+        self.resume_uploader().has_pending_uploads()
+    }
+    pub fn has_pending_for_missing_session(&self, live: &[LiveSession]) -> bool {
+        self.resume_uploader().has_pending_for_missing_session(live)
+    }
     pub async fn live_sessions(&self) -> Vec<LiveSession> {
         match self {
             Self::Network(d) => d.executor.sessions().await,

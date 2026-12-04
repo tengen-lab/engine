@@ -228,6 +228,23 @@ impl ResumeUploader {
             && st.active.as_ref().is_none_or(|a| a.run_id != run_id)
             && !st.staged.values().any(|j| j.run_id == run_id)
     }
+
+    /// True if a background resume upload worker is running or any resume job is active/queued.
+    pub fn has_pending_uploads(&self) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        st.worker_running || st.active.is_some() || !st.queued_by_run.is_empty()
+    }
+
+    /// True if any active or queued resume upload belongs to a `run_id` missing from `live`.
+    pub fn has_pending_for_missing_session(
+        &self,
+        live: &[tengen_protocol::LiveSession],
+    ) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        let is_missing = |run_id: &str| !live.iter().any(|s| s.run_id == run_id);
+        st.active.as_ref().is_some_and(|a| is_missing(&a.run_id))
+            || st.queued_by_run.keys().any(|run_id| is_missing(run_id))
+    }
 }
 
 /// Remove stale staged resume files left behind by a previous crash.
@@ -889,6 +906,75 @@ mod tests {
             remaining.is_empty(),
             "pending_resumes must have no leftover .pt or .pt.zst files after abort: {remaining:?}"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn has_pending_uploads_and_missing_session_reflect_active_and_queued_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let cache_dir = dir.path().join("cache");
+        let state = Arc::new(MockHubState {
+            puts: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
+            active_uploads: AtomicUsize::new(0),
+            max_concurrent_uploads: AtomicUsize::new(0),
+            conflict_leases: Mutex::new(Vec::new()),
+            gate_lease: Mutex::new(Some("lease_a1".into())),
+            gate_reached: Notify::new(),
+            gate_release: Notify::new(),
+        });
+        let (hub_url, server) = spawn_mock_hub(Arc::clone(&state)).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let uploader = ResumeUploader::new();
+
+        let live_a = vec![tengen_protocol::LiveSession {
+            run_id: "runA".into(),
+            epoch: 0,
+            round: 1,
+            session_id: "sessA".into(),
+        }];
+        let live_ab = vec![
+            live_a[0].clone(),
+            tengen_protocol::LiveSession {
+                run_id: "runB".into(),
+                epoch: 0,
+                round: 2,
+                session_id: "sessB".into(),
+            },
+        ];
+
+        assert!(!uploader.has_pending_uploads());
+        assert!(!uploader.has_pending_for_missing_session(&[]));
+
+        // Staged-only jobs are not yet pending uploads.
+        let staged_only =
+            make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_staged", "runC", 0, 1);
+        uploader.stage(staged_only).await;
+        assert!(!uploader.has_pending_uploads());
+        assert!(!uploader.has_pending_for_missing_session(&[]));
+
+        let j_a = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_a1", "runA", 0, 1);
+        let j_b = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_b2", "runB", 0, 2);
+
+        uploader.enqueue(j_a).await;
+        state.gate_reached.notified().await;
+        assert!(uploader.has_pending_uploads());
+        assert!(!uploader.has_pending_for_missing_session(&live_a));
+        assert!(uploader.has_pending_for_missing_session(&[]));
+
+        // Enqueue a second run while runA is active: live_a alone misses runB, live_ab covers both.
+        uploader.enqueue(j_b).await;
+        assert!(uploader.has_pending_uploads());
+        assert!(uploader.has_pending_for_missing_session(&live_a));
+        assert!(!uploader.has_pending_for_missing_session(&live_ab));
+
+        state.gate_release.notify_one();
+        uploader.flush().await;
+        assert!(!uploader.has_pending_uploads());
+        assert!(!uploader.has_pending_for_missing_session(&[]));
+
+        uploader.discard_staged("lease_staged").await;
         server.abort();
     }
 }

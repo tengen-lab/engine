@@ -18,7 +18,7 @@ use tokio::time::{sleep_until, Instant};
 
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn spawn_shutdown_signals() -> (
+pub(crate) fn spawn_shutdown_signals() -> (
     watch::Receiver<bool>,
     watch::Receiver<bool>,
     tokio::task::JoinHandle<()>,
@@ -64,6 +64,12 @@ fn spawn_shutdown_signals() -> (
     (shutdown_rx, force_abort_rx, handle)
 }
 
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|&v| v).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn finish_pending_uploads(
     driver: &AnyDriver,
     loop_failed: bool,
@@ -78,7 +84,7 @@ async fn finish_pending_uploads(
     let interrupted = if !*shutdown_rx.borrow() {
         tokio::select! {
             _ = driver.flush_pending_uploads() => false,
-            res = shutdown_rx.wait_for(|&stopped| stopped) => res.is_ok(),
+            _ = wait_true(shutdown_rx) => true,
         }
     } else {
         true
@@ -96,11 +102,9 @@ async fn finish_pending_uploads(
                 );
                 driver.abort_pending_uploads().await;
             }
-            res = force_abort_rx.wait_for(|&aborted| aborted) => {
-                if res.is_ok() {
-                    tracing::warn!("Aborting background resume uploads on second Ctrl+C");
-                    driver.abort_pending_uploads().await;
-                }
+            _ = wait_true(force_abort_rx) => {
+                tracing::warn!("Aborting background resume uploads on second Ctrl+C");
+                driver.abort_pending_uploads().await;
             }
         }
     }
@@ -302,22 +306,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             if opts.managed
                 && supplied.as_ref().is_none_or(|next| next.lease.is_none())
                 && crate::managed::due()
-            {
-                tokio::select! {
-                    _ = driver.flush_pending_uploads() => {},
-                    _ = shutdown_rx.wait_for(|&stopped| stopped) => break,
-                }
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                if driver
+                && !driver.has_pending_uploads()
+                && driver
                     .live_sessions()
                     .await
                     .iter()
                     .all(|s| driver.is_session_saved(&s.run_id, s.epoch, s.round))
-                {
-                    crate::managed::refresh(opts.device, opts.engine_dir.is_some(), false).await?;
-                }
+            {
+                crate::managed::refresh(opts.device, opts.engine_dir.is_some(), false).await?;
             }
             if Instant::now() >= next_probe {
                 let (current, uuid, _) = describe();
@@ -332,6 +328,32 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             let response = if let Some(r) = supplied.take() {
                 r
             } else {
+                let current_live = driver.live_sessions().await;
+                if driver.has_pending_for_missing_session(&current_live) {
+                    tracing::info!(
+                        "Flushing pending background resume upload for dropped session before polling next lease"
+                    );
+                    let flush_deadline = tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT);
+                    tokio::pin!(flush_deadline);
+                    let stop_loop = tokio::select! {
+                        _ = driver.flush_pending_uploads() => false,
+                        _ = &mut flush_deadline => {
+                            tracing::warn!(
+                                timeout_secs = SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
+                                "Timed out waiting for dropped-session resume upload before polling next lease"
+                            );
+                            false
+                        }
+                        _ = wait_true(&mut shutdown_rx) => true,
+                        _ = wait_true(&mut force_abort_rx) => {
+                            driver.abort_pending_uploads().await;
+                            true
+                        }
+                    };
+                    if stop_loop {
+                        break;
+                    }
+                }
                 let url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
                 tokio::select! {
                     res=connection::retry(||async {
@@ -339,7 +361,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                         live.live_sessions=driver.live_sessions().await;
                         connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&live)).await
                     })=>res?,
-                    _=shutdown_rx.changed()=>break,
+                    _=wait_true(&mut shutdown_rx)=>break,
                 }
             };
             let Some(lease) = response.lease else {
@@ -393,7 +415,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     &driver,
                     &lease,
                     shutdown_rx.clone(),
-                    if one || (opts.managed && crate::managed::due()) { None } else { Some(&request) },
+                    force_abort_rx.clone(),
+                    if one || (opts.managed && crate::managed::due() && !driver.has_pending_uploads()) {
+                        None
+                    } else {
+                        Some(&request)
+                    },
                     None,
                 )).await
             };
@@ -450,6 +477,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 }
                 TaskEnd::Failed(e) => {
                     driver.discard_staged_resume(&lease.lease_id).await;
+                    if *force_abort_rx.borrow() {
+                        return Err(e);
+                    }
                     if connection::fatal_hub_error(&e) {
                         return Err(e);
                     }
@@ -462,7 +492,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                         continue;
                     }
                     let msg = e.to_string();
-                    report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg, Some(times)).await?;
+                    tokio::select! {
+                        res = report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg, Some(times)) => res?,
+                        _ = wait_true(&mut force_abort_rx) => {
+                            return Err(anyhow!("Aborted on second Ctrl+C while reporting task failure"));
+                        }
+                    }
                     if msg.starts_with("verifier_self_test_failed")
                         || msg.starts_with("device_self_check_failed")
                     {
@@ -508,6 +543,7 @@ pub(crate) async fn run_leased_task(
     driver: &AnyDriver,
     lease: &TaskLease,
     mut shutdown: watch::Receiver<bool>,
+    mut force_abort: watch::Receiver<bool>,
     next: Option<&TaskLeaseRequest>,
     import_files: Option<(&Path,Option<&Path>)>,
 ) -> Result<TaskEnd> {
@@ -559,10 +595,18 @@ pub(crate) async fn run_leased_task(
     tokio::pin!(deliver);
     tokio::select! {
         result = &mut deliver => result,
+        _ = wait_true(&mut force_abort) => {
+            Err(anyhow!("Aborted on second Ctrl+C during task completion"))
+        }
         _ = renewal => {
             // /complete can commit and grant the next lease before its response arrives.
             tracing::info!("Heartbeat ended during delivery; waiting for completion response");
-            deliver.await
+            tokio::select! {
+                result = &mut deliver => result,
+                _ = wait_true(&mut force_abort) => {
+                    Err(anyhow!("Aborted on second Ctrl+C during task completion"))
+                }
+            }
         }
     }
 }
