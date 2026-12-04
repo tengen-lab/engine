@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,8 +7,9 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use tokio::sync::Mutex;
-use tengen_protocol::LiveSession;
+use tengen_protocol::{LiveSession, VerifyModel};
 use crate::executor::Executor;
+use crate::resume_uploader::{stage_resume_file, ResumeUploadJob, ResumeUploader};
 use tengen_games::{find_game_descriptor, GameKind, GameState};
 use tengen_protocol::{ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
 use tokio::sync::watch;
@@ -16,6 +18,9 @@ use crate::artifacts::{download_model,unpack,download_resume,Corrupt};
 use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
+
+const MAX_SHARD_DOWNLOAD_CONCURRENCY: usize = 6;
+const MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProgressSample {
@@ -75,6 +80,62 @@ fn corrupt_shard(sh: &ShardInput) -> ShardVerdict {
     ShardVerdict { max_numeric_ratio: None, shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Rejected, reason_code: Some(RejectReason::Corrupt), games_skipped: 0,
         reason: Some("Shard bytes do not match the declared file".into()), log_e: None,
         evals_verified: 0, games_verified: 0, outcomes: Vec::new() }
+}
+
+async fn download_shards_concurrent(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    shards_dir: &Path,
+    shards: &[ShardInput],
+    limits: &[u64],
+) -> Result<Vec<(PathBuf, bool)>> {
+    anyhow::ensure!(
+        shards.len() == limits.len(),
+        "Shard limit count ({}) differs from shard count ({})",
+        limits.len(),
+        shards.len()
+    );
+    stream::iter(0..shards.len())
+        .map(|idx| async move {
+            let sh = &shards[idx];
+            let limit = limits[idx];
+            let p = shards_dir.join(format!("{idx:04}_{}.npz", sh.shard_id));
+            let intact = download_shard(client, hub_url, cache_dir, sh, &p, limit).await?;
+            Ok::<_, anyhow::Error>((p, intact))
+        })
+        .buffered(MAX_SHARD_DOWNLOAD_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+async fn download_verify_models_concurrent(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    input_dir: &Path,
+    verify_models: &[VerifyModel],
+) -> Result<Vec<Value>> {
+    stream::iter(0..verify_models.len())
+        .map(|idx| async move {
+            let model = &verify_models[idx];
+            let path = input_dir.join(format!("verify_{idx:04}_round_{}.pt", model.round));
+            let artifact = tengen_protocol::ArtifactDownload {
+                url: model.url.clone(),
+                sha256: Some(model.sha256.clone()),
+                size_bytes: Some(model.size_bytes),
+                filename: model.filename.clone(),
+            };
+            download_model(client, hub_url, cache_dir, &artifact, &path).await?;
+            Ok::<_, anyhow::Error>(json!({
+                "round": model.round,
+                "path": path,
+                "sha256": model.sha256,
+            }))
+        })
+        .buffered(MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY)
+        .try_collect()
+        .await
 }
 
 pub trait RuntimeDriver: Send + Sync {
@@ -155,6 +216,24 @@ pub enum AnyDriver {
 }
 
 impl AnyDriver {
+    fn resume_uploader(&self) -> &ResumeUploader {
+        match self {
+            Self::Network(d) => &d.resume_uploader,
+            Self::RustRollout(d) => &d.resume_uploader,
+        }
+    }
+    pub async fn commit_staged_resume(&self, lease_id: &str) {
+        self.resume_uploader().commit_staged(lease_id).await;
+    }
+    pub async fn discard_staged_resume(&self, lease_id: &str) {
+        self.resume_uploader().discard_staged(lease_id).await;
+    }
+    pub async fn flush_pending_uploads(&self) {
+        self.resume_uploader().flush().await;
+    }
+    pub fn is_session_saved(&self, run_id: &str, epoch: i64, round: i64) -> bool {
+        self.resume_uploader().is_session_saved(run_id, epoch, round)
+    }
     pub async fn live_sessions(&self) -> Vec<LiveSession> {
         match self {
             Self::Network(d) => d.executor.sessions().await,
@@ -274,6 +353,7 @@ pub struct NetworkDriver {
     pub engine_dir: Option<PathBuf>,
     pub device: String,
     pub node_id: String,
+    pub resume_uploader: ResumeUploader,
 }
 
 impl NetworkDriver {
@@ -551,14 +631,25 @@ impl RuntimeDriver for NetworkDriver {
 
         let mut shard_verdicts = Vec::new();
         let mut shard_specs = Vec::with_capacity(shards.len());
-        let limits:Vec<u64> = if shards.is_empty() {Vec::new()} else {
-            serde_json::from_value(self.invoke_python_runner(json!({"kind":"shard_limits","run":run,
-                "config_overrides":config_overrides,"device":self.device,
-                "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),progress).await?["limits"].clone())?
+        let limits: Vec<u64> = if shards.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_value(
+                self.invoke_python_runner(
+                    json!({"kind":"shard_limits","run":run,
+                        "config_overrides":config_overrides,"device":self.device,
+                        "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),
+                    progress,
+                )
+                .await?["limits"]
+                    .clone(),
+            )?
         };
-        for (idx, sh) in shards.iter().enumerate() {
-            let p = shards_dir.join(format!("{idx:04}_{}.npz", sh.shard_id));
-            if !download_shard(client, hub_url, cache_dir, sh, &p,limits[idx]).await? {
+        let downloaded_shards =
+            download_shards_concurrent(client, hub_url, cache_dir, &shards_dir, shards, &limits)
+                .await?;
+        for (sh, (p, intact)) in shards.iter().zip(downloaded_shards) {
+            if !intact {
                 shard_verdicts.push(corrupt_shard(sh));
                 continue;
             }
@@ -571,14 +662,14 @@ impl RuntimeDriver for NetworkDriver {
             }));
         }
 
-        let mut models = Vec::new();
-        for model in verify_models {
-            let path = input_dir.join(format!("verify_round_{}.pt", model.round));
-            let artifact = tengen_protocol::ArtifactDownload {url:model.url.clone(),sha256:Some(model.sha256.clone()),
-                size_bytes:Some(model.size_bytes),filename:model.filename.clone()};
-            download_model(client,hub_url,cache_dir,&artifact,&path).await?;
-            models.push(json!({"round": model.round, "path": path, "sha256":model.sha256}));
-        }
+        let models = download_verify_models_concurrent(
+            client,
+            hub_url,
+            cache_dir,
+            &input_dir,
+            verify_models,
+        )
+        .await?;
         let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
         let actor_out = output_dir.join("latest_actor_model.safetensors");
         let resume_out = output_dir.join("resume.pt");
@@ -601,7 +692,22 @@ impl RuntimeDriver for NetworkDriver {
 
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
         if *upload_resume {
-            upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&resume_out).await?;
+            let staged_path =
+                stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
+            self.resume_uploader
+                .stage(ResumeUploadJob {
+                    lease_id: lease.lease_id.clone(),
+                    run_id: run.id.clone(),
+                    epoch: run.epoch,
+                    target_round: *target_round,
+                    staged_path,
+                    client: client.clone(),
+                    hub_url: hub_url.to_owned(),
+                    api_token: api_token.to_owned(),
+                    cache_dir: cache_dir.to_path_buf(),
+                    node_id: self.node_id.clone(),
+                })
+                .await;
         }
 
         shard_verdicts.extend(serde_json::from_value::<Vec<ShardVerdict>>(res["shard_verdicts"].clone())?);
@@ -629,6 +735,7 @@ impl RuntimeDriver for NetworkDriver {
 pub struct RustRolloutDriver {
     pub sessions: Mutex<HashMap<String,LiveSession>>,
     pub node_id: String,
+    pub resume_uploader: ResumeUploader,
 }
 
 #[inline]
@@ -1032,12 +1139,18 @@ impl RuntimeDriver for RustRolloutDriver {
         let mut games_added = 0i64;
         let mut rows_added = 0i64;
 
-        for (idx, sh) in shards.iter().enumerate() {
-            let p = input_dir.join(format!("shard_{idx}_{}.npz", sh.shard_id));
-            let last_game_plies = 80.max(2 * game.n_cells() + 2);
-            let max_rows = sh.target_evals.max(64) as u64 + last_game_plies as u64;
-            let cap = max_rows * (game.n_cells() + game.n_actions() + 12) as u64 + 8192;
-            let intact = download_shard(client, hub_url, cache_dir, sh, &p,cap).await?;
+        let last_game_plies = 80.max(2 * game.n_cells() + 2);
+        let limits: Vec<u64> = shards
+            .iter()
+            .map(|sh| {
+                let max_rows = sh.target_evals.max(64) as u64 + last_game_plies as u64;
+                max_rows * (game.n_cells() + game.n_actions() + 12) as u64 + 8192
+            })
+            .collect();
+        let downloaded_shards =
+            download_shards_concurrent(client, hub_url, cache_dir, &input_dir, shards, &limits)
+                .await?;
+        for (sh, (p, intact)) in shards.iter().zip(downloaded_shards) {
             let is_valid_zip = intact && std::fs::File::open(&p)
                 .ok()
                 .and_then(|f| zip::ZipArchive::new(f).ok())
@@ -1083,7 +1196,22 @@ impl RuntimeDriver for RustRolloutDriver {
         drop(publish);
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
         if *upload_resume {
-            upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::Resume,&resume_out).await?;
+            let staged_path =
+                stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
+            self.resume_uploader
+                .stage(ResumeUploadJob {
+                    lease_id: lease.lease_id.clone(),
+                    run_id: run.id.clone(),
+                    epoch: run.epoch,
+                    target_round: *target_round,
+                    staged_path,
+                    client: client.clone(),
+                    hub_url: hub_url.to_owned(),
+                    api_token: api_token.to_owned(),
+                    cache_dir: cache_dir.to_path_buf(),
+                    node_id: self.node_id.clone(),
+                })
+                .await;
         }
 
         let r_f = (*target_round).max(0) as f64;
@@ -1108,5 +1236,224 @@ impl RuntimeDriver for RustRolloutDriver {
             wall_sec: t0.elapsed().as_secs_f64(),
             shard_verdicts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tengen_protocol::CheckLevel;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn start_object_server(
+        objects: HashMap<String, (Vec<u8>, u64)>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let objects = Arc::new(objects);
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let max_clone = Arc::clone(&max_seen);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects = Arc::clone(&objects);
+                let active = Arc::clone(&active);
+                let max_seen = Arc::clone(&max_clone);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut req).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&req[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    if let Some((payload, delay_ms)) = objects.get(path) {
+                        if *delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+                        }
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp_head.as_bytes()).await;
+                        let _ = stream.write_all(payload).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (base_url, max_seen, handle)
+    }
+
+    fn compress_bytes(raw: &[u8], kind: ArtifactKind) -> (Vec<u8>, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("raw");
+        let dst = tmp.path().join("wire.zst");
+        std::fs::write(&src, raw).unwrap();
+        crate::artifacts::compress(&src, &dst, kind).unwrap();
+        let wire = std::fs::read(&dst).unwrap();
+        let sha = hex::encode(Sha256::digest(&wire));
+        (wire, sha)
+    }
+
+    #[tokio::test]
+    async fn concurrent_shard_downloads_preserve_order_cap_concurrency_and_flag_corrupt() {
+        let mut objects = HashMap::new();
+        let mut shards = Vec::new();
+        let mut limits = Vec::new();
+        // Reverse delays so later shards finish first, verifying strict output ordering.
+        for i in 0..9usize {
+            let raw = format!("shard-payload-{i}").into_bytes();
+            let (wire, sha) = compress_bytes(&raw, ArtifactKind::Shard);
+            let url_path = format!("/shard/{i}");
+            let delay_ms = (10 - i as u64) * 15;
+            let (declared_sha, declared_size) = if i == 2 {
+                // Bad checksum
+                ("0".repeat(64), wire.len() as u64)
+            } else if i == 5 {
+                // Corrupt zstd bytes with matching checksum
+                let bogus = b"not-valid-zstd-frame".to_vec();
+                let bogus_sha = hex::encode(Sha256::digest(&bogus));
+                let bogus_len = bogus.len() as u64;
+                objects.insert(url_path.clone(), (bogus, delay_ms));
+                (bogus_sha, bogus_len)
+            } else {
+                objects.insert(url_path.clone(), (wire.clone(), delay_ms));
+                (sha, wire.len() as u64)
+            };
+            objects
+                .entry(url_path.clone())
+                .or_insert((wire, delay_ms));
+            shards.push(ShardInput {
+                producer_epoch: 0,
+                node_id: "n".into(),
+                target_evals: 64,
+                model_rounds: vec![1],
+                check_level: CheckLevel::Normal,
+                shard_id: format!("s{i}"),
+                url: url_path,
+                sha256: Some(declared_sha),
+                size_bytes: Some(declared_size),
+                model_round: 1,
+                actor_id: "a".into(),
+                evals_spent: 64,
+                games_count: 1,
+                rows_count: 10,
+                signature_json: "{}".into(),
+            });
+            limits.push(1024);
+        }
+
+        let (hub_url, max_seen, server) = start_object_server(objects).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let results = download_shards_concurrent(
+            &client,
+            &hub_url,
+            &dir.path().join("cache"),
+            &dir.path().join("shards"),
+            &shards,
+            &limits,
+        )
+        .await
+        .unwrap();
+
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_SHARD_DOWNLOAD_CONCURRENCY).contains(&peak),
+            "expected bounded shard concurrency in 2..={MAX_SHARD_DOWNLOAD_CONCURRENCY}, got {peak}"
+        );
+        assert_eq!(results.len(), 9);
+        for (i, (path, intact)) in results.iter().enumerate() {
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{i:04}_s{i}")),
+                "out-of-order path at index {i}: {}",
+                path.display()
+            );
+            if i == 2 || i == 5 {
+                assert!(!intact, "shard {i} should be flagged corrupt");
+            } else {
+                assert!(*intact, "shard {i} should be intact");
+                assert_eq!(
+                    std::fs::read(path).unwrap(),
+                    format!("shard-payload-{i}").into_bytes()
+                );
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_verify_model_downloads_preserve_order_and_cap_concurrency() {
+        let mut objects = HashMap::new();
+        let mut verify_models = Vec::new();
+        for (idx, round) in [10i64, 2, 7, 1, 5, 3].into_iter().enumerate() {
+            let raw = format!("model-round-{round}").into_bytes();
+            let (wire, sha) = compress_bytes(&raw, ArtifactKind::ActorModel);
+            let url_path = format!("/model/{round}");
+            let delay_ms = (7 - idx as u64) * 20;
+            let size = wire.len() as u64;
+            objects.insert(url_path.clone(), (wire, delay_ms));
+            verify_models.push(VerifyModel {
+                round,
+                url: url_path,
+                sha256: sha,
+                size_bytes: size,
+                filename: format!("model_{round}.zst"),
+            });
+        }
+
+        let (hub_url, max_seen, server) = start_object_server(objects).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let models = download_verify_models_concurrent(
+            &client,
+            &hub_url,
+            &dir.path().join("cache"),
+            &dir.path().join("inputs"),
+            &verify_models,
+        )
+        .await
+        .unwrap();
+
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY).contains(&peak),
+            "expected bounded verify_model concurrency in 2..={MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY}, got {peak}"
+        );
+        let rounds: Vec<i64> = models
+            .iter()
+            .map(|m| m["round"].as_i64().unwrap())
+            .collect();
+        assert_eq!(rounds, vec![10, 2, 7, 1, 5, 3]);
+        for m in &models {
+            let r = m["round"].as_i64().unwrap();
+            let path = PathBuf::from(m["path"].as_str().unwrap());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                format!("model-round-{r}").into_bytes()
+            );
+        }
+        server.abort();
     }
 }

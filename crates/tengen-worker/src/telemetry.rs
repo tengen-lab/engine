@@ -13,6 +13,27 @@ pub struct Record {
     started: Instant,
     values: Value,
     retry_stage: Option<&'static str>,
+    active_timers: Vec<&'static str>,
+    active_since: Option<Instant>,
+}
+impl Record {
+    fn flush_active(&mut self, now: Instant) {
+        if self.active_timers.is_empty() {
+            self.active_since = None;
+            return;
+        }
+        let Some(since) = self.active_since.replace(now) else {
+            return;
+        };
+        let dt = now.saturating_duration_since(since).as_secs_f64();
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        let share = dt / self.active_timers.len() as f64;
+        for &stage in &self.active_timers {
+            self.values[stage] = json!(self.values[stage].as_f64().unwrap_or(0.0) + share);
+        }
+    }
 }
 tokio::task_local! { pub static TASK: Shared; }
 
@@ -28,6 +49,8 @@ pub fn new(wait: Option<f64>) -> Shared {
         started: Instant::now(),
         values: v,
         retry_stage: None,
+        active_timers: Vec::new(),
+        active_since: None,
     }))
 }
 
@@ -47,13 +70,36 @@ pub fn bytes(key: &str, n: u64) {
         }
     });
 }
-pub struct Timer(&'static str, Instant);
+pub struct Timer {
+    stage: &'static str,
+    record: Option<Shared>,
+}
 pub fn timer(stage: &'static str) -> Timer {
-    Timer(stage, Instant::now())
+    let record = TASK.try_with(Arc::clone).ok();
+    if let Some(m) = &record {
+        if let Ok(mut r) = m.lock() {
+            let now = Instant::now();
+            r.flush_active(now);
+            r.active_timers.push(stage);
+            r.active_since = Some(now);
+        }
+    }
+    Timer { stage, record }
 }
 impl Drop for Timer {
     fn drop(&mut self) {
-        add(self.0, self.1.elapsed().as_secs_f64());
+        if let Some(m) = &self.record {
+            if let Ok(mut r) = m.lock() {
+                let now = Instant::now();
+                r.flush_active(now);
+                if let Some(pos) = r.active_timers.iter().rposition(|&s| s == self.stage) {
+                    r.active_timers.swap_remove(pos);
+                }
+                if r.active_timers.is_empty() {
+                    r.active_since = None;
+                }
+            }
+        }
     }
 }
 
@@ -106,6 +152,7 @@ pub fn measurements(data: &Value) {
 }
 pub fn snapshot(m: &Shared) -> Value {
     if let Ok(mut r) = m.lock() {
+        r.flush_active(Instant::now());
         if r.values["total"].is_null() {
             #[cfg(unix)]
             {
@@ -378,5 +425,29 @@ mod tests {
             assert_eq!(snapshot(&data)["run"], 0.25);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_timers_do_not_exceed_wall_clock_total() {
+        let data = new(None);
+        TASK.scope(data.clone(), async {
+            let t1 = timer("download");
+            let t2 = timer("download");
+            let t3 = timer("decompress");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(t3);
+            drop(t2);
+            drop(t1);
+        })
+        .await;
+        let snap = snapshot(&data);
+        let dl = snap["download"].as_f64().unwrap();
+        let dec = snap["decompress"].as_f64().unwrap();
+        let total = snap["total"].as_f64().unwrap();
+        assert!(dl > 0.0 && dec > 0.0);
+        assert!(
+            dl + dec <= total * 1.05,
+            "overlapping timers exceeded wall clock: dl={dl}, dec={dec}, total={total}"
+        );
     }
 }

@@ -59,6 +59,7 @@ pub async fn command(
         engines: engines.clone(),
         device: "cpu".into(),
         node_id: reg.node_id.clone(),
+        resume_uploader: Default::default(),
     });
     let (tx, rx) = watch::channel(false);
     let signal = tokio::spawn(async move {

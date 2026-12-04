@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub const LEASE_TTL_SECS: u64 = 10 * 60;
 pub const HEARTBEAT_SECS: u64 = 120;
-pub const IDLE_MIN_SECS: u64 = 15;
+pub const IDLE_MIN_SECS: u64 = 1;
 pub const IDLE_MAX_SECS: u64 = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -318,6 +318,12 @@ pub struct UploadGrant {
     pub expires_in: u64,
 }
 
+/// `POST /api/v1/tasks/{lease_id}/resume`, sent after uploading a deferred resume artifact.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeCommitRequest {
+    pub node_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SampleGameRecord {
     pub game_id: String,
@@ -439,6 +445,19 @@ mod tests {
             serde_json::to_value(&req).unwrap(),
             json!({"node_id": "n", "kind": "actor_model", "size_bytes": 7, "sha256": "ab"})
         );
+    }
+
+    #[test]
+    fn test_idle_min_and_resume_commit_request() {
+        assert_eq!(IDLE_MIN_SECS, 1);
+        assert_eq!(IDLE_MAX_SECS, 120);
+        let req = ResumeCommitRequest {
+            node_id: "node_42".to_string(),
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v, json!({"node_id": "node_42"}));
+        let dec: ResumeCommitRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(dec, req);
     }
 
     #[test]

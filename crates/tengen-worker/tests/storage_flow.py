@@ -16,6 +16,7 @@ import signal
 import socket
 import time
 import queue
+from urllib.parse import parse_qs, urlsplit
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -35,18 +36,29 @@ class Hub(BaseHTTPRequestHandler):
         task = self.server.jobs[node].get(timeout=90)
         if task is None:
             return None
+        if isinstance(task, tuple) and task[0] == "idle":
+            return dict(lease=None, retry_after_sec=task[1], reason="waiting_for_work")
         assert set(request["roles"]) == {"learner", "actor", "evaluator"}
-        self.server.inventory = request["live_sessions"]
-        self.server.sequence += 1
+        with self.server.lock:
+            self.server.inventory = request["live_sessions"]
+            self.server.sequence += 1
+            lease_id = f"job{self.server.sequence}"
+            self.server.lease_payloads[lease_id] = task
+            self.server.lease_nodes[lease_id] = node
+            self.server.resume_commit_events.setdefault(lease_id, threading.Event())
+            if task.get("test_tag"):
+                self.server.tag_to_lease[task["test_tag"]] = lease_id
+        payload = {k: v for k, v in task.items() if k != "test_tag"}
         return dict(
             lease=dict(
-                lease_id=f"job{self.server.sequence}",
-                run_id="run",
+                lease_id=lease_id,
+                run_id=payload["run"]["id"],
                 expires_at=(
-                    datetime.now(timezone.utc) + timedelta(seconds=6 if node in ("renew", "cancel", "cancel-execute") else 600)
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=6 if node in ("renew", "cancel", "cancel-execute") else 600)
                 ).isoformat(),
                 heartbeat_interval_sec=120,
-                payload=task,
+                payload=payload,
             ),
             retry_after_sec=15,
             reason=None,
@@ -61,7 +73,10 @@ class Hub(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         store = self.server
         node = self.headers["Authorization"].split()[-1]
-        store.counts[(node, self.path.split("/")[-1])] += 1
+        endpoint = self.path.split("/")[-1]
+        with store.lock:
+            store.counts[(node, endpoint)] += 1
+            endpoint_count = store.counts[(node, endpoint)]
         if self.path.endswith("/register"):
             caps = data["capabilities"]
             assert caps["client_version"] == int((REPO / "hub_client_version").read_text())
@@ -72,12 +87,13 @@ class Hub(BaseHTTPRequestHandler):
                     owner_user_id="u",
                     owner_name="test",
                     approval_status="approved",
-                    can_learn=True, can_evaluate=True,
+                    can_learn=True,
+                    can_evaluate=True,
                     allowed_roles=["actor", "learner", "evaluator"],
                 )
             )
         elif self.path.endswith("/lease"):
-            if node == "cancel-execute" and store.counts[node, "lease"] == 2:
+            if node == "cancel-execute" and endpoint_count == 2:
                 store.cancel_sent.wait()
                 store.done[node].put({"cancelled": True})
             result = self.grant_task(node, data)
@@ -91,28 +107,98 @@ class Hub(BaseHTTPRequestHandler):
                 store.cancel_sent.wait()
                 self.drop_connection()
                 return
+            task_id = self.path.split("/")[-2]
+            with store.lock:
+                lease_payload = store.lease_payloads.get(task_id)
+                is_completed = task_id in store.applied
+                upload_conflict = (
+                    task_id in store.resume_upload_conflicts
+                    or (lease_payload and lease_payload.get("test_tag") in store.resume_upload_conflicts)
+                )
+            if data["kind"] == "resume" and lease_payload and lease_payload.get("kind") == "learn_round":
+                assert is_completed, f"deferred resume /uploads arrived before /complete for {task_id}"
+                assert lease_payload.get("upload_resume") is True
+                if upload_conflict:
+                    with store.lock:
+                        store.resume_conflicts_seen.append(task_id)
+                    self.send_json({"error": "lease_not_active"}, 409)
+                    return
             key = "/objects/" + data["sha256"]
-            store.declarations[key] = data
+            with store.lock:
+                store.declarations[key] = data
+                if data["kind"] == "resume":
+                    store.resume_uploads[task_id] = dict(data, lease_id=task_id)
+            put_url = f"{store.url}{key}?lease={task_id}&kind={data['kind']}"
             self.send_json(
-                dict(url=store.url + key, headers={"Content-Length": str(data["size_bytes"])}, expires_in=60)
+                dict(url=put_url, headers={"Content-Length": str(data["size_bytes"])}, expires_in=60)
             )
+        elif self.path.endswith("/resume"):
+            task_id = self.path.split("/")[-2]
+            assert data == {"node_id": "n"}, data
+            with store.lock:
+                assert task_id in store.applied, f"POST /resume before /complete for {task_id}"
+                declared = store.resume_uploads.get(task_id)
+                assert declared is not None, f"POST /resume without uploaded resume for {task_id}"
+                assert ("/objects/" + declared["sha256"]) in store.objects
+                lease_payload = store.lease_payloads.get(task_id, {})
+                tag = lease_payload.get("test_tag")
+                if store.resume_commit_faults.get(task_id) or (tag and store.resume_commit_faults.get(tag)):
+                    fault_key = task_id if store.resume_commit_faults.get(task_id) else tag
+                    code = store.resume_commit_faults[fault_key].pop(0)
+                    fault = code
+                else:
+                    fault = None
+                commit_conflict = (
+                    task_id in store.resume_commit_conflicts
+                    or (tag and tag in store.resume_commit_conflicts)
+                )
+            if fault is not None:
+                self.send_response(fault)
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if commit_conflict:
+                with store.lock:
+                    store.resume_conflicts_seen.append(task_id)
+                self.send_json({"error": "stale_resume_round"}, 409)
+                return
+            with store.lock:
+                store.committed_resumes[task_id] = declared.copy()
+                store.committed_resume_order.append(task_id)
+                ev = store.resume_commit_events.setdefault(task_id, threading.Event())
+            ev.set()
+            self.send_json(dict(ok=True))
         elif self.path.endswith("/complete"):
             task_id = self.path.split("/")[-2]
             times = data["timings"]
             assert times["total"] > 0 and times["deliver_retries"]["count"] >= 0
-            phases = ["download","decompress","load_model","compile","run","train","self_check","publish","compress","upload_grant","upload"]
+            phases = [
+                "download",
+                "decompress",
+                "load_model",
+                "compile",
+                "run",
+                "train",
+                "self_check",
+                "publish",
+                "compress",
+                "upload_grant",
+                "upload",
+            ]
             used = sum(times[k] or 0 for k in phases) + sum(x or 0 for x in times["verify"].values())
-            assert used <= 1.05 * times["total"], (used,times)
-            if store.counts[node,"complete"] == 1: assert times["wait_before"] is None
+            assert used <= 1.05 * times["total"], (used, times)
+            if endpoint_count == 1:
+                assert times["wait_before"] is None
 
-            if node == "fail-conflict" and store.counts[node, "complete"] == 1:
+            if node == "fail-conflict" and endpoint_count == 1:
                 self.send_json({"error": "invalid_completion"}, 400)
                 return
-            if node == "conflict" and store.counts[node, "complete"] == 1:
+            if node == "conflict" and endpoint_count == 1:
                 store.done[node].put({"obsolete": True})
                 self.send_json({"error": "artifact_registration_changed"}, 409)
                 return
-            if node == "cancel" and store.counts[node, "complete"] == 1:
+            if node == "cancel" and endpoint_count == 1:
                 store.completing.set()
                 # Release the completion only after the worker has processed the heartbeat response.
                 deadline = time.monotonic() + 15
@@ -120,7 +206,7 @@ class Hub(BaseHTTPRequestHandler):
                 while "Heartbeat ended during delivery" not in log.read_text():
                     assert time.monotonic() < deadline, "heartbeat interrupted completion"
                     time.sleep(0.01)
-            if node == "renew" and store.counts[node, "complete"] == 1:
+            if node == "renew" and endpoint_count == 1:
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
                 self.send_header("Retry-After", "8")
@@ -139,8 +225,9 @@ class Hub(BaseHTTPRequestHandler):
                     self.end_headers()
                     return
                 if action == "lost_ack":
-                    store.applied[task_id] = data["report"]
-                    store.lost_ack.add(task_id)
+                    with store.lock:
+                        store.applied[task_id] = data["report"]
+                        store.lost_ack.add(task_id)
                     self.drop_connection()
                     return
                 if action == "stop_next":
@@ -166,15 +253,22 @@ class Hub(BaseHTTPRequestHandler):
                     )
                     store.done[node].put(data["report"])
                     return
-            if task_id in store.applied:
-                assert store.applied[task_id] == data["report"]
-                if task_id in store.lost_ack:
-                    store.lost_ack.remove(task_id)
-                    store.done[node].put(data["report"])
-                    store.repeated += 1
+            with store.lock:
+                already_applied = task_id in store.applied
+                if already_applied:
+                    assert store.applied[task_id] == data["report"]
+                    if task_id in store.lost_ack:
+                        store.lost_ack.remove(task_id)
+                        store.done[node].put(data["report"])
+                        store.repeated += 1
+                    send_duplicate = True
+                else:
+                    store.applied[task_id] = data["report"]
+                    store.last_completed_lease[node] = task_id
+                    send_duplicate = False
+            if send_duplicate:
                 self.send_json(dict(ok=True, next=None))
                 return
-            store.applied[task_id] = data["report"]
             store.done[node].put(data["report"])
             nxt = self.grant_task(node, data["next"]) if data["next"] is not None else None
             if nxt is None and data["next"] is not None:
@@ -185,8 +279,10 @@ class Hub(BaseHTTPRequestHandler):
                 self.send_json({"error": "lease_not_active"}, 409)
                 store.done[node].put({"obsolete": True})
                 return
-            store.failed.append(self.path.split("/")[-2])
-            if self.path.split("/")[-2] != "not-started":
+            lease_id = self.path.split("/")[-2]
+            with store.lock:
+                store.failed.append(lease_id)
+            if lease_id != "not-started":
                 store.done[node].put({"error": data["error"]})
             self.send_json(dict(ok=True))
         elif self.path.endswith("/heartbeat"):
@@ -207,30 +303,87 @@ class Hub(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_PUT(self):
+        parsed = urlsplit(self.path)
+        key = parsed.path
+        qs = parse_qs(parsed.query)
+        lease_id = qs.get("lease", [None])[0]
+        kind = qs.get("kind", [None])[0]
         size = int(self.headers["Content-Length"])
         body = self.rfile.read(size)
-        h = self.server.declarations[self.path]
-        assert h["size_bytes"] == size and h["sha256"] == hashlib.sha256(body).hexdigest()
-        self.server.objects[self.path] = body
-        self.server.puts.append(h.copy())
+        store = self.server
+        gate = None
+        if kind == "resume":
+            with store.lock:
+                store.active_resume_puts += 1
+                store.max_concurrent_resume_puts = max(
+                    store.max_concurrent_resume_puts, store.active_resume_puts
+                )
+                lease_payload = store.lease_payloads.get(lease_id, {})
+                tag = lease_payload.get("test_tag")
+                gate = store.put_gates.get(lease_id) or (store.put_gates.get(tag) if tag else None)
+        try:
+            if gate is not None:
+                entered, release = gate
+                entered.set()
+                assert release.wait(timeout=30), f"PUT gate timed out for {lease_id}"
+            with store.lock:
+                h = store.declarations[key]
+                assert h["size_bytes"] == size and h["sha256"] == hashlib.sha256(body).hexdigest()
+                store.objects[key] = body
+                store.puts.append(dict(h, lease_id=lease_id))
+        finally:
+            if kind == "resume":
+                with store.lock:
+                    store.active_resume_puts -= 1
         self.send_json(dict(ok=True))
 
     def do_GET(self):
-        self.server.gets.append(self.path)
-        b = self.server.objects[self.path]
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        parsed = urlsplit(self.path)
+        key = parsed.path
+        store = self.server
+        with store.lock:
+            store.gets.append(key)
+            store.active_gets += 1
+            store.max_concurrent_gets = max(store.max_concurrent_gets, store.active_gets)
+            delay = store.get_delays.get(key, 0.0)
+            b = store.objects[key]
+        try:
+            if delay > 0:
+                time.sleep(delay)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        finally:
+            with store.lock:
+                store.active_gets -= 1
 
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2] if len(sys.argv) > 2 else "rust-rollout"
-    driver = {"connections": "rust-rollout", "auto": "pytorch"}.get(mode, mode)
+    driver = {
+        "connections": "rust-rollout",
+        "deferred-resume": "rust-rollout",
+        "resume-supersede": "rust-rollout",
+        "concurrent-shards": "rust-rollout",
+        "auto": "pytorch",
+    }.get(mode, mode)
     with tempfile.TemporaryDirectory() as td, ThreadingHTTPServer(("127.0.0.1", 0), Hub) as hub, ExitStack() as clients:
         hub.url = f"http://127.0.0.1:{hub.server_port}"
+        hub.lock = threading.Lock()
         hub.objects, hub.declarations, hub.puts, hub.gets = {}, {}, [], []
+        hub.lease_payloads, hub.lease_nodes, hub.tag_to_lease = {}, {}, {}
+        hub.last_completed_lease = {}
+        hub.resume_uploads, hub.committed_resumes, hub.committed_resume_order = {}, {}, []
+        hub.resume_commit_events = {}
+        hub.resume_upload_conflicts, hub.resume_commit_conflicts = set(), set()
+        hub.resume_commit_faults = {}
+        hub.resume_conflicts_seen = []
+        hub.put_gates = {}
+        hub.active_resume_puts, hub.max_concurrent_resume_puts = 0, 0
+        hub.get_delays = {}
+        hub.active_gets, hub.max_concurrent_gets = 0, 0
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
         base = Path(td)
@@ -243,7 +396,9 @@ def main():
             status="active",
             current_round=0,
             target_rounds=40,
-            samples_per_round=512, reuse=4, sample_credit=0,
+            samples_per_round=512,
+            reuse=4,
+            sample_credit=0,
             milestone_interval=8,
             max_model_lag_rounds=4,
             total_evals=0,
@@ -269,51 +424,62 @@ def main():
                 proc.kill()
             proc.wait()
 
-        def command(payload, node):
+        def spawn_worker(node, extra_args=()):
             root = base / node
             root.mkdir(exist_ok=True)
-            if node not in procs:
-                hub.jobs[node] = queue.Queue()
-                hub.done[node] = queue.Queue()
-                config = root / "config.json"
-                config.write_text(
-                    json.dumps(
-                        dict(
-                            hub_url=hub.url,
-                            api_token=node,
-                            node_name=node,
-                            machine_fingerprint=node,
-                            node_id=None,
-                            cache_dir=str(root / "cache"),
-                            work_dir=str(root / "work"),
-                        )
+            hub.jobs[node] = queue.Queue()
+            hub.done[node] = queue.Queue()
+            config = root / "config.json"
+            config.write_text(
+                json.dumps(
+                    dict(
+                        hub_url=hub.url,
+                        api_token=node,
+                        node_name=node,
+                        machine_fingerprint=node,
+                        node_id=None,
+                        cache_dir=str(root / "cache"),
+                        work_dir=str(root / "work"),
                     )
                 )
-                env = dict(
-                    os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", RUST_LOG="info", OMP_NUM_THREADS="1", TOKIO_WORKER_THREADS="2"
-                )
-                logs[node] = clients.enter_context((root / "worker.log").open("w+"))
-                procs[node] = subprocess.Popen(
-                    [
-                        binary,
-                        "--config",
-                        str(config),
-                        "--python",
-                        sys.executable,
-                        "join",
-                        "--driver",
-                        "auto" if mode == "auto" else driver,
-                        "--device",
-                        "cpu",
-                        "--engine-dir",
-                        str(REPO),
-                    ],
-                    cwd=REPO,
-                    env=env,
-                    stdout=logs[node],
-                    stderr=subprocess.STDOUT,
-                )
-                clients.callback(stop_client, procs[node])
+            )
+            env = dict(
+                os.environ,
+                NO_PROXY="127.0.0.1",
+                no_proxy="127.0.0.1",
+                RUST_LOG="info",
+                OMP_NUM_THREADS="1",
+                TOKIO_WORKER_THREADS="2",
+            )
+            logs[node] = clients.enter_context((root / "worker.log").open("w+"))
+            procs[node] = subprocess.Popen(
+                [
+                    binary,
+                    "--config",
+                    str(config),
+                    "--python",
+                    sys.executable,
+                    "join",
+                    "--driver",
+                    "auto" if mode == "auto" else driver,
+                    "--device",
+                    "cpu",
+                    "--engine-dir",
+                    str(REPO),
+                    *extra_args,
+                ],
+                cwd=REPO,
+                env=env,
+                stdout=logs[node],
+                stderr=subprocess.STDOUT,
+            )
+            clients.callback(stop_client, procs[node])
+            return procs[node]
+
+        def command(payload, node):
+            root = base / node
+            if node not in procs:
+                spawn_worker(node)
             hub.jobs[node].put(dict(run=run.copy(), config_overrides=overrides, **payload))
             try:
                 report = hub.done[node].get(timeout=90)
@@ -323,7 +489,8 @@ def main():
             return report
 
         def artifact(kind):
-            declared = next(p for p in reversed(hub.puts) if p["kind"] == kind)
+            with hub.lock:
+                declared = next(p for p in reversed(hub.puts) if p["kind"] == kind)
             key = "/objects/" + declared["sha256"]
             return dict(
                 url=hub.url + key,
@@ -332,26 +499,61 @@ def main():
                 filename=kind + ".zst",
             )
 
-        def learn(r, prev, node="a", remote=None, shards=None, models=None):
-            run["current_round"] = r - 1
-            return command(
-                dict(
-                    kind="learn_round",
-                    from_round=r - 1,
-                    target_round=r,
-                    shards=shards or [],
-                    verify_models=models or [],
-                    is_milestone=r % 8 == 0,
-                    upload_resume=r == 1 or r % 8 == 0 or r % 16 == 0,
-                    session_id=prev,
-                    resume_download=remote,
-                ),
-                node,
+        def wait_resume_committed(lease_id, timeout=30):
+            with hub.lock:
+                ev = hub.resume_commit_events.setdefault(lease_id, threading.Event())
+            assert ev.wait(timeout=timeout), f"timed out waiting for POST /resume of {lease_id}"
+            with hub.lock:
+                declared = hub.committed_resumes[lease_id]
+            key = "/objects/" + declared["sha256"]
+            return dict(
+                url=hub.url + key,
+                sha256=declared["sha256"],
+                size_bytes=declared["size_bytes"],
+                filename="resume.zst",
             )
+
+        def pending_resume_files(node):
+            d = base / node / "work" / "pending_resumes"
+            if not d.exists():
+                return []
+            return sorted(p.name for p in d.iterdir())
+
+        def wait_pending_resumes_empty(node, timeout=10):
+            deadline = time.monotonic() + timeout
+            while pending_resume_files(node):
+                assert time.monotonic() < deadline, (
+                    f"pending_resumes not empty for {node}: {pending_resume_files(node)}"
+                )
+                time.sleep(0.02)
+
+        idle_nodes = set()
+
+        def learn(r, prev, node="a", remote=None, shards=None, models=None, upload_resume=None, test_tag=None):
+            run["current_round"] = r - 1
+            if upload_resume is None:
+                upload_resume = r == 1 or r % 8 == 0 or r % 16 == 0
+            payload = dict(
+                kind="learn_round",
+                from_round=r - 1,
+                target_round=r,
+                shards=shards or [],
+                verify_models=models or [],
+                is_milestone=r % 8 == 0,
+                upload_resume=upload_resume,
+                session_id=prev,
+                resume_download=remote,
+            )
+            if test_tag is not None:
+                payload["test_tag"] = test_tag
+            return command(payload, node)
 
         last = None
         if mode == "connections":
             learn(1, None)
+            hub.jobs["a"].put(("idle", 60))
+            idle_nodes.add("a")
+            wait_resume_committed(hub.last_completed_lease["a"])
             task = dict(
                 kind="self_play_batch", model_round=1, target_evals=64, model_download=artifact("actor_model")
             )
@@ -360,7 +562,9 @@ def main():
             alias.symlink_to(config)
             competing = subprocess.run(
                 [binary, "--config", str(alias), "join", "--driver", "rust-rollout", "--once"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True,
+                text=True,
+                timeout=5,
             )
             assert competing.returncode != 0 and "Another tengen process is using config" in competing.stderr
             assert hub.counts["a", "register"] == 1 and hub.counts["a", "lease"] == 1
@@ -410,9 +614,228 @@ def main():
             assert restarted.returncode == 0, restarted.stderr
             assert hub.done["net"].get(timeout=5)["kind"] == "self_play_done"
             print("[config lock] concurrent alias refused before registration; next process used released config")
+        elif mode == "deferred-resume":
+            # 1. Verify startup cleans stale pending_resumes leftovers.
+            stale_dir = base / "async" / "work" / "pending_resumes"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / "stale_leftover_r99.pt").write_bytes(b"stale")
+
+            entered, release = threading.Event(), threading.Event()
+            hub.put_gates["slow_r1"] = (entered, release)
+            hub.resume_commit_faults["slow_r1"] = [503]
+
+            r1 = learn(1, None, "async", upload_resume=True, test_tag="slow_r1")
+            lease_r1 = hub.tag_to_lease["slow_r1"]
+            # Dispatch r2 to complete the chained /complete response of r1 and start r2 immediately.
+            r2 = learn(2, r1["session_id"], "async", upload_resume=False)
+            assert r2["new_round"] == 2
+            assert entered.wait(timeout=15), "background resume PUT never started"
+            assert "stale_leftover_r99.pt" not in pending_resume_files("async")
+            assert lease_r1 not in hub.committed_resumes
+
+            # While r1 resume PUT is still blocked at the gate, r3 also completes immediately!
+            r3 = learn(3, r2["session_id"], "async", upload_resume=False)
+            assert r3["new_round"] == 3
+            assert lease_r1 not in hub.committed_resumes
+
+            # Trigger normal exit (426 after chained complete) while r1 PUT is still blocked:
+            # worker must stay alive flushing pending resume until gate is released.
+            hub.jobs["async"].put(None)
+            time.sleep(0.25)
+            assert procs["async"].poll() is None, "worker exited before flushing pending resume"
+            release.set()
+            procs["async"].wait(timeout=15)
+            assert lease_r1 in hub.committed_resumes
+            assert pending_resume_files("async") == [], pending_resume_files("async")
+
+            # 2. Verify --once flushes pending resume upload before exiting 0.
+            once_entered, once_release = threading.Event(), threading.Event()
+            hub.put_gates["once_r1"] = (once_entered, once_release)
+            once_proc = spawn_worker("once-flush", extra_args=("--once",))
+            run["current_round"] = 0
+            hub.jobs["once-flush"].put(
+                dict(
+                    run=run.copy(),
+                    config_overrides=overrides,
+                    kind="learn_round",
+                    from_round=0,
+                    target_round=1,
+                    shards=[],
+                    verify_models=[],
+                    is_milestone=False,
+                    upload_resume=True,
+                    session_id=None,
+                    resume_download=None,
+                    test_tag="once_r1",
+                )
+            )
+            once_report = hub.done["once-flush"].get(timeout=30)
+            assert once_report["new_round"] == 1
+            assert once_entered.wait(timeout=15)
+            lease_once = hub.tag_to_lease["once_r1"]
+            assert once_proc.poll() is None, "--once exited before pending resume upload flushed"
+            assert lease_once not in hub.committed_resumes
+            once_release.set()
+            assert once_proc.wait(timeout=15) == 0
+            assert lease_once in hub.committed_resumes
+            assert pending_resume_files("once-flush") == [], pending_resume_files("once-flush")
+            print("[deferred-resume] non-blocking learn_done, /resume retry, --once flush and cleanup passed")
+        elif mode == "resume-supersede":
+            entered, release = threading.Event(), threading.Event()
+            hub.put_gates["sup_r1"] = (entered, release)
+
+            r1 = learn(1, None, "sup", upload_resume=True, test_tag="sup_r1")
+            lease_r1 = hub.tag_to_lease["sup_r1"]
+            # r2 releases r1's chained /complete so r1 starts uploading and blocks on put_gate.
+            r2 = learn(2, r1["session_id"], "sup", upload_resume=True, test_tag="sup_r2")
+            lease_r2 = hub.tag_to_lease["sup_r2"]
+            assert entered.wait(timeout=15), "r1 never entered PUT gate"
+
+            # r3 releases r2's /complete (enqueuing r2); r4 releases r3's /complete (enqueuing r3 and superseding r2!).
+            r3 = learn(3, r2["session_id"], "sup", upload_resume=True, test_tag="sup_r3")
+            lease_r3 = hub.tag_to_lease["sup_r3"]
+            r4 = learn(4, r3["session_id"], "sup", upload_resume=False)
+            assert r4["new_round"] == 4
+
+            deadline = time.monotonic() + 10
+            while any(lease_r2 in name for name in pending_resume_files("sup")):
+                assert time.monotonic() < deadline, f"superseded file for {lease_r2} was not deleted"
+                time.sleep(0.02)
+
+            release.set()
+            wait_resume_committed(lease_r1)
+            wait_resume_committed(lease_r3)
+            wait_pending_resumes_empty("sup")
+            assert hub.max_concurrent_resume_puts == 1, hub.max_concurrent_resume_puts
+            assert lease_r2 not in hub.resume_uploads
+            assert lease_r2 not in hub.committed_resumes
+
+            # Verify HTTP 409 on both /uploads and /resume is discarded without crashing the worker.
+            hub.resume_upload_conflicts.add("conflict_upload_r5")
+            hub.resume_commit_conflicts.add("conflict_commit_r6")
+            r5 = learn(5, r4["session_id"], "sup", upload_resume=True, test_tag="conflict_upload_r5")
+            r6 = learn(6, r5["session_id"], "sup", upload_resume=True, test_tag="conflict_commit_r6")
+            r7 = learn(7, r6["session_id"], "sup", upload_resume=True, test_tag="ok_r7")
+            # Release r7's chained /complete so r7 enters the background uploader.
+            hub.jobs["sup"].put(("idle", 60))
+            idle_nodes.add("sup")
+            lease_r5 = hub.tag_to_lease["conflict_upload_r5"]
+            lease_r6 = hub.tag_to_lease["conflict_commit_r6"]
+            lease_r7 = hub.tag_to_lease["ok_r7"]
+            wait_resume_committed(lease_r7)
+            wait_pending_resumes_empty("sup")
+            assert lease_r5 not in hub.committed_resumes
+            assert lease_r6 not in hub.committed_resumes
+            assert lease_r5 in hub.resume_conflicts_seen and lease_r6 in hub.resume_conflicts_seen
+            assert procs["sup"].poll() is None
+            print("[resume-supersede] single-lane superseding and HTTP 409 resilience passed")
+        elif mode == "concurrent-shards":
+            learn(1, None, "sp", upload_resume=False)
+            weights = artifact("actor_model")
+            valid_shards = []
+            for i in range(5):
+                play = command(
+                    dict(
+                        kind="self_play_batch",
+                        model_round=1,
+                        target_evals=64 + i * 16,
+                        model_download=weights,
+                    ),
+                    "sp",
+                )
+                art = artifact("shard")
+                # Serve each shard at a distinct path with reverse delays to verify concurrency and order.
+                unique_path = f"/objects/shard_copy_{i}_{art['sha256']}"
+                with hub.lock:
+                    hub.objects[unique_path] = hub.objects["/objects/" + art["sha256"]]
+                valid_shards.append((unique_path, art, play))
+
+            bad_zstd = b"definitely-not-a-zstd-stream"
+            bad_zstd_sha = hashlib.sha256(bad_zstd).hexdigest()
+            bad_zstd_path = f"/objects/bad_zstd_{bad_zstd_sha}"
+            with hub.lock:
+                hub.objects[bad_zstd_path] = bad_zstd
+
+            def mk_shard(shard_id, url_path, sha, size, play):
+                return dict(
+                    url=hub.url + url_path,
+                    sha256=sha,
+                    size_bytes=size,
+                    model_round=1,
+                    shard_id=shard_id,
+                    actor_id="actor",
+                    node_id="n",
+                    producer_epoch=0,
+                    target_evals=64,
+                    model_rounds=play["model_rounds"],
+                    check_level="normal",
+                    evals_spent=play["evals_spent"],
+                    games_count=play["games_count"],
+                    rows_count=play["rows_count"],
+                    signature_json=play["signature_json"],
+                )
+
+            p0, a0, pl0 = valid_shards[0]
+            p1, a1, pl1 = valid_shards[1]
+            p2, a2, pl2 = valid_shards[2]
+            p3, a3, pl3 = valid_shards[3]
+            p4, a4, pl4 = valid_shards[4]
+
+            # 8 shards: 5 valid + 3 distinct corrupt kinds at indices 1, 4, 6.
+            mixed_shards = [
+                mk_shard("s0", p0, a0["sha256"], a0["size_bytes"], pl0),
+                mk_shard("s1_bad_sha", p1, "f" * 64, a1["size_bytes"], pl1),
+                mk_shard("s2", p1, a1["sha256"], a1["size_bytes"], pl1),
+                mk_shard("s3", p2, a2["sha256"], a2["size_bytes"], pl2),
+                mk_shard("s4_bad_zstd", bad_zstd_path, bad_zstd_sha, len(bad_zstd), pl2),
+                mk_shard("s5", p3, a3["sha256"], a3["size_bytes"], pl3),
+                mk_shard("s6_oversize", p4, a4["sha256"], 512 * 1024 * 1024, pl4),
+                mk_shard("s7", p4, a4["sha256"], a4["size_bytes"], pl4),
+            ]
+            # Reverse delays so later shards finish before earlier shards.
+            with hub.lock:
+                hub.get_delays = {
+                    p0: 0.25,
+                    p1: 0.20,
+                    p2: 0.15,
+                    bad_zstd_path: 0.12,
+                    p3: 0.08,
+                    p4: 0.03,
+                }
+                hub.max_concurrent_gets = 0
+
+            res = learn(1, None, "learner", shards=mixed_shards, upload_resume=False)
+            assert 2 <= hub.max_concurrent_gets <= 6, f"unexpected shard GET concurrency: {hub.max_concurrent_gets}"
+            verdicts = res["shard_verdicts"]
+            assert [v["shard_id"] for v in verdicts] == [
+                "s0",
+                "s1_bad_sha",
+                "s2",
+                "s3",
+                "s4_bad_zstd",
+                "s5",
+                "s6_oversize",
+                "s7",
+            ], verdicts
+            for idx, v in enumerate(verdicts):
+                if idx in (1, 4, 6):
+                    assert v["outcome"] == "rejected" and v["reason_code"] == "corrupt", (idx, v)
+                else:
+                    assert v["outcome"] == "ingested" and v["reason_code"] is None, (idx, v)
+            print(
+                f"[concurrent-shards] 8 shards (5 valid, 3 corrupt) downloaded with peak concurrency={hub.max_concurrent_gets} in strict order"
+            )
         elif driver == "rust-rollout":
             uploaded = {}
+            pending_resume_round = None
             for r in range(1, 41):
+                # Wait for the previous resume round (already released by subsequent chained rounds)
+                # before dispatching the next upload_resume round so none are superseded in this 40-round test.
+                if pending_resume_round is not None and (r == 1 or r % 8 == 0):
+                    prev_r, prev_lease = pending_resume_round
+                    uploaded[prev_r] = wait_resume_committed(prev_lease)
+                    assert len(uploaded[prev_r]["sha256"]) == 64
+                    pending_resume_round = None
                 report = learn(r, last)
                 if r > 1:
                     assert hub.inventory == [dict(run_id="run", session_id=last, round=r - 1, epoch=0)], (
@@ -421,11 +844,19 @@ def main():
                     )
                 last = report["session_id"]
                 if r == 1 or r % 8 == 0:
-                    uploaded[r] = artifact("resume")
-                    assert len(uploaded[r]["sha256"]) == 64
+                    pending_resume_round = (r, hub.last_completed_lease["a"])
+            # Release round 40's chained /complete and wait for flush + commit of round 40 resume.
+            hub.jobs["a"].put(None)
+            procs["a"].wait(timeout=15)
+            if pending_resume_round is not None:
+                prev_r, prev_lease = pending_resume_round
+                uploaded[prev_r] = wait_resume_committed(prev_lease)
+                assert len(uploaded[prev_r]["sha256"]) == 64
             assert not hub.gets
             counts = Counter(x["kind"] for x in hub.puts)
             assert counts == {"actor_model": 40, "resume": 6}, counts
+            assert hub.counts["a", "resume"] == 6, hub.counts
+            assert pending_resume_files("a") == [], pending_resume_files("a")
             # A fresh process on another machine has no local copy of the rollback point.
             run["epoch"] = 1
             rollback = uploaded[32]
@@ -438,10 +869,12 @@ def main():
             )
         else:
             first = learn(1, None)
+            lease_r1 = hub.last_completed_lease["a"]
             weights = artifact("actor_model")
             play = command(
                 dict(kind="self_play_batch", model_round=1, target_evals=240, model_download=weights), "a"
             )
+            wait_resume_committed(lease_r1)
             shard = dict(
                 artifact("shard"),
                 model_round=1,
@@ -473,8 +906,12 @@ def main():
             assert len(report["games"]) == report["games_played"] and len(report["sample_games"]) == 2
             print("PyTorch compressed actor, learner and evaluation flow passed")
         for node, proc in procs.items():
-            hub.jobs[node].put(None)
-            proc.wait(timeout=15)
+            if proc.poll() is None:
+                if node in idle_nodes:
+                    proc.send_signal(signal.SIGINT)
+                else:
+                    hub.jobs[node].put(None)
+                proc.wait(timeout=15)
             if driver == "pytorch":
                 for line in (base / node / "worker.log").read_text().splitlines():
                     if (

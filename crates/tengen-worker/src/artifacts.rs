@@ -73,9 +73,17 @@ fn transform<R: Read, W: Write>(
     Ok(total)
 }
 
+fn compression_level(kind: ArtifactKind) -> i32 {
+    match kind {
+        ArtifactKind::Resume => 3,
+        ArtifactKind::ActorModel | ArtifactKind::Shard | ArtifactKind::Report => 12,
+    }
+}
+
 pub fn compress(src: &Path, dst: &Path, kind: ArtifactKind) -> Result<()> {
     let start = std::time::Instant::now();
-    let mut encoder = zstd::Encoder::new(BufWriter::new(File::create(dst)?), 12)?;
+    let level = compression_level(kind);
+    let mut encoder = zstd::Encoder::new(BufWriter::new(File::create(dst)?), level)?;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     encoder.multithread(threads as u32)?;
     encoder.include_checksum(true)?;
@@ -89,6 +97,7 @@ pub fn compress(src: &Path, dst: &Path, kind: ArtifactKind) -> Result<()> {
     encoder.finish()?.flush()?;
     tracing::info!(
         ?kind,
+        level,
         raw_bytes = raw,
         wire_bytes = dst.metadata()?.len(),
         seconds = start.elapsed().as_secs_f64(),
@@ -242,5 +251,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(out).unwrap(), std::fs::read(raw).unwrap());
+    }
+
+    #[test]
+    fn resume_uses_fast_zstd_level_while_model_and_shard_keep_level_12() {
+        assert_eq!(compression_level(ArtifactKind::Resume), 3);
+        assert_eq!(compression_level(ArtifactKind::ActorModel), 12);
+        assert_eq!(compression_level(ArtifactKind::Shard), 12);
     }
 }

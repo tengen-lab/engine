@@ -23,6 +23,10 @@ pub fn obsolete_task(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<StatusCode>().map(StatusCode::as_u16), Some(404 | 409))
 }
 
+pub fn is_conflict(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<StatusCode>(), Some(&StatusCode::CONFLICT))
+}
+
 pub fn retry_after(response: &Response) -> Duration {
     let Some(raw) = response
         .headers()
@@ -81,6 +85,13 @@ where
 
 pub async fn send_file(request: RequestBuilder) -> std::result::Result<Response, Failure> {
     checked(request, false).await
+}
+
+pub async fn send_checked(
+    request: RequestBuilder,
+    include_body: bool,
+) -> std::result::Result<Response, Failure> {
+    checked(request, include_body).await
 }
 
 async fn checked(
@@ -179,5 +190,23 @@ mod tests {
         server.abort();
         assert!((25..=38).contains(&count));
         println!("Idle hour (virtual clock, loopback Hub): {count} lease requests");
+    }
+
+    #[test]
+    fn idle_wait_respects_fast_learner_retry_after() {
+        for _ in 0..64 {
+            let fast = idle_wait(2).as_secs_f64();
+            assert!((1.6..=2.4).contains(&fast), "unexpected fast wait: {fast}");
+            let clamped_low = idle_wait(0).as_secs_f64();
+            assert!(
+                (0.8..=1.2).contains(&clamped_low),
+                "unexpected min-clamped wait: {clamped_low}"
+            );
+            let clamped_high = idle_wait(300).as_secs_f64();
+            assert!(
+                (96.0..=144.0).contains(&clamped_high),
+                "unexpected max-clamped wait: {clamped_high}"
+            );
+        }
     }
 }

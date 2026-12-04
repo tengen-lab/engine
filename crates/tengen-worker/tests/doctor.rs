@@ -13,6 +13,8 @@ fn doctor_on(home: &Path, device: &str) -> Output {
         .env_clear()
         .env("HOME", home)
         .env("CUDA_VISIBLE_DEVICES", "")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
         .args(["doctor", "--device", device])
         .output()
         .unwrap()

@@ -11,6 +11,7 @@ mod install_download;
 mod managed;
 mod native;
 mod native_check;
+mod resume_uploader;
 mod telemetry;
 mod worker;
 

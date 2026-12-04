@@ -1,0 +1,729 @@
+use anyhow::{anyhow, Result};
+use reqwest::Client;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tengen_protocol::{ArtifactKind, ResumeCommitRequest};
+use tokio::sync::watch;
+
+use crate::connection::{self, Failure};
+
+pub const PENDING_RESUMES_DIR: &str = "pending_resumes";
+
+#[derive(Clone, Debug)]
+pub struct ResumeUploadJob {
+    pub lease_id: String,
+    pub run_id: String,
+    pub epoch: i64,
+    pub target_round: i64,
+    pub staged_path: PathBuf,
+    pub client: Client,
+    pub hub_url: String,
+    pub api_token: String,
+    pub cache_dir: PathBuf,
+    pub node_id: String,
+}
+
+#[derive(Default)]
+struct UploaderState {
+    staged: HashMap<String, ResumeUploadJob>,
+    queue_order: VecDeque<String>,
+    queued_by_run: HashMap<String, ResumeUploadJob>,
+    active_run_id: Option<String>,
+    saved_rounds: HashMap<String, (i64, i64)>,
+    worker_running: bool,
+}
+
+struct UploaderInner {
+    state: Mutex<UploaderState>,
+    busy_tx: watch::Sender<bool>,
+}
+
+/// Single-lane background uploader for deferred `resume.pt` checkpoints.
+///
+/// Guarantees at most one compression/upload/commit in flight at a time, supersedes queued
+/// entries for the same `run_id` so only the newest `(epoch, target_round)` is uploaded,
+/// cleans up all staged `.pt`/`.pt.zst` files on every outcome, and tracks rounds actually
+/// committed to the Hub via `POST /api/v1/tasks/{lease_id}/resume`.
+#[derive(Clone)]
+pub struct ResumeUploader {
+    inner: Arc<UploaderInner>,
+}
+
+impl Default for ResumeUploader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResumeUploader {
+    pub fn new() -> Self {
+        let (busy_tx, _) = watch::channel(false);
+        Self {
+            inner: Arc::new(UploaderInner {
+                state: Mutex::new(UploaderState::default()),
+                busy_tx,
+            }),
+        }
+    }
+
+    /// Record a staged resume file produced by `execute_learn`, waiting for `/complete` to succeed.
+    pub async fn stage(&self, job: ResumeUploadJob) {
+        let replaced = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.staged.insert(job.lease_id.clone(), job)
+        };
+        if let Some(old) = replaced {
+            remove_file_quiet(&old.staged_path).await;
+        }
+    }
+
+    /// Move a previously staged resume for `lease_id` into the background upload queue after `/complete`.
+    pub async fn commit_staged(&self, lease_id: &str) {
+        let staged = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.staged.remove(lease_id)
+        };
+        if let Some(job) = staged {
+            self.enqueue(job).await;
+        }
+    }
+
+    /// Discard and delete any staged resume for a lease that did not complete cleanly.
+    pub async fn discard_staged(&self, lease_id: &str) {
+        let staged = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.staged.remove(lease_id)
+        };
+        if let Some(job) = staged {
+            remove_file_quiet(&job.staged_path).await;
+        }
+    }
+
+    /// Enqueue a resume upload job, superseding any unstarted queued job for the same `run_id`.
+    pub async fn enqueue(&self, job: ResumeUploadJob) {
+        let mut to_delete: Option<(String, String, i64, PathBuf, i64)> = None;
+        let should_spawn = {
+            let mut st = self.inner.state.lock().unwrap();
+            let new_key = (job.epoch, job.target_round);
+            if let Some(existing) = st.queued_by_run.get(&job.run_id) {
+                let old_key = (existing.epoch, existing.target_round);
+                if new_key >= old_key {
+                    let old = st
+                        .queued_by_run
+                        .insert(job.run_id.clone(), job)
+                        .expect("existing queued job must be present");
+                    to_delete = Some((
+                        old.run_id,
+                        old.lease_id,
+                        old.target_round,
+                        old.staged_path,
+                        new_key.1,
+                    ));
+                } else {
+                    to_delete = Some((
+                        job.run_id,
+                        job.lease_id,
+                        job.target_round,
+                        job.staged_path,
+                        old_key.1,
+                    ));
+                }
+            } else {
+                let run_id = job.run_id.clone();
+                st.queued_by_run.insert(run_id.clone(), job);
+                st.queue_order.push_back(run_id);
+            }
+
+            let spawn = if !st.worker_running && !st.queued_by_run.is_empty() {
+                st.worker_running = true;
+                true
+            } else {
+                false
+            };
+            if st.worker_running || !st.queued_by_run.is_empty() || st.active_run_id.is_some() {
+                self.inner.busy_tx.send_replace(true);
+            }
+            spawn
+        };
+
+        if let Some((run_id, dropped_lease, dropped_round, path, kept_round)) = to_delete {
+            tracing::info!(
+                run_id = %run_id,
+                dropped_lease_id = %dropped_lease,
+                dropped_round,
+                kept_round,
+                "Superseded queued resume upload; removing obsolete staged file"
+            );
+            remove_file_quiet(&path).await;
+        }
+
+        if should_spawn {
+            tokio::spawn(run_upload_worker(Arc::clone(&self.inner)));
+        }
+    }
+
+    /// Wait until all active and queued background resume uploads have finished.
+    pub async fn flush(&self) {
+        let mut rx = self.inner.busy_tx.subscribe();
+        if !*rx.borrow_and_update() {
+            return;
+        }
+        tracing::info!("Waiting for pending background resume uploads to finish");
+        let _ = rx.wait_for(|&busy| !busy).await;
+    }
+
+    /// True iff `(epoch, round)` for `run_id` has been committed via `POST /resume`
+    /// and there is no newer queued, active, or staged resume for the same run.
+    pub fn is_session_saved(&self, run_id: &str, epoch: i64, round: i64) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        st.saved_rounds.get(run_id) == Some(&(epoch, round))
+            && !st.queued_by_run.contains_key(run_id)
+            && st.active_run_id.as_deref() != Some(run_id)
+            && !st.staged.values().any(|j| j.run_id == run_id)
+    }
+}
+
+/// Remove stale staged resume files left behind by a previous crash.
+pub async fn clean_pending_resumes(work_dir: &Path) {
+    let dir = work_dir.join(PENDING_RESUMES_DIR);
+    if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                error = %e,
+                path = %dir.display(),
+                "Cannot clean stale pending_resumes directory"
+            );
+        }
+    }
+}
+
+/// Atomically move `resume_out` out of the lease directory into `work_dir/pending_resumes/{lease_id}_r{target_round}.pt`.
+/// Falls back to copy + atomic rename + remove when crossing filesystems.
+pub async fn stage_resume_file(
+    work_dir: &Path,
+    lease_id: &str,
+    target_round: i64,
+    src_path: &Path,
+) -> Result<PathBuf> {
+    let dir = work_dir.join(PENDING_RESUMES_DIR);
+    tokio::fs::create_dir_all(&dir).await?;
+    let dst = dir.join(format!("{lease_id}_r{target_round}.pt"));
+    match tokio::fs::rename(src_path, &dst).await {
+        Ok(()) => Ok(dst),
+        Err(rename_err) => {
+            let tmp = dst.with_added_extension("staging");
+            if let Err(copy_err) = tokio::fs::copy(src_path, &tmp).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(anyhow!(
+                    "Failed to stage resume {} -> {} (rename: {rename_err}; copy: {copy_err})",
+                    src_path.display(),
+                    dst.display()
+                ));
+            }
+            if let Err(finish_err) = tokio::fs::rename(&tmp, &dst).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(finish_err.into());
+            }
+            let _ = tokio::fs::remove_file(src_path).await;
+            Ok(dst)
+        }
+    }
+}
+
+struct WorkerExitGuard {
+    inner: Arc<UploaderInner>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            if st.worker_running {
+                st.active_run_id = None;
+                st.worker_running = false;
+                self.inner.busy_tx.send_replace(false);
+            }
+        }
+    }
+}
+
+async fn run_upload_worker(inner: Arc<UploaderInner>) {
+    let _guard = WorkerExitGuard {
+        inner: Arc::clone(&inner),
+    };
+    loop {
+        let job = {
+            let mut st = inner.state.lock().unwrap();
+            st.active_run_id = None;
+            let mut next = None;
+            while let Some(run_id) = st.queue_order.pop_front() {
+                if let Some(job) = st.queued_by_run.remove(&run_id) {
+                    st.active_run_id = Some(job.run_id.clone());
+                    next = Some(job);
+                    break;
+                }
+            }
+            if next.is_none() {
+                st.worker_running = false;
+                inner.busy_tx.send_replace(false);
+            }
+            next
+        };
+        let Some(job) = job else {
+            break;
+        };
+
+        let committed = process_resume_job(&job).await;
+        if committed {
+            let mut st = inner.state.lock().unwrap();
+            let key = (job.epoch, job.target_round);
+            let newer_queued = st
+                .queued_by_run
+                .get(&job.run_id)
+                .is_some_and(|q| (q.epoch, q.target_round) > key);
+            if !newer_queued {
+                let should_update = st
+                    .saved_rounds
+                    .get(&job.run_id)
+                    .is_none_or(|&prev| key >= prev);
+                if should_update {
+                    st.saved_rounds.insert(job.run_id.clone(), key);
+                }
+            }
+        }
+    }
+}
+
+async fn process_resume_job(job: &ResumeUploadJob) -> bool {
+    let wire_path = job.staged_path.with_added_extension("zst");
+    let result = execute_resume_upload(job).await;
+    remove_file_quiet(&job.staged_path).await;
+    remove_file_quiet(&wire_path).await;
+
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                lease_id = %job.lease_id,
+                run_id = %job.run_id,
+                epoch = job.epoch,
+                round = job.target_round,
+                "Committed deferred resume upload"
+            );
+            true
+        }
+        Err(e) if connection::is_conflict(&e) => {
+            tracing::info!(
+                lease_id = %job.lease_id,
+                run_id = %job.run_id,
+                epoch = job.epoch,
+                round = job.target_round,
+                reason = %e,
+                "Discarded stale or superseded resume upload (HTTP 409)"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                lease_id = %job.lease_id,
+                run_id = %job.run_id,
+                epoch = job.epoch,
+                round = job.target_round,
+                error = %e,
+                "Background resume upload failed"
+            );
+            false
+        }
+    }
+}
+
+async fn execute_resume_upload(job: &ResumeUploadJob) -> Result<()> {
+    let wire_path = crate::artifacts::pack(&job.staged_path, ArtifactKind::Resume).await?;
+    // Release the uncompressed checkpoint early while uploading the compressed stream.
+    remove_file_quiet(&job.staged_path).await;
+    crate::cache::upload_wire(
+        &job.client,
+        &job.hub_url,
+        &job.api_token,
+        &job.cache_dir,
+        &job.node_id,
+        &job.lease_id,
+        ArtifactKind::Resume,
+        &wire_path,
+    )
+    .await?;
+    commit_resume(
+        &job.client,
+        &job.hub_url,
+        &job.api_token,
+        &job.lease_id,
+        &job.node_id,
+    )
+    .await
+}
+
+async fn commit_resume(
+    client: &Client,
+    hub_url: &str,
+    api_token: &str,
+    lease_id: &str,
+    node_id: &str,
+) -> Result<()> {
+    let url = format!(
+        "{}/api/v1/tasks/{lease_id}/resume",
+        hub_url.trim_end_matches('/')
+    );
+    let body = ResumeCommitRequest {
+        node_id: node_id.to_owned(),
+    };
+    connection::retry(|| async {
+        let resp = connection::send_checked(
+            client.post(&url).bearer_auth(api_token).json(&body),
+            true,
+        )
+        .await?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| Failure::Retry(e.without_url().into(), Duration::ZERO))?;
+        if !bytes.is_empty() {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                if e.is_eof() {
+                    Failure::Retry(e.into(), Duration::ZERO)
+                } else {
+                    Failure::Stop(e.into())
+                }
+            })?;
+            if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                return Err(Failure::Stop(anyhow!(
+                    "Hub rejected resume commit for lease {lease_id}: {value}"
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn remove_file_quiet(path: &Path) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "Failed to remove temporary resume file"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    struct MockHubState {
+        puts: Mutex<Vec<String>>,
+        commits: Mutex<Vec<(String, String)>>,
+        active_uploads: AtomicUsize,
+        max_concurrent_uploads: AtomicUsize,
+        conflict_leases: Mutex<Vec<String>>,
+        gate_lease: Mutex<Option<String>>,
+        gate_reached: Notify,
+        gate_release: Notify,
+    }
+
+    async fn spawn_mock_hub(state: Arc<MockHubState>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_server = base_url.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                let base = base_for_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = headers_str.lines();
+                    let first_line = lines.next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let content_len: usize = lines
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end..header_end + content_len];
+
+                    let (status, resp_body) = if method == "POST" && path.ends_with("/uploads") {
+                        let lease_id = path.split('/').nth(4).unwrap_or("").to_string();
+                        if st.conflict_leases.lock().unwrap().contains(&lease_id)
+                            && lease_id.contains("upload409")
+                        {
+                            (
+                                "409 Conflict",
+                                r#"{"error":"lease_not_active"}"#.to_string(),
+                            )
+                        } else {
+                            let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+                            let size = req["size_bytes"].as_u64().unwrap();
+                            let grant = serde_json::json!({
+                                "url": format!("{base}/objects/{lease_id}"),
+                                "headers": {"Content-Length": size.to_string()},
+                                "expires_in": 60
+                            });
+                            ("200 OK", grant.to_string())
+                        }
+                    } else if method == "PUT" && path.starts_with("/objects/") {
+                        let lease_id = path.trim_start_matches("/objects/").to_string();
+                        let cur = st.active_uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                        st.max_concurrent_uploads.fetch_max(cur, Ordering::SeqCst);
+                        let should_gate = st.gate_lease.lock().unwrap().as_deref() == Some(&lease_id);
+                        if should_gate {
+                            st.gate_reached.notify_one();
+                            st.gate_release.notified().await;
+                        }
+                        st.puts.lock().unwrap().push(lease_id);
+                        st.active_uploads.fetch_sub(1, Ordering::SeqCst);
+                        ("200 OK", r#"{"ok":true}"#.to_string())
+                    } else if method == "POST" && path.ends_with("/resume") {
+                        let lease_id = path.split('/').nth(4).unwrap_or("").to_string();
+                        if st.conflict_leases.lock().unwrap().contains(&lease_id) {
+                            (
+                                "409 Conflict",
+                                r#"{"error":"stale_resume_round"}"#.to_string(),
+                            )
+                        } else {
+                            let req: ResumeCommitRequest = serde_json::from_slice(body).unwrap();
+                            st.commits.lock().unwrap().push((lease_id, req.node_id));
+                            ("200 OK", r#"{"ok":true}"#.to_string())
+                        }
+                    } else {
+                        ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base_url, handle)
+    }
+
+    fn make_job(
+        work_dir: &Path,
+        cache_dir: &Path,
+        hub_url: &str,
+        client: &Client,
+        lease_id: &str,
+        run_id: &str,
+        epoch: i64,
+        round: i64,
+    ) -> ResumeUploadJob {
+        let lease_out = work_dir.join("leases").join(lease_id).join("resume.pt");
+        std::fs::create_dir_all(lease_out.parent().unwrap()).unwrap();
+        std::fs::write(&lease_out, format!("resume-data-{lease_id}-r{round}")).unwrap();
+        let staged = work_dir
+            .join(PENDING_RESUMES_DIR)
+            .join(format!("{lease_id}_r{round}.pt"));
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::rename(&lease_out, &staged).unwrap();
+        ResumeUploadJob {
+            lease_id: lease_id.to_string(),
+            run_id: run_id.to_string(),
+            epoch,
+            target_round: round,
+            staged_path: staged,
+            client: client.clone(),
+            hub_url: hub_url.to_string(),
+            api_token: "tok".to_string(),
+            cache_dir: cache_dir.to_path_buf(),
+            node_id: "node_1".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn supersedes_queued_same_run_is_single_lane_and_cleans_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let cache_dir = dir.path().join("cache");
+        let state = Arc::new(MockHubState {
+            puts: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
+            active_uploads: AtomicUsize::new(0),
+            max_concurrent_uploads: AtomicUsize::new(0),
+            conflict_leases: Mutex::new(Vec::new()),
+            gate_lease: Mutex::new(Some("lease_r1".into())),
+            gate_reached: Notify::new(),
+            gate_release: Notify::new(),
+        });
+        let (hub_url, server) = spawn_mock_hub(Arc::clone(&state)).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let uploader = ResumeUploader::new();
+
+        let j1 = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_r1", "runA", 0, 1);
+        let j2 = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_r8", "runA", 0, 8);
+        let j3 = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_r16", "runA", 0, 16);
+        let j2_path = j2.staged_path.clone();
+
+        uploader.enqueue(j1).await;
+        // Wait until lease_r1 is actively uploading inside PUT.
+        state.gate_reached.notified().await;
+        assert!(!uploader.is_session_saved("runA", 0, 1));
+
+        // While lease_r1 is active, enqueue r8 then r16 for the same run: r8 must be superseded & deleted.
+        uploader.enqueue(j2).await;
+        assert!(j2_path.exists());
+        uploader.enqueue(j3).await;
+        assert!(!j2_path.exists(), "superseded staged file must be removed immediately");
+
+        // Release lease_r1 and flush the queue.
+        state.gate_release.notify_one();
+        uploader.flush().await;
+
+        assert_eq!(state.max_concurrent_uploads.load(Ordering::SeqCst), 1);
+        assert_eq!(*state.puts.lock().unwrap(), vec!["lease_r1", "lease_r16"]);
+        assert_eq!(
+            *state.commits.lock().unwrap(),
+            vec![
+                ("lease_r1".to_string(), "node_1".to_string()),
+                ("lease_r16".to_string(), "node_1".to_string()),
+            ]
+        );
+        assert!(uploader.is_session_saved("runA", 0, 16));
+        assert!(!uploader.is_session_saved("runA", 0, 1));
+
+        let remaining: Vec<_> = std::fs::read_dir(work_dir.join(PENDING_RESUMES_DIR))
+            .unwrap()
+            .collect();
+        assert!(remaining.is_empty(), "pending_resumes must be empty after flush");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn conflict_409_is_discarded_cleanly_without_marking_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let cache_dir = dir.path().join("cache");
+        let state = Arc::new(MockHubState {
+            puts: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
+            active_uploads: AtomicUsize::new(0),
+            max_concurrent_uploads: AtomicUsize::new(0),
+            conflict_leases: Mutex::new(vec![
+                "lease_upload409".into(),
+                "lease_commit409".into(),
+            ]),
+            gate_lease: Mutex::new(None),
+            gate_reached: Notify::new(),
+            gate_release: Notify::new(),
+        });
+        let (hub_url, server) = spawn_mock_hub(Arc::clone(&state)).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let uploader = ResumeUploader::new();
+
+        uploader
+            .enqueue(make_job(
+                &work_dir,
+                &cache_dir,
+                &hub_url,
+                &client,
+                "lease_upload409",
+                "runB",
+                0,
+                5,
+            ))
+            .await;
+        uploader.flush().await;
+        assert!(!uploader.is_session_saved("runB", 0, 5));
+
+        uploader
+            .enqueue(make_job(
+                &work_dir,
+                &cache_dir,
+                &hub_url,
+                &client,
+                "lease_commit409",
+                "runB",
+                0,
+                6,
+            ))
+            .await;
+        uploader.flush().await;
+        assert!(!uploader.is_session_saved("runB", 0, 6));
+
+        // Subsequent normal job on the same uploader still succeeds.
+        uploader
+            .enqueue(make_job(
+                &work_dir,
+                &cache_dir,
+                &hub_url,
+                &client,
+                "lease_ok",
+                "runB",
+                1,
+                2,
+            ))
+            .await;
+        uploader.flush().await;
+        assert!(uploader.is_session_saved("runB", 1, 2));
+
+        let remaining: Vec<_> = std::fs::read_dir(work_dir.join(PENDING_RESUMES_DIR))
+            .unwrap()
+            .collect();
+        assert!(remaining.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stage_resume_file_and_clean_pending_resumes_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let src = work_dir.join("leases/l1/outputs/resume.pt");
+        tokio::fs::create_dir_all(src.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&src, b"checkpoint bytes").await.unwrap();
+
+        let staged = stage_resume_file(&work_dir, "l1", 12, &src).await.unwrap();
+        assert_eq!(staged, work_dir.join("pending_resumes/l1_r12.pt"));
+        assert!(!src.exists());
+        assert_eq!(tokio::fs::read(&staged).await.unwrap(), b"checkpoint bytes");
+
+        clean_pending_resumes(&work_dir).await;
+        assert!(!work_dir.join(PENDING_RESUMES_DIR).exists());
+    }
+}

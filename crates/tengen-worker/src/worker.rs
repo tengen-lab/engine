@@ -42,6 +42,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
 
     // Default for API calls; file transfers set their own limit by size.
     crate::telemetry::configure(&cfg.work_dir,&cfg.api_token);
+    crate::resume_uploader::clean_pending_resumes(&cfg.work_dir).await;
     let client = Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60))
@@ -145,12 +146,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 auto: opts.driver_kind == "auto",
                 device: opts.device.to_string(),
                 node_id: node_id.clone(),
+                resume_uploader: Default::default(),
             })
         }
         "rust-rollout" | "rust_rollout" => {
             AnyDriver::RustRollout(crate::driver::RustRolloutDriver {
                 sessions: Default::default(),
                 node_id: node_id.clone(),
+                resume_uploader: Default::default(),
             })
         }
         other => {
@@ -196,186 +199,204 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let mut supplied: Option<TaskLeaseResponse> = None;
     let mut last_wait = None;
     let mut previous_end: Option<Instant> = None;
-    let mut saved_rounds=std::collections::HashMap::new();
-    loop {
-        if *shutdown_rx.borrow() {
-            if let Some(lease) = supplied.take().and_then(|r| r.lease) {
+    let loop_result: Result<()> = async {
+        loop {
+            if *shutdown_rx.borrow() {
+                if let Some(lease) = supplied.take().and_then(|r| r.lease) {
+                    report_fail(
+                        &client,
+                        &cfg,
+                        &node_id,
+                        &lease.lease_id,
+                        "Client stopped before starting the next task", None,
+                    )
+                    .await?;
+                }
+                break;
+            }
+            if opts.managed
+                && supplied.as_ref().is_none_or(|next| next.lease.is_none())
+                && crate::managed::due()
+            {
+                driver.flush_pending_uploads().await;
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if driver
+                    .live_sessions()
+                    .await
+                    .iter()
+                    .all(|s| driver.is_session_saved(&s.run_id, s.epoch, s.round))
+                {
+                    crate::managed::refresh(opts.device, opts.engine_dir.is_some(), false).await?;
+                }
+            }
+            if Instant::now() >= next_probe {
+                let (current, uuid, _) = describe();
+                gpu_uuid = uuid;
+                if capabilities != current {
+                    register_node(&client,&mut cfg,&requested,current.clone()).await?;
+                    capabilities=current;
+                }
+                next_probe=Instant::now()+Duration::from_secs(600);
+            }
+            let chained=supplied.is_some();
+            let response = if let Some(r) = supplied.take() {
+                r
+            } else {
+                let url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
+                tokio::select! {
+                    res=connection::retry(||async {
+                        let mut live=request.clone();
+                        live.live_sessions=driver.live_sessions().await;
+                        connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&live)).await
+                    })=>res?,
+                    _=shutdown_rx.changed()=>break,
+                }
+            };
+            let Some(lease) = response.lease else {
+                let reason = response.reason.as_deref().unwrap_or("waiting_for_work");
+                if last_wait.as_deref() != Some(reason) {
+                    let message = match reason {
+                        "enough_workers" => "算力已够，等待中",
+                        "no_active_runs" => "目前没有运行中的训练线",
+                        "too_many_active_leases" => "账号正在执行的任务已达上限，等待中",
+                        _ => "目前没有适合这台机器的任务，等待中",
+                    };
+                    tracing::info!(reason, "{message}");
+                    last_wait = Some(reason.to_owned());
+                }
+                if opts.once_if_available {
+                    break;
+                }
+                tokio::select! {
+                    _=tokio::time::sleep(connection::idle_wait(response.retry_after_sec))=>{},
+                    _=shutdown_rx.changed()=>break,
+                }
+                continue;
+            };
+            last_wait = None;
+            if *shutdown_rx.borrow() {
                 report_fail(
                     &client,
                     &cfg,
                     &node_id,
                     &lease.lease_id,
-                    "Client stopped before starting the next task", None,
+                    "Client stopped before starting the task", None,
                 )
                 .await?;
-            }
-            break;
-        }
-        if opts.managed && supplied.as_ref().is_none_or(|next|next.lease.is_none()) && crate::managed::due() &&
-            driver.live_sessions().await.iter().all(|s|saved_rounds.get(&s.run_id)==Some(&(s.epoch,s.round))) {
-            crate::managed::refresh(opts.device,opts.engine_dir.is_some(),false).await?;
-        }
-        if Instant::now() >= next_probe {
-            let (current, uuid, _) = describe();
-            gpu_uuid = uuid;
-            if capabilities != current {
-                register_node(&client,&mut cfg,&requested,current.clone()).await?;
-                capabilities=current;
-            }
-            next_probe=Instant::now()+Duration::from_secs(600);
-        }
-        let chained=supplied.is_some();
-        let response = if let Some(r) = supplied.take() {
-            r
-        } else {
-            let url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
-            tokio::select! {
-                res=connection::retry(||async {
-                    let mut live=request.clone();
-                    live.live_sessions=driver.live_sessions().await;
-                    connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&live)).await
-                })=>res?,
-                _=shutdown_rx.changed()=>break,
-            }
-        };
-        let Some(lease) = response.lease else {
-            let reason = response.reason.as_deref().unwrap_or("waiting_for_work");
-            if last_wait.as_deref() != Some(reason) {
-                let message = match reason {
-                    "enough_workers" => "算力已够，等待中",
-                    "no_active_runs" => "目前没有运行中的训练线",
-                    "too_many_active_leases" => "账号正在执行的任务已达上限，等待中",
-                    _ => "目前没有适合这台机器的任务，等待中",
-                };
-                tracing::info!(reason, "{message}");
-                last_wait = Some(reason.to_owned());
-            }
-            if opts.once_if_available {
                 break;
             }
-            tokio::select! {
-                _=tokio::time::sleep(connection::idle_wait(response.retry_after_sec))=>{},
-                _=shutdown_rx.changed()=>break,
+            let one = opts.once || opts.once_if_available;
+            let metrics=crate::telemetry::new(previous_end.map(|t| if chained {0.} else {t.elapsed().as_secs_f64()}));
+            crate::telemetry::lease(Some(&lease.lease_id));
+            let sampler = gpu_uuid.clone().map(|uuid|
+                tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(), uuid))
+            );
+            // Older hubs can grant a run they were asked to skip. Return it without downloading again.
+            let already_excluded = request.exclude_runs.contains(&lease.run_id);
+            let result = if already_excluded {
+                Ok(TaskEnd::UnsupportedNetwork("Run previously excluded by this client".into()))
+            } else {
+                crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
+                    &client,
+                    &cfg,
+                    &node_id,
+                    &driver,
+                    &lease,
+                    shutdown_rx.clone(),
+                    if one || (opts.managed && crate::managed::due()) { None } else { Some(&request) },
+                    None,
+                )).await
+            };
+            previous_end=Some(Instant::now());
+            if let Some(h)=sampler { h.abort(); }
+            let times=crate::telemetry::snapshot(&metrics);
+            let (outcome,error)=match &result {
+                Ok(TaskEnd::Completed(_))=>("completed",None), Ok(TaskEnd::Cancelled(s))=>("cancelled",Some(s.clone())),
+                Ok(TaskEnd::UnsupportedNetwork(s))=>("unsupported_network",Some(s.clone())),
+                Ok(TaskEnd::Failed(e))|Err(e)=>("failed",Some(e.to_string())),
+            };
+            let (kind,round)=match &lease.payload {
+                tengen_protocol::TaskPayload::Import{round,..}=>("import",round),
+                tengen_protocol::TaskPayload::SelfPlayBatch{model_round,..}=>("self_play_batch",model_round),
+                tengen_protocol::TaskPayload::LearnRound{target_round,..}=>("learn_round",target_round),
+                tengen_protocol::TaskPayload::EvalMilestone{milestone,..}=>("eval_milestone",milestone),
+                tengen_protocol::TaskPayload::VerifyEval{milestone,..}=>("verify_eval",milestone),
+            };
+            crate::telemetry::task_log(serde_json::json!({"lease_id":lease.lease_id,"run_id":lease.run_id,"kind":kind,"round":round,"result":outcome,"error":error,"timings":times}));
+            crate::telemetry::lease(None);
+            let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
+            if let Err(e) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
+                tracing::warn!("Cannot prune cache: {e}");
             }
-            continue;
-        };
-        last_wait = None;
-        if *shutdown_rx.borrow() {
-            report_fail(
-                &client,
-                &cfg,
-                &node_id,
-                &lease.lease_id,
-                "Client stopped before starting the task", None,
-            )
-            .await?;
-            break;
-        }
-        let one = opts.once || opts.once_if_available;
-        let metrics=crate::telemetry::new(previous_end.map(|t| if chained {0.} else {t.elapsed().as_secs_f64()}));
-        crate::telemetry::lease(Some(&lease.lease_id));
-        let sampler = gpu_uuid.clone().map(|uuid|
-            tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(), uuid))
-        );
-        // Older hubs can grant a run they were asked to skip. Return it without downloading again.
-        let already_excluded = request.exclude_runs.contains(&lease.run_id);
-        let result = if already_excluded {
-            Ok(TaskEnd::UnsupportedNetwork("Run previously excluded by this client".into()))
-        } else {
-            crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
-                &client,
-                &cfg,
-                &node_id,
-                &driver,
-                &lease,
-                shutdown_rx.clone(),
-                if one || (opts.managed && crate::managed::due()) { None } else { Some(&request) },
-                None,
-            )).await
-        };
-        previous_end=Some(Instant::now());
-        if let Some(h)=sampler { h.abort(); }
-        let times=crate::telemetry::snapshot(&metrics);
-        let (outcome,error)=match &result {
-            Ok(TaskEnd::Completed(_))=>("completed",None), Ok(TaskEnd::Cancelled(s))=>("cancelled",Some(s.clone())),
-            Ok(TaskEnd::UnsupportedNetwork(s))=>("unsupported_network",Some(s.clone())),
-            Ok(TaskEnd::Failed(e))|Err(e)=>("failed",Some(e.to_string())),
-        };
-        let (kind,round)=match &lease.payload {
-            tengen_protocol::TaskPayload::Import{round,..}=>("import",round),
-            tengen_protocol::TaskPayload::SelfPlayBatch{model_round,..}=>("self_play_batch",model_round),
-            tengen_protocol::TaskPayload::LearnRound{target_round,..}=>("learn_round",target_round),
-            tengen_protocol::TaskPayload::EvalMilestone{milestone,..}=>("eval_milestone",milestone),
-            tengen_protocol::TaskPayload::VerifyEval{milestone,..}=>("verify_eval",milestone),
-        };
-        crate::telemetry::task_log(serde_json::json!({"lease_id":lease.lease_id,"run_id":lease.run_id,"kind":kind,"round":round,"result":outcome,"error":error,"timings":times}));
-        crate::telemetry::lease(None);
-        let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
-        if let Err(e) = prune_cache(&cfg.cache_dir, CACHE_MAX_BYTES) {
-            tracing::warn!("Cannot prune cache: {e}");
-        }
-        match result.unwrap_or_else(TaskEnd::Failed) {
-            TaskEnd::Completed(next) => {
-                if let tengen_protocol::TaskPayload::LearnRound{run,target_round,upload_resume:true,..}=&lease.payload{
-                    saved_rounds.insert(run.id.clone(),(run.epoch,*target_round));
-                }
-                supplied=next;
-            },
-            TaskEnd::Cancelled(reason) => {
-                if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
-                    driver.discard_learning_session(run).await;
-                }
-                tracing::warn!(%reason,lease_id=%lease.lease_id,"Lease ended");
-            }
-            TaskEnd::UnsupportedNetwork(reason) => {
-                report_fail(&client, &cfg, &node_id, &lease.lease_id, "unsupported_network", Some(times)).await?;
-                if already_excluded {
-                    if one { break; }
-                    tokio::select! {
-                        _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
-                        _ = shutdown_rx.changed() => break,
+            match result.unwrap_or_else(TaskEnd::Failed) {
+                TaskEnd::Completed(next) => {
+                    driver.commit_staged_resume(&lease.lease_id).await;
+                    supplied=next;
+                },
+                TaskEnd::Cancelled(reason) => {
+                    driver.discard_staged_resume(&lease.lease_id).await;
+                    if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
+                        driver.discard_learning_session(run).await;
                     }
-                } else {
-                    tracing::warn!(run_id=%lease.run_id, %reason, "这条训练线使用了新的网络结构，请更新客户端。已交回任务，继续领取其他训练线。");
-                    if request.exclude_runs.len() == 100 {
-                        request.exclude_runs.remove(0);
+                    tracing::warn!(%reason,lease_id=%lease.lease_id,"Lease ended");
+                }
+                TaskEnd::UnsupportedNetwork(reason) => {
+                    driver.discard_staged_resume(&lease.lease_id).await;
+                    report_fail(&client, &cfg, &node_id, &lease.lease_id, "unsupported_network", Some(times)).await?;
+                    if already_excluded {
+                        if one { break; }
+                        tokio::select! {
+                            _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
+                            _ = shutdown_rx.changed() => break,
+                        }
+                    } else {
+                        tracing::warn!(run_id=%lease.run_id, %reason, "这条训练线使用了新的网络结构，请更新客户端。已交回任务，继续领取其他训练线。");
+                        if request.exclude_runs.len() == 100 {
+                            request.exclude_runs.remove(0);
+                        }
+                        request.exclude_runs.push(lease.run_id.clone());
                     }
-                    request.exclude_runs.push(lease.run_id.clone());
-                }
-                continue;
-            }
-            TaskEnd::Failed(e) => {
-                if connection::fatal_hub_error(&e) {
-                    return Err(e);
-                }
-                if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
-                    driver.discard_learning_session(run).await;
-                }
-                if connection::obsolete_task(&e) {
-                    tracing::warn!(error=%e,lease_id=%lease.lease_id,"Discarded obsolete task");
-                    if one { break; }
                     continue;
                 }
-                let msg = e.to_string();
-                report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg, Some(times)).await?;
-                if msg.starts_with("verifier_self_test_failed")
-                    || msg.starts_with("device_self_check_failed")
-                {
-                    return Err(e.context(
-                        "Check verifier software, GPU and driver before restarting tengen",
-                    ));
+                TaskEnd::Failed(e) => {
+                    driver.discard_staged_resume(&lease.lease_id).await;
+                    if connection::fatal_hub_error(&e) {
+                        return Err(e);
+                    }
+                    if let tengen_protocol::TaskPayload::LearnRound { run, .. } = &lease.payload {
+                        driver.discard_learning_session(run).await;
+                    }
+                    if connection::obsolete_task(&e) {
+                        tracing::warn!(error=%e,lease_id=%lease.lease_id,"Discarded obsolete task");
+                        if one { break; }
+                        continue;
+                    }
+                    let msg = e.to_string();
+                    report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg, Some(times)).await?;
+                    if msg.starts_with("verifier_self_test_failed")
+                        || msg.starts_with("device_self_check_failed")
+                    {
+                        return Err(e.context(
+                            "Check verifier software, GPU and driver before restarting tengen",
+                        ));
+                    }
+                    if one {
+                        return Err(e);
+                    }
+                    tracing::error!(error=%e,"Task execution failed");
                 }
-                if one {
-                    return Err(e);
-                }
-                tracing::error!(error=%e,"Task execution failed");
+            }
+            if one {
+                break;
             }
         }
-        if one {
-            break;
-        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    driver.flush_pending_uploads().await;
+    loop_result
 }
 
 pub(crate) enum TaskEnd {
