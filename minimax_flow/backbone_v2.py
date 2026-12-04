@@ -12,6 +12,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from minimax_flow.backbone_triton import (
+    fused_dwconv3x3_nlc_add,
+    fused_swiglu_gate,
+    triton_backbone_available,
+)
 from minimax_flow.muon import mark_adamw
 from minimax_flow.ray_scan_triton import build_ray_meta, ray_scan_triton, triton_ray_scan_available
 from minimax_flow.ray_scan2_triton import ray_scan2_ref, ray_scan2_triton
@@ -52,7 +57,10 @@ class SwiGLU(nn.Module):
             nn.init.zeros_(self.w2.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        u, v = self.w13(x).chunk(2, dim=-1)
+        z = self.w13(x)
+        if triton_backbone_available(z):
+            return self.w2(fused_swiglu_gate(z))
+        u, v = z.chunk(2, dim=-1)
         return self.w2(F.silu(u) * v)
 
 
@@ -363,28 +371,26 @@ class Mixed2DRoPEAttention(nn.Module):
 
     def _rotate_slice(
         self,
-        q: torch.Tensor,
-        k: torch.Tensor,
+        q_blhd: torch.Tensor,
+        k_blhd: torch.Tensor,
         start: int,
         end: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        phases = torch.einsum("nd,hpd->hnp", self.cell_coords.float(), self.freqs.float())
-        cos = phases.cos().to(dtype=q.dtype).unsqueeze(0)
-        sin = phases.sin().to(dtype=q.dtype).unsqueeze(0)
-
-        def _rot(t_slice: torch.Tensor) -> torch.Tensor:
-            t1, t2 = t_slice.chunk(2, dim=-1)
-            return torch.cat([t1 * cos - t2 * sin, t1 * sin + t2 * cos], dim=-1)
-
-        q_out = q.clone() if (start > 0 or end < q.shape[2]) else None
-        k_out = k.clone() if (start > 0 or end < k.shape[2]) else None
-        q_rot = _rot(q[:, :, start:end, :])
-        k_rot = _rot(k[:, :, start:end, :])
-        if q_out is None:
-            return q_rot, k_rot
-        q_out[:, :, start:end, :] = q_rot
-        k_out[:, :, start:end, :] = k_rot
-        return q_out, k_out
+        seq_len = int(q_blhd.shape[1])
+        phases = torch.einsum("nd,hpd->nhp", self.cell_coords.float(), self.freqs.float())
+        cos_c = phases.cos().to(dtype=q_blhd.dtype)
+        sin_c = phases.sin().to(dtype=q_blhd.dtype)
+        n_suf = seq_len - int(end)
+        if start > 0 or n_suf > 0:
+            cos_c = F.pad(cos_c, (0, 0, 0, 0, int(start), n_suf), value=1.0)
+            sin_c = F.pad(sin_c, (0, 0, 0, 0, int(start), n_suf), value=0.0)
+        cos = cos_c.unsqueeze(0)
+        sin = sin_c.unsqueeze(0)
+        q1, q2 = q_blhd.chunk(2, dim=-1)
+        k1, k2 = k_blhd.chunk(2, dim=-1)
+        q_rot = torch.cat([q1 * cos - q2 * sin, q1 * sin + q2 * cos], dim=-1)
+        k_rot = torch.cat([k1 * cos - k2 * sin, k1 * sin + k2 * cos], dim=-1)
+        return q_rot, k_rot
 
     def forward(self, x: torch.Tensor, valid_cell_mask: torch.Tensor | None = None) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
@@ -427,18 +433,17 @@ class Mixed2DRoPEAttention(nn.Module):
             has_any_valid = key_valid.any(dim=-1, keepdim=True)
             safe_key_valid = key_valid | (~has_any_valid)
 
-        qkv = self.qkv(x_in).view(bsz, seq_len, 3, self.n_heads, self.d_head)
-        q, k, v = qkv.unbind(dim=2)
-        q = q.transpose(1, 2)  # (B, H, L, D_h)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        # Strict Pre-RoPE QK-Norm: apply RMSNorm + learnable gains BEFORE coordinate rotation
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-
+        q_raw, k_raw, v_raw = self.qkv(x_in).chunk(3, dim=-1)
+        # Keep Q, K, V in contiguous BLHD storage so FlashAttention-2 executes natively without BHLD transposes
+        # and v_seq feeds NLC depthwise conv zero-copy.
+        q_blhd = self.q_norm(q_raw.view(bsz, seq_len, self.n_heads, self.d_head))
+        k_blhd = self.k_norm(k_raw.view(bsz, seq_len, self.n_heads, self.d_head))
+        v_seq = v_raw.contiguous() if (self.v_dwconv is not None or (self.agg_mode == "softmax" and x.is_cuda)) else v_raw
         if self.geom_mode == "rope_2d":
-            q, k = self._rotate_slice(q, k, cell_start, cell_end)
+            q_blhd, k_blhd = self._rotate_slice(q_blhd, k_blhd, cell_start, cell_end)
+        q = q_blhd.transpose(1, 2)
+        k = k_blhd.transpose(1, 2)
+        v = v_seq.reshape(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
 
         alpha_f32: torch.Tensor | None = None
         safe_dist: torch.Tensor | None = None
@@ -517,24 +522,39 @@ class Mixed2DRoPEAttention(nn.Module):
                     denom = float(self.sum_scale) if self.agg_mode == "fixed_sum" else math.sqrt(float(seq_len))
                     out = (torch.matmul(w, v.float()) / denom).to(dtype=v.dtype)
 
-        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
+        out = out.transpose(1, 2).reshape(bsz, seq_len, self.d_model)
         if self.v_dwconv is not None:
-            v_seq = v.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
-            v_cells_seq = v_seq[:, cell_start:cell_end, :]
-            if mask_cells is not None:
-                v_cells_seq = torch.where(mask_cells, v_cells_seq, v_cells_seq.new_zeros(()))
-            v_cells = (
-                v_cells_seq
-                .transpose(1, 2)
-                .contiguous()
-                .view(bsz, self.d_model, self.rows, self.cols)
-            )
-            dw_cells = self.v_dwconv(v_cells).flatten(2).transpose(1, 2).to(dtype=out.dtype)
-            out_cells = out[:, cell_start:cell_end, :] + dw_cells
-            if cell_start > 0 or cell_end < seq_len:
-                out = torch.cat([out[:, :cell_start, :], out_cells, out[:, cell_end:, :]], dim=1)
+            if mask_cells is None and triton_backbone_available(out):
+                out = fused_dwconv3x3_nlc_add(
+                    v_seq,
+                    self.v_dwconv.weight,
+                    out,
+                    rows=self.rows,
+                    cols=self.cols,
+                    cell_start=cell_start,
+                )
             else:
-                out = out_cells
+                v_cells_seq = v_seq.reshape(bsz, seq_len, self.d_model)[:, cell_start:cell_end, :]
+                if mask_cells is not None:
+                    v_cells_seq = torch.where(mask_cells, v_cells_seq, v_cells_seq.new_zeros(()))
+                v_cells = (
+                    v_cells_seq
+                    .transpose(1, 2)
+                    .contiguous()
+                    .view(bsz, self.d_model, self.rows, self.cols)
+                )
+                dw_cells = self.v_dwconv(v_cells).flatten(2).transpose(1, 2).to(dtype=out.dtype)
+                if mask_cells is None:
+                    n_suf = seq_len - cell_end
+                    if cell_start > 0 or n_suf > 0:
+                        dw_cells = F.pad(dw_cells, (0, 0, cell_start, n_suf))
+                    out = out + dw_cells
+                else:
+                    out_cells = out[:, cell_start:cell_end, :] + dw_cells
+                    if cell_start > 0 or cell_end < seq_len:
+                        out = torch.cat([out[:, :cell_start, :], out_cells, out[:, cell_end:, :]], dim=1)
+                    else:
+                        out = out_cells
         out = self.proj(out)
         if mask_cells is not None:
             out_cells = torch.where(mask_cells, out[:, cell_start:cell_end, :], out.new_zeros(()))
@@ -619,6 +639,7 @@ def _ray_scan_core(
     static_decay: bool,
     use_triton: bool | None,
     mask_cells: torch.Tensor | None,
+    precomputed_gate_logits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Shared 8-direction RayScan execution (Triton CUDA fast path + FP32/FP64 fallback)."""
     bsz, n_cells, d_model = v_lin.shape
@@ -631,12 +652,16 @@ def _ray_scan_core(
         False
         if mask_cells is not None
         else (
-            bool(use_triton)
+            (bool(use_triton) and triton_ray_scan_available(v_lin, c_g))
             if use_triton is not None
             else triton_ray_scan_available(v_lin, c_g)
         )
     )
-    gate_logits = None if static_decay else w_a(x_eff)
+    gate_logits = (
+        None
+        if static_decay
+        else (precomputed_gate_logits if precomputed_gate_logits is not None else w_a(x_eff))
+    )
     if run_triton:
         if static_decay:
             assert a_bias is not None
@@ -1026,6 +1051,9 @@ class PackedRayScan2D(nn.Module):
             x_eff = torch.where(mask_cells, x, x.new_zeros(()))
 
         v_lin = self.v_proj(x_eff)
+        g_lin = self.out_gate(x_eff)
+        gate_logits = None if (self.static_decay or mask_cells is not None) else self.w_a(x_eff)
+
         y_cells = _ray_scan_core(
             v_lin,
             x_eff,
@@ -1049,8 +1077,9 @@ class PackedRayScan2D(nn.Module):
             static_decay=self.static_decay,
             use_triton=self.use_triton,
             mask_cells=mask_cells,
+            precomputed_gate_logits=gate_logits,
         )
-        out = self.o_proj(y_cells.to(dtype=x.dtype) * F.silu(self.out_gate(x_eff)))
+        out = self.o_proj(y_cells.to(dtype=x.dtype) * F.silu(g_lin))
         if mask_cells is not None:
             out = torch.where(mask_cells, out, out.new_zeros(()))
         return out
@@ -1183,7 +1212,13 @@ class PackedTwoStateRayScan2D(nn.Module):
         if valid_cell_mask is not None:
             mask_cells = _canonical_valid_cell_mask(valid_cell_mask, bsz, n_cells, x.device)
             x_eff = torch.where(mask_cells, x, x.new_zeros(()))
-        v_lin = self.v_proj(x_eff)
+        if mask_cells is None:
+            v_lin, g_raw = F.linear(
+                x_eff, torch.cat([self.v_proj.weight, self.out_gate.weight], dim=0),
+            ).chunk(2, dim=-1)
+        else:
+            v_lin = self.v_proj(x_eff)
+            g_raw = self.out_gate(x_eff)
         y = _ray_scan2_core(
             v_lin,
             x_eff,
@@ -1196,7 +1231,7 @@ class PackedTwoStateRayScan2D(nn.Module):
             use_triton=self.use_triton,
             mask_cells=mask_cells,
         )
-        g_out = F.silu(self.out_gate(x_eff))
+        g_out = F.silu(g_raw)
         out = self.o_proj(y.to(dtype=g_out.dtype) * g_out)
         if mask_cells is not None:
             out = torch.where(mask_cells, out, out.new_zeros(()))
@@ -1264,7 +1299,13 @@ class NeighborDiffusion2D(nn.Module):
             mask_cells = _canonical_valid_cell_mask(valid_cell_mask, bsz, n_cells, x.device)
             x_eff = torch.where(mask_cells, x, x.new_zeros(()))
 
-        v_lin = self.v_proj(x_eff)
+        if mask_cells is None:
+            v_lin, g_raw = F.linear(
+                x_eff, torch.cat([self.v_proj.weight, self.out_gate.weight], dim=0),
+            ).chunk(2, dim=-1)
+        else:
+            v_lin = self.v_proj(x_eff)
+            g_raw = self.out_gate(x_eff)
         y = _neighbor_diffuse_core(
             v_lin,
             x_eff,
@@ -1279,7 +1320,7 @@ class NeighborDiffusion2D(nn.Module):
             gate_mode=self.gate_mode,
             gate_rank=self.gate_rank,
         )
-        g_out = F.silu(self.out_gate(x_eff))
+        g_out = F.silu(g_raw)
         out = self.o_proj(y.to(dtype=g_out.dtype) * g_out)
         if mask_cells is not None:
             out = torch.where(mask_cells, out, out.new_zeros(()))
@@ -2069,18 +2110,21 @@ class _Slot2MixerBlock(nn.Module):
                 cells_mixed = self.attn(cells_norm)
                 if self.cell_diff is not None:
                     cells_mixed = cells_mixed + self.cell_diff(cells_norm)
+                n_suf = int(u.shape[1]) - s1
+                if s0 > 0 or n_suf > 0:
+                    cells_mixed = F.pad(cells_mixed, (0, 0, s0, n_suf))
+                u = u + cells_mixed
             else:
                 cells_mixed = self.attn(cells_norm, valid_cell_mask=valid_cell_mask)
                 if self.cell_diff is not None:
                     cells_mixed = cells_mixed + self.cell_diff(cells_norm, valid_cell_mask=valid_cell_mask)
-            cells_out = u[:, s0:s1, :] + cells_mixed
-            if valid_cell_mask is not None:
+                cells_out = u[:, s0:s1, :] + cells_mixed
                 m3 = _canonical_valid_cell_mask(valid_cell_mask, int(u.shape[0]), self.n_cells, u.device)
                 cells_out = torch.where(m3, cells_out, cells_out.new_zeros(()))
-            if u.shape[1] > s1:
-                u = torch.cat([u[:, :s0, :], cells_out, u[:, s1:, :]], dim=1)
-            else:
-                u = torch.cat([u[:, :s0, :], cells_out], dim=1)
+                if u.shape[1] > s1:
+                    u = torch.cat([u[:, :s0, :], cells_out, u[:, s1:, :]], dim=1)
+                else:
+                    u = torch.cat([u[:, :s0, :], cells_out], dim=1)
         u = u + self.ffn(self.norm2(u))
         if valid_cell_mask is not None:
             m3 = _canonical_valid_cell_mask(valid_cell_mask, int(u.shape[0]), self.n_cells, u.device)

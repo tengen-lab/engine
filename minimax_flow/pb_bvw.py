@@ -500,7 +500,11 @@ def _unilateral_proj_upper_bound(
     u = _safe_unit_dir(f_cells)
     cos_pf = (s * u).sum()
     proj = u - torch.clamp(cos_pf, max=0.0) * s
-    rho_t = rho if isinstance(rho, torch.Tensor) else r_norm.new_tensor(float(rho), dtype=torch.float32)
+    rho_t = (
+        rho
+        if isinstance(rho, torch.Tensor)
+        else torch.full((), float(rho), device=r_norm.device, dtype=torch.float32)
+    )
     e_cells = (rho_t * r_norm) * proj
     e_norm = torch.linalg.vector_norm(e_cells)
     nonzero_r = r_norm > 0.0
@@ -636,11 +640,14 @@ def _make_interface_grad_hook(
     prev_fold_dirs: dict[str, torch.Tensor] | None = None,
     pending_fold_dirs_out: dict[str, torch.Tensor] | None = None,
     deferred_out: dict[str, Any] | None = None,
+    prev_fold_dirs_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ema_state_bufs: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    fold_mask_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ):
     """Build backward hook on H performing symmetric 2-fold RMSNorm gain cosine gating, cross-batch null calibration, and unilateral cell projection."""
     eff_sub_half_w = sub_half_w
     eff_sub_half_valid_t: torch.Tensor | None = None
-    if eff_sub_half_w is None and sub_half is not None:
+    if fold_mask_bufs is None and eff_sub_half_w is None and sub_half is not None:
         if isinstance(sub_half, np.ndarray):
             w_np = _build_sub_half_weights_np(sub_half, fold_split)
             if w_np is not None:
@@ -683,11 +690,56 @@ def _make_interface_grad_hook(
             cand_u_a1: torch.Tensor | None = None
             cand_u_a2: torch.Tensor | None = None
 
-            if folds_disjoint and h_z_det is not None and 0 < fold_split < bsz_h:
-                g1 = (h_z_det[:fold_split] * r_fp32[:fold_split]).sum(dim=(0, 1))
-                g2 = (h_z_det[fold_split:] * r_fp32[fold_split:]).sum(dim=(0, 1))
-                a1 = (h_z_det[:fold_split, 1:, :] * f_cells[:fold_split]).sum(dim=(0, 1))
-                a2 = (h_z_det[fold_split:, 1:, :] * f_cells[fold_split:]).sum(dim=(0, 1))
+            if fold_mask_bufs is not None and h_z_det is not None:
+                m1_buf, folds_ok_t, shw_ok_t = fold_mask_bufs
+                g_per = (h_z_det * r_fp32).sum(dim=1)
+                a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
+                g1 = torch.where(m1_buf, g_per, zero).sum(dim=0)
+                g2 = torch.where(m1_buf, zero, g_per).sum(dim=0)
+                a1 = torch.where(m1_buf, a_per, zero).sum(dim=0)
+                a2 = torch.where(m1_buf, zero, a_per).sum(dim=0)
+                u_g1 = _safe_unit_dir(g1)
+                u_g2 = _safe_unit_dir(g2)
+                u_a1 = _safe_unit_dir(a1)
+                u_a2 = _safe_unit_dir(a2)
+                c12 = (u_g1 * u_a2).sum()
+                c21 = (u_g2 * u_a1).sum()
+                cross_cos_cand = 0.5 * (c12 + c21)
+                cross_cos_valid_t = folds_ok_t & r_finite & torch.isfinite(cross_cos_cand)
+                cross_cos_t = torch.where(cross_cos_valid_t, cross_cos_cand, zero)
+                cand_u_a1 = u_a1.detach()
+                cand_u_a2 = u_a2.detach()
+
+                if prev_fold_dirs_bufs is not None:
+                    pa1, pa2, has_prev_t = prev_fold_dirs_bufs
+                    cb12 = (u_g1 * pa2).sum()
+                    cb21 = (u_g2 * pa1).sum()
+                    cb_cand = 0.5 * (cb12 + cb21)
+                    rho_null_valid_t = cross_cos_valid_t & has_prev_t & torch.isfinite(cb_cand)
+                    null_cos_t = torch.where(rho_null_valid_t, cb_cand, zero)
+                    rho_null_t = torch.where(rho_null_valid_t, torch.clamp(cb_cand, min=0.0), zero)
+
+                if eff_sub_half_w is not None and int(eff_sub_half_w.shape[0]) == bsz_h:
+                    w_sh = eff_sub_half_w.to(device=dev, dtype=torch.float32)[:, None]
+                    wg_per = w_sh * g_per
+                    wa_per = w_sh * a_per
+                    dg1 = torch.where(m1_buf, wg_per, zero).sum(dim=0)
+                    dg2 = torch.where(m1_buf, zero, wg_per).sum(dim=0)
+                    da1 = torch.where(m1_buf, wa_per, zero).sum(dim=0)
+                    da2 = torch.where(m1_buf, zero, wa_per).sum(dim=0)
+                    nc12 = (_safe_unit_dir(dg1) * _safe_unit_dir(da2)).sum()
+                    nc21 = (_safe_unit_dir(dg2) * _safe_unit_dir(da1)).sum()
+                    nc_cand = 0.5 * (nc12 + nc21)
+                    rho_null_hd_valid_t = folds_ok_t & shw_ok_t & r_finite & torch.isfinite(nc_cand)
+                    null_cos_hd_t = torch.where(rho_null_hd_valid_t, nc_cand, zero)
+                    rho_null_hd_t = torch.where(rho_null_hd_valid_t, torch.clamp(nc_cand, min=0.0), zero)
+            elif folds_disjoint and h_z_det is not None and 0 < fold_split < bsz_h:
+                g_per = (h_z_det * r_fp32).sum(dim=1)
+                a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
+                g1 = g_per[:fold_split].sum(dim=0)
+                g2 = g_per[fold_split:].sum(dim=0)
+                a1 = a_per[:fold_split].sum(dim=0)
+                a2 = a_per[fold_split:].sum(dim=0)
                 u_g1 = _safe_unit_dir(g1)
                 u_g2 = _safe_unit_dir(g2)
                 u_a1 = _safe_unit_dir(a1)
@@ -700,7 +752,15 @@ def _make_interface_grad_hook(
                 cand_u_a1 = u_a1.detach()
                 cand_u_a2 = u_a2.detach()
 
-                if prev_fold_dirs is not None and "u_a1" in prev_fold_dirs and "u_a2" in prev_fold_dirs:
+                if prev_fold_dirs_bufs is not None:
+                    pa1, pa2, has_prev_t = prev_fold_dirs_bufs
+                    cb12 = (u_g1 * pa2).sum()
+                    cb21 = (u_g2 * pa1).sum()
+                    cb_cand = 0.5 * (cb12 + cb21)
+                    rho_null_valid_t = cross_cos_valid_t & has_prev_t & torch.isfinite(cb_cand)
+                    null_cos_t = torch.where(rho_null_valid_t, cb_cand, zero)
+                    rho_null_t = torch.where(rho_null_valid_t, torch.clamp(cb_cand, min=0.0), zero)
+                elif prev_fold_dirs is not None and "u_a1" in prev_fold_dirs and "u_a2" in prev_fold_dirs:
                     pa1 = prev_fold_dirs["u_a1"].to(device=dev, dtype=torch.float32)
                     pa2 = prev_fold_dirs["u_a2"].to(device=dev, dtype=torch.float32)
                     cb12 = (u_g1 * pa2).sum()
@@ -712,8 +772,6 @@ def _make_interface_grad_hook(
 
                 if eff_sub_half_w is not None and int(eff_sub_half_w.shape[0]) == bsz_h:
                     w_sh = eff_sub_half_w.to(device=dev, dtype=torch.float32)
-                    g_per = (h_z_det * r_fp32).sum(dim=1)
-                    a_per = (h_z_det[:, 1:, :] * f_cells).sum(dim=1)
                     w1 = w_sh[:fold_split, None]
                     w2 = w_sh[fold_split:, None]
                     dg1 = (w1 * g_per[:fold_split]).sum(dim=0)
@@ -734,45 +792,27 @@ def _make_interface_grad_hook(
                 rho_t = torch.where(cross_cos_valid_t, torch.clamp(cross_cos_t, min=0.0), zero)
             elif balance_mode == "rmsnorm_cos_ema":
                 beta = min(0.999, max(0.0, float(ema_beta)))
-                has_prev_cos = ema_state is not None and "cos" in ema_state
-                prev_cos_t = r_fp32.new_tensor(float((ema_state or {}).get("cos", 0.0)), dtype=torch.float32)
-                next_cos_t = beta * prev_cos_t + (1.0 - beta) * cross_cos_t
-                cross_cos_t = torch.where(
-                    cross_cos_valid_t,
-                    next_cos_t,
-                    prev_cos_t if has_prev_cos else zero,
-                )
+
+                def _ema_step(key: str, cur_t: torch.Tensor, valid_t: torch.Tensor) -> torch.Tensor:
+                    if ema_state_bufs is not None:
+                        prev_t, has_prev_t = ema_state_bufs[key]
+                        fallback_t = torch.where(has_prev_t, prev_t, zero)
+                    elif ema_state is not None and key in ema_state:
+                        prev_t = torch.full((), float(ema_state[key]), device=dev, dtype=torch.float32)
+                        fallback_t = prev_t
+                    else:
+                        prev_t = zero
+                        fallback_t = zero
+                    return torch.where(valid_t, beta * prev_t + (1.0 - beta) * cur_t, fallback_t)
+
+                cross_cos_t = _ema_step("cos", cross_cos_t, cross_cos_valid_t)
                 rho_t = torch.clamp(cross_cos_t, min=0.0)
-
-                has_prev_null = ema_state is not None and "null_cos" in ema_state
-                prev_null_t = r_fp32.new_tensor(float((ema_state or {}).get("null_cos", 0.0)), dtype=torch.float32)
-                next_null_t = beta * prev_null_t + (1.0 - beta) * null_cos_t
-                null_cos_t = torch.where(
-                    rho_null_valid_t,
-                    next_null_t,
-                    prev_null_t if has_prev_null else zero,
-                )
-                rho_null_t = torch.where(
-                    rho_null_valid_t,
-                    torch.clamp(next_null_t, min=0.0),
-                    torch.clamp(prev_null_t, min=0.0) if has_prev_null else zero,
-                )
-
-                has_prev_null_hd = ema_state is not None and "null_cos_hd" in ema_state
-                prev_null_hd_t = r_fp32.new_tensor(float((ema_state or {}).get("null_cos_hd", 0.0)), dtype=torch.float32)
-                next_null_hd_t = beta * prev_null_hd_t + (1.0 - beta) * null_cos_hd_t
-                null_cos_hd_t = torch.where(
-                    rho_null_hd_valid_t,
-                    next_null_hd_t,
-                    prev_null_hd_t if has_prev_null_hd else zero,
-                )
-                rho_null_hd_t = torch.where(
-                    rho_null_hd_valid_t,
-                    torch.clamp(next_null_hd_t, min=0.0),
-                    torch.clamp(prev_null_hd_t, min=0.0) if has_prev_null_hd else zero,
-                )
+                null_cos_t = _ema_step("null_cos", null_cos_t, rho_null_valid_t)
+                rho_null_t = torch.clamp(null_cos_t, min=0.0)
+                null_cos_hd_t = _ema_step("null_cos_hd", null_cos_hd_t, rho_null_hd_valid_t)
+                rho_null_hd_t = torch.clamp(null_cos_hd_t, min=0.0)
             else:
-                rho_t = r_fp32.new_tensor(max(0.0, float(fixed_rho)), dtype=torch.float32)
+                rho_t = torch.full((), max(0.0, float(fixed_rho)), device=dev, dtype=torch.float32)
 
             e_cells, cos_pf_t, ratio_t = _unilateral_proj_upper_bound(
                 r_fp32[:, 1:, :], f_cells, r_fp32, rho_t, r_norm=r_norm,
@@ -784,10 +824,11 @@ def _make_interface_grad_hook(
                 & torch.isfinite(ratio_t)
                 & torch.isfinite(e_cells).all()
             )
-            safe_r_cells = torch.where(step_finite_t, r_grad[:, 1:, :], torch.zeros_like(r_grad[:, 1:, :]))
-            safe_e_cells = torch.where(step_finite_t, e_cells, torch.zeros_like(e_cells)).to(r_grad.dtype)
-            cand_grad = torch.cat((r_grad[:, :1, :], safe_r_cells + safe_e_cells), dim=1)
-            out_grad = torch.where(step_finite_t, cand_grad, r_grad)
+            e_padded = F.pad(
+                torch.where(step_finite_t, e_cells, torch.zeros_like(e_cells)).to(r_grad.dtype),
+                (0, 0, 1, 0),
+            )
+            out_grad = torch.where(step_finite_t, r_grad + e_padded, r_grad)
 
             packed_hook = torch.stack((
                 step_finite_t.to(torch.float32),
@@ -820,6 +861,9 @@ def _make_interface_grad_hook(
             return out_grad
 
     return _iface_hook
+
+
+_DEFAULT_MAKE_INTERFACE_GRAD_HOOK = _make_interface_grad_hook
 
 
 def _forward_model(
@@ -879,6 +923,42 @@ def _bump_dynamo_recompile_limit(min_limit: int = 128) -> None:
         pass
 
 
+def _sync_adamw_fused_after_load(optimizer: torch.optim.Optimizer) -> None:
+    """Re-align AdamW `fused` flag, GradScaler support, and `step` tensor device after `load_state_dict`."""
+    if not isinstance(optimizer, torch.optim.AdamW):
+        return
+    all_params = [p for pg in optimizer.param_groups for p in pg.get("params", ())]
+    can_fuse = bool(
+        all_params
+        and all(
+            p.is_cuda and p.is_floating_point() and p.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            for p in all_params
+        )
+        and not (
+            hasattr(torch.utils, "_python_dispatch")
+            and torch.utils._python_dispatch._len_torch_dispatch_stack() > 0
+        )
+    )
+    raw_default = optimizer.defaults.get("fused")
+    target_fused = bool(raw_default) and can_fuse
+    eff_fused: bool | None = True if target_fused else (False if raw_default is False else None)
+    optimizer.defaults["fused"] = eff_fused
+    optimizer._step_supports_amp_scaling = target_fused
+    for pg in optimizer.param_groups:
+        pg["fused"] = eff_fused
+        step_on_dev = target_fused or bool(pg.get("capturable", False))
+        for p in pg.get("params", ()):
+            st = optimizer.state.get(p)
+            if isinstance(st, dict) and "step" in st:
+                step_v = st["step"]
+                step_dev = p.device if step_on_dev else torch.device("cpu")
+                st["step"] = (
+                    step_v.to(device=step_dev, dtype=torch.float32)
+                    if isinstance(step_v, torch.Tensor)
+                    else torch.tensor(float(step_v), dtype=torch.float32, device=step_dev)
+                )
+
+
 def _build_adamw_optimizer(
     model: torch.nn.Module,
     *,
@@ -896,11 +976,25 @@ def _build_adamw_optimizer(
     if not math.isfinite(beta2) or beta2 <= 0.0 or beta2 >= 1.0:
         raise ValueError(f"adam_beta2 must be finite in (0.0, 1.0), got {adam_beta2!r}")
     betas = (0.9, beta2)
+    def _fused_adamw_kwargs(params: list[torch.nn.Parameter]) -> dict[str, bool]:
+        if (
+            params
+            and all(
+                p.is_cuda and p.is_floating_point() and p.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                for p in params
+            )
+            and not (hasattr(torch.utils, "_python_dispatch") and torch.utils._python_dispatch._len_torch_dispatch_stack() > 0)
+        ):
+            return {"fused": True}
+        return {}
+
     gate_ids = collect_auto_gate_logit_param_ids(model)
     if not decouple_wd_groups:
         if not gate_ids:
             trainable = [p for p in model.parameters() if p.requires_grad]
-            return torch.optim.AdamW(trainable, lr=float(lr), weight_decay=float(weight_decay), betas=betas)
+            return torch.optim.AdamW(
+                trainable, lr=float(lr), weight_decay=float(weight_decay), betas=betas, **_fused_adamw_kwargs(trainable)
+            )
         normal_params: list[torch.nn.Parameter] = []
         gate_params: list[torch.nn.Parameter] = []
         seen: set[int] = set()
@@ -930,7 +1024,13 @@ def _build_adamw_optimizer(
                 "weight_decay": float(gate_weight_decay),
                 "group_name": "auto_gate_logits",
             })
-        return torch.optim.AdamW(groups, lr=float(lr), weight_decay=float(weight_decay), betas=betas)
+        return torch.optim.AdamW(
+            groups,
+            lr=float(lr),
+            weight_decay=float(weight_decay),
+            betas=betas,
+            **_fused_adamw_kwargs([*normal_params, *gate_params]),
+        )
 
     trunk_cand, other_cand, _, _ = split_muon_adamw_params(model)
     trunk_decay_params: list[torch.nn.Parameter] = []
@@ -968,7 +1068,13 @@ def _build_adamw_optimizer(
             "weight_decay": float(gate_weight_decay),
             "group_name": "auto_gate_logits",
         })
-    return torch.optim.AdamW(groups, lr=float(lr), weight_decay=0.0, betas=betas)
+    return torch.optim.AdamW(
+        groups,
+        lr=float(lr),
+        weight_decay=0.0,
+        betas=betas,
+        **_fused_adamw_kwargs([*trunk_decay_params, *no_decay_params, *gate_params]),
+    )
 
 
 class CompiledEvalWrapper:
@@ -3104,6 +3210,515 @@ class FlopLedger:
         self.train_fwd_flops_total = float(ck["train_fwd_flops_total"]) if "train_fwd_flops_total" in ck else float(fallback_train_rows) * self.fwd_flops
 
 
+def _extract_intra_tensors(
+    b: dict,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+    """Extract valid non-zero-weight intra-tree rows on `device`, or None when empty."""
+    if "valid_intra_idx" in b:
+        k_valid = int(len(b["valid_intra_idx"]))
+        if k_valid == 0:
+            return None
+        return (
+            _to_device(b["_intra_tokens"], device),
+            _to_device(b["_intra_masks"], device),
+            _to_device(b["_intra_pi_tgt"], device),
+            _to_device(b["_intra_w"], device),
+            k_valid,
+        )
+    iw_raw = b["intra_w"]
+    if isinstance(iw_raw, np.ndarray):
+        valid_idx = np.flatnonzero(iw_raw > 0.0)
+        k_valid = int(len(valid_idx))
+        if k_valid == 0:
+            return None
+        return (
+            torch.from_numpy(np.ascontiguousarray(b["intra_tokens"][valid_idx])).to(device),
+            torch.from_numpy(np.ascontiguousarray(b["intra_masks"][valid_idx])).to(device),
+            torch.from_numpy(np.ascontiguousarray(b["intra_pi_tgt"][valid_idx])).to(device),
+            torch.from_numpy(np.ascontiguousarray(iw_raw[valid_idx])).to(device),
+            k_valid,
+        )
+    iw_t = _to_device(iw_raw, device)
+    valid_i = iw_t > 0.0
+    if not bool(valid_i.any().item()):
+        return None
+    itok_b = _to_device(b["intra_tokens"], device)[valid_i]
+    imsk_b = _to_device(b["intra_masks"], device)[valid_i]
+    ipi_b = _to_device(b["intra_pi_tgt"], device)[valid_i]
+    iw_valid = iw_t[valid_i]
+    return itok_b, imsk_b, ipi_b, iw_valid, int(itok_b.shape[0])
+
+
+def _resolve_sub_half_weights(
+    b: dict,
+    fold_split: int,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, np.ndarray | torch.Tensor | None]:
+    """Resolve precomputed FP32 `sub_half_w` on `device` or raw GPU `sub_half` fallback."""
+    if "_sub_half_w" in b:
+        sh_w_raw = b["_sub_half_w"]
+        return (_to_device(sh_w_raw, device) if sh_w_raw is not None else None), None
+    sh_raw = b.get("sub_half")
+    if isinstance(sh_raw, np.ndarray):
+        w_np = _build_sub_half_weights_np(sh_raw, fold_split)
+        return (torch.from_numpy(w_np).to(device) if w_np is not None else None), None
+    if isinstance(sh_raw, torch.Tensor) and sh_raw.device.type == "cpu":
+        w_np = _build_sub_half_weights_np(sh_raw.detach().numpy(), fold_split)
+        return (torch.from_numpy(w_np).to(device) if w_np is not None else None), None
+    return None, sh_raw
+
+
+class _CompiledTrainSuite:
+    """Compiled training callables (`mode='default'`) for stem+trunk, root/intra heads, and private field head."""
+
+    def __init__(self, model: BoardTransformer, cfg: PBBVWConfig, *, need_field_logits: bool) -> None:
+        self.model = model
+        self.cfg = cfg
+        self.need_field_logits = bool(need_field_logits)
+
+        def _trunk_iface(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h, h_z = model.forward_v2_trunk(tokens, return_interface=True, use_outer_compile=False)
+            assert h_z is not None
+            return h, h_z.detach().float()
+
+        def _trunk_plain(tokens: torch.Tensor) -> torch.Tensor:
+            h, _ = model.forward_v2_trunk(tokens, return_interface=False, use_outer_compile=False)
+            return h
+
+        def _root_heads_loss(
+            h_root: torch.Tensor,
+            msk_b: torch.Tensor,
+            pi_b: torch.Tensor,
+            v_b: torch.Tensor,
+            draw_b: torch.Tensor | None,
+            has_pi_b: torch.Tensor,
+            tau_t: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            out = model.forward_train_heads(
+                h_root,
+                msk_b,
+                tau=tau_t,
+                policy_only=False,
+                need_field_logits=self.need_field_logits,
+            )
+            if cfg.value_bins == 3 and "v_logits" in out:
+                v_loss = wdl_value_loss(out["v_logits"], v_b, draw_prob=draw_b)
+            elif cfg.value_bins > 0 and "v_logits" in out:
+                v_loss = hl_gauss_loss(out["v_logits"], v_b)
+            else:
+                v_loss = F.huber_loss(out["v"], v_b, delta=cfg.huber_delta)
+            ce_pi = -(pi_b * out["log_pi"].masked_fill(~msk_b, 0.0)).sum(dim=-1)
+            valid_f = has_pi_b.to(torch.float32)
+            n_valid = valid_f.sum()
+            pi_loss = torch.where(
+                n_valid > 0.0,
+                torch.where(has_pi_b, ce_pi, ce_pi.new_zeros(())).sum() / n_valid.clamp_min(1.0),
+                v_loss.new_zeros(()),
+            )
+            main_loss = cfg.value_loss_weight * v_loss + pi_loss
+            return main_loss, v_loss.detach().float(), pi_loss.detach().float(), out.get("field_logits")
+
+        def _intra_heads_loss(
+            h_intra: torch.Tensor,
+            imsk_b: torch.Tensor,
+            ipi_b: torch.Tensor,
+            iw_valid: torch.Tensor,
+            inv_root_bsz_t: torch.Tensor,
+            tau_t: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_i = model.forward_train_heads(h_intra, imsk_b, tau=tau_t, policy_only=True)
+            ce_i = -(ipi_b * out_i["log_pi"].masked_fill(~imsk_b, 0.0)).sum(dim=-1)
+            intra_loss = (iw_valid * ce_i).sum() * inv_root_bsz_t
+            return intra_loss, intra_loss.detach().float()
+
+        self.trunk_iface = torch.compile(_trunk_iface, mode="default")
+        self.trunk_plain = torch.compile(_trunk_plain, mode="default")
+        self.root_heads = torch.compile(_root_heads_loss, mode="default")
+        self.intra_heads = torch.compile(_intra_heads_loss, mode="default")
+        self.priv_field = torch.compile(_private_field_forward_and_grad, mode="default")
+
+
+class _FullStepCUDAGraphRunner:
+    """Full-step hardware CUDA Graph runner (`forward + heads + hook + backward + grad_clip`)."""
+
+    def __init__(
+        self,
+        *,
+        suite: _CompiledTrainSuite,
+        model: BoardTransformer,
+        cfg: PBBVWConfig,
+        device: torch.device,
+        amp_dtype: torch.dtype,
+        is_iface_mode: bool,
+        use_field: bool,
+        non_field_params: list[torch.Tensor],
+        field_head_params: list[torch.Tensor],
+        iface_tracker: InterfaceGradTracker,
+    ) -> None:
+        self.suite = suite
+        self.model = model
+        self.cfg = cfg
+        self.device = device
+        self.amp_dtype = amp_dtype
+        self.is_iface_mode = is_iface_mode
+        self.use_field = use_field
+        self.non_field_params = non_field_params
+        self.field_head_params = field_head_params
+        self.iface_tracker = iface_tracker
+        self.trainable_params = [p for p in model.parameters() if p.requires_grad]
+        self._active_pairs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._grad_buffers: list[torch.Tensor] = []
+        self._pool = torch.cuda.graph_pool_handle()
+        self._cap_stream = torch.cuda.Stream(device=device)
+        self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._buf_shape: tuple[int, int, int] | None = None
+
+        d = int(model.d_model)
+        # Single 12-float scalar upload buffer: [tau, fld_w, fold_split, folds_ok, has_shw, has_prev_dirs,
+        # ema_cos, has_ema_cos, ema_null, has_ema_null, ema_hd, has_ema_hd]
+        self._cpu_scalars = torch.zeros((12,), dtype=torch.float32).pin_memory()
+        self._s_scalars = torch.zeros((12,), dtype=torch.float32, device=device)
+        self._s_prev_ua1 = torch.zeros((d,), dtype=torch.float32, device=device)
+        self._s_prev_ua2 = torch.zeros((d,), dtype=torch.float32, device=device)
+
+    @staticmethod
+    def _copy_into(dst: torch.Tensor, src_raw: np.ndarray | torch.Tensor) -> None:
+        if isinstance(src_raw, np.ndarray):
+            dst.copy_(torch.from_numpy(np.ascontiguousarray(src_raw)))
+        elif src_raw.device == dst.device:
+            dst.copy_(src_raw)
+        else:
+            dst.copy_(src_raw, non_blocking=(dst.is_cuda and src_raw.is_pinned()))
+
+    @staticmethod
+    def _select_intra_bucket(root_bsz: int, k_valid: int) -> int:
+        if k_valid <= 0:
+            return 0
+        mid = min(root_bsz, max(64, ((3 * root_bsz // 4 + 63) // 64) * 64))
+        return mid if k_valid <= mid else root_bsz
+
+    def ensure_grad_buffers(self) -> None:
+        if self._active_pairs is not None:
+            for p, gbuf in self._active_pairs:
+                if p.grad is not gbuf:
+                    p.grad = gbuf
+
+    def zero_grad_buffers(self) -> None:
+        self.ensure_grad_buffers()
+        if self._grad_buffers:
+            torch._foreach_zero_(self._grad_buffers)
+
+    def _init_static_bufs(self, root_bsz: int, n_cells: int, n_actions: int) -> None:
+        dev = self.device
+        d = int(self.model.d_model)
+        self._s_tok = torch.zeros((root_bsz, n_cells), dtype=torch.long, device=dev)
+        self._s_msk = torch.ones((root_bsz, n_actions), dtype=torch.bool, device=dev)
+        self._s_pi = torch.zeros((root_bsz, n_actions), dtype=torch.float32, device=dev)
+        self._s_has_pi = torch.ones((root_bsz,), dtype=torch.bool, device=dev)
+        self._s_v = torch.zeros((root_bsz,), dtype=torch.float32, device=dev)
+        self._s_draw = torch.zeros((root_bsz,), dtype=torch.float32, device=dev) if self.cfg.value_bins == 3 else None
+        self._s_fld = torch.zeros((root_bsz, n_cells), dtype=torch.long, device=dev) if self.use_field else None
+        self._s_shw = torch.zeros((root_bsz,), dtype=torch.float32, device=dev)
+        self._s_row_idx = torch.arange(root_bsz, dtype=torch.float32, device=dev).unsqueeze(1)
+        self._s_inv_root_bsz = torch.full((), 1.0 / float(root_bsz), dtype=torch.float32, device=dev)
+        self._s_itok = torch.zeros((root_bsz, n_cells), dtype=torch.long, device=dev)
+        self._s_imsk = torch.ones((root_bsz, n_actions), dtype=torch.bool, device=dev)
+        self._s_ipi = torch.zeros((root_bsz, n_actions), dtype=torch.float32, device=dev)
+        self._s_iw = torch.zeros((root_bsz,), dtype=torch.float32, device=dev)
+        packed_len = (19 if self.use_field else 7) if self.is_iface_mode else 6
+        self._out_packed = torch.zeros((packed_len,), dtype=torch.float32, device=dev)
+        self._out_ua1 = torch.zeros((d,), dtype=torch.float32, device=dev) if (self.is_iface_mode and self.use_field) else None
+        self._out_ua2 = torch.zeros((d,), dtype=torch.float32, device=dev) if (self.is_iface_mode and self.use_field) else None
+        self._buf_shape = (root_bsz, n_cells, n_actions)
+
+    def _run_body(self, root_bsz: int, intra_bucket: int, *, zero_grads: bool) -> None:
+        dev = self.device
+        if zero_grads and self._grad_buffers:
+            torch._foreach_zero_(self._grad_buffers)
+        dh: dict[str, Any] = {}
+        hook_handle = None
+        fld_loss_priv: torch.Tensor | None = None
+        tau_t = self._s_scalars[0]
+        with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+            if self.is_iface_mode:
+                h_root, h_z_det = self.suite.trunk_iface(self._s_tok)
+            else:
+                h_root = self.suite.trunk_plain(self._s_tok)
+                h_z_det = None
+            main_loss, v_loss_t, pi_loss_t, fld_logits = self.suite.root_heads(
+                h_root, self._s_msk, self._s_pi, self._s_v, self._s_draw, self._s_has_pi, tau_t,
+            )
+        loss = main_loss
+        if self.use_field:
+            assert self._s_fld is not None
+            if self.is_iface_mode:
+                fld_loss_priv, f_cells = self.suite.priv_field(
+                    h_root[:, 1:, :], self._s_fld, self.model.field_head,
+                )
+                fold1_mask = self._s_row_idx < self._s_scalars[2]
+                folds_valid_t = self._s_scalars[3] > 0.5
+                has_shw_t = self._s_scalars[4] > 0.5
+                has_prev_dirs_t = self._s_scalars[5] > 0.5
+                ema_bufs = {
+                    "cos": (self._s_scalars[6], self._s_scalars[7] > 0.5),
+                    "null_cos": (self._s_scalars[8], self._s_scalars[9] > 0.5),
+                    "null_cos_hd": (self._s_scalars[10], self._s_scalars[11] > 0.5),
+                }
+                hook_handle = h_root.register_hook(
+                    _make_interface_grad_hook(
+                        f_cells=f_cells,
+                        h_z_det=h_z_det,
+                        fold_split=0,
+                        folds_disjoint=True,
+                        balance_mode=self.cfg.field_balance_mode,
+                        fixed_rho=float(self.cfg.field_grad_target),
+                        metrics_out={},
+                        sub_half_w=self._s_shw,
+                        ema_beta=float(self.cfg.field_balance_ema),
+                        deferred_out=dh,
+                        prev_fold_dirs_bufs=(self._s_prev_ua1, self._s_prev_ua2, has_prev_dirs_t),
+                        ema_state_bufs=ema_bufs,
+                        fold_mask_bufs=(fold1_mask, folds_valid_t, has_shw_t),
+                    )
+                )
+            else:
+                assert fld_logits is not None
+                ce_f = F.cross_entropy(
+                    fld_logits.reshape(-1, 3), self._s_fld.reshape(-1), reduction="none",
+                ).reshape(root_bsz, -1)
+                fld_loss = ce_f.sum(dim=-1).mean() if self.cfg.field_reduction == "sum" else ce_f.mean()
+                loss = loss + self._s_scalars[1] * fld_loss
+
+        root_loss_t = loss.detach().float()
+        priv_t = fld_loss_priv.detach().float() if (self.is_iface_mode and fld_loss_priv is not None) else root_loss_t.new_zeros(())
+        bwd_loss = (loss + fld_loss_priv) if fld_loss_priv is not None else loss
+        try:
+            bwd_loss.backward()
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+        del h_root, h_z_det
+
+        if intra_bucket > 0:
+            with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+                h_intra = self.suite.trunk_plain(self._s_itok[:intra_bucket])
+                intra_loss, intra_t = self.suite.intra_heads(
+                    h_intra,
+                    self._s_imsk[:intra_bucket],
+                    self._s_ipi[:intra_bucket],
+                    self._s_iw[:intra_bucket],
+                    self._s_inv_root_bsz,
+                    tau_t,
+                )
+            intra_loss.backward()
+            del h_intra
+        else:
+            intra_t = root_loss_t.new_zeros(())
+
+        if self.is_iface_mode:
+            norm_nf = torch.nn.utils.clip_grad_norm_(self.non_field_params, 1.0, foreach=True)
+            norm_f = torch.nn.utils.clip_grad_norm_(self.field_head_params, 1.0, foreach=True)
+            base_vec = torch.stack((
+                root_loss_t, pi_loss_t, v_loss_t, intra_t, priv_t,
+                norm_nf.detach().to(device=dev, dtype=torch.float32),
+                norm_f.detach().to(device=dev, dtype=torch.float32),
+            ))
+            packed_hook_t = dh.get("packed_hook")
+            packed_out = (
+                torch.cat((base_vec, packed_hook_t.to(device=dev, dtype=torch.float32)), dim=0)
+                if packed_hook_t is not None
+                else base_vec
+            )
+            self._out_packed.copy_(packed_out)
+            if self._out_ua1 is not None and self._out_ua2 is not None:
+                c1, c2 = dh.get("cand_u_a1"), dh.get("cand_u_a2")
+                if c1 is not None and c2 is not None:
+                    self._out_ua1.copy_(c1)
+                    self._out_ua2.copy_(c2)
+            return
+
+        norm_all = torch.nn.utils.clip_grad_norm_(self.trainable_params, 1.0, foreach=True)
+        self._out_packed.copy_(torch.stack((
+            root_loss_t, pi_loss_t, v_loss_t, intra_t, priv_t,
+            norm_all.detach().to(device=dev, dtype=torch.float32),
+        )))
+
+    def _capture_graph(self, root_bsz: int, intra_bucket: int) -> torch.cuda.CUDAGraph:
+        cur_stream = torch.cuda.current_stream(self.device)
+        self._cap_stream.wait_stream(cur_stream)
+        try:
+            with torch.cuda.stream(self._cap_stream):
+                if self._active_pairs is None:
+                    self.model.zero_grad(set_to_none=True)
+                    self._run_body(root_bsz, intra_bucket, zero_grads=False)
+                    cur_stream.wait_stream(self._cap_stream)
+                    self._active_pairs = [(p, p.grad) for p in self.trainable_params if p.grad is not None]
+                    self._grad_buffers = [g for _, g in self._active_pairs]
+                    self._cap_stream.wait_stream(cur_stream)
+                else:
+                    self.ensure_grad_buffers()
+                for _ in range(3):
+                    self._run_body(root_bsz, intra_bucket, zero_grads=True)
+            cur_stream.wait_stream(self._cap_stream)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self._pool, stream=self._cap_stream):
+                self._run_body(root_bsz, intra_bucket, zero_grads=True)
+        finally:
+            cur_stream.wait_stream(self._cap_stream)
+        self._graphs[intra_bucket] = g
+        return g
+
+    def try_run_step(
+        self,
+        b: dict,
+        tau_m: float,
+        field_weight_val: float,
+        hook_metrics: dict[str, float],
+        pending_ema: dict[str, float],
+        pending_fold_dirs: dict[str, torch.Tensor],
+    ) -> tuple[float, float, float, float, float | None, bool, float, int, int] | None:
+        tok_raw = b["tokens"]
+        root_bsz, n_cells = int(tok_raw.shape[0]), int(tok_raw.shape[1])
+        expected_bsz = int(self.cfg.node_batch_size + self.cfg.td_batch_size)
+        if root_bsz <= 0 or root_bsz != expected_bsz:
+            return None
+        n_has_pi = int(b["n_has_pi"]) if "n_has_pi" in b else _count_true_cpu(b["has_pi"])
+        if n_has_pi <= 0:
+            return None
+
+        fold_split = int(b.get("fold_split", 0))
+        folds_disjoint = bool(b.get("folds_disjoint", False))
+        shw_src: np.ndarray | torch.Tensor | None = None
+        if self.use_field and self.is_iface_mode:
+            if "_sub_half_w" in b:
+                shw_src = b["_sub_half_w"]
+            else:
+                sh_raw = b.get("sub_half")
+                if isinstance(sh_raw, np.ndarray):
+                    shw_src = _build_sub_half_weights_np(sh_raw, fold_split)
+                elif isinstance(sh_raw, torch.Tensor) and sh_raw.device.type == "cpu":
+                    shw_src = _build_sub_half_weights_np(sh_raw.detach().numpy(), fold_split)
+                elif sh_raw is not None:
+                    return None
+
+        itok_src = imsk_src = ipi_src = iw_src = None
+        k_valid = 0
+        if self.cfg.intra_tree_policy:
+            if "valid_intra_idx" in b:
+                k_valid = int(len(b["valid_intra_idx"]))
+                if k_valid > 0:
+                    itok_src, imsk_src, ipi_src, iw_src = (
+                        b["_intra_tokens"], b["_intra_masks"], b["_intra_pi_tgt"], b["_intra_w"],
+                    )
+            elif "intra_w" in b:
+                extracted = _extract_intra_tensors(b, self.device)
+                if extracted is not None:
+                    itok_src, imsk_src, ipi_src, iw_src, k_valid = extracted
+        if k_valid > root_bsz:
+            return None
+        intra_bucket = self._select_intra_bucket(root_bsz, k_valid)
+
+        msk_raw = b["masks"]
+        n_actions = int(msk_raw.shape[1])
+        if self._buf_shape != (root_bsz, n_cells, n_actions):
+            self._graphs.clear()
+            self._init_static_bufs(root_bsz, n_cells, n_actions)
+
+        self._copy_into(self._s_tok, tok_raw)
+        self._copy_into(self._s_msk, msk_raw)
+        self._copy_into(self._s_pi, b["pi_tgt"])
+        self._copy_into(self._s_has_pi, b["has_pi"])
+        self._copy_into(self._s_v, b["v_tgt"])
+        if self._s_draw is not None:
+            self._copy_into(self._s_draw, b["draw_prob"])
+        if self._s_fld is not None:
+            self._copy_into(self._s_fld, b["field_tgt"])
+        has_shw = bool(shw_src is not None and int(shw_src.shape[0]) == root_bsz)
+        if has_shw and shw_src is not None:
+            self._copy_into(self._s_shw, shw_src)
+        else:
+            self._s_shw.zero_()
+
+        if intra_bucket > 0 and itok_src is not None:
+            assert imsk_src is not None and ipi_src is not None and iw_src is not None
+            self._copy_into(self._s_itok[:k_valid], itok_src)
+            self._copy_into(self._s_imsk[:k_valid], imsk_src)
+            self._copy_into(self._s_ipi[:k_valid], ipi_src)
+            self._copy_into(self._s_iw[:k_valid], iw_src)
+            if k_valid < intra_bucket:
+                pad_n = intra_bucket - k_valid
+                self._s_itok[k_valid:intra_bucket].copy_(self._s_itok[:1].expand(pad_n, -1))
+                self._s_imsk[k_valid:intra_bucket].copy_(self._s_imsk[:1].expand(pad_n, -1))
+                self._s_ipi[k_valid:intra_bucket].zero_()
+                self._s_iw[k_valid:intra_bucket].zero_()
+
+        folds_ok = bool(folds_disjoint and (0 < fold_split < root_bsz))
+        pdirs = self.iface_tracker.prev_fold_dirs
+        has_prev_dirs = bool("u_a1" in pdirs and "u_a2" in pdirs)
+        if has_prev_dirs:
+            self._s_prev_ua1.copy_(pdirs["u_a1"])
+            self._s_prev_ua2.copy_(pdirs["u_a2"])
+        ema = self.iface_tracker.ema_state
+        cs = self._cpu_scalars.numpy()
+        cs[0] = float(tau_m)
+        cs[1] = float(field_weight_val)
+        cs[2] = float(fold_split) if folds_ok else 0.0
+        cs[3] = 1.0 if folds_ok else 0.0
+        cs[4] = 1.0 if has_shw else 0.0
+        cs[5] = 1.0 if has_prev_dirs else 0.0
+        cs[6] = float(ema.get("cos", 0.0))
+        cs[7] = 1.0 if "cos" in ema else 0.0
+        cs[8] = float(ema.get("null_cos", 0.0))
+        cs[9] = 1.0 if "null_cos" in ema else 0.0
+        cs[10] = float(ema.get("null_cos_hd", 0.0))
+        cs[11] = 1.0 if "null_cos_hd" in ema else 0.0
+        self._s_scalars.copy_(self._cpu_scalars, non_blocking=True)
+        self.ensure_grad_buffers()
+
+        g = self._graphs.get(intra_bucket)
+        if g is None:
+            g = self._capture_graph(root_bsz, intra_bucket)
+
+        count_inference(root_bsz)
+        if intra_bucket > 0:
+            count_inference(intra_bucket)
+        g.replay()
+
+        packed_vals = self._out_packed.cpu().tolist()
+        if self.is_iface_mode:
+            root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, priv_ce_raw, nf_val, f_val = packed_vals[:7]
+            if len(packed_vals) > 7:
+                _unpack_interface_hook_state(
+                    packed_vals[7:],
+                    balance_mode=self.cfg.field_balance_mode,
+                    metrics_out=hook_metrics,
+                    pending_ema_out=pending_ema,
+                    pending_fold_dirs_out=pending_fold_dirs,
+                    cand_u_a1=self._out_ua1,
+                    cand_u_a2=self._out_ua2,
+                )
+            grads_finite = bool(math.isfinite(nf_val) and math.isfinite(f_val))
+            grad_norm_val = math.hypot(nf_val, f_val)
+            priv_ce_val = float(priv_ce_raw) if self.use_field else None
+        else:
+            root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, _, norm_val = packed_vals[:6]
+            grads_finite = bool(math.isfinite(norm_val))
+            grad_norm_val = float(norm_val)
+            priv_ce_val = None
+        return (
+            float(root_loss_val),
+            float(pi_loss_val),
+            float(v_loss_val),
+            float(intra_loss_val),
+            priv_ce_val,
+            grads_finite,
+            grad_norm_val,
+            root_bsz,
+            k_valid,
+        )
+
+
 class _GumbelStepRunner:
     """Executes one split-backward root+intra step and isolated gradient-ratio diagnostics."""
 
@@ -3152,6 +3767,40 @@ class _GumbelStepRunner:
         self.last_value_loss: float = 0.0
         self.last_grad_norm = None
 
+        self._tf32_capable = False
+        self._compiled_suite: _CompiledTrainSuite | None = None
+        self._can_cudagraph = False
+        self._cg_runner: _FullStepCUDAGraphRunner | None = None
+        self._cg_disabled = False
+        if device.type == "cuda":
+            try:
+                major, _ = torch.cuda.get_device_capability(device)
+                self._tf32_capable = int(major) >= 8
+                total_mem = int(torch.cuda.get_device_properties(device).total_memory)
+            except Exception:
+                major, total_mem = 0, 0
+            can_full_compile = (
+                bool(cfg.compile_train)
+                and int(major) >= 7
+                and hasattr(torch, "compile")
+                and model.is_v2_arch
+                and cfg.arch not in _LOOP_ARCHS
+                and not model.use_grad_checkpoint
+                and model.cond_mode not in ("manual_8bucket", "sc_clora")
+                and not cfg.use_ews_flow
+                and not cfg.enable_aux_heads
+            )
+            if can_full_compile:
+                need_fld_logits = bool(use_field and not is_iface_mode)
+                self._compiled_suite = _CompiledTrainSuite(model, cfg, need_field_logits=need_fld_logits)
+                self._can_cudagraph = bool(
+                    int(major) >= 8
+                    and total_mem >= 20 * (1024 ** 3)
+                    and not use_scaler
+                    and amp_dtype in (torch.float16, torch.bfloat16)
+                    and not (use_field and not is_iface_mode and cfg.field_balance_mode == "grad_norm")
+                )
+
     def _backward_root(
         self,
         b: dict,
@@ -3166,42 +3815,85 @@ class _GumbelStepRunner:
         msk_b = _to_device(b["masks"], self.device)
         has_pi_b = _to_device(b["has_pi"], self.device)
         root_bsz = int(tok_b.shape[0])
+        n_has_pi_root = int(b["n_has_pi"]) if "n_has_pi" in b else _count_true_cpu(b["has_pi"])
 
-        out_b = _forward_model(
-            self.model, tok_b, msk_b, tau=tau_m, amp_dtype=self.amp_dtype,
-            return_interface=self.is_iface_mode, n_iters=step_n_iters,
-        )
-        main_loss, v_loss, pi_loss, has_any_pi = compute_root_losses(
-            out_b, b, self.cfg, self.device, msk_b=msk_b, has_pi_b=has_pi_b,
-        )
+        suite = self._compiled_suite if not self.model.use_grad_checkpoint else None
+        if suite is not None and step_n_iters is None and n_has_pi_root > 0:
+            count_inference(root_bsz)
+            pi_b = _to_device(b["pi_tgt"], self.device)
+            v_b = _to_device(b["v_tgt"], self.device)
+            draw_b = _to_device(b["draw_prob"], self.device) if self.cfg.value_bins == 3 else None
+            tau_t = torch.full((), float(tau_m), device=self.device, dtype=torch.float32)
+            ac_ctx = (
+                torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype)
+                if self.amp_dtype in (torch.float16, torch.bfloat16)
+                else contextlib.nullcontext()
+            )
+            with ac_ctx:
+                if self.is_iface_mode:
+                    h_root, h_z_det = suite.trunk_iface(tok_b)
+                else:
+                    h_root = suite.trunk_plain(tok_b)
+                    h_z_det = None
+                main_loss, v_loss, pi_loss, fld_logits = suite.root_heads(
+                    h_root, msk_b, pi_b, v_b, draw_b, has_pi_b, tau_t,
+                )
+            out_b: dict[str, Any] = {"h": h_root}
+            if h_z_det is not None:
+                out_b["h_z"] = h_z_det
+            if fld_logits is not None:
+                out_b["field_logits"] = fld_logits
+            has_any_pi = True
+        elif (
+            self.model.is_v2_arch
+            and self.model.cond_mode not in ("manual_8bucket", "sc_clora")
+        ):
+            count_inference(root_bsz)
+            need_fld = bool(self.use_field and not self.is_iface_mode)
+            need_wk = bool(self.cfg.use_ews_flow and self.cfg.ews_weight > 0.0)
+            need_ax = bool(self.cfg.enable_aux_heads)
+            ac_ctx = (
+                torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype)
+                if self.amp_dtype in (torch.float16, torch.bfloat16)
+                else contextlib.nullcontext()
+            )
+            with ac_ctx:
+                h_root, h_z = self.model.forward_v2_trunk(
+                    tok_b, return_interface=self.is_iface_mode, n_iters=step_n_iters, use_outer_compile=True,
+                )
+                out_b = self.model.forward_train_heads(
+                    h_root, msk_b, tau=tau_m, policy_only=False,
+                    need_field_logits=need_fld, need_work=need_wk, need_aux=need_ax,
+                )
+            if self.is_iface_mode:
+                out_b["h"] = h_root
+                if h_z is not None:
+                    out_b["h_z"] = h_z
+            main_loss, v_loss, pi_loss, has_any_pi = compute_root_losses(
+                out_b, b, self.cfg, self.device, msk_b=msk_b, has_pi_b=has_pi_b,
+            )
+        else:
+            out_b = _forward_model(
+                self.model, tok_b, msk_b, tau=tau_m, amp_dtype=self.amp_dtype,
+                return_interface=self.is_iface_mode, n_iters=step_n_iters,
+            )
+            main_loss, v_loss, pi_loss, has_any_pi = compute_root_losses(
+                out_b, b, self.cfg, self.device, msk_b=msk_b, has_pi_b=has_pi_b,
+            )
         loss = main_loss
         fld_loss_priv: torch.Tensor | None = None
         hook_handle = None
         if self.use_field:
             fld_b = _to_device(b["field_tgt"], self.device)
             if self.is_iface_mode:
-                fld_loss_priv, f_cells = _private_field_forward_and_grad(
-                    out_b["h"][:, 1:, :], fld_b, self.model.field_head,
-                )
-                fold_split = int(b.get("fold_split", 0))
-                sub_half_w_dev: torch.Tensor | None = None
-                sub_half_pass: np.ndarray | torch.Tensor | None = None
-                if "_sub_half_w" in b:
-                    sh_w_raw = b["_sub_half_w"]
-                    if sh_w_raw is not None:
-                        sub_half_w_dev = _to_device(sh_w_raw, self.device)
+                if suite is not None and step_n_iters is None:
+                    fld_loss_priv, f_cells = suite.priv_field(out_b["h"][:, 1:, :], fld_b, self.model.field_head)
                 else:
-                    sh_raw = b.get("sub_half")
-                    if isinstance(sh_raw, np.ndarray):
-                        w_np = _build_sub_half_weights_np(sh_raw, fold_split)
-                        if w_np is not None:
-                            sub_half_w_dev = torch.from_numpy(w_np).to(self.device)
-                    elif isinstance(sh_raw, torch.Tensor) and sh_raw.device.type == "cpu":
-                        w_np = _build_sub_half_weights_np(sh_raw.detach().numpy(), fold_split)
-                        if w_np is not None:
-                            sub_half_w_dev = torch.from_numpy(w_np).to(self.device)
-                    else:
-                        sub_half_pass = sh_raw
+                    fld_loss_priv, f_cells = _private_field_forward_and_grad(
+                        out_b["h"][:, 1:, :], fld_b, self.model.field_head,
+                    )
+                fold_split = int(b.get("fold_split", 0))
+                sub_half_w_dev, sub_half_pass = _resolve_sub_half_weights(b, fold_split, self.device)
                 hook_handle = out_b["h"].register_hook(
                     _make_interface_grad_hook(
                         f_cells=f_cells,
@@ -3308,37 +4000,14 @@ class _GumbelStepRunner:
     ) -> tuple[torch.Tensor | None, int]:
         if not (self.cfg.intra_tree_policy and ("valid_intra_idx" in b or "intra_w" in b)):
             return None, 0
-        if "valid_intra_idx" in b:
-            k_valid = int(len(b["valid_intra_idx"]))
-            if k_valid == 0:
-                return None, 0
-            itok_b = _to_device(b["_intra_tokens"], self.device)
-            imsk_b = _to_device(b["_intra_masks"], self.device)
-            ipi_b = _to_device(b["_intra_pi_tgt"], self.device)
-            iw_valid = _to_device(b["_intra_w"], self.device)
-        else:
-            iw_raw = b["intra_w"]
-            if isinstance(iw_raw, np.ndarray):
-                valid_idx = np.flatnonzero(iw_raw > 0.0)
-                k_valid = int(len(valid_idx))
-                if k_valid == 0:
-                    return None, 0
-                itok_b = torch.from_numpy(np.ascontiguousarray(b["intra_tokens"][valid_idx])).to(self.device)
-                imsk_b = torch.from_numpy(np.ascontiguousarray(b["intra_masks"][valid_idx])).to(self.device)
-                ipi_b = torch.from_numpy(np.ascontiguousarray(b["intra_pi_tgt"][valid_idx])).to(self.device)
-                iw_valid = torch.from_numpy(np.ascontiguousarray(iw_raw[valid_idx])).to(self.device)
-            else:
-                iw_t = _to_device(iw_raw, self.device)
-                valid_i = iw_t > 0.0
-                if not bool(valid_i.any().item()):
-                    return None, 0
-                itok_b = _to_device(b["intra_tokens"], self.device)[valid_i]
-                imsk_b = _to_device(b["intra_masks"], self.device)[valid_i]
-                ipi_b = _to_device(b["intra_pi_tgt"], self.device)[valid_i]
-                iw_valid = iw_t[valid_i]
-                k_valid = int(itok_b.shape[0])
+        extracted = _extract_intra_tensors(b, self.device)
+        if extracted is None:
+            return None, 0
+        itok_b, imsk_b, ipi_b, iw_valid, k_valid = extracted
 
-        if getattr(self.model, "_compiled_train_outer", None) is not None and 0 < k_valid < root_bsz:
+        suite = self._compiled_suite if not self.model.use_grad_checkpoint else None
+        has_compiled_outer = getattr(self.model, "_compiled_train_outer", None) is not None
+        if (suite is not None or has_compiled_outer) and 0 < k_valid < root_bsz:
             bucket_size = min(root_bsz, ((k_valid + 63) // 64) * 64)
             pad = bucket_size - k_valid
             if pad > 0:
@@ -3347,10 +4016,43 @@ class _GumbelStepRunner:
                 ipi_b = torch.cat((ipi_b, ipi_b.new_zeros((pad, ipi_b.shape[1]))), dim=0)
                 iw_valid = torch.cat((iw_valid, iw_valid.new_zeros((pad,))), dim=0)
 
-        out_i = _forward_model(self.model, itok_b, imsk_b, tau=tau_m, amp_dtype=self.amp_dtype, n_iters=intra_n_iters)
-        ce_i = -(ipi_b * out_i["log_pi"].masked_fill(~imsk_b, 0.0)).sum(dim=-1)
-        intra_loss = (iw_valid * ce_i).sum() / float(root_bsz)
-        intra_loss_t = intra_loss.detach().float()
+        if suite is not None and intra_n_iters is None:
+            count_inference(itok_b.shape[0])
+            tau_t = torch.full((), float(tau_m), device=self.device, dtype=torch.float32)
+            inv_root_t = torch.full((), 1.0 / float(root_bsz), device=self.device, dtype=torch.float32)
+            ac_ctx = (
+                torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype)
+                if self.amp_dtype in (torch.float16, torch.bfloat16)
+                else contextlib.nullcontext()
+            )
+            with ac_ctx:
+                h_intra = suite.trunk_plain(itok_b)
+                intra_loss, intra_loss_t = suite.intra_heads(
+                    h_intra, imsk_b, ipi_b, iw_valid, inv_root_t, tau_t,
+                )
+        elif (
+            self.model.is_v2_arch
+            and self.model.cond_mode not in ("manual_8bucket", "sc_clora")
+        ):
+            count_inference(itok_b.shape[0])
+            ac_ctx = (
+                torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype)
+                if self.amp_dtype in (torch.float16, torch.bfloat16)
+                else contextlib.nullcontext()
+            )
+            with ac_ctx:
+                h_intra, _ = self.model.forward_v2_trunk(
+                    itok_b, return_interface=False, n_iters=intra_n_iters, use_outer_compile=True,
+                )
+                out_i = self.model.forward_train_heads(h_intra, imsk_b, tau=tau_m, policy_only=True)
+            ce_i = -(ipi_b * out_i["log_pi"].masked_fill(~imsk_b, 0.0)).sum(dim=-1)
+            intra_loss = (iw_valid * ce_i).sum() / float(root_bsz)
+            intra_loss_t = intra_loss.detach().float()
+        else:
+            out_i = _forward_model(self.model, itok_b, imsk_b, tau=tau_m, amp_dtype=self.amp_dtype, n_iters=intra_n_iters)
+            ce_i = -(ipi_b * out_i["log_pi"].masked_fill(~imsk_b, 0.0)).sum(dim=-1)
+            intra_loss = (iw_valid * ce_i).sum() / float(root_bsz)
+            intra_loss_t = intra_loss.detach().float()
         self.scaler.scale(intra_loss).backward()
         return intra_loss_t, k_valid
 
@@ -3363,7 +4065,35 @@ class _GumbelStepRunner:
         round_idx: int = 0,
         loop_depth_rng: np.random.Generator | None = None,
     ) -> tuple[float, int, bool]:
-        self.optimizer.zero_grad(set_to_none=True)
+        prev_tf32_m: bool | None = None
+        prev_tf32_c: bool | None = None
+        prev_matmul_prec: str | None = None
+        if self._tf32_capable:
+            prev_matmul_prec = torch.get_float32_matmul_precision()
+            prev_tf32_m = bool(torch.backends.cuda.matmul.allow_tf32)
+            prev_tf32_c = bool(torch.backends.cudnn.allow_tf32)
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        try:
+            return self._train_step_inner(
+                b, rng, tau_m, round_idx=round_idx, loop_depth_rng=loop_depth_rng,
+            )
+        finally:
+            if prev_tf32_m is not None and prev_tf32_c is not None:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32_m
+                torch.backends.cudnn.allow_tf32 = prev_tf32_c
+            if prev_matmul_prec is not None:
+                torch.set_float32_matmul_precision(prev_matmul_prec)
+
+    def _train_step_inner(
+        self,
+        b: dict,
+        rng: np.random.Generator,
+        tau_m: float,
+        *,
+        round_idx: int = 0,
+        loop_depth_rng: np.random.Generator | None = None,
+    ) -> tuple[float, int, bool]:
         step_n_iters: int | None = None
         if self.cfg.arch in _LOOP_ARCHS:
             active_depths: tuple[int, ...] = self.cfg.loop_train_iters
@@ -3384,6 +4114,91 @@ class _GumbelStepRunner:
         )
         if eff_step_iter is not None:
             self.attempted_steps_by_iters[eff_step_iter] = self.attempted_steps_by_iters.get(eff_step_iter, 0) + 1
+
+        if (
+            self._can_cudagraph
+            and not self._cg_disabled
+            and self._compiled_suite is not None
+            and not self.model.use_grad_checkpoint
+            and step_n_iters is None
+            and intra_n_iters is None
+            and _make_interface_grad_hook is _DEFAULT_MAKE_INTERFACE_GRAD_HOOK
+        ):
+            hook_metrics_cg: dict[str, float] = {}
+            pending_ema_cg: dict[str, float] = {}
+            pending_fold_dirs_cg: dict[str, torch.Tensor] = {}
+            cg_oom = False
+            cg_res = None
+            try:
+                if self._cg_runner is None:
+                    assert self.amp_dtype is not None
+                    self._cg_runner = _FullStepCUDAGraphRunner(
+                        suite=self._compiled_suite,
+                        model=self.model,
+                        cfg=self.cfg,
+                        device=self.device,
+                        amp_dtype=self.amp_dtype,
+                        is_iface_mode=self.is_iface_mode,
+                        use_field=self.use_field,
+                        non_field_params=self.non_field_params,
+                        field_head_params=self.field_head_params,
+                        iface_tracker=self.iface_tracker,
+                    )
+                cg_res = self._cg_runner.try_run_step(
+                    b,
+                    tau_m=tau_m,
+                    field_weight_val=float(self.cfg.field_weight),
+                    hook_metrics=hook_metrics_cg,
+                    pending_ema=pending_ema_cg,
+                    pending_fold_dirs=pending_fold_dirs_cg,
+                )
+            except torch.cuda.OutOfMemoryError:
+                cg_oom = True
+            if cg_oom:
+                self._cg_runner = None
+                self._cg_disabled = True
+                pending_fold_dirs_cg.clear()
+                self.optimizer.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+            if cg_res is not None:
+                (
+                    root_loss_val,
+                    pi_loss_val,
+                    v_loss_val,
+                    intra_loss_val,
+                    priv_ce_val,
+                    grads_finite,
+                    grad_norm_val,
+                    root_bsz,
+                    intra_rows,
+                ) = cg_res
+                self.train_root_rows += int(root_bsz)
+                self.train_intra_rows += int(intra_rows)
+                step_rows = int(root_bsz) + int(intra_rows)
+                self.flop_ledger.record_train_rows(root_bsz, step_n_iters)
+                if intra_rows > 0:
+                    self.flop_ledger.record_train_rows(intra_rows, intra_n_iters)
+                self.last_grad_norm = float(grad_norm_val)
+                self.last_policy_loss = float(pi_loss_val)
+                self.last_value_loss = float(v_loss_val)
+                if grads_finite:
+                    self.optimizer.step()
+                    step_ok = True
+                else:
+                    self._cg_runner.zero_grad_buffers()
+                    step_ok = False
+                if step_ok:
+                    if eff_step_iter is not None:
+                        self.train_steps_by_iters[eff_step_iter] = self.train_steps_by_iters.get(eff_step_iter, 0) + 1
+                else:
+                    self.skipped_nonfinite_steps += 1
+                if self.is_iface_mode:
+                    self.iface_tracker.record_step(
+                        hook_metrics_cg, priv_ce_val, pending_ema_cg, pending_fold_dirs_cg, step_ok,
+                    )
+                return float(root_loss_val) + float(intra_loss_val), step_rows, step_ok
+
+        self.optimizer.zero_grad(set_to_none=(self._cg_runner is None))
         balance_state = self.field_eff_weight, self.field_balance_step
         while True:
             hook_metrics = {}
@@ -3400,6 +4215,9 @@ class _GumbelStepRunner:
                 if not self.auto_grad_checkpoint or self.model.use_grad_checkpoint:
                     raise
             # Leave the exception scope to release its graph. No optimizer or statistics update has run.
+            self._cg_runner = None
+            self._cg_disabled = True
+            self._compiled_suite = None
             self.optimizer.zero_grad(set_to_none=True)
             self.field_eff_weight, self.field_balance_step = balance_state
             self.model._compiled_train_outer = None
@@ -3419,9 +4237,10 @@ class _GumbelStepRunner:
         zero_t = root_loss_t.new_zeros(())
         intra_t = intra_loss_t if intra_loss_t is not None else zero_t
         priv_t = priv_ce_t if priv_ce_t is not None else zero_t
+        use_foreach_clip = self.device.type == "cuda"
         if self.is_iface_mode:
-            norm_nf = torch.nn.utils.clip_grad_norm_(self.non_field_params, 1.0)
-            norm_f = torch.nn.utils.clip_grad_norm_(self.field_head_params, 1.0)
+            norm_nf = torch.nn.utils.clip_grad_norm_(self.non_field_params, 1.0, foreach=use_foreach_clip)
+            norm_f = torch.nn.utils.clip_grad_norm_(self.field_head_params, 1.0, foreach=use_foreach_clip)
             base_vec = torch.stack((
                 root_loss_t,
                 pi_loss_t,
@@ -3452,7 +4271,7 @@ class _GumbelStepRunner:
             grads_finite = bool(math.isfinite(nf_val) and math.isfinite(f_val))
             self.last_grad_norm = math.hypot(nf_val, f_val)
         else:
-            norm_all = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            norm_all = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, foreach=use_foreach_clip)
             packed = torch.stack((
                 root_loss_t,
                 pi_loss_t,
@@ -3546,10 +4365,11 @@ class _GumbelStepRunner:
             gi_norm = _trunk_grad_norm_scoped((piw[pvalid] * pce_i).sum() / float(root_bsz), self.trunk_params, retain_graph=False)
             return gi_norm / max(1e-12, gm_norm)
 
-        self.model.zero_grad(set_to_none=True)
+        clear_none = self._cg_runner is None
+        self.model.zero_grad(set_to_none=clear_none)
         root_bsz, gm_norm, out_fv, out_fm = _root_diag()
         out_ir = _intra_diag(root_bsz, gm_norm)
-        self.model.zero_grad(set_to_none=True)
+        self.model.zero_grad(set_to_none=clear_none)
         return out_fv, out_fm, out_ir
 
 
@@ -4066,8 +4886,14 @@ def _build_gumbel_model_and_eval(
         model.adaptive_loop_root_iters = int(cfg.adaptive_loop_root_iters)
     if cfg.adaptive_loop_leaf_iters is not None:
         model.adaptive_loop_leaf_iters = int(cfg.adaptive_loop_leaf_iters)
+    cuda_compile_ok = False
+    if device.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            cuda_compile_ok = int(torch.cuda.get_device_capability(device)[0]) >= 7
+        except Exception:
+            cuda_compile_ok = False
     compile_train_active = False
-    if cfg.compile_train and device.type == "cuda" and hasattr(torch, "compile"):
+    if cfg.compile_train and cuda_compile_ok:
         _bump_dynamo_recompile_limit(128)
         ft_cfg = getattr(getattr(torch, "_functorch", None), "config", None)
         if ft_cfg is not None and hasattr(ft_cfg, "backward_pass_autocast"):
@@ -4075,7 +4901,7 @@ def _build_gumbel_model_and_eval(
         compile_train_active = bool(model.enable_train_outer_compile(mode=cfg.compile_train_mode))
     eval_model = (
         CompiledEvalWrapper(model, mode=cfg.compile_eval_mode)
-        if (cfg.compile_eval and device.type == "cuda" and hasattr(torch, "compile"))
+        if (cfg.compile_eval and cuda_compile_ok)
         else model
     )
     return model, eval_model, compile_train_active
@@ -5235,6 +6061,7 @@ def train_gumbel_rounds(
                 for pg in optimizer.param_groups
             ]
             optimizer.load_state_dict(ck["optimizer"])
+            _sync_adamw_fused_after_load(optimizer)
             if cfg.allow_schedule_migration:
                 for pg, (tgt_betas, tgt_wd) in zip(optimizer.param_groups, target_pg_specs):
                     if cfg.optimizer == "adamw":
@@ -5248,6 +6075,7 @@ def train_gumbel_rounds(
             )
         else:
             optimizer.load_state_dict(ck["optimizer"])
+            _sync_adamw_fused_after_load(optimizer)
         if "scaler" in ck and use_scaler and isinstance(ck["scaler"], dict) and len(ck["scaler"]) > 0:
             scaler.load_state_dict(ck["scaler"])
         if rgsc_pool is not None and "rgsc_pool" in ck:
@@ -6192,7 +7020,7 @@ def train_gumbel_rounds(
         "eval_root_n_iters": getattr(model, "adaptive_loop_root_iters", None),
         "eval_leaf_n_iters": getattr(model, "adaptive_loop_leaf_iters", None),
         "fwd_flops_by_iters": {str(k): float(v) for k, v in flop_ledger.fwd_flops_by_iters.items()} if flop_ledger.fwd_flops_by_iters else None,
-        "compile_train_active": model._compiled_train_outer is not None,
+        "compile_train_active": bool(model._compiled_train_outer is not None or runner._compiled_suite is not None),
         "compile_eval_active": bool(compile_eval_active),
         "eval_wrapper_telemetry": (eval_model.telemetry_summary() if isinstance(eval_model, CompiledEvalWrapper) else None),
         **flop_ledger.state_dict(),

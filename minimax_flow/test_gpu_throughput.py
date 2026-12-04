@@ -1796,5 +1796,513 @@ class HybridMuonAdamWTests(unittest.TestCase):
             )
 
 
+class BackboneFusedKernelParityTests(unittest.TestCase):
+    def test_train_trunk_and_heads_match_full_forward_and_flops(self) -> None:
+        from minimax_flow.pb_bvw import estimate_fwd_flops_per_state
+
+        for game_name, d_model, n_heads in (
+            ("xiangqi", 64, 4),
+            ("gomoku15_multirule", 64, 4),
+            ("go9", 64, 4),
+        ):
+            with self.subTest(game=game_name):
+                torch.manual_seed(313)
+                g = GAMES[game_name]
+                pass_mode = "cls" if g.action_mode == "place_pass" else "legacy"
+                m_full = BoardTransformer(
+                    g,
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    depth=6,
+                    arch="u_dw_ray",
+                    value_bins=3,
+                    pass_token_mode=pass_mode,
+                    pos_mode="edge_dist",
+                    d_outer_override=d_model,
+                    d_inner_override=d_model // 2,
+                    n_heads_override=n_heads,
+                    ffn_hidden_override=d_model,
+                    cond_mode="sc_ada",
+                ).train()
+                for p in m_full.parameters():
+                    if p.numel() > 1 and float(p.abs().max().item()) == 0.0:
+                        p.data.normal_(0.0, 0.02)
+                m_fast = deepcopy(m_full).train()
+                m_pol = deepcopy(m_full).train()
+
+                st = g.initial_state()
+                tok = torch.from_numpy(np.repeat(g.encode_tokens(st).astype(np.int64)[None], 4, axis=0))
+                msk = torch.from_numpy(np.repeat(g.legal_mask(st)[None], 4, axis=0))
+
+                out_full = m_full(tok, msk, tau=0.8, return_interface=True)
+                loss_full = out_full["log_pi"].masked_fill(~msk, 0.0).sum() + out_full["v_logits"].sum() + out_full["field_logits"].sum()
+                loss_full.backward()
+
+                h_fast, hz_fast = m_fast.forward_v2_trunk(tok, return_interface=True)
+                out_fast = m_fast.forward_train_heads(
+                    h_fast, msk, tau=torch.tensor(0.8), policy_only=False, need_field_logits=True,
+                )
+                self.assertNotIn("A", out_fast)
+                self.assertNotIn("sigma", out_fast)
+                self.assertTrue(torch.allclose(h_fast, out_full["h"], atol=1e-5))
+                assert hz_fast is not None
+                self.assertTrue(torch.allclose(hz_fast, out_full["h_z"], atol=1e-5))
+                self.assertTrue(torch.allclose(out_fast["log_pi"], out_full["log_pi"], atol=1e-5))
+                self.assertTrue(torch.allclose(out_fast["v_logits"], out_full["v_logits"], atol=1e-5))
+                self.assertTrue(torch.allclose(out_fast["field_logits"], out_full["field_logits"], atol=1e-5))
+                loss_fast = out_fast["log_pi"].masked_fill(~msk, 0.0).sum() + out_fast["v_logits"].sum() + out_fast["field_logits"].sum()
+                loss_fast.backward()
+
+                for (nm, pf), (_, pq) in zip(m_full.named_parameters(), m_fast.named_parameters(), strict=True):
+                    if pf.grad is None:
+                        self.assertIsNone(pq.grad, msg=nm)
+                    else:
+                        assert pq.grad is not None
+                        self.assertTrue(torch.allclose(pf.grad, pq.grad, atol=1e-5), msg=nm)
+
+                # policy_only=True must leave value/field heads untouched while matching log_pi exactly.
+                h_pol, _ = m_pol.forward_v2_trunk(tok, return_interface=False)
+                out_pol = m_pol.forward_train_heads(h_pol, msk, tau=0.8, policy_only=True)
+                self.assertEqual(set(out_pol.keys()), {"log_pi"})
+                self.assertTrue(torch.allclose(out_pol["log_pi"], out_full["log_pi"], atol=1e-5))
+                out_pol["log_pi"].masked_fill(~msk, 0.0).sum().backward()
+                self.assertIsNone(m_pol.v_head.weight.grad)
+                self.assertIsNone(m_pol.field_head.weight.grad)
+
+                flops = estimate_fwd_flops_per_state(m_full, g)
+                self.assertGreater(flops, 0.0)
+
+    def test_cuda_triton_swiglu_dwconv_and_pascal_fallback(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        import torch.nn.functional as F
+        import minimax_flow.ray_scan_triton as rst
+        from minimax_flow.backbone_triton import (
+            fused_dwconv3x3_nlc_add,
+            fused_swiglu_gate,
+            triton_backbone_available,
+        )
+        from minimax_flow.los_attn_triton import triton_los_attn_available
+
+        dev = torch.device("cuda")
+        if torch.cuda.get_device_capability(dev)[0] >= 7 and rst.HAS_TRITON:
+            torch.manual_seed(42)
+            # 1. Fused SwiGLU FP32 & BF16/FP16 + B=0
+            z = torch.randn(8, 19, 128, device=dev, dtype=torch.float32, requires_grad=True)
+            dy = torch.randn(8, 19, 64, device=dev, dtype=torch.float32)
+            u_r, v_r = z.chunk(2, dim=-1)
+            y_r = F.silu(u_r) * v_r
+            y_r.backward(dy)
+            g_r = z.grad.clone()
+            z.grad = None
+            y_t = fused_swiglu_gate(z)
+            y_t.backward(dy)
+            self.assertLess(float((y_r - y_t).abs().max().item()), 1e-5)
+            self.assertLess(float((g_r - z.grad).abs().max().item()), 1e-5)
+            self.assertEqual(fused_swiglu_gate(torch.empty((0, 9, 64), device=dev)).shape, (0, 9, 32))
+
+            # 2. Fused NLC 3x3 depthwise conv + residual (including autocast FP32 weight + FP16/BF16 activations)
+            v = torch.randn(6, 23, 64, device=dev, dtype=torch.float32, requires_grad=True)
+            out0 = torch.randn(6, 23, 64, device=dev, dtype=torch.float32, requires_grad=True)
+            conv = nn.Conv2d(64, 64, 3, padding=1, groups=64, bias=False, device=dev, dtype=torch.float32)
+            dy_c = torch.randn_like(out0)
+
+            vc = v[:, 1:21, :].transpose(1, 2).contiguous().view(6, 64, 4, 5)
+            y_ref = out0 + F.pad(conv(vc).flatten(2).transpose(1, 2), (0, 0, 1, 2))
+            y_ref.backward(dy_c)
+            dv_ref, dw_ref, dout_ref = v.grad.clone(), conv.weight.grad.clone(), out0.grad.clone()
+
+            v.grad = conv.weight.grad = out0.grad = None
+            y_tri = fused_dwconv3x3_nlc_add(v, conv.weight, out0, rows=4, cols=5, cell_start=1)
+            y_tri.backward(dy_c)
+            self.assertLess(float((y_ref - y_tri).abs().max().item()), 2e-5)
+            self.assertLess(float((dv_ref - v.grad).abs().max().item()), 5e-5)
+            self.assertLess(float((dw_ref - conv.weight.grad).abs().max().item()), 5e-5)
+            self.assertTrue(torch.equal(dout_ref, out0.grad))
+
+            # Frozen weight branch (needs_w=False)
+            conv.weight.requires_grad_(False)
+            v.grad = conv.weight.grad = out0.grad = None
+            fused_dwconv3x3_nlc_add(v, conv.weight, out0, rows=4, cols=5, cell_start=1).sum().backward()
+            self.assertIsNotNone(v.grad)
+            self.assertIsNone(conv.weight.grad)
+
+        # 3. Compiled u_ray2 and u_los forward+backward (verifying custom_op register_fake contiguity metadata)
+        major_cc, _ = torch.cuda.get_device_capability(dev)
+        if major_cc >= 7 and hasattr(torch, "compile"):
+            import warnings
+            g4_c = GAMES["othello4"]
+            tok4_c = torch.zeros((2, g4_c.n_cells), dtype=torch.long, device=dev)
+            msk4_c = torch.ones((2, g4_c.n_actions), dtype=torch.bool, device=dev)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*TensorFloat32.*", category=UserWarning)
+                warnings.filterwarnings("ignore", message=".*Not enough SMs.*", category=UserWarning)
+                for arch_c in ("u_ray2", "u_los"):
+                    m_c = BoardTransformer(
+                        g4_c, d_model=32, n_heads=2, depth=2, arch=arch_c, value_bins=3,
+                        d_outer_override=32, d_inner_override=32, n_heads_override=2, ffn_hidden_override=64,
+                    ).to(dev)
+                    fn_c = torch.compile(lambda t: m_c.forward_v2_trunk(t, return_interface=False, use_outer_compile=False)[0], mode="default")
+                    h_c = fn_c(tok4_c)
+                    out_c = m_c.forward_train_heads(h_c, msk4_c, tau=1.0, policy_only=False)
+                    (out_c["v"].sum() + out_c["log_pi"].sum()).backward()
+
+        # 4. Pascal SM 6.1 simulation must disable Triton ops & Inductor wrappers and cleanly execute PyTorch/cuDNN fallbacks
+        saved_cache = dict(rst._SM_OK_CACHE)
+        try:
+            rst._SM_OK_CACHE.clear()
+            with mock.patch("torch.cuda.get_device_capability", return_value=(6, 1)):
+                probe = torch.zeros((2, 16, 32), device=dev, dtype=torch.float32)
+                self.assertFalse(rst.triton_ray_scan_available(probe, 16))
+                self.assertFalse(triton_backbone_available(probe))
+                self.assertFalse(triton_los_attn_available(probe, 16, 16))
+                g4 = GAMES["othello4"]
+                cfg_pas = _mini_cfg(n_parallel_sp=1)
+                cfg_pas.arch = "u_dw_ray"
+                cfg_pas.d_model = 32
+                cfg_pas.n_heads = 2
+                cfg_pas.d_inner_override = 32
+                cfg_pas.n_outer_override = 1
+                cfg_pas.ffn_hidden_override = 64
+                cfg_pas.compile_train = True
+                cfg_pas.compile_eval = True
+                m_pas, eval_pas, pas_compiled = _build_gumbel_model_and_eval(g4, cfg_pas, dev)
+                self.assertFalse(pas_compiled)
+                self.assertIs(eval_pas, m_pas)
+                tok4 = torch.zeros((2, g4.n_cells), dtype=torch.long, device=dev)
+                msk4 = torch.ones((2, g4.n_actions), dtype=torch.bool, device=dev)
+                out_p = m_pas(tok4, msk4, tau=1.0)
+                (out_p["v"].sum() + out_p["log_pi"].sum()).backward()
+        finally:
+            rst._SM_OK_CACHE.clear()
+            rst._SM_OK_CACHE.update(saved_cache)
+
+
+class AdaptiveGPUTierAndCUDAGraphTests(unittest.TestCase):
+    def test_interface_hook_static_bufs_match_dict_across_steps(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        for mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema"):
+            with self.subTest(mode=mode):
+                torch.manual_seed(808)
+                d = 16
+                bsz = 8
+                tr_dict = InterfaceGradTracker(d)
+                tr_buf = InterfaceGradTracker(d)
+                s_ua1 = torch.zeros((d,), dtype=torch.float32, device=dev)
+                s_ua2 = torch.zeros((d,), dtype=torch.float32, device=dev)
+                s_has_p = torch.zeros((), dtype=torch.bool, device=dev)
+                s_row_idx = torch.arange(bsz, dtype=torch.long, device=dev).unsqueeze(1)
+                s_m1 = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
+                s_folds_ok = torch.zeros((), dtype=torch.bool, device=dev)
+                s_shw_ok = torch.zeros((), dtype=torch.bool, device=dev)
+                s_shw_buf = torch.zeros((bsz,), dtype=torch.float32, device=dev)
+                s_ema = {
+                    k: (torch.zeros((), dtype=torch.float32, device=dev), torch.zeros((), dtype=torch.bool, device=dev))
+                    for k in ("cos", "null_cos", "null_cos_hd")
+                }
+
+                for step_i, fsplit in enumerate((3, 5, 2, 6)):
+                    r_g = torch.randn(bsz, 17, d, device=dev, dtype=torch.float32)
+                    f_c = torch.randn(bsz, 16, d, device=dev, dtype=torch.float32)
+                    h_z = torch.randn(bsz, 17, d, device=dev, dtype=torch.float32)
+                    sh_np = np.array([(i % 2 == 0) for i in range(bsz)], dtype=bool)
+                    w_np = pb_bvw_mod._build_sub_half_weights_np(sh_np, fsplit)
+                    shw = torch.from_numpy(w_np).to(device=dev) if w_np is not None else None
+
+                    if "u_a1" in tr_buf.prev_fold_dirs:
+                        s_ua1.copy_(tr_buf.prev_fold_dirs["u_a1"])
+                        s_ua2.copy_(tr_buf.prev_fold_dirs["u_a2"])
+                        s_has_p.fill_(True)
+                    else:
+                        s_ua1.zero_(); s_ua2.zero_(); s_has_p.fill_(False)
+                    for ek, (vb, hb) in s_ema.items():
+                        if ek in tr_buf.ema_state:
+                            vb.fill_(float(tr_buf.ema_state[ek])); hb.fill_(True)
+                        else:
+                            vb.zero_(); hb.fill_(False)
+                    torch.lt(s_row_idx, fsplit, out=s_m1)
+                    s_folds_ok.fill_(True)
+                    if shw is not None:
+                        s_shw_buf.copy_(shw)
+                        s_shw_ok.fill_(True)
+                    else:
+                        s_shw_buf.zero_()
+                        s_shw_ok.fill_(False)
+
+                    hm_d, pe_d, pfd_d = {}, {}, {}
+                    hk_d = _make_interface_grad_hook(
+                        f_cells=f_c, h_z_det=h_z, fold_split=fsplit, folds_disjoint=True,
+                        balance_mode=mode, fixed_rho=0.25, metrics_out=hm_d, sub_half_w=shw,
+                        ema_state=tr_dict.ema_state, ema_beta=0.9, persistent_ok=True,
+                        pending_ema_out=pe_d, prev_fold_dirs=tr_dict.prev_fold_dirs, pending_fold_dirs_out=pfd_d,
+                    )
+                    out_d = hk_d(r_g)
+                    tr_dict.record_step(hm_d, 0.5, pe_d, pfd_d, True)
+
+                    hm_b, pe_b, pfd_b, dh_b = {}, {}, {}, {}
+                    hk_b = _make_interface_grad_hook(
+                        f_cells=f_c, h_z_det=h_z, fold_split=0, folds_disjoint=True,
+                        balance_mode=mode, fixed_rho=0.25, metrics_out=hm_b, sub_half_w=s_shw_buf,
+                        ema_beta=0.9, deferred_out=dh_b,
+                        prev_fold_dirs_bufs=(s_ua1, s_ua2, s_has_p), ema_state_bufs=s_ema,
+                        fold_mask_bufs=(s_m1, s_folds_ok, s_shw_ok),
+                    )
+                    out_b = hk_b(r_g)
+                    pb_bvw_mod._unpack_interface_hook_state(
+                        dh_b["packed_hook"].cpu().tolist(),
+                        balance_mode=mode, metrics_out=hm_b, pending_ema_out=pe_b, pending_fold_dirs_out=pfd_b,
+                        cand_u_a1=dh_b["cand_u_a1"], cand_u_a2=dh_b["cand_u_a2"],
+                    )
+                    tr_buf.record_step(hm_b, 0.5, pe_b, pfd_b, True)
+
+                    self.assertTrue(torch.allclose(out_d, out_b, atol=1e-6), msg=f"{mode} step={step_i}")
+                for mk in tr_dict.summary():
+                    self.assertAlmostEqual(float(tr_dict.summary()[mk]), float(tr_buf.summary()[mk]), places=5)
+
+    def test_cuda_fused_adamw_resume_and_full_step_cudagraph_tiers(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        import io
+        import warnings
+        from minimax_flow.pb_bvw import _build_adamw_optimizer, select_amp_dtype
+
+        dev = torch.device("cuda")
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(n_parallel_sp=1)
+        cfg.arch = "u_dw_ray"
+        cfg.d_model = 32
+        cfg.n_heads = 2
+        cfg.depth = 3
+        cfg.d_inner_override = 32
+        cfg.n_outer_override = 1
+        cfg.ffn_hidden_override = 64
+        cfg.node_batch_size = 8
+        cfg.td_batch_size = 8
+        cfg.intra_tree_policy = True
+        cfg.field_balance_mode = "rmsnorm_cos_ema"
+        cfg.compile_train = True
+        cfg.compile_train_mode = "default"
+        cfg.use_grad_checkpoint = False
+
+        # 1. _build_adamw_optimizer preserves fused=True after loading unfused ckpt AND fused=False on CPU after loading fused ckpt
+        m_cuda = _build_gumbel_model_and_eval(g, cfg, dev)[0].train()
+        opt_fused = _build_adamw_optimizer(m_cuda, lr=1e-3, weight_decay=1e-2, decouple_wd_groups=True)
+        self.assertTrue(bool(opt_fused.defaults.get("fused", False)))
+        self.assertTrue(all(bool(pg.get("fused", False)) for pg in opt_fused.param_groups))
+
+        m_unfused = deepcopy(m_cuda)
+        opt_unfused = torch.optim.AdamW(
+            [{"params": [dict(m_unfused.named_parameters())[n] for n, p in m_cuda.named_parameters() if any(p is gp for gp in pg["params"])],
+              "lr": pg["lr"], "weight_decay": pg["weight_decay"], "betas": pg["betas"]}
+             for pg in opt_fused.param_groups],
+            fused=False,
+        )
+        for _ in range(2):
+            for p in m_unfused.parameters():
+                p.grad = torch.randn_like(p)
+            opt_unfused.step()
+        raw_buf = io.BytesIO()
+        torch.save({"m": m_unfused.state_dict(), "o": opt_unfused.state_dict()}, raw_buf)
+        raw_buf.seek(0)
+        ck_cpu = torch.load(raw_buf, map_location="cpu", weights_only=False)
+        m_cuda.load_state_dict(ck_cpu["m"])
+        opt_fused.load_state_dict(ck_cpu["o"])
+        pb_bvw_mod._sync_adamw_fused_after_load(opt_fused)
+        self.assertTrue(all(bool(pg.get("fused", False)) for pg in opt_fused.param_groups))
+        self.assertTrue(bool(getattr(opt_fused, "_step_supports_amp_scaling", False)))
+        sc_resume = torch.amp.GradScaler("cuda", enabled=True, init_scale=1.0)
+        sc_resume.scale(next(m_cuda.parameters()).sum() * 0.0).backward()
+        for p1, p2 in zip(m_unfused.parameters(), m_cuda.parameters(), strict=True):
+            g_step = torch.randn_like(p1)
+            p1.grad = g_step.clone()
+            p2.grad = g_step.clone()
+        opt_unfused.step()
+        sc_resume.step(opt_fused)
+        sc_resume.update()
+        for p1, p2 in zip(m_unfused.parameters(), m_cuda.parameters(), strict=True):
+            self.assertTrue(torch.allclose(p1, p2, atol=1e-6))
+
+        # Fused CUDA checkpoint -> CPU AdamW(fused=False) roundtrip
+        fused_buf = io.BytesIO()
+        torch.save({"m": m_cuda.state_dict(), "o": opt_fused.state_dict()}, fused_buf)
+        fused_buf.seek(0)
+        ck_from_fused = torch.load(fused_buf, map_location="cpu", weights_only=False)
+        m_cpu = deepcopy(m_cuda).cpu().train()
+        opt_cpu = _build_adamw_optimizer(m_cpu, lr=1e-3, weight_decay=1e-2, decouple_wd_groups=True)
+        m_cpu.load_state_dict(ck_from_fused["m"])
+        opt_cpu.load_state_dict(ck_from_fused["o"])
+        pb_bvw_mod._sync_adamw_fused_after_load(opt_cpu)
+        self.assertFalse(any(bool(pg.get("fused", False)) for pg in opt_cpu.param_groups))
+        for p in m_cpu.parameters():
+            p.grad = torch.randn_like(p)
+        opt_cpu.step()
+
+        # 2. Tier 3 Full-Step CUDAGraph vs Eager parity across varying fold_split + unused sigma_head grad=None + TF32 restore
+        major, minor = torch.cuda.get_device_capability(dev)
+        if major >= 8:
+            orig_tf32_m = torch.backends.cuda.matmul.allow_tf32
+            orig_tf32_c = torch.backends.cudnn.allow_tf32
+            orig_prec = torch.get_float32_matmul_precision()
+            torch.set_float32_matmul_precision("highest")
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            try:
+                torch.manual_seed(606)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message=".*Not enough SMs.*", category=UserWarning)
+                    m_cg = _build_gumbel_model_and_eval(g, cfg, dev)[0].train()
+                    for nm, p in m_cg.named_parameters():
+                        if not nm.startswith("sigma_head.") and p.numel() > 1 and float(p.abs().max().item()) == 0.0:
+                            p.data.normal_(0.0, 0.02)
+                    sigma_bias_init = float(m_cg.sigma_head.bias.item())
+                    m_eg = deepcopy(m_cg).train()
+                    m_eg._compiled_train_outer = None
+
+                    def _mk_runner(mdl: BoardTransformer, allow_compile: bool) -> _GumbelStepRunner:
+                        c_use = deepcopy(cfg)
+                        c_use.compile_train = allow_compile
+                        amp_dt, use_sc = select_amp_dtype(dev, allow_fp16=True)
+                        # Use decouple_wd_groups=False + weight_decay=0.1 to verify unused sigma_head.bias gets NO weight decay!
+                        opt = _build_adamw_optimizer(mdl, lr=1e-3, weight_decay=0.1, decouple_wd_groups=False)
+                        sc = torch.amp.GradScaler("cuda", enabled=use_sc)
+                        fids = {id(p) for p in mdl.field_head.parameters()}
+                        tp = [p for p in mdl.parameters() if p.requires_grad]
+                        nf = [p for p in tp if id(p) not in fids]
+                        fh = [p for p in mdl.field_head.parameters() if p.requires_grad]
+                        with mock.patch("torch.cuda.get_device_properties") as m_props:
+                            m_props.return_value = SimpleNamespace(
+                                major=major, minor=minor, total_memory=40 * (1024 ** 3),
+                            )
+                            return _GumbelStepRunner(
+                                model=mdl, optimizer=opt, scaler=sc, cfg=c_use, device=dev,
+                                amp_dtype=amp_dt, use_scaler=use_sc, is_iface_mode=True, use_field=True,
+                                trunk_params=tp, non_field_params=nf, field_head_params=fh,
+                                iface_tracker=InterfaceGradTracker(mdl.d_model),
+                                flop_ledger=FlopLedger.for_model(mdl, g, c_use),
+                                auto_grad_checkpoint=True,
+                            )
+
+                    r_cg = _mk_runner(m_cg, True)
+                    r_eg = _mk_runner(m_eg, False)
+                    self.assertTrue(r_cg._can_cudagraph)
+                    self.assertIsNone(r_cg._cg_runner)  # lazily constructed on first train_step
+                    self.assertFalse(r_eg._can_cudagraph)
+
+                    st0 = g.initial_state()
+                    tok0 = g.encode_tokens(st0).astype(np.int64)
+                    msk0 = g.legal_mask(st0)
+                    pi0 = msk0.astype(np.float32); pi0 /= pi0.sum()
+                    rng = np.random.default_rng(77)
+
+                    # Exercise varying fold_split AND intra buckets: (0, 5), (6, 8), (15, 11), (6, 4)
+                    for step_i, (k_i, fsplit_i) in enumerate(((0, 5), (6, 8), (15, 11), (6, 4))):
+                        bsz = 16
+                        iw = np.zeros((bsz,), dtype=np.float32)
+                        iw[:k_i] = 1.0
+                        raw_b = {
+                            "tokens": np.repeat(tok0[None], bsz, axis=0),
+                            "masks": np.repeat(msk0[None], bsz, axis=0),
+                            "pi_tgt": np.repeat(pi0[None], bsz, axis=0),
+                            "has_pi": np.ones((bsz,), dtype=bool),
+                            "v_tgt": rng.uniform(-1.0, 1.0, size=bsz).astype(np.float32),
+                            "draw_prob": np.zeros((bsz,), dtype=np.float32),
+                            "field_tgt": rng.integers(0, 3, size=(bsz, g.n_cells), dtype=np.int64),
+                            "fold_split": fsplit_i,
+                            "folds_disjoint": True,
+                            "persistent_ok": True,
+                            "sub_half": np.array([True, False] * 8, dtype=bool),
+                            "intra_tokens": np.repeat(tok0[None], bsz, axis=0),
+                            "intra_masks": np.repeat(msk0[None], bsz, axis=0),
+                            "intra_pi_tgt": np.repeat(pi0[None], bsz, axis=0),
+                            "intra_w": iw,
+                        }
+                        staged = _stage_train_batch(raw_b, cfg=cfg, use_field=True, pin_memory=False)
+                        l_cg, rows_cg, ok_cg = r_cg.train_step(staged, np.random.default_rng(step_i), 0.9)
+                        l_eg, rows_eg, ok_eg = r_eg.train_step(staged, np.random.default_rng(step_i), 0.9)
+                        self.assertEqual((rows_cg, ok_cg), (bsz + k_i, True))
+                        self.assertEqual((rows_eg, ok_eg), (bsz + k_i, True))
+                        self.assertAlmostEqual(l_cg, l_eg, delta=2e-2)
+
+                    # Verify varying fold_split & intra counts did NOT spawn extra graphs: only {0, 16}!
+                    assert r_cg._cg_runner is not None
+                    self.assertEqual(set(r_cg._cg_runner._graphs.keys()), {0, 16})
+
+                    # Verify unused sigma_head kept grad=None and zero weight-decay drift!
+                    self.assertIsNone(m_cg.sigma_head.bias.grad)
+                    self.assertEqual(float(m_cg.sigma_head.bias.item()), sigma_bias_init)
+
+                    # Verify TF32 & matmul precision caller state was restored after train_step!
+                    self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
+                    self.assertFalse(torch.backends.cudnn.allow_tf32)
+                    self.assertEqual(torch.get_float32_matmul_precision(), "highest")
+
+                    for (nm, pc), (_, pe) in zip(m_cg.named_parameters(), m_eg.named_parameters(), strict=True):
+                        self.assertTrue(
+                            torch.allclose(pc, pe, atol=1e-2),
+                            msg=f"{nm} max_diff={(pc - pe).abs().max().item()}",
+                        )
+                    self.assertEqual(r_cg.iface_tracker.steps, 4)
+                    self.assertEqual(r_cg.iface_tracker.rho_null_steps, 3)
+
+                    # Verify eval_grad_ratios does not invalidate CUDAGraph grad buffers on subsequent replay!
+                    buf = RootReplayBuffer(64, g.n_cells, g.n_actions, store_intra=True)
+                    buf.add_batch(
+                        tokens=raw_b["tokens"], masks=raw_b["masks"], pis=raw_b["pi_tgt"],
+                        vs=raw_b["v_tgt"], fields=raw_b["field_tgt"], has_pi=raw_b["has_pi"],
+                        draw_probs=raw_b["draw_prob"], intra_tokens=raw_b["intra_tokens"],
+                        intra_masks=raw_b["intra_masks"], intra_pis=raw_b["intra_pi_tgt"], intra_ws=raw_b["intra_w"],
+                    )
+                    _ = r_cg.eval_grad_ratios(buf, np.random.default_rng(9), 16, None, True, 0.9)
+                    staged_after = _stage_train_batch(raw_b, cfg=cfg, use_field=True, pin_memory=False)
+                    _, _, ok_after = r_cg.train_step(staged_after, np.random.default_rng(99), 0.9)
+                    self.assertTrue(ok_after)
+                    self.assertIsNone(m_cg.sigma_head.bias.grad)
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = orig_tf32_m
+                torch.backends.cudnn.allow_tf32 = orig_tf32_c
+                torch.set_float32_matmul_precision(orig_prec)
+
+        # 3. Turing FP16 + GradScaler Tier 2 execution (also validates <=24 GiB mixed-node Tier 2 path)
+        m_turing = deepcopy(m_cuda).train()
+        m_turing._compiled_train_outer = None
+        opt_tur = _build_adamw_optimizer(m_turing, lr=1e-3, weight_decay=1e-2)
+        sc_tur = torch.amp.GradScaler("cuda", enabled=True)
+        fids_t = {id(p) for p in m_turing.field_head.parameters()}
+        tp_t = [p for p in m_turing.parameters() if p.requires_grad]
+        r_tur = _GumbelStepRunner(
+            model=m_turing, optimizer=opt_tur, scaler=sc_tur, cfg=cfg, device=dev,
+            amp_dtype=torch.float16, use_scaler=True, is_iface_mode=True, use_field=True,
+            trunk_params=tp_t, non_field_params=[p for p in tp_t if id(p) not in fids_t],
+            field_head_params=[p for p in m_turing.field_head.parameters() if p.requires_grad],
+            iface_tracker=InterfaceGradTracker(m_turing.d_model),
+            flop_ledger=FlopLedger.for_model(m_turing, g, cfg),
+        )
+        self.assertFalse(r_tur._can_cudagraph)
+        if major >= 7 and hasattr(torch, "compile"):
+            self.assertIsNotNone(r_tur._compiled_suite)
+        st0 = g.initial_state()
+        tok0 = g.encode_tokens(st0).astype(np.int64)
+        msk0 = g.legal_mask(st0)
+        pi0 = msk0.astype(np.float32); pi0 /= pi0.sum()
+        b_tur = _stage_train_batch({
+            "tokens": np.repeat(tok0[None], 16, axis=0),
+            "masks": np.repeat(msk0[None], 16, axis=0),
+            "pi_tgt": np.repeat(pi0[None], 16, axis=0),
+            "has_pi": np.ones((16,), dtype=bool),
+            "v_tgt": np.zeros((16,), dtype=np.float32),
+            "draw_prob": np.zeros((16,), dtype=np.float32),
+            "field_tgt": np.zeros((16, g.n_cells), dtype=np.int64),
+            "fold_split": 8, "folds_disjoint": True, "persistent_ok": True,
+            "intra_tokens": np.repeat(tok0[None], 16, axis=0),
+            "intra_masks": np.repeat(msk0[None], 16, axis=0),
+            "intra_pi_tgt": np.repeat(pi0[None], 16, axis=0),
+            "intra_w": np.ones((16,), dtype=np.float32),
+        }, cfg=cfg, use_field=True, pin_memory=False)
+        for s_idx in range(2):
+            _, _, ok_t = r_tur.train_step(b_tur, np.random.default_rng(s_idx), 1.0)
+            self.assertTrue(ok_t)
+        self.assertIsNone(m_turing.sigma_head.bias.grad)
+
+
 if __name__ == "__main__":
     unittest.main()

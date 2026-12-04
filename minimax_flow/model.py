@@ -557,11 +557,15 @@ class BoardTransformer(nn.Module):
                 mt_dst = getattr(game, "move_table_dst", None)
                 if mt_src is None or mt_dst is None:
                     raise ValueError("action_mode='move_table' requires game.move_table_src and game.move_table_dst")
-                self.register_buffer("move_src_idx", torch.as_tensor(mt_src, dtype=torch.long), persistent=False)
-                self.register_buffer("move_dst_idx", torch.as_tensor(mt_dst, dtype=torch.long), persistent=False)
+                src_idx = torch.as_tensor(mt_src, dtype=torch.long)
+                dst_idx = torch.as_tensor(mt_dst, dtype=torch.long)
+                self.register_buffer("move_src_idx", src_idx, persistent=False)
+                self.register_buffer("move_dst_idx", dst_idx, persistent=False)
+                self.register_buffer("move_pair_idx", src_idx * self.n_cells + dst_idx, persistent=False)
             else:
                 self.register_buffer("move_src_idx", None, persistent=False)
                 self.register_buffer("move_dst_idx", None, persistent=False)
+                self.register_buffer("move_pair_idx", None, persistent=False)
         self.field_head = nn.Linear(d_model, 3)
         self.enable_work_head = enable_work_head
         if enable_work_head:
@@ -615,6 +619,19 @@ class BoardTransformer(nn.Module):
                         d_model, 1, n_experts=self.n_experts, rank=self.lora_rank,
                     )
 
+    @staticmethod
+    def _fused_linear_pair_fp32(
+        x: torch.Tensor, lin_a: nn.Linear, lin_b: nn.Linear
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        w_ab = torch.cat([lin_a.weight, lin_b.weight], dim=0)
+        b_ab = (
+            torch.cat([lin_a.bias, lin_b.bias], dim=0)
+            if (lin_a.bias is not None and lin_b.bias is not None)
+            else None
+        )
+        q, k = F.linear(x, w_ab, b_ab).float().chunk(2, dim=-1)
+        return q, k
+
     def _move_table_scores(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         """Score every move by q[src] · k[dst] in float32.
 
@@ -623,7 +640,12 @@ class BoardTransformer(nn.Module):
         """
         with torch.autocast(device_type=q.device.type, enabled=False):
             pairs = (q @ k.transpose(-1, -2)).flatten(1)
-        return pairs.index_select(1, self.move_src_idx * self.n_cells + self.move_dst_idx) / math.sqrt(self.d_model)
+        pair_idx = (
+            self.move_pair_idx
+            if self.move_pair_idx is not None
+            else (self.move_src_idx * self.n_cells + self.move_dst_idx)
+        )
+        return pairs.index_select(1, pair_idx) / math.sqrt(self.d_model)
 
     def _run_block(self, blk: nn.Module, *args: torch.Tensor) -> torch.Tensor:
         """Execute a block with optional activation checkpointing during training."""
@@ -640,6 +662,12 @@ class BoardTransformer(nn.Module):
             or not hasattr(torch, "compile")
         ):
             return False
+        first_p = next(self.parameters(), None)
+        if first_p is not None and first_p.is_cuda:
+            from minimax_flow.ray_scan_triton import _cuda_triton_sm_ok
+
+            if not _cuda_triton_sm_ok(first_p.device):
+                return False
         blocks = self.outer_blocks
 
         def _outer_stack(x: torch.Tensor) -> torch.Tensor:
@@ -652,6 +680,169 @@ class BoardTransformer(nn.Module):
             kw["backend"] = str(backend)
         self._compiled_train_outer = torch.compile(_outer_stack, **kw)
         return True
+
+    def forward_v2_trunk(
+        self,
+        tokens: torch.Tensor,
+        *,
+        return_interface: bool = False,
+        n_iters: int | None = None,
+        use_outer_compile: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run unmasked v2 stem, outer blocks, inline register strip, optional CLS pool, and `final_norm`."""
+        bsz = tokens.shape[0]
+        pos_emb = self.pos_emb().to(dtype=self.token_emb.weight.dtype)
+        if self.pass_cls_emb is not None:
+            pass_flag = tokens[:, 0] >= 6
+            base_tokens = torch.where(pass_flag.unsqueeze(-1), tokens - 6, tokens).clamp(0, 5)
+            cell_emb = self.token_emb(base_tokens) + pos_emb
+            cls = self.cls_token.expand(bsz, 1, -1) + pass_flag.to(cell_emb.dtype).view(bsz, 1, 1) * self.pass_cls_emb
+        elif self.rule_cls_emb is not None:
+            vocab_k = int(self.token_emb.num_embeddings)
+            rule_id = (tokens[:, 0].long() // vocab_k).clamp(0, self.rule_cond_modes - 1)
+            base_tokens = (tokens % vocab_k).clamp(0, vocab_k - 1)
+            cell_emb = self.token_emb(base_tokens) + pos_emb
+            cls = self.cls_token.expand(bsz, 1, -1) + self.rule_cls_emb(rule_id).to(dtype=cell_emb.dtype).unsqueeze(1)
+        else:
+            cell_emb = self.token_emb(tokens) + pos_emb
+            cls = self.cls_token.expand(bsz, 1, -1)
+        if self.cell_stem is not None:
+            cell_emb = self.cell_stem(cell_emb)
+        if self.registers is not None:
+            regs = self.registers.expand(bsz, -1, -1)
+            h = torch.cat([cls, cell_emb, regs], dim=1)
+        else:
+            h = torch.cat([cls, cell_emb], dim=1)
+
+        if self.arch in ("u_loop", "u_split_loop", "u_dw_ray_loop", "u_dw_los_loop"):
+            r_iters = self.loop_mid_iters if n_iters is None else int(n_iters)
+            if r_iters < 1:
+                raise ValueError(f"{self.arch} n_iters must be >= 1, got {r_iters!r}")
+            h0_inj = self.loop_h0_proj(h) if (self.loop_h0_proj is not None and r_iters >= 2) else None
+            h = self._run_block(self.outer_blocks[0], h)
+            for it_idx in range(r_iters):
+                if h0_inj is not None and it_idx >= 1:
+                    h = h + h0_inj
+                h = self._run_block(self.outer_blocks[1], h)
+            h = self._run_block(self.outer_blocks[2], h)
+        elif use_outer_compile and self.training and self._compiled_train_outer is not None:
+            h = self._compiled_train_outer(h)
+        else:
+            for blk in self.outer_blocks:
+                h = self._run_block(blk, h)
+
+        h = h[:, : 1 + self.n_cells, :]
+        if self.cls_pool is not None:
+            h = self.cls_pool(h)
+
+        h_z: torch.Tensor | None = None
+        if return_interface and isinstance(self.final_norm, RMSNorm):
+            h, h_z = self.final_norm.forward_with_z(h)
+        else:
+            h = self.final_norm(h)
+        return h, h_z
+
+    def _policy_logits_unmasked(
+        self,
+        h_cells: torch.Tensor,
+        h_cls: torch.Tensor,
+        *,
+        bucket: torch.Tensor | None = None,
+        w_head: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz = h_cells.shape[0]
+        if self.action_mode == "place":
+            u = self.place_head(h_cells).squeeze(-1).float()
+            if self.cond_mode == "manual_8bucket" and bucket is not None:
+                u = u + self.bucket_place_head(h_cells, bucket).squeeze(-1).float()
+            elif self.cond_mode == "sc_clora" and w_head is not None:
+                u = u + self.clora_place_head(h_cells, w_head).squeeze(-1).float()
+            return u
+        if self.action_mode == "place_pass":
+            u_cells = self.place_head(h_cells).squeeze(-1).float()
+            u_pass = self.pass_head(h_cls).float()
+            if self.cond_mode == "manual_8bucket" and bucket is not None:
+                u_cells = u_cells + self.bucket_place_head(h_cells, bucket).squeeze(-1).float()
+                u_pass = u_pass + self.bucket_pass_head(h_cls, bucket).float()
+            elif self.cond_mode == "sc_clora" and w_head is not None:
+                u_cells = u_cells + self.clora_place_head(h_cells, w_head).squeeze(-1).float()
+                u_pass = u_pass + self.clora_pass_head(h_cls, w_head).float()
+            return torch.cat([u_cells, u_pass], dim=-1)
+        q_m, k_m = self._fused_linear_pair_fp32(h_cells, self.move_q, self.move_k)
+        if self.action_mode == "move_table":
+            return self._move_table_scores(q_m, k_m)
+        with torch.autocast(device_type=q_m.device.type, enabled=False):
+            u = (q_m @ k_m.transpose(-1, -2)) / math.sqrt(self.d_model)
+        return u.reshape(bsz, self.n_cells * self.n_cells)
+
+    def forward_train_heads(
+        self,
+        h: torch.Tensor,
+        legal_mask: torch.Tensor,
+        *,
+        tau: float | torch.Tensor = 1.0,
+        policy_only: bool = False,
+        need_field_logits: bool = False,
+        need_work: bool = False,
+        need_aux: bool = False,
+        bucket: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute only training-active head outputs from normalized `h`, skipping dead inference tensors."""
+        bsz = h.shape[0]
+        h_cls = h[:, 0]
+        h_cells = h[:, 1:]
+        w_head = torch.softmax(self.head_router(h_cls).float(), dim=-1) if self.cond_mode == "sc_clora" else None
+
+        u = self._policy_logits_unmasked(h_cells, h_cls, bucket=bucket, w_head=w_head)
+        neg_inf = -1e9
+        u_masked = u.masked_fill(~legal_mask, neg_inf)
+        lse = tau * torch.logsumexp(u_masked / tau, dim=-1, keepdim=True)
+        log_pi = ((u_masked - lse) / tau).masked_fill(~legal_mask, neg_inf)
+        if policy_only:
+            return {"log_pi": log_pi}
+
+        v_raw = self.v_head(h_cls).float()
+        if self.cond_mode == "manual_8bucket" and bucket is not None:
+            v_raw = v_raw + self.bucket_v_head(h_cls, bucket).float()
+        elif self.cond_mode == "sc_clora" and w_head is not None:
+            v_raw = v_raw + self.clora_v_head(h_cls, w_head).float()
+
+        out: dict[str, torch.Tensor] = {"log_pi": log_pi, "h_cls": h_cls}
+        if self.value_bins > 0:
+            out["v_logits"] = v_raw
+            out["v"] = (torch.softmax(v_raw, dim=-1) * self.bin_centers).sum(dim=-1)
+        else:
+            out["v"] = v_raw.squeeze(-1)
+
+        if need_field_logits:
+            out["field_logits"] = self.field_head(h_cells).float()
+        if need_work and self.enable_work_head:
+            h_work = h_cls.detach() if self.detach_work_head else h_cls
+            out["log_work"] = F.softplus(self.work_head(h_work).squeeze(-1).float()).clamp(max=8.0)
+        if need_aux and self.enable_aux_heads:
+            sc_logits = self.score_head(h_cls).float()
+            st_logits = self.st_v_head(h_cls).float()
+            out["score_logits"] = sc_logits
+            out["score_mean"] = (torch.softmax(sc_logits, dim=-1) * self.score_bin_centers).sum(dim=-1)
+            out["st_v_logits"] = st_logits
+            out["st_v"] = (torch.softmax(st_logits, dim=-1) * self.wdl_centers).sum(dim=-1)
+            if self.action_mode == "place":
+                opp_logits = self.opp_place_head(h_cells).squeeze(-1).float()
+            elif self.action_mode == "place_pass":
+                oc = self.opp_place_head(h_cells).squeeze(-1).float()
+                op = self.opp_pass_head(h_cls).float()
+                opp_logits = torch.cat([oc, op], dim=-1)
+            elif self.action_mode == "move_table":
+                oq, ok = self._fused_linear_pair_fp32(h_cells, self.opp_move_q, self.opp_move_k)
+                opp_logits = self._move_table_scores(oq, ok)
+            else:
+                oq, ok = self._fused_linear_pair_fp32(h_cells, self.opp_move_q, self.opp_move_k)
+                with torch.autocast(device_type=oq.device.type, enabled=False):
+                    opp_logits = ((oq @ ok.transpose(-1, -2)) / math.sqrt(self.d_model)).reshape(
+                        bsz, self.n_cells * self.n_cells
+                    )
+            out["opp_pi_logits"] = opp_logits
+        return out
 
     def forward(
         self,
@@ -677,7 +868,15 @@ class BoardTransformer(nn.Module):
             m3_cells = _canonical_valid_cell_mask(valid_cell_mask, bsz, self.n_cells, tokens.device)
             m2_cells = m3_cells.squeeze(-1)
 
-        if self.is_v2_arch:
+        h_z: torch.Tensor | None = None
+        if self.is_v2_arch and m2_cells is None:
+            h, h_z = self.forward_v2_trunk(
+                tokens,
+                return_interface=return_interface,
+                n_iters=n_iters,
+                use_outer_compile=True,
+            )
+        elif self.is_v2_arch:
             pos_emb = self.pos_emb().to(dtype=self.token_emb.weight.dtype)
             tokens_in = tokens if m2_cells is None else torch.where(m2_cells, tokens, tokens.new_zeros(()))
             if self.pass_cls_emb is not None:
@@ -828,11 +1027,11 @@ class BoardTransformer(nn.Module):
                     else:
                         h = self._run_block(blk, h, self.rel_idx)
 
-        h_z: torch.Tensor | None = None
-        if return_interface and isinstance(self.final_norm, RMSNorm):
-            h, h_z = self.final_norm.forward_with_z(h)
-        else:
-            h = self.final_norm(h)
+        if not (self.is_v2_arch and m2_cells is None):
+            if return_interface and isinstance(self.final_norm, RMSNorm):
+                h, h_z = self.final_norm.forward_with_z(h)
+            else:
+                h = self.final_norm(h)
         h_cls = h[:, 0]
         h_cells = h[:, 1:]
 
@@ -856,30 +1055,7 @@ class BoardTransformer(nn.Module):
             v = v_raw.squeeze(-1)
         sigma = (F.softplus(self.sigma_head(h_cls.detach()).squeeze(-1).float()) + 0.02).clamp(max=2.0)
 
-        if self.action_mode == "place":
-            u = self.place_head(h_cells).squeeze(-1).float()
-            if self.cond_mode == "manual_8bucket" and bucket is not None:
-                u = u + self.bucket_place_head(h_cells, bucket).squeeze(-1).float()
-            elif self.cond_mode == "sc_clora" and w_head is not None:
-                u = u + self.clora_place_head(h_cells, w_head).squeeze(-1).float()
-        elif self.action_mode == "place_pass":
-            u_cells = self.place_head(h_cells).squeeze(-1).float()
-            u_pass = self.pass_head(h_cls).float()
-            if self.cond_mode == "manual_8bucket" and bucket is not None:
-                u_cells = u_cells + self.bucket_place_head(h_cells, bucket).squeeze(-1).float()
-                u_pass = u_pass + self.bucket_pass_head(h_cls, bucket).float()
-            elif self.cond_mode == "sc_clora" and w_head is not None:
-                u_cells = u_cells + self.clora_place_head(h_cells, w_head).squeeze(-1).float()
-                u_pass = u_pass + self.clora_pass_head(h_cls, w_head).float()
-            u = torch.cat([u_cells, u_pass], dim=-1)
-        else:
-            q_m = self.move_q(h_cells).float()
-            k_m = self.move_k(h_cells).float()
-            if self.action_mode == "move_table":
-                u = self._move_table_scores(q_m, k_m)
-            else:
-                u = (q_m @ k_m.transpose(-1, -2)) / math.sqrt(self.d_model)
-                u = u.reshape(bsz, self.n_cells * self.n_cells)
+        u = self._policy_logits_unmasked(h_cells, h_cls, bucket=bucket, w_head=w_head)
 
         neg_inf = -1e9
         if m2_cells is None:
@@ -962,16 +1138,15 @@ class BoardTransformer(nn.Module):
                     opp_valid = torch.cat([m2_cells, m2_cells.any(dim=-1, keepdim=True)], dim=-1)
                     opp_logits = opp_logits.masked_fill(~opp_valid, neg_inf)
             elif self.action_mode == "move_table":
-                oq = self.opp_move_q(h_cells).float()
-                ok = self.opp_move_k(h_cells).float()
+                oq, ok = self._fused_linear_pair_fp32(h_cells, self.opp_move_q, self.opp_move_k)
                 opp_logits = self._move_table_scores(oq, ok)
                 if m2_cells is not None:
                     opp_valid = m2_cells[:, self.move_src_idx] & m2_cells[:, self.move_dst_idx]
                     opp_logits = opp_logits.masked_fill(~opp_valid, neg_inf)
             else:
-                oq = self.opp_move_q(h_cells).float()
-                ok = self.opp_move_k(h_cells).float()
-                opp_logits = ((oq @ ok.transpose(-1, -2)) / math.sqrt(self.d_model)).reshape(bsz, self.n_cells * self.n_cells)
+                oq, ok = self._fused_linear_pair_fp32(h_cells, self.opp_move_q, self.opp_move_k)
+                with torch.autocast(device_type=oq.device.type, enabled=False):
+                    opp_logits = ((oq @ ok.transpose(-1, -2)) / math.sqrt(self.d_model)).reshape(bsz, self.n_cells * self.n_cells)
                 if m2_cells is not None:
                     opp_valid = (m2_cells[:, :, None] & m2_cells[:, None, :]).reshape(bsz, -1)
                     opp_logits = opp_logits.masked_fill(~opp_valid, neg_inf)

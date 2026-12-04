@@ -69,12 +69,16 @@ def _next_pow2_min16(val: int) -> int:
 
 
 def triton_los_attn_available(q: torch.Tensor, max_len: int, d_head: int) -> bool:
-    """True when CUDA Triton Axial LoS kernel should execute (yields to FlopCounterMode etc.)."""
+    """True when CUDA Triton Axial LoS kernel should execute (yields to SM<7.0 and FlopCounterMode etc.)."""
     if not HAS_TRITON or not q.is_cuda:
         return False
     if q.dtype not in (torch.float32, torch.bfloat16, torch.float16):
         return False
     if int(max_len) <= 0 or int(max_len) > 64 or int(d_head) <= 0 or int(d_head) > 128:
+        return False
+    from minimax_flow.ray_scan_triton import _cuda_triton_sm_ok
+
+    if not _cuda_triton_sm_ok(q.device):
         return False
     if hasattr(torch, "compiler") and torch.compiler.is_compiling():
         return True
@@ -574,14 +578,15 @@ if HAS_TRITON:
         block_l = _next_pow2_min16(max_len)
         block_d = _next_pow2_min16(d_head)
         nw = int(num_warps_fwd) if int(num_warps_fwd) > 0 else _los_num_warps(block_l, block_d, False)
-        _axial_los_attn_fwd_kernel[(bsz * n_heads, n_lines)](
-            q_c, k_c, v_c, ell_c, occ_c, gam_c, nu_c,
-            cells_c, lens_c, axis_c, o_axes, lse,
-            1.0 / math.sqrt(float(d_head)),
-            H=n_heads, N=n_cells, M=n_lines, MAX_LEN=max_len, D_HEAD=d_head,
-            BLOCK_L=block_l, BLOCK_D=block_d,
-            num_warps=nw,
-        )
+        with torch.cuda.device(q_c.device):
+            _axial_los_attn_fwd_kernel[(bsz * n_heads, n_lines)](
+                q_c, k_c, v_c, ell_c, occ_c, gam_c, nu_c,
+                cells_c, lens_c, axis_c, o_axes, lse,
+                1.0 / math.sqrt(float(d_head)),
+                H=n_heads, N=n_cells, M=n_lines, MAX_LEN=max_len, D_HEAD=d_head,
+                BLOCK_L=block_l, BLOCK_D=block_d,
+                num_warps=nw,
+            )
         return o_axes, lse
 
     @_los_attn_fwd_op.register_fake
@@ -639,13 +644,13 @@ if HAS_TRITON:
         n_lines, max_len = cells_c.shape
         if bsz == 0:
             return (
-                torch.empty_like(q),
-                torch.empty_like(k),
-                torch.empty_like(v),
-                torch.empty_like(ell),
-                torch.empty_like(occ),
-                torch.zeros_like(gamma),
-                torch.zeros_like(nu),
+                torch.empty_like(q, memory_format=torch.contiguous_format),
+                torch.empty_like(k, memory_format=torch.contiguous_format),
+                torch.empty_like(v, memory_format=torch.contiguous_format),
+                torch.empty_like(ell, memory_format=torch.contiguous_format),
+                torch.empty_like(occ, memory_format=torch.contiguous_format),
+                torch.zeros_like(gamma, memory_format=torch.contiguous_format),
+                torch.zeros_like(nu, memory_format=torch.contiguous_format),
             )
 
         dq_axes = torch.empty((bsz, 4, n_heads, n_cells, d_head), device=q_c.device, dtype=torch.float32)
@@ -658,15 +663,16 @@ if HAS_TRITON:
         block_l = _next_pow2_min16(max_len)
         block_d = _next_pow2_min16(d_head)
         nw = int(num_warps_bwd) if int(num_warps_bwd) > 0 else _los_num_warps(block_l, block_d, True)
-        _axial_los_attn_bwd_kernel[(bsz * n_heads, n_lines)](
-            q_c, k_c, v_c, ell_c, occ_c, gam_c, nu_c, lse_c, do_c,
-            cells_c, lens_c, axis_c,
-            dq_axes, dk_axes, dv_axes, d_ell, d_occ, d_scalars,
-            1.0 / math.sqrt(float(d_head)),
-            H=n_heads, N=n_cells, M=n_lines, MAX_LEN=max_len, D_HEAD=d_head,
-            BLOCK_L=block_l, BLOCK_D=block_d,
-            num_warps=nw,
-        )
+        with torch.cuda.device(q_c.device):
+            _axial_los_attn_bwd_kernel[(bsz * n_heads, n_lines)](
+                q_c, k_c, v_c, ell_c, occ_c, gam_c, nu_c, lse_c, do_c,
+                cells_c, lens_c, axis_c,
+                dq_axes, dk_axes, dv_axes, d_ell, d_occ, d_scalars,
+                1.0 / math.sqrt(float(d_head)),
+                H=n_heads, N=n_cells, M=n_lines, MAX_LEN=max_len, D_HEAD=d_head,
+                BLOCK_L=block_l, BLOCK_D=block_d,
+                num_warps=nw,
+            )
 
         dq = dq_axes.sum(dim=1).to(dtype=q.dtype)
         dk = dk_axes.sum(dim=1).to(dtype=k.dtype)
@@ -695,13 +701,13 @@ if HAS_TRITON:
         num_warps_bwd: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return (
-            torch.empty_like(q),
-            torch.empty_like(k),
-            torch.empty_like(v),
-            torch.empty_like(ell),
-            torch.empty_like(occ),
-            torch.empty_like(gamma),
-            torch.empty_like(nu),
+            torch.empty_like(q, memory_format=torch.contiguous_format),
+            torch.empty_like(k, memory_format=torch.contiguous_format),
+            torch.empty_like(v, memory_format=torch.contiguous_format),
+            torch.empty_like(ell, memory_format=torch.contiguous_format),
+            torch.empty_like(occ, memory_format=torch.contiguous_format),
+            torch.empty_like(gamma, memory_format=torch.contiguous_format),
+            torch.empty_like(nu, memory_format=torch.contiguous_format),
         )
 
     def _los_attn_setup_context(ctx, inputs, output) -> None:
