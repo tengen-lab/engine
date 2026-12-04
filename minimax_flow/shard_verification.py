@@ -48,6 +48,20 @@ def close(actual, expected, measured, cfg, field, *, factor=1.0):
             measurement["reason"] = f"{field}: difference={d:.8g}, measured={measured:.8g}, tolerance={tol:.8g}"
 
 
+def _cached_array(cache, state, compute):
+    if cache is None:
+        return compute(state)
+    try:
+        arr = cache.get(state)
+    except TypeError:
+        return compute(state)
+    if arr is None:
+        arr = compute(state)
+        arr.setflags(write=False)
+        cache[state] = arr
+    return arr
+
+
 @torch.no_grad()
 def forward(
     game,
@@ -59,11 +73,15 @@ def forward(
     leaf=False,
     fixed_batch=False,
     measure_delta=True,
+    token_cache=None,
+    mask_cache=None,
 ):
     device = next(model.parameters()).device
     iters = cfg.adaptive_loop_leaf_iters if leaf else cfg.adaptive_loop_root_iters
-    tok = torch.from_numpy(np.stack([game.encode_tokens(s) for s in states])).to(device)
-    legal = np.stack([game.legal_mask(s) for s in states])
+    tok = torch.from_numpy(
+        np.stack([_cached_array(token_cache, s, game.encode_tokens) for s in states])
+    ).to(device)
+    legal = np.stack([_cached_array(mask_cache, s, game.legal_mask) for s in states])
     mask = torch.from_numpy(legal).to(device)
     if (
         fixed_batch
@@ -75,17 +93,28 @@ def forward(
         tok = torch.cat((tok, tok[:1].expand(pad, -1)))
         mask = torch.cat((mask, mask[:1].expand(pad, -1)))
     dtype = getattr(torch, precision)
-    with torch.autocast(
-        device.type,
-        dtype=dtype if dtype != torch.float32 else torch.bfloat16,
-        enabled=dtype != torch.float32,
-    ):
-        low = _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
-    high = (
-        low
-        if (not measure_delta or dtype == torch.float32)
-        else _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
-    )
+    is_cuda = device.type == "cuda"
+    if is_cuda:
+        prev_m = torch.backends.cuda.matmul.allow_tf32
+        prev_c = torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    try:
+        with torch.autocast(
+            device.type,
+            dtype=dtype if dtype != torch.float32 else torch.bfloat16,
+            enabled=dtype != torch.float32,
+        ):
+            low = _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
+        high = (
+            low
+            if (not measure_delta or dtype == torch.float32)
+            else _forward_model(model, tok, mask, tau=1.0, amp_dtype=None, n_iters=iters)
+        )
+    finally:
+        if is_cuda:
+            torch.backends.cuda.matmul.allow_tf32 = prev_m
+            torch.backends.cudnn.allow_tf32 = prev_c
 
     def values(out):
         lp = out["log_pi"][: len(states)].float().cpu().numpy()
@@ -649,6 +678,16 @@ def _verify_games(
         selected[list(fast_sample)] = True
     measure_roots = audited | fast_sample
     unmeasured_roots = np.zeros(len(arrays["steps"]), dtype=bool)
+    token_cache = {}
+    mask_cache = {}
+
+    def get_tokens(st):
+        return _cached_array(token_cache, st, game.encode_tokens)
+
+    def get_mask(st):
+        return _cached_array(mask_cache, st, game.legal_mask)
+
+    unpacked = list(unpack_games(arrays, game, cfg))
     chunk = []
 
     def flush():
@@ -667,6 +706,8 @@ def _verify_games(
                 precision,
                 fixed_batch=True,
                 measure_delta=False,
+                token_cache=token_cache,
+                mask_cache=mask_cache,
             )
             for i, (lp, raw, draw, _) in zip(indices, outputs):
                 chunk[i] = (
@@ -696,6 +737,8 @@ def _verify_games(
             precision,
             fixed_batch=True,
             measure_delta=True,
+            token_cache=token_cache,
+            mask_cache=mask_cache,
         )
         for _, _, _, delta in outputs:
             shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
@@ -723,6 +766,8 @@ def _verify_games(
                 leaf=True,
                 fixed_batch=True,
                 measure_delta=True,
+                token_cache=token_cache,
+                mask_cache=mask_cache,
             ),
         ):
             out[i] = value
@@ -731,7 +776,7 @@ def _verify_games(
         batch.clear()
 
     index = 0
-    for steps, *_ in unpack_games(arrays, game, cfg):
+    for steps, *_ in unpacked:
         for step in steps:
             key = (step[0], step[5])
             if index in audited:
@@ -784,6 +829,8 @@ def _verify_games(
                     precision,
                     fixed_batch=True,
                     measure_delta=True,
+                    token_cache=token_cache,
+                    mask_cache=mask_cache,
                 )
                 for _, _, _, delta in outputs:
                     shard_delta[precision] = max(shard_delta.get(precision, 0.0), delta)
@@ -791,7 +838,7 @@ def _verify_games(
             root_seconds += perf_counter() - started
 
         idx = 0
-        for steps, *_ in unpack_games(arrays, game, cfg):
+        for steps, *_ in unpacked:
             for step in steps:
                 if selected[idx]:
                     fb_chunk.append(step)
@@ -809,54 +856,53 @@ def _verify_games(
     zero_mask = np.zeros(game.n_actions, bool)
     zero_policy = np.zeros(game.n_actions, np.float32)
 
+    predictions.seek(0)
+    outputs_by_step = {}
+    read_idx = 0
+    for steps, *_ in unpacked:
+        for _ in steps:
+            if selected[read_idx]:
+                (size,) = struct.unpack("<I", predictions.read(4))
+                outputs_by_step[read_idx] = np.frombuffer(
+                    predictions.read(8 * size), dtype=np.float64
+                )
+            read_idx += 1
+
     def run_check_pass(*, collect_outputs):
         nonlocal tree_seconds, research_seconds
         nonlocal verified, roots, rows_submitted, fast_steps, skips
-        predictions.seek(0)
         errors["max_ratio"] = 0.0
         errors["reason"] = None
         pass_p_values = []
         pass_trees = 0
-        index = 0
-        for steps, terminal, rule, source, result, digest in unpack_games(
-            arrays, game, cfg
-        ):
-            pending = defaultdict(list)
-            include = new_steps[index]
-            sl = _new_sp_slot(steps[0][1], steps[0][3]) if collect_outputs else None
-            outputs_by_step = {}
-            for j in range(len(steps)):
-                step_idx = index + j
-                if selected[step_idx]:
-                    (size,) = struct.unpack("<I", predictions.read(4))
-                    outputs_by_step[step_idx] = np.frombuffer(
-                        predictions.read(8 * size), dtype=np.float64
-                    )
-            proofs = {}
-            if game.name == "xiangqi":
-                items = []
-                for j, step in enumerate(steps, index):
+        proofs = {}
+        if game.name == "xiangqi":
+            items = []
+            scan_idx = 0
+            for steps, *_ in unpacked:
+                for step in steps:
                     r, st, _, _, mode, prec, edges, inode, sparse, _, vm, _, q = step
-                    if j in audited or not (mode or cfg.n_evals_fast > 1):
-                        continue
-                    out = outputs_by_step.get(j)
-                    witness = (
-                        (out[:-2].tolist(), out[-2], list(q), sparse.tolist(), vm)
-                        if mode
-                        else None
-                    )
-                    items.append(
-                        (
-                            j,
-                            (
-                                st,
-                                edges.tolist(),
-                                cfg.n_evals_full if mode else cfg.n_evals_fast,
-                                inode,
-                                witness,
-                            ),
+                    if scan_idx not in audited and (mode or cfg.n_evals_fast > 1):
+                        out = outputs_by_step.get(scan_idx)
+                        witness = (
+                            (out[:-2].tolist(), out[-2], list(q), sparse.tolist(), vm)
+                            if mode
+                            else None
                         )
-                    )
+                        items.append(
+                            (
+                                scan_idx,
+                                (
+                                    st,
+                                    edges.tolist(),
+                                    cfg.n_evals_full if mode else cfg.n_evals_fast,
+                                    inode,
+                                    witness,
+                                ),
+                            )
+                        )
+                    scan_idx += 1
+            if items:
                 proofs = dict(
                     zip(
                         (i for i, _ in items),
@@ -871,6 +917,11 @@ def _verify_games(
                         ),
                     )
                 )
+        index = 0
+        for steps, terminal, rule, source, result, digest in unpacked:
+            pending = defaultdict(list)
+            include = new_steps[index]
+            sl = _new_sp_slot(steps[0][1], steps[0][3]) if collect_outputs else None
             for (
                 r,
                 st,
@@ -889,7 +940,7 @@ def _verify_games(
                 delta = shard_delta.get(precision, 0.0)
                 errors["precision"] = getattr(torch, precision)
                 needs_row = mode or cfg.train_fast_value_field
-                mask = game.legal_mask(st) if (mode or (collect_outputs and cfg.train_fast_value_field)) else None
+                mask = get_mask(st) if (mode or (collect_outputs and cfg.train_fast_value_field)) else None
                 raw = draw = 0.0
                 if selected[index]:
                     output = outputs_by_step[index]
@@ -955,9 +1006,9 @@ def _verify_games(
                                 if proof is not None
                                 else tree.nodes[inode].state
                             )
-                            imask = game.legal_mask(inside)
+                            imask = get_mask(inside)
                             if collect_outputs:
-                                itok = game.encode_tokens(inside)
+                                itok = get_tokens(inside)
                             ipi = checked_policy(inner, imask)
                         subset = sparse.astype(float)
                         if proof is None:
@@ -1012,7 +1063,7 @@ def _verify_games(
                     roots += (1 + int(mode == 2)) if include else 0
                     fast_steps += int(include and mode != 1)
                     for k, item in (
-                        ("tokens", game.encode_tokens(st) if needs_row else None),
+                        ("tokens", get_tokens(st) if needs_row else None),
                         ("masks", mask),
                         ("is_full", bool(mode)),
                         ("pis", pi),
@@ -1053,7 +1104,7 @@ def _verify_games(
                             inner, cv, cfg.c_scale, cfg.use_proof_bounds
                         )
                         close(
-                            ipi[game.legal_mask(inner.state)],
+                            ipi[get_mask(inner.state)],
                             pred_inner,
                             delta,
                             cfg,

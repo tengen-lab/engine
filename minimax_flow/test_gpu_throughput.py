@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import contextlib
+import inspect
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -15,6 +18,7 @@ import torch.nn as nn
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model
 from minimax_flow.games import GAMES
 from minimax_flow.model import BoardTransformer
+import minimax_flow.muon as muon_mod
 from minimax_flow.muon import (
     HybridMuonAdamW,
     build_hybrid_muon_adamw,
@@ -23,6 +27,7 @@ from minimax_flow.muon import (
     zeropower_via_newtonschulz5,
     zeropower_via_newtonschulz5_batched,
 )
+from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.pb_bvw import (
     FlopLedger,
     InterfaceGradTracker,
@@ -197,13 +202,33 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
         assert target_idx is not None and target_state is not None
 
         def _make_synthetic_forward(*, force_measure: bool, call_log: list[tuple[bool, int]]):
-            def _wrapped(game, cfg, mdl, states, precision, *, leaf=False, fixed_batch=False, measure_delta=True):
+            def _wrapped(
+                game,
+                cfg,
+                mdl,
+                states,
+                precision,
+                *,
+                leaf=False,
+                fixed_batch=False,
+                measure_delta=True,
+                token_cache=None,
+                mask_cache=None,
+            ):
                 eff_md = True if force_measure else bool(measure_delta)
                 if not leaf:
                     call_log.append((eff_md, len(states)))
                 base = real_forward(
-                    game, cfg, mdl, states, precision,
-                    leaf=leaf, fixed_batch=fixed_batch, measure_delta=False,
+                    game,
+                    cfg,
+                    mdl,
+                    states,
+                    precision,
+                    leaf=leaf,
+                    fixed_batch=fixed_batch,
+                    measure_delta=False,
+                    token_cache=token_cache,
+                    mask_cache=mask_cache,
                 )
                 out = []
                 for st, (lp, raw, draw, _) in zip(states, base):
@@ -362,10 +387,30 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
         assert fast_sampled_state is not None and fast_sampled_act is not None
 
         def _make_leaf_vs_root_forward(*, leaf_delta: float, leaf_v_bias: float = 0.0, fast_gap_state=None, fast_gap_act=None):
-            def _wrapped(game, cfg, mdl, states, precision, *, leaf=False, fixed_batch=False, measure_delta=True):
+            def _wrapped(
+                game,
+                cfg,
+                mdl,
+                states,
+                precision,
+                *,
+                leaf=False,
+                fixed_batch=False,
+                measure_delta=True,
+                token_cache=None,
+                mask_cache=None,
+            ):
                 base = real_forward(
-                    game, cfg, mdl, states, precision,
-                    leaf=leaf, fixed_batch=fixed_batch, measure_delta=False,
+                    game,
+                    cfg,
+                    mdl,
+                    states,
+                    precision,
+                    leaf=leaf,
+                    fixed_batch=fixed_batch,
+                    measure_delta=False,
+                    token_cache=token_cache,
+                    mask_cache=mask_cache,
                 )
                 out = []
                 for st, (lp, raw, draw, _) in zip(states, base):
@@ -468,6 +513,265 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
         self.assertIsNotNone(st_fast["numeric_error"])
         self.assertIn("greedy fast move", st_fast["numeric_error"])
         self.assertIn("measured=0.0001", st_fast["numeric_error"])
+
+    def test_forward_forces_allow_tf32_false_on_cuda_and_restores_state(self) -> None:
+        orig_m = torch.backends.cuda.matmul.allow_tf32
+        orig_c = torch.backends.cudnn.allow_tf32
+
+        def _restore() -> None:
+            torch.backends.cuda.matmul.allow_tf32 = orig_m
+            torch.backends.cudnn.allow_tf32 = orig_c
+
+        self.addCleanup(_restore)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+        class _FakeCudaDevice:
+            type = "cuda"
+
+        fake_cuda_dev = _FakeCudaDevice()
+
+        class _FakeCudaModel:
+            def parameters(self):
+                return iter([SimpleNamespace(device=fake_cuda_dev)])
+
+        observed_flags: list[tuple[bool, bool]] = []
+        st = self.game.initial_state()
+        n_act = self.game.n_actions
+
+        def _spy_fwd(model, tok, mask, *, tau, amp_dtype, n_iters):
+            observed_flags.append(
+                (
+                    bool(torch.backends.cuda.matmul.allow_tf32),
+                    bool(torch.backends.cudnn.allow_tf32),
+                )
+            )
+            bsz = int(tok.shape[0])
+            return {
+                "log_pi": torch.full((bsz, n_act), -math.log(n_act), dtype=torch.float32),
+                "v": torch.zeros((bsz,), dtype=torch.float32),
+                "v_logits": torch.zeros((bsz, 3), dtype=torch.float32),
+            }
+
+        orig_to = torch.Tensor.to
+
+        def _fake_to(self_t, *args, **kwargs):
+            if args and getattr(args[0], "type", None) == "cuda":
+                return self_t
+            return orig_to(self_t, *args, **kwargs)
+
+        # Normal exit: both TF32 flags forced False during _forward_model, restored to True after.
+        with (
+            mock.patch.object(torch.Tensor, "to", _fake_to),
+            mock.patch.object(torch, "autocast", return_value=contextlib.nullcontext()),
+            mock.patch.object(sv, "_forward_model", side_effect=_spy_fwd),
+        ):
+            res = sv.forward(self.game, self.cfg, _FakeCudaModel(), [st], "bfloat16", measure_delta=True)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(observed_flags, [(False, False), (False, False)])
+        self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
+        self.assertTrue(torch.backends.cudnn.allow_tf32)
+
+        # Exception exit: TF32 flags still restored in finally.
+        def _boom(*args, **kwargs):
+            self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
+            self.assertFalse(torch.backends.cudnn.allow_tf32)
+            raise RuntimeError("boom")
+
+        with (
+            mock.patch.object(torch.Tensor, "to", _fake_to),
+            mock.patch.object(torch, "autocast", return_value=contextlib.nullcontext()),
+            mock.patch.object(sv, "_forward_model", side_effect=_boom),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                sv.forward(self.game, self.cfg, _FakeCudaModel(), [st], "bfloat16", measure_delta=False)
+        self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
+        self.assertTrue(torch.backends.cudnn.allow_tf32)
+
+    def test_cpu_replay_deduplication_unpack_once_xiangqi_batch_once_and_cache_hits(self) -> None:
+        # 1. Multi-game Xiangqi BF16 shard: unpack_games once, xiangqi_verify_trees once,
+        #    deduplicated encode_tokens/legal_mask, and 0-ULP identical outputs vs uncached run.
+        xq_game = XiangqiGame(max_moves=20)
+        xq_cfg = _mini_cfg(n_parallel_sp=1)
+        xq_cfg.use_proof_bounds = True
+        xq_cfg.n_evals_full = 4
+        xq_cfg.p_full_search = 0.8
+        xq_cfg.train_fast_value_field = True
+        xq_cfg.random_opening_max_plies = 2
+        xq_cfg.balanced_opening_prob = 1.0
+
+        xq_model = _build_gumbel_model_and_eval(xq_game, xq_cfg, self.device)[0].eval()
+        publish_actor_model(
+            self.spool.root,
+            model=xq_model,
+            round_idx=1,
+            cum_evals=0,
+            game_name=xq_game.name,
+            arm_name="xq_dedup",
+            cfg=xq_cfg,
+        )
+        actor = SelfPlayActorWorker(
+            xq_game,
+            xq_cfg,
+            spool_dir=self.spool.root,
+            device=self.device,
+            seed=911,
+            evals_per_shard=512,
+            max_pending_shards=16,
+        )
+        actor.amp_dtype = torch.bfloat16
+        path = actor.run_one_shard()
+        _, xq_arrays = read_shard(path, xq_game, xq_cfg, 512)
+        self.assertGreaterEqual(len(xq_arrays["games"]), 2)
+
+        orig_unpack = sv.unpack_games
+        orig_encode = xq_game.encode_tokens
+        orig_mask = xq_game.legal_mask
+        orig_core = xq_game._core
+
+        unpack_calls = 0
+        xq_tree_calls = 0
+        tok_calls_cached = 0
+        mask_calls_cached = 0
+        seen_tok_states: set = set()
+
+        def _spy_unpack(*args, **kwargs):
+            nonlocal unpack_calls
+            unpack_calls += 1
+            return orig_unpack(*args, **kwargs)
+
+        class _CoreSpy:
+            def __getattr__(self, name):
+                return getattr(orig_core, name)
+
+            def xiangqi_verify_trees(self, *args, **kwargs):
+                nonlocal xq_tree_calls
+                xq_tree_calls += 1
+                return orig_core.xiangqi_verify_trees(*args, **kwargs)
+
+        def _spy_encode(st):
+            nonlocal tok_calls_cached
+            tok_calls_cached += 1
+            seen_tok_states.add(st)
+            return orig_encode(st)
+
+        def _spy_mask(st):
+            nonlocal mask_calls_cached
+            mask_calls_cached += 1
+            return orig_mask(st)
+
+        with (
+            mock.patch.object(sv, "unpack_games", side_effect=_spy_unpack),
+            mock.patch.object(XiangqiGame, "_core", new_callable=mock.PropertyMock, return_value=_CoreSpy()),
+            mock.patch.object(xq_game, "encode_tokens", side_effect=_spy_encode),
+            mock.patch.object(xq_game, "legal_mask", side_effect=_spy_mask),
+        ):
+            b_cached, d_cached, v_cached, s_cached = sv.verify_games(
+                xq_arrays,
+                xq_game,
+                xq_cfg,
+                lambda _: actor.model,
+                {},
+                check_level="normal",
+                tau_play=xq_cfg.tau_play_start,
+                rng=np.random.default_rng(606),
+            )
+
+        self.assertIsNone(s_cached["numeric_error"], s_cached)
+        self.assertEqual(unpack_calls, 1)
+        self.assertEqual(xq_tree_calls, 1)
+
+        # Compare against uncached execution (disabling _cached_array) for exact 0-ULP parity and call reduction.
+        tok_calls_uncached = 0
+        mask_calls_uncached = 0
+
+        def _spy_encode_uncached(st):
+            nonlocal tok_calls_uncached
+            tok_calls_uncached += 1
+            return orig_encode(st)
+
+        def _spy_mask_uncached(st):
+            nonlocal mask_calls_uncached
+            mask_calls_uncached += 1
+            return orig_mask(st)
+
+        with (
+            mock.patch.object(sv, "_cached_array", side_effect=lambda _c, s, fn: fn(s)),
+            mock.patch.object(xq_game, "encode_tokens", side_effect=_spy_encode_uncached),
+            mock.patch.object(xq_game, "legal_mask", side_effect=_spy_mask_uncached),
+        ):
+            b_uncached, d_uncached, v_uncached, s_uncached = sv.verify_games(
+                xq_arrays,
+                xq_game,
+                xq_cfg,
+                lambda _: actor.model,
+                {},
+                check_level="normal",
+                tau_play=xq_cfg.tau_play_start,
+                rng=np.random.default_rng(606),
+            )
+
+        n_selected_roots = int(s_cached["verify_root_positions"])
+        self.assertGreater(n_selected_roots, 0)
+        self.assertGreaterEqual(tok_calls_uncached - tok_calls_cached, n_selected_roots)
+        self.assertGreaterEqual(mask_calls_uncached - mask_calls_cached, n_selected_roots)
+        self.assertEqual(d_cached, d_uncached)
+        self.assertEqual(v_cached, v_uncached)
+        for k in (
+            "spotcheck_moves",
+            "trees_recomputed",
+            "verify_root_positions",
+            "verify_leaf_positions",
+            "root_evals",
+            "leaf_evals",
+            "sp_steps",
+            "sp_fast_steps",
+            "rows_submitted",
+            "duplicates",
+            "numeric_error",
+            "max_numeric_ratio",
+            "sp_lengths",
+            "sp_end_pieces",
+            "sp_lt60",
+        ):
+            self.assertEqual(s_cached[k], s_uncached[k], msg=k)
+        self.assertEqual(len(b_cached), len(b_uncached))
+        for bc, bu in zip(b_cached, b_uncached, strict=True):
+            self.assertEqual(set(bc.keys()), set(bu.keys()))
+            for k in bc:
+                if bc[k] is None or bu[k] is None:
+                    self.assertIsNone(bc[k])
+                    self.assertIsNone(bu[k])
+                else:
+                    np.testing.assert_array_equal(bc[k], bu[k], err_msg=k)
+
+        # 2. Even when lazy FP32 fallback fires, unpack_games must still be invoked strictly once.
+        ot_model, ot_arrays = self._make_bf16_shard(budget=360)
+        tampered = {k: v.copy() for k, v in ot_arrays.items()}
+        full_idxs = np.flatnonzero(tampered["steps"]["mode"] != 0)
+        v0 = float(tampered["steps"]["value"][full_idxs[-1]])
+        tampered["steps"]["value"][full_idxs[-1]] = np.float32(v0 - 0.5 if v0 >= 0.0 else v0 + 0.5)
+
+        fb_unpack_calls = 0
+
+        def _spy_unpack_fb(*args, **kwargs):
+            nonlocal fb_unpack_calls
+            fb_unpack_calls += 1
+            return orig_unpack(*args, **kwargs)
+
+        with mock.patch.object(sv, "unpack_games", side_effect=_spy_unpack_fb):
+            _, _, _, st_fb = sv.verify_games(
+                tampered,
+                self.game,
+                self.cfg,
+                lambda _: ot_model,
+                {},
+                check_level="normal",
+                tau_play=self.cfg.tau_play_start,
+                rng=np.random.default_rng(707),
+            )
+        self.assertIsNotNone(st_fb["numeric_error"])
+        self.assertEqual(fb_unpack_calls, 1)
 
 
 class RootReplayBufferSamplingTests(unittest.TestCase):
@@ -1224,6 +1528,90 @@ class HybridMuonAdamWTests(unittest.TestCase):
             )
         empty = torch.empty((0, 16, 16), dtype=torch.float32)
         self.assertEqual(zeropower_via_newtonschulz5_batched(empty, use_bf16=False).shape, (0, 16, 16))
+
+    def test_default_strict_fp32_even_on_cuda_and_explicit_ns_bf16_opt_in(self) -> None:
+        # Default signature must be strict IEEE FP32 (use_bf16=False).
+        sig = inspect.signature(zeropower_via_newtonschulz5_batched)
+        self.assertIs(sig.parameters["use_bf16"].default, False)
+
+        m = self._build_mixed_model()
+        opt = build_hybrid_muon_adamw(m, muon_lr=0.003, adamw_lr=0.001)
+        for p in m.parameters():
+            p.grad = torch.randn_like(p)
+
+        seen_use_bf16: list[bool] = []
+        orig_batched = muon_mod.zeropower_via_newtonschulz5_batched
+
+        def _spy_batched(g_batch, steps=5, *, use_bf16=False):
+            seen_use_bf16.append(bool(use_bf16))
+            return orig_batched(g_batch, steps=steps, use_bf16=use_bf16)
+
+        # Default HybridMuonAdamW.step() passes use_bf16=False.
+        with mock.patch.object(muon_mod, "zeropower_via_newtonschulz5_batched", side_effect=_spy_batched):
+            opt.step()
+        self.assertTrue(seen_use_bf16)
+        self.assertTrue(all(v is False for v in seen_use_bf16))
+
+        # Even when param device reports type == "cuda", default _step_muon_group must pass use_bf16=False.
+        seen_cuda_default: list[bool] = []
+        seen_cuda_opt_in: list[bool] = []
+        class _FakeCudaDevice:
+            type = "cuda"
+
+        fake_cuda_dev = _FakeCudaDevice()
+
+        class _FakeCudaParam:
+            def __init__(self, t: torch.Tensor) -> None:
+                self._t = t
+                self.device = fake_cuda_dev
+                self.dtype = t.dtype
+                self.shape = t.shape
+                self.grad = torch.randn_like(t)
+
+        fp_param = _FakeCudaParam(torch.randn(16, 16, dtype=torch.float32))
+        buf_t = torch.zeros(16, 16, dtype=torch.float32)
+        opt_dummy = HybridMuonAdamW([{"params": [torch.nn.Parameter(torch.zeros(2))], "use_muon": False}])
+        opt_dummy.state[fp_param] = {"momentum_buffer": buf_t}
+
+        def _spy_cuda(log_list):
+            def _fn(g_batch, steps=5, *, use_bf16=False):
+                log_list.append(bool(use_bf16))
+                return orig_batched(g_batch, steps=steps, use_bf16=False)
+            return _fn
+
+        orig_fmul = torch._foreach_mul_
+        orig_fadd_ = torch._foreach_add_
+
+        def _unwrap(lst):
+            return [x._t if isinstance(x, _FakeCudaParam) else x for x in lst]
+
+        orig_to = torch.Tensor.to
+
+        def _fake_to(self_t, *args, **kwargs):
+            dev_arg = kwargs.get("device", args[0] if args else None)
+            if dev_arg is fake_cuda_dev:
+                return self_t
+            return orig_to(self_t, *args, **kwargs)
+
+        group_default = {"params": [fp_param], "momentum": 0.95, "nesterov": True, "ns_steps": 5, "use_muon": True}
+        group_bf16 = {**group_default, "ns_bf16": True}
+        with (
+            mock.patch.object(torch.Tensor, "to", _fake_to),
+            mock.patch.object(muon_mod, "zeropower_via_newtonschulz5_batched", side_effect=_spy_cuda(seen_cuda_default)),
+            mock.patch.object(torch, "_foreach_mul_", side_effect=lambda lst, s: orig_fmul(_unwrap(lst), s)),
+            mock.patch.object(torch, "_foreach_add_", side_effect=lambda a, b, **kw: orig_fadd_(_unwrap(a), _unwrap(b), **kw)),
+        ):
+            opt_dummy._step_muon_group(group_default, lr=0.002, wd=0.01)
+        self.assertEqual(seen_cuda_default, [False])
+
+        with (
+            mock.patch.object(torch.Tensor, "to", _fake_to),
+            mock.patch.object(muon_mod, "zeropower_via_newtonschulz5_batched", side_effect=_spy_cuda(seen_cuda_opt_in)),
+            mock.patch.object(torch, "_foreach_mul_", side_effect=lambda lst, s: orig_fmul(_unwrap(lst), s)),
+            mock.patch.object(torch, "_foreach_add_", side_effect=lambda a, b, **kw: orig_fadd_(_unwrap(a), _unwrap(b), **kw)),
+        ):
+            opt_dummy._step_muon_group(group_bf16, lr=0.002, wd=0.01)
+        self.assertEqual(seen_cuda_opt_in, [True])
 
     def test_step_matches_scalar_reference_single_and_multi_step(self) -> None:
         for nesterov in (True, False):

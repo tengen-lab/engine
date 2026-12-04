@@ -52,7 +52,7 @@ def zeropower_via_newtonschulz5_batched(
     G_batch: torch.Tensor,
     steps: int = 5,
     *,
-    use_bf16: bool = True,
+    use_bf16: bool = False,
 ) -> torch.Tensor:
     """Batched quintic Newton-Schulz orthogonalization over a 3D stack (K, M, N)."""
     if G_batch.ndim != 3:
@@ -219,7 +219,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 for p_list in dtype_params.values():
                     torch._foreach_mul_(p_list, decay)
 
-            use_bf16 = dev.type == "cuda"
+            use_bf16 = bool(group.get("ns_bf16", False))
             for (p_dtype, shape), (b_params, b_us) in shape_buckets.items():
                 u_stack = torch.stack(b_us, dim=0)
                 orth_stack = zeropower_via_newtonschulz5_batched(
