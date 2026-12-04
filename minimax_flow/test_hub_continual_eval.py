@@ -649,6 +649,54 @@ class HubExternalEvalTests(unittest.TestCase):
         _, external_only = sample_positions({**report, "games": report["games"][:2]}, spec, 64, 17)
         self.assertEqual(positions, external_only)
 
+    def test_internal_xiangqi_variable_pairs_without_external_engine(self):
+        name, arm = "xiangqi", "XQ_b3c320"
+        ladder = ladder_mod.load_ladder()
+        ladder["games"][name].update(pairs=1, our_evals=4)
+        with (
+            mock.patch.dict(xq_scale.XQ_SPECS, {arm: _tiny_spec(xq_scale.XQ_SPECS[arm])}),
+            mock.patch.object(hub, "load_ladder", return_value=ladder),
+        ):
+            opponents = []
+            for i, pairs in enumerate((1, 2)):
+                weights = self._checkpoint(name, arm, 10 + i, f"opp{i}.pt")
+                opponents.append(dict(milestone=7 - i, sha256=compute_file_sha256(weights),
+                                      checkpoint_path=str(weights), pairs=pairs))
+            task = self._eval_task(name, arm, self._checkpoint(name, arm, 3, "ms.pt"))
+            task["opponents"] = opponents
+            path = Path(task["output_report_path"])
+            with mock.patch.object(hub, "check_device", wraps=hub.check_device) as checked:
+                hub.execute(task)
+                self.assertEqual(checked.call_count, 3)
+                self.assertTrue(all(call.args[0] for call in checked.call_args_list))
+            report = json.loads(path.read_text())
+            self.assertEqual(report["ladder_version"], ladder["version"])
+            self.assertEqual(report["pikafish_rows"], [])
+            self.assertIsNone(report["engine"])
+            self.assertIsNone(report["win_rate"])
+            self.assertEqual([report[k] for k in ("games_played", "wins", "draws", "losses")], [0] * 4)
+            self.assertEqual([r["pairs"] for r in report["internal_rows"]], [1, 2])
+            self.assertEqual([(g["tier"], g["opening_id"]) for g in report["games"]],
+                             [(0, 0)] * 2 + [(1, 0)] * 2 + [(1, 1)] * 2)
+            self.assertEqual([g["opponent"] for g in report["sample_games"]], ["Checkpoint r7", "Checkpoint r6"])
+            verify = {**task, "kind": "verify_eval", "report_path": str(path)}
+            self.assertEqual(hub.execute(verify)["outcome"], "accepted")
+
+            for defect in ("pairs", "fingerprint", "missing opponent", "missing game"):
+                with self.subTest(defect=defect):
+                    changed = json.loads(json.dumps(report))
+                    if defect == "pairs":
+                        changed["internal_rows"][1]["pairs"] = 1
+                    elif defect == "fingerprint":
+                        changed["internal_rows"][1]["opponent_sha256"] = opponents[0]["sha256"]
+                    elif defect == "missing opponent":
+                        del changed["internal_rows"][1]
+                        del changed["games"][2:]
+                    else:
+                        changed["games"].pop()
+                    path.write_text(json.dumps(changed))
+                    self.assertEqual(hub.execute(verify)["reason_code"], "violation")
+
     def test_internal_gomoku_replay_order_fingerprints_and_opponent_moves(self):
         from scripts.hub_verify_eval import verify_report
 
@@ -662,15 +710,17 @@ class HubExternalEvalTests(unittest.TestCase):
             opponents = []
             for i in range(2):
                 weights = self._checkpoint(name, arm, 10 + i, f"opp{i}.pt")
-                opponents.append(dict(milestone=7 - i, sha256=compute_file_sha256(weights), checkpoint_path=str(weights)))
+                opponents.append(dict(milestone=7 - i, sha256=compute_file_sha256(weights),
+                                      checkpoint_path=str(weights), pairs=2 + i))
             report = self._evaluate(name, arm, ladder, opponents=opponents)
             self.assertEqual(
                 [(r["opponent_milestone"], r["rule_name"]) for r in report["internal_rows"]],
                 [(i, rule) for i in (7, 6) for rule in ("freestyle", "standard", "renju")],
             )
             self.assertEqual(report["games_played"], 4)
-            self.assertEqual([g["tier"] for g in report["games"]], [i for i in range(7) for _ in range(4)])
-            self.assertEqual([g["opponent"] for g in report["games"][4:]], ["Checkpoint r7"] * 12 + ["Checkpoint r6"] * 12)
+            self.assertEqual([r["pairs"] for r in report["internal_rows"]], [2] * 3 + [3] * 3)
+            self.assertEqual([g["tier"] for g in report["games"]], [i for i in range(7) for _ in range(4 if i < 4 else 6)])
+            self.assertEqual([g["opponent"] for g in report["games"][4:]], ["Checkpoint r7"] * 12 + ["Checkpoint r6"] * 18)
 
             setup = hub.resolve_run_setup(_run_meta(name, arm), {}, CPU)
             ckpt = self.root / "ms.pt"
@@ -698,7 +748,7 @@ class HubExternalEvalTests(unittest.TestCase):
                     self.assertEqual(verify()["reason_code"], "violation")
             changed = json.loads(json.dumps(report))
             del changed["internal_rows"][-1]
-            del changed["games"][-4:]
+            del changed["games"][-6:]
             path.write_text(json.dumps(changed))
             self.assertEqual(verify()["reason_code"], "violation")
 

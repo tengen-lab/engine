@@ -167,6 +167,8 @@ pub struct TorchDevice {
     pub version: Option<String>,
     #[serde(default)]
     pub internal_eval: bool,
+    #[serde(default)]
+    pub eval_opponent_pairs: bool,
     pub name: Option<String>,
     pub vram_mib: Option<u64>,
     pub uuid: Option<String>,
@@ -181,6 +183,7 @@ if len(sys.argv) > 2:
 result = {"version": torch.__version__}
 if len(sys.argv) > 2:
     result["internal_eval"] = getattr(run_hub_task, "INTERNAL_EVAL", False)
+    result["eval_opponent_pairs"] = getattr(run_hub_task, "EVAL_OPPONENT_PAIRS", False)
 if device == "auto":
     device = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.device(device).type == "cuda" and torch.cuda.is_available():
@@ -260,5 +263,6 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         external_engines,
         internal_eval: probe.internal_eval,
+        eval_opponent_pairs: probe.eval_opponent_pairs,
     }, gpu_uuid)
 }

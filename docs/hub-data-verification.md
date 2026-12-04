@@ -69,13 +69,15 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点
 
 评测只派给管理员或有 can_evaluate 权限的账号。R2 的报告是所有训练线唯一的成绩来源。报告给出 milestone、game、elo_estimate（混合引擎档位时为 null）、win_rate、games_played、wins、draws、losses、逐档明细、最多六盘 sample_games 和全部 games。每盘含档位、开局编号、先后手、动作和可显示坐标。
 
-天梯 v2 的象棋档位按每步 1、10、100、500、2000 节点排列。某档得分率低于或等于 5% 时，保留该档并跳过后面的档位。五子棋和围棋保持全部原档位。复核按重放得分判断应有的外部档位数。
+象棋有分配成对开局的内战对手时，里程碑只下内战。无历史对手或按 v2 任务执行时，按每步 1、10、100、500、2000 节点依次与 Pikafish 对局。某档得分率低于或等于 5% 时，保留该档并跳过后面的档位。五子棋和围棋执行全部外部档位。复核按任务配额和重放得分判断应有的档位。
 
-每个内战对手使用同一训练线的原始权重，双方各用本棋种天梯的 our_evals。每组取固定开局库的前 20 个开局，每个开局换色下两盘。五子棋在 freestyle、standard 和 renju 各下 40 盘，三个规则分别计分。internal_rows 按对手里程碑从新到旧排列，五子棋同一对手的三行按上述规则排序并标注 rule_name。每行登记对手里程碑、下载文件的 SHA-256 和成对成绩。内战棋谱紧接实际进行的外部档位，opponent 为 `Checkpoint r<里程碑>`。顶层场数、胜平负、得分率和展示样局仍按外部档位生成。
+Hub 按训练线选最近十份可下载的里程碑权重。每个对手至少分一个开局，双方换色各下一盘。其余开局根据已完成内战的 Bradley–Terry 得分按 `p(1−p)` 加权，用最大余数法分配，越接近五五开的对手分到的开局越多。待评权重沿用最近对手的估计分数，缺少战绩的对手采用相邻已有战绩的权重分数，全无战绩时均分。象棋和围棋共分 80 组，五子棋的 freestyle、standard 和 renju 各用同一份 26 组分配。每位对手每条规则最多 50 组。
 
-正式外部引擎线先进入待校验状态。学习节点不需要安装外部引擎，它用固定开局库核对每盘前缀、双方换色、全谱与终局，核对展示用坐标，重新统计顶层和各档位分数、置信区间，并比对样局与全谱。规则、终局、比分和统计一处矛盾即拒收。象棋、五子棋分别最多同时进行 16 盘，每个外部引擎进程同一时间只负责一盘，报告按开局编号和换色顺序写出。围棋沿用 KataGo 的逐局路径。
+双方各用本棋种天梯的 `our_evals`，从固定开局库按序取够开局。`internal_rows` 按对手里程碑从新到旧排列，五子棋同一对手的三行按上述规则排序并标注 `rule_name`。每行登记对手里程碑、下载文件的 SHA-256 和成对成绩。内战棋谱紧接实际进行的外部档位，`opponent` 为 `Checkpoint r<里程碑>`。顶层场数和胜平负统计外部对局。纯内战报告的外部档位为空数组、顶层场数和胜平负为 0、得分率为 null。带配额的任务从不同内战对手中选取最多六盘样局。
 
-内战的当前权重合批处理与所有对手的对局，对手的着法按各自权重合批。每批最多 128 个待搜索局面，搜索期间每份权重留在显卡。Rust 搜索每轮把待评估局面交给 PyTorch，再收回策略和价值。较大的批次让更多局面共用一次前向和一次搜索往返。评测节点对当前权重和每个对手分别采集真实搜索根，在 CPU 上载入对应权重做设备自查。计算能力低于 7.0 的 CUDA 设备使用未编译的 PyTorch 路径。
+有正式评测天梯的训练线先进入待校验状态。学习节点用固定开局库核对每盘前缀、双方换色、全谱与终局，核对展示用坐标，重新统计顶层和各档位分数、置信区间，并比对样局与全谱。规则、终局、比分和统计一处矛盾即拒收。象棋、五子棋外部档位最多同时进行 16 盘，每个外部引擎进程同一时间只负责一盘，报告按开局编号和换色顺序写出。围棋沿用 KataGo 的逐局路径。
+
+内战的当前权重合批处理与所有对手的对局，对手的着法按各自权重合批。每批最多 128 个待搜索局面，搜索期间每份权重留在显卡。带配额的历史权重直接用 PyTorch 推理，共用显存供批次周转。Rust 搜索每轮把待评估局面交给 PyTorch，再收回策略和价值。评测节点对当前权重和每个对手分别采集真实搜索根，在 CPU 上载入对应权重做设备自查。计算能力低于 7.0 的 CUDA 设备使用未编译的 PyTorch 路径。
 
 学习节点逐盘重放内战并核对对手身份和成绩。外部对局沿用同一个抽样组，从开局后的天元决策等概率抽 64 手。每个内战对手的两方各有一个抽样组，用各自权重按同样口径抽查并逐手重搜。不足 64 手时复核该组全部着法。日志中的 N 是实际抽查手数，k 是不同着数。每档记录 N、k 和得分，内战还按对手和双方记录 N、k。verify_eval_done.reason 回传总 N、k。
 
@@ -83,7 +85,7 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点
 
 正式评测交给可信节点。评测报告的走法不足以证明每手实际使用的搜索次数或确认两份相近权重的身份，目前不能据此检出半预算或相近权重。异常成绩依靠其他机器复测。跨里程碑变化由 Hub 用已公布成绩展示，不作为拒收条件。评测结束时报告上传的字节数和 SHA-256 必须与登记值相同。
 
-校验后 Hub 从报告提取公开成绩；summary_json 是去掉 games 和 sample_games 的其他内容。mini 与无外部引擎的黑白棋在 eval_done 时提取。正式线只在 verify_eval 通过后公布。报告被拒后作废并重排，优先换节点，同一里程碑连续被拒三次交管理员处理。其他机器可以按 spot_check_prob 复测，重测也先校验；没有第二个评测节点时直接保留成绩。Hub 以档位为层比较两次胜平负，p < 0.001 时撤下有争议的成绩，等待管理员裁定。外部引擎走法在学习节点只做规则校验。
+校验后 Hub 从报告提取公开成绩。`summary_json` 是去掉 `games` 和 `sample_games` 的其他内容。mini 与无外部引擎的黑白棋在 `eval_done` 时提取。正式线在 `verify_eval` 通过后公布。报告被拒后作废并重排，优先换节点，同一里程碑连续被拒三次交管理员处理。有实际外部对局的报告可按 `spot_check_prob` 派给另一台评测机复测，复测也先校验。Hub 以外部档位为层比较两次胜平负，p < 0.001 时撤下有争议的成绩，等待管理员裁定。外部引擎走法在学习节点只做规则校验。
 
 ## 三、Hub 与客户端接口
 
@@ -92,7 +94,7 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点
 - self_play_done 含 model_round、仅有生产轮次的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。每份至少有一盘完局。
 - learn_round 每个分片含 node_id、target_evals、model_rounds、check_level；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。Hub 至少保留最大权重滞后范围内的对弈权重。
 - learn_done 返回每个输入的 shard_verdicts。每项含 shard_id、outcome、reason_code、reason、log_e、evals_verified、games_verified、games_skipped、outcomes。outcomes 按最后一手的 model_round 和 rule 汇总 first_wins、draws、second_wins。reason 最长 500 字。
-- 支持内战评测和复核的节点注册时上报 `internal_eval=true`。eval_milestone 和 verify_eval 可带 `opponents`，缺省为空。每项含 milestone 和 checkpoint_download，后者提供 url、sha256、size_bytes 和 filename。客户端检查下载指纹和大小并缓存文件。Hub 将同一组对手用于评测和复核，并保留相应权重。
+- 支持内战评测和复核的节点注册时上报 `internal_eval=true`。支持 v3 配额的节点同时上报 `eval_opponent_pairs=true`。`eval_milestone` 和 `verify_eval` 可带 `opponents`，缺省为空。每项含 `milestone`、`checkpoint_download` 和可选的 `pairs`。缺省 `pairs` 时每位对手使用 v2 的 20 组开局，Hub 选第 1 和第 4 份可用的历史权重。客户端检查下载指纹和大小并缓存文件。Hub 为评测和复核保留同一组权重和开局配额。
 - eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 还带 report_download。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。
 - Hub 将最近 32 轮按训练线、轮次、规则分层，比较每个节点与其余节点的先胜、和、后胜分布。使用各层超几何协方差之和作广义 CMH 检验，在协方差退化时降维。有足够样本和至少两台机器时，以 0.001 除以参与节点数作为标记阈值。
 - rust-rollout 仅处理 mini，使用独立的试跑格式、传输完整性检查和结构化结论，训练线不能与 PyTorch 混用。试跑自对弈到达预算后下完当前一盘，用终局结果生成各手的训练值，试跑评测报告也包含完整对局。

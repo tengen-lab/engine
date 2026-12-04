@@ -60,6 +60,8 @@ pub struct NodeCapabilities {
     pub external_engines: Vec<String>,
     #[serde(default)]
     pub internal_eval: bool,
+    #[serde(default)]
+    pub eval_opponent_pairs: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,6 +116,8 @@ pub struct ArtifactDownload {
 pub struct EvalOpponent {
     pub milestone: i64,
     pub checkpoint_download: ArtifactDownload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairs: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -470,12 +474,15 @@ mod tests {
         let mut caps: NodeCapabilities = serde_json::from_value(legacy).unwrap();
         assert!(caps.external_engines.is_empty());
         assert!(!caps.internal_eval);
+        assert!(!caps.eval_opponent_pairs);
 
         caps.external_engines = vec!["rapfi".to_string(), "katago".to_string()];
         caps.internal_eval = true;
+        caps.eval_opponent_pairs = true;
         let v = serde_json::to_value(&caps).unwrap();
         assert_eq!(v["external_engines"], json!(["rapfi", "katago"]));
         assert_eq!(v["internal_eval"], json!(true));
+        assert_eq!(v["eval_opponent_pairs"], json!(true));
     }
 
     #[test]
@@ -501,6 +508,10 @@ mod tests {
                 {"milestone": 624, "checkpoint_download": artifact},
                 {"milestone": 598, "checkpoint_download": artifact}
             ]);
+            let updated: TaskPayload = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(serde_json::to_value(updated).unwrap(), payload);
+            payload["opponents"][0]["pairs"] = json!(50);
+            payload["opponents"][1]["pairs"] = json!(30);
             let updated: TaskPayload = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(serde_json::to_value(updated).unwrap(), payload);
         }

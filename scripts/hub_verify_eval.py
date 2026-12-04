@@ -23,6 +23,8 @@ from scripts.hub_external_eval import (
     move_coordinate,
     opening_setup,
     paired_color,
+    plays_external,
+    report_ladder_version,
     stops_ladder,
 )
 
@@ -156,24 +158,32 @@ def verify_report(
 
 def _verify(report, name, run_id, milestone, ladder, opponents):
     spec = ladder["games"][name]
-    pairs, budget = spec["pairs"], spec["our_evals"]
+    external_pairs, budget = spec["pairs"], spec["our_evals"]
     games = report["games"]
     rows = report[spec["rows_key"]]
-    require(0 < len(rows) <= len(spec["tiers"]), "invalid external tier count")
+    external = plays_external(spec, opponents)
+    require(type(rows) is list and (0 < len(rows) <= len(spec["tiers"]) if external else len(rows) == 0),
+            "invalid external tier count")
     internal = internal_tiers(name, opponents)
     internal_rows = report["internal_rows"] if opponents else []
     equal(len(internal_rows), len(internal), "internal tier count")
-    equal(len(games), (len(rows) + len(internal)) * 2 * pairs, "game count")
+    pair_counts = [external_pairs] * len(rows) + [
+        opponents[index].get("pairs", external_pairs) for index, _ in internal
+    ]
+    equal(len(games), 2 * sum(pair_counts), "game count")
     rng = np.random.default_rng()
     positions = MoveSample(MOVE_SAMPLE_SIZE, rng)
     internal_positions = [(MoveSample(MOVE_SAMPLE_SIZE, rng), MoveSample(MOVE_SAMPLE_SIZE, rng)) for _ in opponents]
     sample_map = {}
+    sample_internal = any("pairs" in opp for opp in opponents)
     all_points = []
     layouts = [tier_setup(name, tier) for tier in spec["tiers"][:len(rows)]]
     internal_layouts = {rule: opening_setup(name, rule) for rule in dict.fromkeys(rule for _, rule in internal)}
     for index, rule in internal:
         layouts.append((*internal_layouts[rule], rule, f"Checkpoint r{opponents[index]['milestone']}"))
-    for ti, (game, initial, openings, rule, opponent) in enumerate(layouts):
+    offset = 0
+    for ti, ((game, initial, openings, rule, opponent), pairs) in enumerate(zip(layouts, pair_counts)):
+        require(type(pairs) is int and 1 <= pairs <= len(openings), f"invalid tier {ti} pair count")
         is_internal = ti >= len(rows)
         if is_internal:
             opponent_index, _ = internal[ti - len(rows)]
@@ -182,7 +192,7 @@ def _verify(report, name, run_id, milestone, ladder, opponents):
         verified = capped = dead_diffs = 0
         sides = []
         for i in range(2 * pairs):
-            rec = games[ti * 2 * pairs + i]
+            rec = games[offset + i]
             op = openings[i // 2]
             first = i % 2 == 0
             black = paired_color(name, i, op)
@@ -223,6 +233,10 @@ def _verify(report, name, run_id, milestone, ladder, opponents):
             equal(rec["result"], result, f"{gid} result")
             points.append(float((np.sign(v) + 1) / 2))
             lengths.append(len(moves) - (len(op) if name == "xiangqi" else 0))
+            if is_internal == sample_internal:
+                sample_map[gid] = {
+                    k: rec[k] for k in ("game_id", "opponent", "rule", "result", "tengen_color", "moves", "moves_uci")
+                }
             if is_internal:
                 if name == "go9":
                     equal(rec["final_score"], internal_go_score(game, st), f"{gid} final score")
@@ -239,13 +253,11 @@ def _verify(report, name, run_id, milestone, ladder, opponents):
                         dead_diffs += 1
                 else:
                     capped += 1
-            sample_map[gid] = {
-                k: rec[k] for k in ("game_id", "opponent", "rule", "result", "tengen_color", "moves", "moves_uci")
-            }
             colors.append(black)
             sides.append(first)
             signatures.add(tuple(moves) if name == "go9" else tuple(seq))
 
+        offset += 2 * pairs
         if is_internal:
             row = internal_row(name, spec, opponents[opponent_index], rule, points, lengths)
             equal(internal_rows[ti - len(rows)], row, f"tier {ti} statistics")
@@ -316,17 +328,20 @@ def _verify(report, name, run_id, milestone, ladder, opponents):
         elif ti + 1 == len(rows):
             equal(len(rows), len(spec["tiers"]), "external tier count without early stop")
         all_points.extend(points)
-    equal(report["engine"]["name"], spec["engine"], "external engine")
-    require(re.fullmatch("[a-f0-9]{64}", report["engine"]["binary_sha256"]) is not None, "invalid engine digest")
+    if external:
+        equal(report["engine"]["name"], spec["engine"], "external engine")
+        require(re.fullmatch("[a-f0-9]{64}", report["engine"]["binary_sha256"]) is not None, "invalid engine digest")
+    else:
+        equal(report["engine"], None, "external engine")
     expected = dict(
         milestone=milestone,
         game=name,
-        ladder_version=ladder["version"],
+        ladder_version=report_ladder_version(ladder, opponents),
         games_played=len(all_points),
         wins=all_points.count(1),
         draws=all_points.count(0.5),
         losses=all_points.count(0),
-        win_rate=sum(all_points) / len(all_points),
+        win_rate=sum(all_points) / len(all_points) if all_points else None,
         elo_estimate=None,
     )
     for k, v in expected.items():

@@ -1,5 +1,5 @@
 {
- "version": 2,
+ "version": 3,
  "eval_move_thresholds": {},
  "katago_nets": {
   "lionffen_b6c64_3x3_v10.txt.gz": "2d728ee0ae1fbeab264e682d60d3c6665aa566db559c28ef6d63dabb92ed56dc",
@@ -27,6 +27,7 @@
   },
   "xiangqi": {
    "engine": "pikafish",
+   "skip_external_with_internal_pairs": true,
    "batch_size": 16,
    "rows_key": "pikafish_rows",
    "our_evals": 64,

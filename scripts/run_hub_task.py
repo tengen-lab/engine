@@ -51,9 +51,12 @@ from minimax_flow.pb_bvw import (
     _build_gumbel_model_and_eval,
     train_gumbel_rounds,
 )
-from scripts.hub_external_eval import load_ladder, resolve_engine, run_external_ladder, run_internal_ladder
+from scripts.hub_external_eval import (
+    MAX_SAMPLE_GAMES, load_ladder, plays_external, resolve_engine, run_external_ladder, run_internal_ladder,
+)
 
 INTERNAL_EVAL = True
+EVAL_OPPONENT_PAIRS = True
 
 
 class HubExecutor:
@@ -504,12 +507,12 @@ def _load_eval_model(setup: RunSetup, ckpt_path: Path, device: torch.device) -> 
 
 
 def _load_opponent_model(setup, opponent, device):
+    # Keep one set of weights per opponent without compiling and capturing graphs for each.
+    cfg = replace(setup.cfg, compile_train=False, compile_eval=setup.cfg.compile_eval and "pairs" not in opponent)
     with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-        model, compiled, _ = _build_gumbel_model_and_eval(
-            setup.game, replace(setup.cfg, compile_train=False), device,
-        )
+        model, eval_model, _ = _build_gumbel_model_and_eval(setup.game, cfg, device)
     model.load_state_dict(load_actor_weights(opponent["checkpoint_path"]), strict=True)
-    return compiled.eval()
+    return eval_model.eval()
 
 
 def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
@@ -527,7 +530,8 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     ladder = load_ladder()
     if setup.game.name in ladder["games"]:
-        engine = resolve_engine(setup.game.name, ladder)
+        spec = ladder["games"][setup.game.name]
+        engine = resolve_engine(setup.game.name, ladder) if plays_external(spec, opponents) else None
         inference_counts = [0, 0]
         with sample_roots(inference_counts=inference_counts if opponents else None) as samples:
             model = _load_eval_model(setup, ckpt_path, device)
@@ -538,10 +542,10 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                 engine=engine,
                 ladder=ladder,
                 game_id_prefix=game_id_prefix,
+                opponents=opponents,
                 on_tier_done=lambda games, evals: _print_progress(evals, games, perf_counter() - t0),
             )
             if opponents:
-                spec = ladder["games"][setup.game.name]
                 external_evals = inference_counts[0]
                 rows, games, opponent_samples = run_internal_ladder(
                     setup.game.name, model, device, spec=spec, opponents=opponents,
@@ -554,6 +558,18 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                 )
                 report["internal_rows"] = rows
                 report["games"].extend(games)
+                if any("pairs" in o for o in opponents):
+                    sample_games = []
+                    sampled = set()
+                    for game in games:
+                        if game["opponent"] in sampled:
+                            continue
+                        sample_games.append({
+                            k: game[k] for k in ("game_id", "opponent", "rule", "result", "tengen_color", "moves", "moves_uci")
+                        })
+                        sampled.add(game["opponent"])
+                        if len(sample_games) == MAX_SAMPLE_GAMES:
+                            break
         # Ratings are computed by the Hub from the per-tier rows; a single Elo over mixed opponents means nothing.
         elo = None
     elif setup.game.name.startswith("othello") and not opponents:

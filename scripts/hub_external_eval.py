@@ -33,6 +33,7 @@ from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 LADDER_PATH = REPO / "data" / "external_eval_ladder.json"
 MAX_SAMPLE_GAMES = 6
 INTERNAL_BATCH_SIZE = 128
+LEGACY_LADDER_VERSION = 2
 PAIRED_FIELDS = ("paired_se", "paired_lcb95", "paired_lcb95_normal", "paired_lcb95_conservative")
 
 ENGINE_ENV = {"rapfi": "TENGEN_RAPFI_BIN", "pikafish": "TENGEN_PIKAFISH_BIN", "katago": "TENGEN_KATAGO_BIN"}
@@ -52,6 +53,15 @@ def load_ladder(path: Path = LADDER_PATH) -> dict[str, Any]:
 
 def stops_ladder(spec, score):
     return spec.get("early_stop", False) and score <= 0.05
+
+
+def plays_external(spec, opponents):
+    return not (spec.get("skip_external_with_internal_pairs") and any("pairs" in o for o in opponents))
+
+
+def report_ladder_version(ladder, opponents):
+    # Evaluations without leased pair counts can be replayed by version 2 workers.
+    return ladder["version"] if any("pairs" in o for o in opponents) else LEGACY_LADDER_VERSION
 
 
 def opening_setup(name, rule):
@@ -270,7 +280,10 @@ def run_internal_ladder(
     for opponent_index, rule in tiers:
         game, initial, openings = rules[rule]
         games = []
-        for i, opening in enumerate(openings[:spec["pairs"]]):
+        pairs = opponents[opponent_index].get("pairs", spec["pairs"])
+        if not 1 <= pairs <= len(openings):
+            raise ValueError(f"Invalid pair count {pairs} for opponent r{opponents[opponent_index]['milestone']}")
+        for i, opening in enumerate(openings[:pairs]):
             state, coords = initial, []
             for action in opening:
                 coords.append(move_coordinate(game, state, action))
@@ -349,9 +362,10 @@ def run_external_ladder(
     model: torch.nn.Module,
     device: torch.device,
     *,
-    engine: dict[str, Any],
+    engine: dict[str, Any] | None,
     ladder: dict[str, Any],
     game_id_prefix: str,
+    opponents=(),
     on_tier_done: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Play the external ladder and return the report body and selected sample games."""
@@ -361,7 +375,7 @@ def run_external_ladder(
     samples: list[dict[str, Any]] = []
     records: list[dict[str, Any]] = []
     games_done = evals_done = 0
-    for idx, tier in enumerate(spec["tiers"]):
+    for idx, tier in enumerate(spec["tiers"] if engine is not None else []):
         row, games, nn_rows = _PLAY_TIER[engine["name"]](model, device, engine, tier, spec)
         if int(row["games"]) != 2 * pairs or len(games) != 2 * pairs:
             raise RuntimeError(f"{game_name} tier {tier} played {row['games']} games, expected {2 * pairs}")
@@ -392,13 +406,13 @@ def run_external_ladder(
     wins, draws, losses = (sum(int(r[k]) for r in rows) for k in ("wins", "draws", "losses"))
     report = {
         "game": game_name, "games": records,
-        "ladder_version": int(ladder["version"]),
-        "engine": {"name": engine["name"], "binary_sha256": compute_file_sha256(engine["binary"])},
+        "ladder_version": report_ladder_version(ladder, opponents),
+        "engine": {"name": engine["name"], "binary_sha256": compute_file_sha256(engine["binary"])} if engine else None,
         "games_played": games_done,
         "wins": wins,
         "draws": draws,
         "losses": losses,
-        "win_rate": (wins + 0.5 * draws) / games_done,
+        "win_rate": (wins + 0.5 * draws) / games_done if games_done else None,
         str(spec["rows_key"]): rows,
     }
     return report, samples

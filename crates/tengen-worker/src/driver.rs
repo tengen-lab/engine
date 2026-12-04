@@ -42,7 +42,11 @@ async fn download_eval_opponents(
         let digest = artifact.sha256.as_deref().context("Missing eval opponent fingerprint")?;
         let path = dir.join(format!("opponent-{index}.pt"));
         download_model(client, hub_url, cache_dir, artifact, &path).await?;
-        inputs.push(json!({"milestone":opponent.milestone, "sha256":digest, "checkpoint_path":path}));
+        let mut input = json!({"milestone":opponent.milestone, "sha256":digest, "checkpoint_path":path});
+        if let Some(pairs) = opponent.pairs {
+            input["pairs"] = json!(pairs);
+        }
+        inputs.push(input);
     }
     Ok(inputs)
 }

@@ -180,6 +180,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             caps.actor_backend=Some("rust-rollout".into());
         }
         caps.internal_eval &= python && !rollout;
+        caps.eval_opponent_pairs &= caps.internal_eval;
         (caps,uuid,python)
     };
     let (mut capabilities,mut gpu_uuid,python) = describe();
