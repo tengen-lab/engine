@@ -34,7 +34,6 @@
    "pairs": 20,
    "early_stop": true,
    "tiers": [
-    {"pikafish_nodes": 1, "sample": true},
     {"pikafish_nodes": 10, "sample": true},
     {"pikafish_nodes": 100, "sample": true},
     {"pikafish_nodes": 500, "sample": true},
