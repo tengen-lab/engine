@@ -2304,6 +2304,147 @@ class AdaptiveGPUTierAndCUDAGraphTests(unittest.TestCase):
             self.assertTrue(ok_t)
         self.assertIsNone(m_turing.sigma_head.bias.grad)
 
+    def test_compiled_trunk_cls_pool_sc_ada_trained_scale_no_nan(self) -> None:
+        """Regression for Inductor `amax` backward `0/0` NaN when `sc_ada` outer block epilogue fuses into `GlobalPoolToCLS`."""
+        import warnings
+        from minimax_flow.backbone_v2 import GlobalPoolToCLS
+        from minimax_flow.pb_bvw import _build_adamw_optimizer, select_amp_dtype
+
+        # 1. CPU unmasked + masked (including empty-mask row) backward sanity with trained-scale weights
+        torch.manual_seed(912)
+        pool_cpu = GlobalPoolToCLS(32)
+        pool_cpu.up.weight.data.normal_(0.0, 0.25)
+        h_cpu = torch.randn(4, 17, 32, requires_grad=True)
+        y_cpu = pool_cpu(h_cpu)
+        y_cpu.square().mean().backward()
+        assert h_cpu.grad is not None
+        self.assertTrue(torch.isfinite(h_cpu.grad).all().item())
+
+        h_msk = torch.randn(3, 17, 32, requires_grad=True)
+        vmask = torch.ones(3, 16, dtype=torch.bool)
+        vmask[1, 8:] = False
+        vmask[2, :] = False  # degenerate all-False row must not produce NaN
+        y_msk = pool_cpu(h_msk, valid_cell_mask=vmask)
+        y_msk.square().mean().backward()
+        assert h_msk.grad is not None
+        self.assertTrue(torch.isfinite(h_msk.grad).all().item())
+
+        if not torch.cuda.is_available():
+            return
+        dev = torch.device("cuda")
+        major, minor = torch.cuda.get_device_capability(dev)
+        if major < 7 or not hasattr(torch, "compile"):
+            return
+
+        g = GAMES["xiangqi"]
+        cfg = _mini_cfg(n_parallel_sp=1)
+        cfg.arch = "u_dw_ray"
+        cfg.pos_mode = "edge_dist"
+        cfg.edge_dist_k = 9
+        cfg.stem_mode = "none"
+        cfg.d_model = 128
+        cfg.n_heads = 4
+        cfg.depth = 6
+        cfg.d_inner_override = 64
+        cfg.n_outer_override = 2
+        cfg.ffn_hidden_override = 128
+        cfg.cond_mode = "sc_ada"
+        cfg.cond_start_layer = 1
+        cfg.cond_norm = False
+        cfg.value_bins = 3
+        cfg.node_batch_size = 16
+        cfg.td_batch_size = 16
+        cfg.intra_tree_policy = True
+        cfg.field_balance_mode = "interface_fixed"
+        cfg.compile_train = True
+        cfg.compile_train_mode = "default"
+        cfg.use_grad_checkpoint = False
+
+        torch.manual_seed(9120)
+        warnings.filterwarnings(
+            "ignore", message="Implicitly cleaning up <TemporaryDirectory.*", category=ResourceWarning,
+        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*Not enough SMs.*", category=UserWarning)
+            m_cmp = _build_gumbel_model_and_eval(g, cfg, dev)[0].train()
+            # Perturb all zero-init projections/gates to trained-checkpoint scale so BF16 epilogue rounding is active
+            for nm, p in m_cmp.named_parameters():
+                if not nm.startswith("sigma_head.") and float(p.abs().max().item()) == 0.0:
+                    p.data.normal_(0.0, 0.25)
+            m_eag = deepcopy(m_cmp).train()
+            m_eag._compiled_train_outer = None
+
+            amp_dt, use_sc = select_amp_dtype(dev, allow_fp16=True)
+
+            def _make(mdl: BoardTransformer, compiled: bool) -> _GumbelStepRunner:
+                c = deepcopy(cfg)
+                c.compile_train = compiled
+                opt = _build_adamw_optimizer(mdl, lr=3e-4, weight_decay=1e-2, decouple_wd_groups=True)
+                sc = torch.amp.GradScaler("cuda", enabled=use_sc)
+                fids = {id(p) for p in mdl.field_head.parameters()}
+                tp = [p for p in mdl.outer_blocks[-1].parameters() if p.requires_grad]
+                all_p = [p for p in mdl.parameters() if p.requires_grad]
+                with mock.patch("torch.cuda.get_device_properties") as m_props:
+                    m_props.return_value = SimpleNamespace(
+                        major=major, minor=minor, total_memory=int(24 * (1024 ** 3)),
+                    )
+                    return _GumbelStepRunner(
+                        model=mdl, optimizer=opt, scaler=sc, cfg=c, device=dev,
+                        amp_dtype=amp_dt, use_scaler=use_sc, is_iface_mode=True, use_field=True,
+                        trunk_params=tp, non_field_params=[p for p in all_p if id(p) not in fids],
+                        field_head_params=[p for p in mdl.field_head.parameters() if p.requires_grad],
+                        iface_tracker=InterfaceGradTracker(mdl.d_model),
+                        flop_ledger=FlopLedger.for_model(mdl, g, c),
+                    )
+
+            r_cmp = _make(m_cmp, True)
+            r_eag = _make(m_eag, False)
+            self.assertIsNotNone(r_cmp._compiled_suite)
+
+            rng = np.random.default_rng(912)
+            bsz = 32
+            toks = np.zeros((bsz, g.n_cells), dtype=np.int64)
+            msks = np.zeros((bsz, g.n_actions), dtype=bool)
+            pis = np.zeros((bsz, g.n_actions), dtype=np.float32)
+            st = g.initial_state()
+            for i in range(bsz):
+                if g.terminal_value(st) is not None:
+                    st = g.initial_state()
+                toks[i] = g.encode_tokens(st).astype(np.int64)
+                lm = g.legal_mask(st)
+                msks[i] = lm
+                lidx = np.flatnonzero(lm)
+                pis[i, lidx] = rng.dirichlet(np.ones(len(lidx))).astype(np.float32)
+                st = g.step(st, int(lidx[int(rng.integers(0, len(lidx)))]))
+
+            raw_b = {
+                "tokens": toks,
+                "masks": msks,
+                "pi_tgt": pis,
+                "has_pi": np.ones((bsz,), dtype=bool),
+                "v_tgt": rng.uniform(-1.0, 1.0, size=bsz).astype(np.float32),
+                "draw_prob": rng.uniform(0.0, 0.3, size=bsz).astype(np.float32),
+                "field_tgt": rng.integers(0, 3, size=(bsz, g.n_cells), dtype=np.int64),
+                "fold_split": 16,
+                "folds_disjoint": True,
+                "persistent_ok": True,
+                "sub_half": np.array([True, False] * (bsz // 2), dtype=bool),
+                "intra_tokens": toks,
+                "intra_masks": msks,
+                "intra_pi_tgt": pis,
+                "intra_w": np.ones((bsz,), dtype=np.float32),
+            }
+            staged = _stage_train_batch(raw_b, cfg=cfg, use_field=True, pin_memory=False)
+            for s_i in range(2):
+                l_c, _, ok_c = r_cmp.train_step(staged, np.random.default_rng(s_i), 1.0)
+                l_e, _, ok_e = r_eag.train_step(staged, np.random.default_rng(s_i), 1.0)
+                self.assertTrue(ok_c)
+                self.assertTrue(ok_e)
+                assert r_cmp.last_grad_norm is not None and r_eag.last_grad_norm is not None
+                self.assertTrue(math.isfinite(r_cmp.last_grad_norm))
+                self.assertAlmostEqual(l_c, l_e, delta=3e-2)
+                self.assertAlmostEqual(r_cmp.last_grad_norm, r_eag.last_grad_norm, delta=0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

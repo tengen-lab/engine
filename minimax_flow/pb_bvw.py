@@ -4072,6 +4072,7 @@ class _GumbelStepRunner:
             prev_matmul_prec = torch.get_float32_matmul_precision()
             prev_tf32_m = bool(torch.backends.cuda.matmul.allow_tf32)
             prev_tf32_c = bool(torch.backends.cudnn.allow_tf32)
+            torch.set_float32_matmul_precision("high")
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
         try:
@@ -6683,6 +6684,10 @@ def train_gumbel_rounds(
                         losses.append(loss_val)
                         policy_losses.append(runner.last_policy_loss)
                         value_losses.append(runner.last_value_loss)
+                if live_round is not None and eff_train_steps > 0 and round_steps_applied == 0:
+                    raise RuntimeError(
+                        f"All {eff_train_steps} training steps in round {r + 1} skipped due to non-finite gradients"
+                    )
 
         train_seconds = perf_counter() - train_started
         if losses:

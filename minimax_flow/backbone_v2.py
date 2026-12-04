@@ -508,7 +508,7 @@ class Mixed2DRoPEAttention(nn.Module):
                 if safe_key_valid is not None:
                     scores = scores.masked_fill(~safe_key_valid, float("-inf"))
                 if self.agg_mode == "zero_sink":
-                    row_max = torch.maximum(scores.amax(dim=-1, keepdim=True), scores.new_zeros(()))
+                    row_max = torch.maximum(scores.detach().amax(dim=-1, keepdim=True), scores.new_zeros(()))
                     w = torch.exp(scores - row_max)
                     denom = torch.exp(-row_max) + w.sum(dim=-1, keepdim=True)
                     out = torch.matmul(w / denom, v.float()).to(dtype=v.dtype)
@@ -2283,7 +2283,7 @@ class GlobalPoolToCLS(nn.Module):
     def forward(self, h: torch.Tensor, valid_cell_mask: torch.Tensor | None = None) -> torch.Tensor:
         if valid_cell_mask is None:
             cells_fp32 = h[:, 1:, :].float()
-            feat = self.norm(torch.cat([cells_fp32.mean(dim=1), cells_fp32.amax(dim=1)], dim=-1))
+            feat = self.norm(torch.cat([cells_fp32.mean(dim=1), cells_fp32.max(dim=1).values], dim=-1))
             delta = self.up(F.silu(self.down(feat))).to(dtype=h.dtype)
             return torch.cat([h[:, :1, :] + delta.unsqueeze(1), h[:, 1:, :]], dim=1)
         cells_raw = h[:, 1:, :]
@@ -2293,7 +2293,7 @@ class GlobalPoolToCLS(nn.Module):
         denom = m3.to(dtype=torch.float32).sum(dim=1).clamp_min(1.0)
         c_mean = c_valid.sum(dim=1) / denom
         has_valid = m3.any(dim=1)
-        c_max_raw = c_valid.masked_fill(~m3, float("-inf")).amax(dim=1)
+        c_max_raw = c_valid.masked_fill(~m3, float("-inf")).max(dim=1).values
         c_max = torch.where(has_valid, c_max_raw, c_max_raw.new_zeros(()))
         feat = self.norm(torch.cat([c_mean, c_max], dim=-1))
         delta = self.up(F.silu(self.down(feat))).to(dtype=h.dtype)
