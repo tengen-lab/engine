@@ -231,6 +231,9 @@ impl AnyDriver {
     pub async fn flush_pending_uploads(&self) {
         self.resume_uploader().flush().await;
     }
+    pub async fn abort_pending_uploads(&self) {
+        self.resume_uploader().abort().await;
+    }
     pub fn is_session_saved(&self, run_id: &str, epoch: i64, round: i64) -> bool {
         self.resume_uploader().is_session_saved(run_id, epoch, round)
     }

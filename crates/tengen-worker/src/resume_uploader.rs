@@ -25,14 +25,21 @@ pub struct ResumeUploadJob {
     pub node_id: String,
 }
 
+struct ActiveJob {
+    run_id: String,
+    staged_path: PathBuf,
+}
+
 #[derive(Default)]
 struct UploaderState {
     staged: HashMap<String, ResumeUploadJob>,
     queue_order: VecDeque<String>,
     queued_by_run: HashMap<String, ResumeUploadJob>,
-    active_run_id: Option<String>,
+    active: Option<ActiveJob>,
     saved_rounds: HashMap<String, (i64, i64)>,
     worker_running: bool,
+    worker_handle: Option<tokio::task::JoinHandle<()>>,
+    generation: u64,
 }
 
 struct UploaderInner {
@@ -104,7 +111,7 @@ impl ResumeUploader {
     /// Enqueue a resume upload job, superseding any unstarted queued job for the same `run_id`.
     pub async fn enqueue(&self, job: ResumeUploadJob) {
         let mut to_delete: Option<(String, String, i64, PathBuf, i64)> = None;
-        let should_spawn = {
+        {
             let mut st = self.inner.state.lock().unwrap();
             let new_key = (job.epoch, job.target_round);
             if let Some(existing) = st.queued_by_run.get(&job.run_id) {
@@ -136,17 +143,17 @@ impl ResumeUploader {
                 st.queue_order.push_back(run_id);
             }
 
-            let spawn = if !st.worker_running && !st.queued_by_run.is_empty() {
+            if !st.worker_running && !st.queued_by_run.is_empty() {
                 st.worker_running = true;
-                true
-            } else {
-                false
-            };
-            if st.worker_running || !st.queued_by_run.is_empty() || st.active_run_id.is_some() {
+                st.generation = st.generation.wrapping_add(1);
+                let generation = st.generation;
+                let inner = Arc::clone(&self.inner);
+                st.worker_handle = Some(tokio::spawn(run_upload_worker(inner, generation)));
+            }
+            if st.worker_running || !st.queued_by_run.is_empty() || st.active.is_some() {
                 self.inner.busy_tx.send_replace(true);
             }
-            spawn
-        };
+        }
 
         if let Some((run_id, dropped_lease, dropped_round, path, kept_round)) = to_delete {
             tracing::info!(
@@ -157,10 +164,6 @@ impl ResumeUploader {
                 "Superseded queued resume upload; removing obsolete staged file"
             );
             remove_file_quiet(&path).await;
-        }
-
-        if should_spawn {
-            tokio::spawn(run_upload_worker(Arc::clone(&self.inner)));
         }
     }
 
@@ -174,13 +177,55 @@ impl ResumeUploader {
         let _ = rx.wait_for(|&busy| !busy).await;
     }
 
+    /// Cancel any in-flight background upload, drop all staged/queued entries, remove all
+    /// associated `.pt` and `.pt.zst` files, and unblock any `flush()` waiters.
+    pub async fn abort(&self) {
+        let (handle, paths_to_clean) = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.generation = st.generation.wrapping_add(1);
+            let handle = st.worker_handle.take();
+            let mut paths = Vec::new();
+            if let Some(active) = st.active.take() {
+                paths.push(active.staged_path);
+            }
+            for (_, job) in st.staged.drain() {
+                paths.push(job.staged_path);
+            }
+            for (_, job) in st.queued_by_run.drain() {
+                paths.push(job.staged_path);
+            }
+            st.queue_order.clear();
+            st.worker_running = false;
+            (handle, paths)
+        };
+
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+
+        for path in paths_to_clean {
+            let wire = path.with_added_extension("zst");
+            remove_file_quiet(&path).await;
+            remove_file_quiet(&wire).await;
+        }
+
+        let is_idle = {
+            let st = self.inner.state.lock().unwrap();
+            !st.worker_running && st.active.is_none() && st.queued_by_run.is_empty()
+        };
+        if is_idle {
+            self.inner.busy_tx.send_replace(false);
+        }
+    }
+
     /// True iff `(epoch, round)` for `run_id` has been committed via `POST /resume`
     /// and there is no newer queued, active, or staged resume for the same run.
     pub fn is_session_saved(&self, run_id: &str, epoch: i64, round: i64) -> bool {
         let st = self.inner.state.lock().unwrap();
         st.saved_rounds.get(run_id) == Some(&(epoch, round))
             && !st.queued_by_run.contains_key(run_id)
-            && st.active_run_id.as_deref() != Some(run_id)
+            && st.active.as_ref().is_none_or(|a| a.run_id != run_id)
             && !st.staged.values().any(|j| j.run_id == run_id)
     }
 }
@@ -234,38 +279,48 @@ pub async fn stage_resume_file(
 
 struct WorkerExitGuard {
     inner: Arc<UploaderInner>,
+    generation: u64,
 }
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.inner.state.lock() {
-            if st.worker_running {
-                st.active_run_id = None;
+            if st.generation == self.generation && st.worker_running {
+                st.active = None;
                 st.worker_running = false;
+                st.worker_handle = None;
                 self.inner.busy_tx.send_replace(false);
             }
         }
     }
 }
 
-async fn run_upload_worker(inner: Arc<UploaderInner>) {
+async fn run_upload_worker(inner: Arc<UploaderInner>, generation: u64) {
     let _guard = WorkerExitGuard {
         inner: Arc::clone(&inner),
+        generation,
     };
     loop {
         let job = {
             let mut st = inner.state.lock().unwrap();
-            st.active_run_id = None;
+            if st.generation != generation {
+                break;
+            }
+            st.active = None;
             let mut next = None;
             while let Some(run_id) = st.queue_order.pop_front() {
                 if let Some(job) = st.queued_by_run.remove(&run_id) {
-                    st.active_run_id = Some(job.run_id.clone());
+                    st.active = Some(ActiveJob {
+                        run_id: job.run_id.clone(),
+                        staged_path: job.staged_path.clone(),
+                    });
                     next = Some(job);
                     break;
                 }
             }
             if next.is_none() {
                 st.worker_running = false;
+                st.worker_handle = None;
                 inner.busy_tx.send_replace(false);
             }
             next
@@ -277,6 +332,9 @@ async fn run_upload_worker(inner: Arc<UploaderInner>) {
         let committed = process_resume_job(&job).await;
         if committed {
             let mut st = inner.state.lock().unwrap();
+            if st.generation != generation {
+                break;
+            }
             let key = (job.epoch, job.target_round);
             let newer_queued = st
                 .queued_by_run
@@ -725,5 +783,112 @@ mod tests {
 
         clean_pending_resumes(&work_dir).await;
         assert!(!work_dir.join(PENDING_RESUMES_DIR).exists());
+    }
+
+    #[tokio::test]
+    async fn abort_cancels_infinite_503_retry_unblocks_flush_and_cleans_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let cache_dir = dir.path().join("cache");
+
+        // Server always replies HTTP 503 to /uploads so connection::retry loops forever unless aborted.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let first_503_sent = Arc::new(Notify::new());
+        let first_503_clone = Arc::clone(&first_503_sent);
+        let server = tokio::spawn(async move {
+            let mut notified = false;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let notify = if !notified {
+                    notified = true;
+                    Some(Arc::clone(&first_503_clone))
+                } else {
+                    None
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    if let Some(n) = notify {
+                        n.notify_one();
+                    }
+                });
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let uploader = ResumeUploader::new();
+
+        let active_job = make_job(
+            &work_dir,
+            &cache_dir,
+            &hub_url,
+            &client,
+            "lease_503_active",
+            "run_retry",
+            0,
+            1,
+        );
+        let queued_job = make_job(
+            &work_dir,
+            &cache_dir,
+            &hub_url,
+            &client,
+            "lease_503_queued",
+            "run_retry",
+            0,
+            2,
+        );
+        let staged_job = make_job(
+            &work_dir,
+            &cache_dir,
+            &hub_url,
+            &client,
+            "lease_503_staged",
+            "run_other",
+            0,
+            3,
+        );
+        let active_wire = active_job.staged_path.with_added_extension("zst");
+
+        uploader.enqueue(active_job).await;
+        // Wait until the active job has packed its .pt.zst and entered the 503 retry loop.
+        first_503_sent.notified().await;
+        assert!(active_wire.exists(), "packed .pt.zst should exist during retry");
+
+        // Also place a queued job and a staged job to verify abort cleans every state.
+        uploader.enqueue(queued_job).await;
+        uploader.stage(staged_job).await;
+
+        // Start a concurrent flush() waiter that would otherwise hang forever in the 503 retry loop.
+        let flush_uploader = uploader.clone();
+        let flush_task = tokio::spawn(async move {
+            flush_uploader.flush().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!flush_task.is_finished(), "flush must still be waiting before abort");
+
+        tokio::time::timeout(Duration::from_secs(3), uploader.abort())
+            .await
+            .expect("abort must cancel infinite retry immediately");
+        tokio::time::timeout(Duration::from_secs(3), flush_task)
+            .await
+            .expect("flush must unblock immediately after abort")
+            .unwrap();
+
+        assert!(!uploader.is_session_saved("run_retry", 0, 1));
+        assert!(!uploader.is_session_saved("run_retry", 0, 2));
+        let remaining: Vec<_> = std::fs::read_dir(work_dir.join(PENDING_RESUMES_DIR))
+            .unwrap()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "pending_resumes must have no leftover .pt or .pt.zst files after abort: {remaining:?}"
+        );
+        server.abort();
     }
 }

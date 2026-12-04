@@ -16,6 +16,96 @@ use crate::engines::EnginePaths;
 use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn spawn_shutdown_signals() -> (
+    watch::Receiver<bool>,
+    watch::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (force_abort_tx, force_abort_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(mut sigint) => {
+                    if sigint.recv().await.is_none() {
+                        return;
+                    }
+                    tracing::info!("Received Ctrl+C, shutting down cleanly...");
+                    let _ = shutdown_tx.send(true);
+                    if sigint.recv().await.is_some() {
+                        tracing::warn!(
+                            "Received second Ctrl+C, aborting pending background uploads"
+                        );
+                        let _ = force_abort_tx.send(true);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to install Unix SIGINT stream; falling back to ctrl_c"
+                    );
+                }
+            }
+        }
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        tracing::info!("Received Ctrl+C, shutting down cleanly...");
+        let _ = shutdown_tx.send(true);
+        if tokio::signal::ctrl_c().await.is_ok() {
+            tracing::warn!("Received second Ctrl+C, aborting pending background uploads");
+            let _ = force_abort_tx.send(true);
+        }
+    });
+    (shutdown_rx, force_abort_rx, handle)
+}
+
+async fn finish_pending_uploads(
+    driver: &AnyDriver,
+    loop_failed: bool,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    force_abort_rx: &mut watch::Receiver<bool>,
+) {
+    if loop_failed {
+        driver.abort_pending_uploads().await;
+        return;
+    }
+
+    let interrupted = if !*shutdown_rx.borrow() {
+        tokio::select! {
+            _ = driver.flush_pending_uploads() => false,
+            res = shutdown_rx.wait_for(|&stopped| stopped) => res.is_ok(),
+        }
+    } else {
+        true
+    };
+
+    if interrupted {
+        let flush_deadline = tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT);
+        tokio::pin!(flush_deadline);
+        tokio::select! {
+            _ = driver.flush_pending_uploads() => {},
+            _ = &mut flush_deadline => {
+                tracing::warn!(
+                    timeout_secs = SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
+                    "Timed out waiting for background resume uploads during shutdown; aborting"
+                );
+                driver.abort_pending_uploads().await;
+            }
+            res = force_abort_rx.wait_for(|&aborted| aborted) => {
+                if res.is_ok() {
+                    tracing::warn!("Aborting background resume uploads on second Ctrl+C");
+                    driver.abort_pending_uploads().await;
+                }
+            }
+        }
+    }
+}
+
 pub struct JoinOptions<'a> {
     pub managed: bool,
     pub config_path: &'a Path,
@@ -180,12 +270,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         "Worker online and polling for tasks"
     );
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("Received Ctrl+C, shutting down cleanly...");
-        let _ = shutdown_tx.send(true);
-    });
+    let (mut shutdown_rx, mut force_abort_rx, signal_task) = spawn_shutdown_signals();
 
     let mut request = TaskLeaseRequest {
         exclude_runs: vec![],
@@ -218,7 +303,10 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 && supplied.as_ref().is_none_or(|next| next.lease.is_none())
                 && crate::managed::due()
             {
-                driver.flush_pending_uploads().await;
+                tokio::select! {
+                    _ = driver.flush_pending_uploads() => {},
+                    _ = shutdown_rx.wait_for(|&stopped| stopped) => break,
+                }
                 if *shutdown_rx.borrow() {
                     break;
                 }
@@ -395,7 +483,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         Ok(())
     }
     .await;
-    driver.flush_pending_uploads().await;
+    finish_pending_uploads(
+        &driver,
+        loop_result.is_err(),
+        &mut shutdown_rx,
+        &mut force_abort_rx,
+    )
+    .await;
+    signal_task.abort();
     loop_result
 }
 

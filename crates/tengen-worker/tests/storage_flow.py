@@ -638,13 +638,22 @@ def main():
             assert r3["new_round"] == 3
             assert lease_r1 not in hub.committed_resumes
 
-            # Trigger normal exit (426 after chained complete) while r1 PUT is still blocked:
-            # worker must stay alive flushing pending resume until gate is released.
-            hub.jobs["async"].put(None)
+            # Release r3's chained /complete with an idle wait, then send 1st SIGINT while r1 PUT
+            # is still blocked: worker must stay alive in the 30s graceful flush until gate releases.
+            hub.jobs["async"].put(("idle", 60))
+            deadline = time.monotonic() + 10
+            while "目前没有适合这台机器的任务" not in (base / "async" / "worker.log").read_text():
+                assert time.monotonic() < deadline, "worker did not enter idle wait after r3"
+                time.sleep(0.02)
+            procs["async"].send_signal(signal.SIGINT)
+            deadline = time.monotonic() + 10
+            while "Received Ctrl+C, shutting down cleanly..." not in (base / "async" / "worker.log").read_text():
+                assert time.monotonic() < deadline, "worker did not receive 1st SIGINT"
+                time.sleep(0.02)
             time.sleep(0.25)
             assert procs["async"].poll() is None, "worker exited before flushing pending resume"
             release.set()
-            procs["async"].wait(timeout=15)
+            assert procs["async"].wait(timeout=15) == 0
             assert lease_r1 in hub.committed_resumes
             assert pending_resume_files("async") == [], pending_resume_files("async")
 
@@ -679,7 +688,52 @@ def main():
             assert once_proc.wait(timeout=15) == 0
             assert lease_once in hub.committed_resumes
             assert pending_resume_files("once-flush") == [], pending_resume_files("once-flush")
-            print("[deferred-resume] non-blocking learn_done, /resume retry, --once flush and cleanup passed")
+
+            # 3. Verify 2nd SIGINT immediately aborts a stuck background upload and cleans .pt/.pt.zst.
+            sig2_entered, sig2_release = threading.Event(), threading.Event()
+            hub.put_gates["sig2_r1"] = (sig2_entered, sig2_release)
+            learn(1, None, "sigint2", upload_resume=True, test_tag="sig2_r1")
+            lease_sig2 = hub.tag_to_lease["sig2_r1"]
+            hub.jobs["sigint2"].put(("idle", 60))
+            assert sig2_entered.wait(timeout=15), "sigint2 resume PUT never started"
+            deadline = time.monotonic() + 10
+            while "目前没有适合这台机器的任务" not in (base / "sigint2" / "worker.log").read_text():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            procs["sigint2"].send_signal(signal.SIGINT)
+            deadline = time.monotonic() + 10
+            while "Received Ctrl+C, shutting down cleanly..." not in (base / "sigint2" / "worker.log").read_text():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            time.sleep(0.2)
+            assert procs["sigint2"].poll() is None, "worker aborted before 2nd SIGINT"
+            procs["sigint2"].send_signal(signal.SIGINT)
+            try:
+                assert procs["sigint2"].wait(timeout=5) == 0
+                assert lease_sig2 not in hub.committed_resumes
+                assert pending_resume_files("sigint2") == [], pending_resume_files("sigint2")
+            finally:
+                sig2_release.set()
+
+            # 4. Verify fatal loop error (HTTP 426) aborts stuck uploads immediately without hanging.
+            err_entered, err_release = threading.Event(), threading.Event()
+            hub.put_gates["err_r1"] = (err_entered, err_release)
+            er1 = learn(1, None, "err-abort", upload_resume=True, test_tag="err_r1")
+            lease_err = hub.tag_to_lease["err_r1"]
+            learn(2, er1["session_id"], "err-abort", upload_resume=False)
+            assert err_entered.wait(timeout=15), "err-abort resume PUT never started"
+            hub.jobs["err-abort"].put(None)
+            try:
+                rc = procs["err-abort"].wait(timeout=5)
+                assert rc != 0, "expected non-zero exit on 426 error"
+                assert lease_err not in hub.committed_resumes
+                assert pending_resume_files("err-abort") == [], pending_resume_files("err-abort")
+            finally:
+                err_release.set()
+
+            print(
+                "[deferred-resume] non-blocking learn_done, 1st/2nd SIGINT flush+abort, error abort, --once flush and cleanup passed"
+            )
         elif mode == "resume-supersede":
             entered, release = threading.Event(), threading.Event()
             hub.put_gates["sup_r1"] = (entered, release)
@@ -845,13 +899,15 @@ def main():
                 last = report["session_id"]
                 if r == 1 or r % 8 == 0:
                     pending_resume_round = (r, hub.last_completed_lease["a"])
-            # Release round 40's chained /complete and wait for flush + commit of round 40 resume.
-            hub.jobs["a"].put(None)
-            procs["a"].wait(timeout=15)
+            # Release round 40's chained /complete cleanly and wait for round 40 resume commit before SIGINT exit.
+            hub.jobs["a"].put(("idle", 60))
+            idle_nodes.add("a")
             if pending_resume_round is not None:
                 prev_r, prev_lease = pending_resume_round
                 uploaded[prev_r] = wait_resume_committed(prev_lease)
                 assert len(uploaded[prev_r]["sha256"]) == 64
+            procs["a"].send_signal(signal.SIGINT)
+            assert procs["a"].wait(timeout=15) == 0
             assert not hub.gets
             counts = Counter(x["kind"] for x in hub.puts)
             assert counts == {"actor_model": 40, "resume": 6}, counts
