@@ -1,12 +1,17 @@
 """Unit tests verifying `scripts/run_hub_task.py` across learn_round -> self_play_batch -> eval_milestone."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from contextvars import copy_context
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import weakref
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -14,6 +19,49 @@ if str(REPO) not in sys.path:
 
 
 class HubTaskRunnerTests(unittest.TestCase):
+    def test_verify_retries_after_releasing_weights_and_clearing_cache(self) -> None:
+        import torch
+        from scripts import run_hub_task as hub
+
+        executor = hub.HubExecutor()
+        cached = torch.nn.Linear(1, 1)
+        weights = [weakref.ref(cached)]
+        executor.models["current"] = cached
+        del cached
+
+        def search(task):
+            if len(weights) == 1:
+                opponent = torch.nn.Linear(1, 1)
+                weights.append(weakref.ref(opponent))
+                raise torch.OutOfMemoryError("opponent search ran out of memory")
+            self.assertEqual(events, ["cache cleared"])
+            return {"outcome": "accepted"}
+
+        events = []
+
+        def clear_cache():
+            self.assertEqual(len(weights), 2)
+            self.assertTrue(all(ref() is None for ref in weights))
+            events.append("cache cleared")
+
+        task = {"kind": "verify_eval", "device": "cpu", "run": {"game": "xiangqi", "arm": "XQ_b3c320"}}
+        stdin = io.StringIO(json.dumps({"id": 1, "task": task}) + "\n")
+        with (
+            mock.patch.object(sys, "stdin", stdin),
+            mock.patch.object(hub.os, "getpgrp", return_value=-1),
+            mock.patch.object(hub, "HubExecutor", return_value=executor),
+            mock.patch.object(hub, "execute", side_effect=search) as execute,
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "empty_cache", side_effect=clear_cache),
+            redirect_stdout(io.StringIO()) as wire,
+        ):
+            copy_context().run(hub.main)
+
+        self.assertEqual(execute.call_args_list, [mock.call(task), mock.call(task)])
+        ready, result = [json.loads(line) for line in wire.getvalue().splitlines()]
+        self.assertEqual(ready["event"], "ready")
+        self.assertEqual((result["event"], result["data"]), ("result", {"outcome": "accepted"}))
+
     def test_end_to_end_learn_selfplay_eval_othello4(self) -> None:
         script = REPO / "scripts" / "run_hub_task.py"
         with tempfile.TemporaryDirectory() as td:

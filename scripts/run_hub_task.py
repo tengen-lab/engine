@@ -765,12 +765,17 @@ def main():
                         state.release_models()
                     before = torch.cuda.memory_allocated(device)
                     torch.cuda.reset_peak_memory_stats(device)
+                retry = False
                 try:
                     result = execute(task)
                 except torch.OutOfMemoryError:
-                    state.release_models()
                     if task["kind"] == "learn_round":
+                        state.release_models()
                         raise
+                    retry = True
+                if retry:
+                    # The failed search's traceback can retain its model and tensors.
+                    state.release_models()
                     result = execute(task)
                 if device.type == "cuda":
                     state.peak_working_bytes[recipe] = max(
