@@ -1,29 +1,72 @@
 from dataclasses import asdict
 import json
+import math
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
 
 from minimax_flow.test_hub_continual_eval import _learn_task, _run_meta, _selfplay_task
+from minimax_flow.games import GAMES
+from minimax_flow.model import BoardTransformer
+from minimax_flow.pb_bvw import PBBVWConfig, RootReplayBuffer, _measure_replay_sample
 from scripts import run_hub_task as hub
 
 
 class HubSessions(unittest.TestCase):
+    def test_replay_metrics_use_search_and_terminal_targets(self):
+        device = torch.device("cpu")
+        cfg = PBBVWConfig(value_bins=3, value_loss_weight=2.5)
+        for name in ("gomoku15_multirule", "xiangqi"):
+            with self.subTest(game=name):
+                game = GAMES[name]
+                model = BoardTransformer(game, d_model=32, n_heads=4, depth=2, value_bins=3)
+                with torch.no_grad():
+                    for param in model.parameters():
+                        param.zero_()
+                    model.v_head.bias[2] = 2.0
+                buf = RootReplayBuffer(16, game.n_cells, game.n_actions)
+                tokens = np.zeros((3, game.n_cells), dtype=np.uint8)
+                masks = np.zeros((3, game.n_actions), dtype=bool)
+                masks[:, :2] = True
+                policy = np.zeros_like(masks, dtype=np.float32)
+                policy[[0, 1], [0, 1]] = 1.0
+                buf.add_batch(
+                    tokens, masks, policy, np.full(3, -1., dtype=np.float32), tokens,
+                    has_pi=np.array([True, True, False]), scores=np.array([-1., 0., 1.]),
+                )
+                indices = np.arange(3)
+                result = _measure_replay_sample(model, cfg, buf, indices, device, None, 1., fresh=True)
+                self.assertEqual(result["fresh_positions"], 3)
+                self.assertEqual(result["fresh_policy_top1"], 0.5)
+                self.assertAlmostEqual(result["fresh_loss_policy"], math.log(2), places=6)
+                self.assertAlmostEqual(result["fresh_loss_value"], math.log(2 + math.exp(2)), places=6)
+                self.assertAlmostEqual(result["fresh_value_accuracy"], 1 / 3, places=6)
+                self.assertTrue(model.training)
+                self.assertEqual(
+                    _measure_replay_sample(model, cfg, buf, indices, device, None, 1., fresh=False),
+                    {"policy_top1": 0.5},
+                )
+                with torch.no_grad():
+                    model.v_head.bias.fill_(float("nan"))
+                result = _measure_replay_sample(model, cfg, buf, indices[2:], device, None, 1., fresh=True)
+                self.assertEqual(result, {"fresh_positions": 1})
+
     def test_resident_and_checkpoint_resume_match_bit_for_bit(self):
         run = _run_meta("othello4", "mini", samples_per_round=512)
         run["milestone_interval"] = 2
-        opts = {"n_parallel_sp": 2, "n_evals_full": 4}
+        opts = {"n_parallel_sp": 2, "n_evals_full": 4, "root_buf_cap": 320}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
 
             fixtures = {}
-            def train(resident):
+            def train(resident, report=False):
                 executor = hub.HubExecutor()
                 token = hub._active.set(executor if resident else None)
                 run["sample_credit"] = 0
@@ -31,7 +74,7 @@ class HubSessions(unittest.TestCase):
                 live = None
                 try:
                     for r in range(1, 5):
-                        directory = root / str(resident) / str(r)
+                        directory = root / f"{resident}-{report}" / str(r)
                         if not resident and r > 1:
                             play = _selfplay_task(root, run, ckpt.parent / "actor.pt", f"sample{r}", model_round=r-1,
                                                   target_evals=1300, config_overrides=opts)
@@ -51,7 +94,29 @@ class HubSessions(unittest.TestCase):
                             upload_resume=not resident or r == 4,
                             config_overrides=opts,
                         )
-                        result = hub._handle_learn(task, torch.device("cpu"))
+                        metrics = {}
+                        measurement_token = hub._measurements.set(metrics if report else None)
+                        try:
+                            result = hub._handle_learn(task, torch.device("cpu"))
+                        finally:
+                            hub._measurements.reset(measurement_token)
+                        if report and r == 1:
+                            self.assertNotIn("first_wins", metrics)
+                            self.assertNotIn("fresh_positions", metrics)
+                            self.assertNotIn("policy_top1", metrics)
+                        if report and r > 1:
+                            self.assertGreater(metrics["games"], 0)
+                            self.assertEqual(sum(metrics[k] for k in ("first_wins", "draws", "first_losses")), metrics["games"])
+                            self.assertLessEqual(metrics["game_length_p10"], metrics["game_length_p50"])
+                            self.assertLessEqual(metrics["game_length_p50"], metrics["game_length_p90"])
+                            self.assertEqual(metrics["fresh_positions"], min(result["rows_added"], 512))
+                            self.assertGreater(metrics["fresh_loss_policy"], 0.)
+                            self.assertGreater(metrics["fresh_loss_value"], 0.)
+                            self.assertLessEqual(metrics["fresh_policy_top1"], 1.)
+                            if r == 2:
+                                self.assertNotIn("policy_top1", metrics)
+                            else:
+                                self.assertLessEqual(metrics["policy_top1"], 1.)
                         earned = run["sample_credit"] + result["rows_added"] * run["reuse"]
                         run["sample_credit"] = min(run["samples_per_round"], earned - result["samples_trained"])
                         live = result["session_id"]
@@ -63,14 +128,26 @@ class HubSessions(unittest.TestCase):
                 finally:
                     hub._active.reset(token)
 
-            cold, live = train(False), train(True)
+            resolve_setup = hub.resolve_run_setup
+
+            def early_swa(*args, **kwargs):
+                setup = resolve_setup(*args, **kwargs)
+                setup.cfg.swa_start_round = 2
+                return setup
+
+            with mock.patch.object(hub, "resolve_run_setup", side_effect=early_swa):
+                cold, live, measured = train(False), train(True), train(True, report=True)
             self.assertGreater(live["train_root_rows"],0)
+            self.assertGreater(live["swa_count"], 0)
+            self.assertGreater(live["history"][-1]["buf_rows_added"], opts["root_buf_cap"])
             self.assertEqual(live["sp_slots"], [])
             self.assertNotIn("rgsc_pool", live)
 
             def same(a, b):
                 if torch.is_tensor(a):
-                    self.assertTrue(torch.equal(a, b))
+                    self.assertEqual((a.dtype, a.shape), (b.dtype, b.shape))
+                    self.assertTrue(torch.equal(a.reshape(-1).contiguous().view(torch.uint8),
+                                                b.reshape(-1).contiguous().view(torch.uint8)))
                 elif isinstance(a, np.ndarray):
                     np.testing.assert_array_equal(a, b)
                 elif isinstance(a, dict):
@@ -88,10 +165,14 @@ class HubSessions(unittest.TestCase):
                 "model",
                 "optimizer",
                 "scaler",
+                "swa_count",
+                "swa_params",
                 "buf",
                 "sp_slots",
                 "torch_rng_state",
+                "np_global_rng_state",
                 "gen_rng_state",
+                "diag_rng_state",
                 "loop_depth_rng_state",
                 "n_trajs",
                 "cum_evals",
@@ -99,6 +180,10 @@ class HubSessions(unittest.TestCase):
                 "latest_loss",
             ):
                 same(cold[field], live[field])
+                same(live[field], measured[field])
+            self.assertEqual(live.keys(), measured.keys())
+            for field in ("first_wins", "fresh_positions", "policy_top1"):
+                self.assertNotIn(field, measured["history"][-1])
 
     def test_import_dense_and_packed_resume_have_identical_next_update(self):
         from minimax_flow.pb_bvw import train_gumbel_az

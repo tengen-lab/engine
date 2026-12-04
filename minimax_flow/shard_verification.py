@@ -1055,7 +1055,7 @@ def _verify_games(
     check_rng_state = copy.deepcopy(rng.bit_generator.state)
     batches, outcomes, digests = [], Counter(), []
     verified = roots = 0
-    lengths, ends = [], []
+    lengths, ends, replay_games = [], [], []
     rows_submitted = fast_steps = skips = 0
     zero_tokens = np.zeros(game.n_cells, np.uint8)
     zero_mask = np.zeros(game.n_actions, bool)
@@ -1552,8 +1552,10 @@ def _verify_games(
             lengths.append(length)
             ends.append(int(game.piece_count(terminal)))
             digests.append(digest)
+            first_result = -result if length % 2 else result
+            if batch is not None:
+                replay_games.append((length, first_result))
             if source != "rgsc":
-                first_result = -result if length % 2 else result
                 rule_name = (
                     ("freestyle", "standard", "renju")[rule]
                     if game.name == "gomoku15_multirule"
@@ -1598,6 +1600,7 @@ def _verify_games(
             numeric_error=errors["reason"],
             max_numeric_ratio=errors["max_ratio"],
             sp_lengths=lengths,
+            replay_games=replay_games,
             sp_end_pieces=ends,
             sp_lt60=sum(n < 60 for n in lengths),
         ),

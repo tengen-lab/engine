@@ -551,6 +551,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         verification_model=verification_model,
         prepared_shards=_take_prepared,
         on_train_start=_on_train_start,
+        report_training_metrics=_measurements.get() is not None,
         auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
         from_round=from_round,
         save_dir=save_dir,
@@ -627,6 +628,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     verify_load = executor.load_sec
     executor.load_sec += inputs.get("load_session_sec", 0.0)
     games_added = int(_added("n_trajs"))
+    training_metrics = {"games": games_added, **res["training_metrics"]}
     measure(
         self_check=inputs.get("self_check_sec"),
         avg_game_length=last["sp_len_mean"] if games_added else None,
@@ -639,7 +641,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         shards_accepted=sum(v["outcome"]=="ingested" for v in res["shard_verdicts"]),
         shards_rejected=sum(v["outcome"]=="rejected" for v in res["shard_verdicts"]),
         max_deviation_ratio=max((v["max_numeric_ratio"] for v in res["shard_verdicts"] if v.get("max_numeric_ratio") is not None),default=None),
-        spotcheck_moves=last["spotcheck_moves"],evals=last["ingested_evals"], rows=last["rows_added"],games=games_added,
+        spotcheck_moves=last["spotcheck_moves"],evals=last["ingested_evals"], rows=last["rows_added"],
+        **training_metrics,
     )
     for verdict in res["shard_verdicts"]:
         print(f"[shard_verdict] {json.dumps(verdict)}", flush=True)

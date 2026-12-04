@@ -3043,6 +3043,77 @@ def compute_root_losses(
     return main_loss, v_loss, pi_loss, has_any_pi
 
 
+@torch.no_grad()
+def _measure_replay_sample(
+    model: BoardTransformer,
+    cfg: PBBVWConfig,
+    buf: RootReplayBuffer,
+    idx: np.ndarray,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    tau: float,
+    *,
+    fresh: bool,
+) -> dict[str, float | int]:
+    was_training = model.training
+    try:
+        model.eval()
+        tokens = _to_device(buf.tokens[idx].astype(np.int64), device)
+        masks = _to_device(buf.masks[idx], device)
+        pi_tgt = _to_device(buf.pi_tgt[idx], device)
+        has_pi = buf.has_pi[idx]
+        has_pi_t = _to_device(has_pi, device)
+        n_has_pi = int(np.count_nonzero(has_pi))
+        rng_devices = [device] if device.type == "cuda" else []
+        with torch.random.fork_rng(devices=rng_devices), torch.autocast(
+            device.type, dtype=amp_dtype, enabled=amp_dtype is not None,
+        ):
+            if model.is_v2_arch and model.cond_mode not in ("manual_8bucket", "sc_clora"):
+                h, _ = model.forward_v2_trunk(tokens, use_outer_compile=False)
+                out = model.forward_train_heads(h, masks, tau=tau, policy_only=not fresh)
+            else:
+                out = model(tokens, masks, tau=tau)
+
+        metrics = {}
+        if n_has_pi:
+            log_pi = out["log_pi"]
+            hit = log_pi.argmax(dim=-1) == pi_tgt.argmax(dim=-1)
+            valid = (torch.isfinite(log_pi).all(dim=-1) | ~has_pi_t).all()
+            metrics["fresh_policy_top1" if fresh else "policy_top1"] = torch.where(
+                valid, (hit & has_pi_t).sum() / n_has_pi, torch.nan,
+            )
+        if fresh:
+            batch = {
+                "pi_tgt": pi_tgt, "v_tgt": buf.v_tgt[idx], "n_has_pi": n_has_pi,
+                "draw_prob": buf.draw_prob[idx],
+            }
+            _, v_loss, pi_loss, _ = compute_root_losses(
+                out, batch, cfg, device, msk_b=masks, has_pi_b=has_pi_t,
+            )
+            if n_has_pi:
+                metrics["fresh_loss_policy"] = pi_loss
+            metrics["fresh_loss_value"] = v_loss
+            if cfg.value_bins == 3:
+                # The terminal score margin has the outcome's sign from the current player's view.
+                # The WDL logits are ordered loss, draw, win.
+                logits = out["v_logits"]
+                margin = _to_device(buf.score_tgt[idx], device)
+                valid = torch.isfinite(logits).all() & torch.isfinite(margin).all()
+                metrics["fresh_value_accuracy"] = torch.where(
+                    valid, (logits.argmax(dim=-1) - 1 == margin.sign()).float().mean(), torch.nan,
+                )
+        values = torch.stack(list(metrics.values())).tolist() if metrics else []
+        result = {k: v for k, v in zip(metrics, values) if math.isfinite(v) and v >= 0.0}
+        if fresh:
+            result["fresh_positions"] = int(idx.size)
+        return result
+    except Exception as exc:
+        print(f"[training metrics] replay sample skipped ({type(exc).__name__})", flush=True)
+        return {}
+    finally:
+        model.train(was_training)
+
+
 class InterfaceGradTracker:
     """Tracks `st_rcos` orthogonal projection telemetry, cross-batch `rho_null`, and EMA state."""
 
@@ -6624,6 +6695,10 @@ def train_gumbel_rounds(
         train_started = perf_counter()
         round_steps_applied = 0
         rows_added = buf.total_rows_added - rows_before
+        training_metrics: dict[str, float | int] = {}
+        metrics_rng = None
+        report_metrics = live_round is not None and live_round.get("report_training_metrics", False)
+        fresh_rows = min(rows_added, buf.size) if report_metrics else 0
         if buf.size >= (1 if live_round is not None else 16):
             w_eff = buf.active_window_size()
             if live_round is not None:
@@ -6639,6 +6714,16 @@ def train_gumbel_rounds(
                 on_train_start = live_round.get("on_train_start")
                 if on_train_start is not None:
                     on_train_start()
+            if fresh_rows and eff_train_steps > 0:
+                sampling = perf_counter()
+                metrics_rng = np.random.default_rng([seed, r])
+                sample_size = min(fresh_rows, gumbel_batch_size, 512)
+                fresh_offsets = metrics_rng.choice(fresh_rows, sample_size, replace=False)
+                idx = (buf.cursor - fresh_rows + fresh_offsets) % buf.maxlen
+                training_metrics.update(_measure_replay_sample(
+                    model, cfg, buf, idx, device, amp_dtype, tau_m, fresh=True,
+                ))
+                train_started += perf_counter() - sampling
             with buf.frozen_sampling_window():
                 if device.type == "cuda" and eff_train_steps > 1:
                     batch_iter = _iter_prefetched_train_batches(
@@ -6684,6 +6769,16 @@ def train_gumbel_rounds(
                     )
 
         train_seconds = perf_counter() - train_started
+        old_rows = buf.size - fresh_rows
+        sample_size = int(training_metrics.get("fresh_positions", 0))
+        if metrics_rng is not None and round_steps_applied and old_rows and sample_size:
+            # Keep the compiled training step unchanged. After the updates, measure policy top-1
+            # on an equally sized uniform sample of replay rows that predate this round's intake.
+            old_offsets = metrics_rng.choice(old_rows, sample_size, replace=old_rows < sample_size)
+            idx = (buf.cursor - buf.size + old_offsets) % buf.maxlen
+            training_metrics.update(_measure_replay_sample(
+                model, cfg, buf, idx, device, amp_dtype, tau_m, fresh=False,
+            ))
         if losses:
             latest_loss = float(np.mean(losses))
             latest_policy_loss = float(np.mean(policy_losses))
@@ -6749,6 +6844,17 @@ def train_gumbel_rounds(
             "sp_len_p90": float(np.percentile(round_sp_lengths, 90)) if round_sp_lengths else 0.0,
             "sp_early_end_frac": float(sum(1 for ln in round_sp_lengths if ln < early_thresh) / len(round_sp_lengths)) if round_sp_lengths else 0.0,
         }
+        if report_metrics:
+            replay_games = ing["replay_games"]
+            training_metrics["games"] = len(replay_games)
+            if replay_games:
+                lengths, results = zip(*replay_games)
+                training_metrics.update(first_wins=results.count(1), draws=results.count(0), first_losses=results.count(-1))
+                for pct in (10, 50, 90):
+                    training_metrics[f"game_length_p{pct}"] = (
+                        sp_round_stats[f"sp_len_p{pct}"] if len(lengths) == len(round_sp_lengths)
+                        else float(np.percentile(lengths, pct))
+                    )
         if live_round is not None and round_steps_applied:
             print(f"[training] round={r+1} checkpoint={model.use_grad_checkpoint} "
                   f"compiled_outer={model._compiled_train_outer is not None} batch={gumbel_batch_size} "
@@ -6979,7 +7085,10 @@ def train_gumbel_rounds(
             np_rng = np.random.get_state()
             cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
             wall_offset += perf_counter() - wall_start
-            live_round = yield {"history": history, "completed_rounds": r+1, "shard_verdicts":ing["shard_verdicts"]}
+            live_round = yield {
+                "history": history, "completed_rounds": r + 1, "shard_verdicts": ing["shard_verdicts"],
+                "training_metrics": training_metrics,
+            }
             wall_start = perf_counter()
             torch.set_rng_state(cpu_rng)
             np.random.set_state(np_rng)
