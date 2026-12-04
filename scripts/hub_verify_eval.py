@@ -14,6 +14,7 @@ from minimax_flow.idea30_kit import paired_stats_full, wilson_one_sided_lcb
 from minimax_flow.katago_gtp import _parse_gtp_score_value, _strip_dead_stones
 from minimax_flow.pb_bvw import GumbelSearchAgent
 from scripts.hub_external_eval import (
+    INTERNAL_BATCH_SIZE,
     MAX_SAMPLE_GAMES,
     PAIRED_FIELDS,
     _GOMOKU_RULES,
@@ -85,7 +86,7 @@ def tier_setup(name, tier):
 
 def verify_report(
     path: Path, name, run_id, milestone, ladder, model, device, *,
-    opponents=(), opponent_models=(), timings=None,
+    opponents=(), load_opponent=None, timings=None,
 ):
     started = perf_counter()
     try:
@@ -114,22 +115,41 @@ def verify_report(
             wall_sec=perf_counter() - started,
         )
     research_started = perf_counter()
-    agents = [
-        GumbelSearchAgent(game, weights, device, budget_evals=ladder["games"][name]["our_evals"],
-                          use_proof_bounds=name != "go9")
-        for weights in (model, *opponent_models)
-    ]
+    spec = ladder["games"][name]
+    evals = 0
+
+    def research(weights, samples, max_batch):
+        nonlocal evals
+        agent = GumbelSearchAgent(game, weights, device, budget_evals=spec["our_evals"],
+                                 use_proof_bounds=name != "go9")
+        states = [state for sample in samples for _, state, _ in sample.moves]
+        actions = iter(agent.select_actions_batch(states, max_batch=max_batch))
+        evals += agent.stats_nn_rows
+        counts = []
+        for sample in samples:
+            k = 0
+            for ti, _, action in sample.moves:
+                differs = int(next(actions) != action)
+                tiers[ti]["N"] += 1
+                tiers[ti]["k"] += differs
+                k += differs
+            counts.append((len(sample.moves), k))
+        return counts
+
+    current_samples = [sample for _, side, sample in groups if side == "current"]
+    # Mixed reports use the internal batch limit for their shared current-weight search.
+    current_batch = INTERNAL_BATCH_SIZE if opponents else spec.get("batch_size", 1)
+    current_counts = iter(research(model, current_samples, current_batch))
     audit = []
     evidence = []
     cutoffs = ladder.get("eval_move_thresholds", {}).get(name)
     for opponent, side, sample in groups:
-        agent = agents[opponent + 1] if side == "opponent" else agents[0]
-        n, k = len(sample.moves), 0
-        for ti, st, action in sample.moves:
-            differs = int(agent.select_action(st) != action)
-            tiers[ti]["N"] += 1
-            tiers[ti]["k"] += differs
-            k += differs
+        if side == "current":
+            n, k = next(current_counts)
+        elif sample.moves:
+            [(n, k)] = research(load_opponent(opponents[opponent]), [sample], INTERNAL_BATCH_SIZE)
+        else:
+            n, k = 0, 0
         audit.append(dict(opponent_milestone=opponents[opponent]["milestone"] if opponent >= 0 else None,
                           side=side, N=n, k=k))
         if cutoffs is not None and n >= MOVE_SAMPLE_SIZE:
@@ -138,7 +158,7 @@ def verify_report(
     k = sum(group["k"] for group in audit)
     if timings is not None:
         timings.update(verify=dict(replay=research_started-started,research=perf_counter()-research_started,recompute=None),
-                       games=len(report["games"]),spotcheck_moves=n,evals=sum(a.stats_nn_rows for a in agents),
+                       games=len(report["games"]),spotcheck_moves=n,evals=evals,
                        avg_game_length=sum(len(g["moves"]) for g in report["games"])/len(report["games"]))
     # Mean likelihood ratio keeps the existing report threshold without multiple chances to reject.
     log_e = float(np.logaddexp.reduce(evidence)) - math.log(len(evidence)) if evidence else None

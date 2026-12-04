@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import weakref
 
 import numpy as np
 import torch
@@ -435,11 +436,10 @@ class HubExternalEvalTests(unittest.TestCase):
         path = self.root / "out" / "report.json"
         report = json.loads(path.read_text())
         model = hub._load_eval_model(setup, ckpt, CPU)
-        opponent_models = [hub._load_opponent_model(setup, opp, CPU) for opp in opponents]
         def verify():
             return verify_report(
                 path, game, _run_meta(game, arm)["id"], 8, ladder, model, CPU,
-                opponents=opponents, opponent_models=opponent_models,
+                opponents=opponents, load_opponent=lambda opp: hub._load_opponent_model(setup, opp, CPU),
             )
         with redirect_stdout(io.StringIO()) as log:
             verdict = verify()
@@ -680,7 +680,34 @@ class HubExternalEvalTests(unittest.TestCase):
                              [(0, 0)] * 2 + [(1, 0)] * 2 + [(1, 1)] * 2)
             self.assertEqual([g["opponent"] for g in report["sample_games"]], ["Checkpoint r7", "Checkpoint r6"])
             verify = {**task, "kind": "verify_eval", "report_path": str(path)}
-            self.assertEqual(hub.execute(verify)["outcome"], "accepted")
+            models, batches = [], []
+            load_opponent = hub._load_opponent_model
+            select_batch = ladder_mod.GumbelSearchAgent.select_actions_batch
+
+            def load(setup, opponent, device):
+                self.assertTrue(all(ref() is None for ref in models))
+                model = load_opponent(setup, opponent, device)
+                models.append(weakref.ref(model))
+                return model
+
+            def search(agent, states, *, max_batch):
+                batches.append((weakref.ref(agent.model), len(states), max_batch))
+                return select_batch(agent, states, max_batch=max_batch)
+
+            with (
+                mock.patch.object(hub, "_load_opponent_model", new=load),
+                mock.patch.object(ladder_mod.GumbelSearchAgent, "select_actions_batch", new=search),
+                mock.patch.object(ladder_mod.GumbelSearchAgent, "select_action", side_effect=AssertionError("single search")),
+                redirect_stdout(io.StringIO()) as log,
+            ):
+                self.assertEqual(hub.execute(verify)["outcome"], "accepted")
+            audit = json.loads(log.getvalue().split("[verified_eval_scores] ")[-1])
+            counts = [sum(g["N"] for g in audit["move_groups"] if g["side"] == "current")]
+            counts.extend(g["N"] for g in audit["move_groups"] if g["side"] == "opponent")
+            self.assertEqual([(n, size) for _, n, size in batches],
+                             [(n, ladder_mod.INTERNAL_BATCH_SIZE) for n in counts])
+            self.assertEqual([ref for ref, _, _ in batches[1:]], models)
+            self.assertTrue(all(ref() is None for ref in models))
 
             for defect in ("pairs", "fingerprint", "missing opponent", "missing game"):
                 with self.subTest(defect=defect):
@@ -721,6 +748,7 @@ class HubExternalEvalTests(unittest.TestCase):
             self.assertEqual([r["pairs"] for r in report["internal_rows"]], [2] * 3 + [3] * 3)
             self.assertEqual([g["tier"] for g in report["games"]], [i for i in range(7) for _ in range(4 if i < 4 else 6)])
             self.assertEqual([g["opponent"] for g in report["games"][4:]], ["Checkpoint r7"] * 12 + ["Checkpoint r6"] * 18)
+            self.assertEqual([g["rule"] for g in report["sample_games"]], ["freestyle", "standard"])
 
             setup = hub.resolve_run_setup(_run_meta(name, arm), {}, CPU)
             ckpt = self.root / "ms.pt"
@@ -732,7 +760,7 @@ class HubExternalEvalTests(unittest.TestCase):
             def verify():
                 return verify_report(
                     path, name, task["run"]["id"], 8, ladder, model, CPU,
-                    opponents=opponents, opponent_models=models,
+                    opponents=opponents, load_opponent=lambda opp: models[opponents.index(opp)],
                 )
 
             for key, index, field, value in (
@@ -779,6 +807,18 @@ class HubExternalEvalTests(unittest.TestCase):
             self.assertEqual(values[(6, "opponent")], 0, audit)
             self.assertGreater(values[(7, "opponent")], 0, audit)
             self.assertEqual(verdict["reason_code"], "numeric", verdict)
+
+    def test_gomoku_internal_samples_rotate_all_three_rules(self):
+        games = [
+            dict(game_id=f"{opponent}_{rule}_{i}", opponent=f"Checkpoint r{opponent}", rule=rule,
+                 result="draw", tengen_color="black", moves=[], moves_uci=[])
+            for opponent in range(10, 0, -1)
+            for rule in ("freestyle", "standard", "renju")
+            for i in range(2)
+        ]
+        samples = ladder_mod.sample_internal_games("gomoku15_multirule", games)
+        self.assertEqual([s["opponent"] for s in samples], [f"Checkpoint r{i}" for i in range(10, 4, -1)])
+        self.assertEqual([s["rule"] for s in samples], ["freestyle", "standard", "renju"] * 2)
 
     def test_early_stop_and_empty_opponents(self):
         import scripts.hub_verify_eval as verify_mod

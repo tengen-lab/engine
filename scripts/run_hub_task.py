@@ -52,7 +52,7 @@ from minimax_flow.pb_bvw import (
     train_gumbel_rounds,
 )
 from scripts.hub_external_eval import (
-    MAX_SAMPLE_GAMES, load_ladder, plays_external, resolve_engine, run_external_ladder, run_internal_ladder,
+    load_ladder, plays_external, resolve_engine, run_external_ladder, run_internal_ladder, sample_internal_games,
 )
 
 INTERNAL_EVAL = True
@@ -559,17 +559,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                 report["internal_rows"] = rows
                 report["games"].extend(games)
                 if any("pairs" in o for o in opponents):
-                    sample_games = []
-                    sampled = set()
-                    for game in games:
-                        if game["opponent"] in sampled:
-                            continue
-                        sample_games.append({
-                            k: game[k] for k in ("game_id", "opponent", "rule", "result", "tengen_color", "moves", "moves_uci")
-                        })
-                        sampled.add(game["opponent"])
-                        if len(sample_games) == MAX_SAMPLE_GAMES:
-                            break
+                    sample_games = sample_internal_games(setup.game.name, games)
         # Ratings are computed by the Hub from the per-tier rows; a single Elo over mixed opponents means nothing.
         elo = None
     elif setup.game.name.startswith("othello") and not opponents:
@@ -719,7 +709,7 @@ def execute(task):
             load_ladder(),
             model,
             device, opponents=opponents,
-            opponent_models=[_load_opponent_model(setup, opp, device) for opp in opponents],
+            load_opponent=lambda opp: _load_opponent_model(setup, opp, device),
             timings=_measurements.get(),
         )
     elif kind == "eval_milestone":

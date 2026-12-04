@@ -256,6 +256,23 @@ def _sample_game_record(game_id: str, g: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def sample_internal_games(name, games):
+    rules = tuple(_GOMOKU_RULES) if name == "gomoku15_multirule" else ()
+    samples = []
+    sampled = set()
+    for game in games:
+        opponent = game["opponent"]
+        if opponent in sampled or (rules and game["rule"] != rules[len(samples) % len(rules)]):
+            continue
+        samples.append({
+            key: game[key] for key in ("game_id", "opponent", "rule", "result", "tengen_color", "moves", "moves_uci")
+        })
+        sampled.add(opponent)
+        if len(samples) == MAX_SAMPLE_GAMES:
+            break
+    return samples
+
+
 @dataclass
 class _InternalGame:
     state: Any
