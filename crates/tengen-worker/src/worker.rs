@@ -84,6 +84,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         } else if rollout {
             caps.actor_backend=Some("rust-rollout".into());
         }
+        caps.internal_eval &= python && !rollout;
         (caps,uuid,python)
     };
     let (mut capabilities,mut gpu_uuid,python) = describe();

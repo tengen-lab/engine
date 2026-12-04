@@ -26,7 +26,7 @@ import signal
 import threading
 import traceback
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +51,9 @@ from minimax_flow.pb_bvw import (
     _build_gumbel_model_and_eval,
     train_gumbel_rounds,
 )
-from scripts.hub_external_eval import load_ladder, resolve_engine, run_external_ladder
+from scripts.hub_external_eval import load_ladder, resolve_engine, run_external_ladder, run_internal_ladder
+
+INTERNAL_EVAL = True
 
 
 class HubExecutor:
@@ -209,8 +211,11 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
     else:
         raise ValueError(f"Unsupported game {game_name!r}; known: {sorted(GAMES)}")
 
-    if device.type == "cuda" and args.grad_checkpoint == "auto":
-        cfg.use_grad_checkpoint = False
+    if device.type == "cuda":
+        if args.grad_checkpoint == "auto":
+            cfg.use_grad_checkpoint = False
+        if torch.cuda.get_device_capability(device) < (7, 0):
+            cfg.compile_train = cfg.compile_eval = False
     rounds, _ = scale.resolve_round_horizon(args)
     train_steps = run["samples_per_round"] // (cfg.node_batch_size + cfg.td_batch_size)
     return RunSetup(game=GAMES[game_name], cfg=cfg, save_tag=save_tag, rounds=rounds, train_steps=train_steps)
@@ -498,6 +503,15 @@ def _load_eval_model(setup: RunSetup, ckpt_path: Path, device: torch.device) -> 
     return model.eval()
 
 
+def _load_opponent_model(setup, opponent, device):
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        model, compiled, _ = _build_gumbel_model_and_eval(
+            setup.game, replace(setup.cfg, compile_train=False), device,
+        )
+    model.load_state_dict(load_actor_weights(opponent["checkpoint_path"]), strict=True)
+    return compiled.eval()
+
+
 def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
@@ -508,23 +522,41 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     setup = resolve_run_setup(run, overrides, device)
     ckpt_path = Path(task["checkpoint_path"])
     game_id_prefix = f"{run['id']}_m{milestone}"
+    opponents = task.get("opponents", [])
+    opponent_samples = []
 
     ladder = load_ladder()
     if setup.game.name in ladder["games"]:
         engine = resolve_engine(setup.game.name, ladder)
-        with sample_roots() as samples:
+        inference_counts = [0, 0]
+        with sample_roots(inference_counts=inference_counts if opponents else None) as samples:
+            model = _load_eval_model(setup, ckpt_path, device)
             report, sample_games = run_external_ladder(
                 setup.game.name,
-                _load_eval_model(setup, ckpt_path, device),
+                model,
                 device,
                 engine=engine,
                 ladder=ladder,
                 game_id_prefix=game_id_prefix,
                 on_tier_done=lambda games, evals: _print_progress(evals, games, perf_counter() - t0),
             )
+            if opponents:
+                spec = ladder["games"][setup.game.name]
+                external_evals = inference_counts[0]
+                rows, games, opponent_samples = run_internal_ladder(
+                    setup.game.name, model, device, spec=spec, opponents=opponents,
+                    opponent_models=[_load_opponent_model(setup, opp, device) for opp in opponents],
+                    game_id_prefix=game_id_prefix, first_tier=len(report[spec["rows_key"]]),
+                    inference_counts=inference_counts,
+                    on_batch_done=lambda games, evals: _print_progress(
+                        external_evals + evals, report["games_played"] + games, perf_counter() - t0,
+                    ),
+                )
+                report["internal_rows"] = rows
+                report["games"].extend(games)
         # Ratings are computed by the Hub from the per-tier rows; a single Elo over mixed opponents means nothing.
         elo = None
-    elif setup.game.name.startswith("othello"):
+    elif setup.game.name.startswith("othello") and not opponents:
         report, sample_games, samples = _eval_vs_untrained(setup, ckpt_path, device, overrides, game_id_prefix)
         elo = report["elo_estimate"]
     else:
@@ -534,6 +566,13 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     reference=_load_eval_model(setup, ckpt_path, torch.device("cpu"))
     check_started = perf_counter()
     check_device(samples, reference, setup.cfg, measure=measure)
+    for opp, roots in zip(opponents, opponent_samples):
+        reference = _load_opponent_model(setup, opp, torch.device("cpu"))
+        try:
+            check_device(roots, reference, setup.cfg)
+        except DeviceCheckFailed as exc:
+            exc.opponent = opp
+            raise
     self_check_sec = perf_counter() - check_started
     report.update(milestone=milestone, elo_estimate=elo, sample_games=sample_games)
     publishing=perf_counter()
@@ -655,6 +694,7 @@ def execute(task):
         started=perf_counter()
         verifier_self_test(setup.game, setup.cfg, model, device)
         measure(self_check=perf_counter()-started)
+        opponents = task.get("opponents", [])
         res = verify_report(
             Path(task["report_path"]),
             setup.game.name,
@@ -662,7 +702,9 @@ def execute(task):
             task["milestone"],
             load_ladder(),
             model,
-            device, timings=_measurements.get(),
+            device, opponents=opponents,
+            opponent_models=[_load_opponent_model(setup, opp, device) for opp in opponents],
+            timings=_measurements.get(),
         )
     elif kind == "eval_milestone":
         res = _handle_eval(task, device)
@@ -732,7 +774,15 @@ def main():
             except Exception as exc:
                 if isinstance(exc, DeviceCheckFailed) and task.get("diagnostics_dir"):
                     try:
-                        saved = exc.save(task["diagnostics_dir"],task,task.get("model_path") or task["checkpoint_path"])
+                        opponent = getattr(exc, "opponent", None)
+                        evidence_task = task
+                        weights = task.get("model_path") or task["checkpoint_path"]
+                        if opponent is not None:
+                            evidence_task = {
+                                **task, "milestone": opponent["milestone"], "model_digest": opponent["sha256"],
+                            }
+                            weights = opponent["checkpoint_path"]
+                        saved = exc.save(task["diagnostics_dir"], evidence_task, weights)
                         print(f"[device_check] evidence saved to {saved}",file=sys.stderr,flush=True)
                     except (OSError,ValueError) as record_error:
                         print(f"[device_check] could not save evidence: {record_error}",file=sys.stderr,flush=True)

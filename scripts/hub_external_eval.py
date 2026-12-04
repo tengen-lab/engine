@@ -1,10 +1,14 @@
-"""Fixed external-engine ladder shared by every Hub training run (Rapfi / Pikafish / KataGo)."""
+"""Fixed Hub evaluation ladder for external engines and earlier checkpoints."""
 from __future__ import annotations
 
 import json
 import os
 import sys
+from contextlib import ExitStack
+from contextvars import copy_context
+from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable
 
 import torch
@@ -14,6 +18,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from minimax_flow.games import GAMES
+from minimax_flow.device_check import sample_roots
 from minimax_flow.go9 import Go9Game
 from minimax_flow.batched_external_eval import play_paired_pikafish_openings_batched, play_paired_rapfi_multirule_batched
 from minimax_flow.gomoku_multirule import RULE_FREESTYLE, RULE_RENJU, RULE_STANDARD
@@ -24,11 +29,11 @@ from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.gomoku_recipe import load_rule_eval_moves
 from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 
-# The only definition of what Hub runs are rated against. Changing an existing tier breaks comparability with
-# every rating already published, so only append new tiers. `tengen-worker` embeds the same file to know which
-# KataGo networks a node needs.
+# Bump the version when changing the published ladder. The worker also reads this file for its KataGo networks.
 LADDER_PATH = REPO / "data" / "external_eval_ladder.json"
 MAX_SAMPLE_GAMES = 6
+INTERNAL_BATCH_SIZE = 128
+PAIRED_FIELDS = ("paired_se", "paired_lcb95", "paired_lcb95_normal", "paired_lcb95_conservative")
 
 ENGINE_ENV = {"rapfi": "TENGEN_RAPFI_BIN", "pikafish": "TENGEN_PIKAFISH_BIN", "katago": "TENGEN_KATAGO_BIN"}
 KATAGO_NETS_ENV = "TENGEN_KATAGO_NETS_DIR"
@@ -43,6 +48,77 @@ class ExternalEngineMissingError(RuntimeError):
 
 def load_ladder(path: Path = LADDER_PATH) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def stops_ladder(spec, score):
+    return spec.get("early_stop", False) and score <= 0.05
+
+
+def opening_setup(name, rule):
+    if name == "gomoku15_multirule":
+        rule_id = _GOMOKU_RULES[rule][0]
+        game = GAMES[name]
+        openings = load_rule_eval_moves(REPO / "data" / f"gomoku15_eval_{rule}_50.json", rule_id)
+        return game, game.initial_state(rule_id), openings
+    if name == "xiangqi":
+        game = XiangqiGame(max_moves=0)
+        _, texts = load_xq_eval_openings(REPO / "data/xiangqi_balanced_eval_50.json")
+        openings = []
+        for moves in texts:
+            state, actions = game.initial_state(), []
+            for move in moves:
+                actions.append(game.uci_to_action(state, move))
+                state = game.step(state, actions[-1])
+            openings.append(actions)
+        return game, game.initial_state(), openings
+    game = Go9Game(max_moves=200)
+    openings = json.loads((REPO / "data/go9_eval_50.json").read_text())["openings"]
+    return game, game.initial_state(), [r["moves"] for r in openings]
+
+
+def paired_color(name, index, opening):
+    first = index % 2 == 0
+    return first if name == "go9" else first == (len(opening) % 2 == 0)
+
+
+def move_coordinate(game, state, action):
+    if game.name == "xiangqi":
+        return game.action_to_uci(state, action)
+    if game.name == "go9":
+        return game.action_to_gtp(action)
+    return f"{chr(65 + action % 15)}{action // 15 + 1}"
+
+
+def internal_tiers(name, opponents):
+    rules = {"gomoku15_multirule": _GOMOKU_RULES, "xiangqi": ("standard",), "go9": ("tromp_taylor",)}[name]
+    return [(index, rule) for index in range(len(opponents)) for rule in rules]
+
+
+def internal_row(name, spec, opponent, rule, points, lengths):
+    count = len(points)
+    opening_scores = [(a + b) / 2 for a, b in zip(points[::2], points[1::2])]
+    stats = paired_stats_full(opening_scores)
+    row = dict(
+        opponent_milestone=opponent["milestone"], opponent_sha256=opponent["sha256"], weights="raw",
+        our_evals=spec["our_evals"], opponent_evals=spec["our_evals"], games=count, pairs=len(opening_scores),
+        wins=points.count(1), draws=points.count(0.5), losses=points.count(0), score=sum(points) / count,
+        opening_scores=opening_scores, wilson_lcb95=wilson_one_sided_lcb(sum(points), count),
+        mean_plies=sum(lengths) / count,
+    )
+    row.update(stats if name == "go9" else {key: stats[key] for key in PAIRED_FIELDS})
+    if name == "gomoku15_multirule":
+        row["rule_name"] = rule
+    return row
+
+
+def internal_go_score(game, state):
+    if state[3] < 2:
+        return None
+    margin = game.tromp_taylor_score(state)
+    if margin == 0:
+        return "0"
+    color = "B" if margin > 0 else "W"
+    return f"{color}+{abs(margin):g}"
 
 
 def resolve_engine(game_name: str, ladder: dict[str, Any]) -> dict[str, Any]:
@@ -170,6 +246,104 @@ def _sample_game_record(game_id: str, g: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@dataclass
+class _InternalGame:
+    state: Any
+    opening_len: int
+    moves: list[int]
+    coords: list[str]
+    our_is_black: bool
+    result: float | None = None
+
+
+def run_internal_ladder(
+    name, model, device, *, spec, opponents, opponent_models, game_id_prefix,
+    first_tier, inference_counts, on_batch_done,
+):
+    """Batch current-weight decisions across all opponents, and reply in batches per checkpoint."""
+    started = perf_counter()
+    before_rows, before_calls = inference_counts
+    tiers = internal_tiers(name, opponents)
+    rules = {rule: opening_setup(name, rule) for rule in dict.fromkeys(rule for _, rule in tiers)}
+    groups = []
+    active = []
+    for opponent_index, rule in tiers:
+        game, initial, openings = rules[rule]
+        games = []
+        for i, opening in enumerate(openings[:spec["pairs"]]):
+            state, coords = initial, []
+            for action in opening:
+                coords.append(move_coordinate(game, state, action))
+                state = game.step(state, action)
+            for side in range(2):
+                black = paired_color(name, 2 * i + side, opening)
+                slot = _InternalGame(state, len(opening), list(opening), coords.copy(), black)
+                games.append(slot)
+                active.append((opponent_index, slot))
+        groups.append((opponent_index, rule, games))
+
+    agents = [
+        GumbelSearchAgent(game, weights, device, budget_evals=spec["our_evals"], use_proof_bounds=name != "go9")
+        for weights in (model, *opponent_models)
+    ]
+    done = 0
+    with ExitStack() as stack:
+        contexts, samples = [copy_context()], []
+        for _ in opponents:
+            ctx = copy_context()
+            capture = sample_roots(inference_counts=inference_counts)
+            samples.append(ctx.run(capture.__enter__))
+            stack.callback(ctx.run, capture.__exit__, None, None, None)
+            contexts.append(ctx)
+        while active:
+            batches = [[] for _ in agents]
+            for opponent_index, slot in active:
+                ours = (len(slot.moves) % 2 == 0) == slot.our_is_black
+                batches[0 if ours else opponent_index + 1].append((opponent_index, slot))
+            active = []
+            previous = done
+            for ctx, agent, batch in zip(contexts, agents, batches):
+                if not batch:
+                    continue
+                actions = ctx.run(
+                    agent.select_actions_batch, [slot.state for _, slot in batch], max_batch=INTERNAL_BATCH_SIZE,
+                )
+                for (opponent_index, slot), action in zip(batch, actions):
+                    slot.coords.append(move_coordinate(game, slot.state, action))
+                    slot.moves.append(action)
+                    slot.state = game.step(slot.state, action)
+                    term = game.terminal_value(slot.state)
+                    if term is None:
+                        active.append((opponent_index, slot))
+                    else:
+                        black_to_move = len(slot.moves) % 2 == 0
+                        slot.result = term if black_to_move == slot.our_is_black else -term
+                        done += 1
+            if done != previous:
+                on_batch_done(done, inference_counts[0] - before_rows)
+
+    rows, records = [], []
+    for tier, (opponent_index, rule, games) in enumerate(groups, start=first_tier):
+        opponent = opponents[opponent_index]
+        points, lengths = [], []
+        for i, slot in enumerate(games):
+            points.append(1.0 if slot.result > 0 else 0.0 if slot.result < 0 else 0.5)
+            lengths.append(len(slot.moves) - (slot.opening_len if name == "xiangqi" else 0))
+            sample = _sample_game_record(f"{game_id_prefix}_t{tier}_g{i}", {
+                "our_res": slot.result, "our_is_black": slot.our_is_black, "moves": slot.moves,
+                "moves_uci": slot.coords, "rule": rule, "opponent": f"Checkpoint r{opponent['milestone']}",
+            })
+            record = {**sample, "tier": tier, "opening_id": i // 2}
+            if name == "go9":
+                record.update(final_score=internal_go_score(game, slot.state), dead=[])
+            records.append(record)
+        rows.append(internal_row(name, spec, opponent, rule, points, lengths))
+
+    print(f"[hub_internal_eval:{name}] games={done} nn_rows={inference_counts[0] - before_rows} "
+          f"forward_calls={inference_counts[1] - before_calls} seconds={perf_counter() - started:.3f}", flush=True)
+    return rows, records, samples
+
+
 def run_external_ladder(
     game_name: str,
     model: torch.nn.Module,
@@ -180,7 +354,7 @@ def run_external_ladder(
     game_id_prefix: str,
     on_tier_done: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Play every fixed tier of `game_name`; return the report body and one sample game per selected tier."""
+    """Play the external ladder and return the report body and selected sample games."""
     spec = ladder["games"][game_name]
     our_evals, pairs = int(spec["our_evals"]), int(spec["pairs"])
     rows: list[dict[str, Any]] = []
@@ -212,6 +386,8 @@ def run_external_ladder(
         )
         if on_tier_done is not None:
             on_tier_done(games_done, evals_done)
+        if stops_ladder(spec, row["score"]):
+            break
 
     wins, draws, losses = (sum(int(r[k]) for r in rows) for k in ("wins", "draws", "losses"))
     report = {

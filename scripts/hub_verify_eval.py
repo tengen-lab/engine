@@ -1,4 +1,4 @@
-"""Replay rated Hub reports against the fixed ladder without running the opponent."""
+"""Replay rated Hub reports and re-search sampled checkpoint moves."""
 
 from __future__ import annotations
 
@@ -10,18 +10,20 @@ from time import perf_counter
 
 import numpy as np
 
-from minimax_flow.games import GAMES
-from minimax_flow.go9 import Go9Game
 from minimax_flow.idea30_kit import paired_stats_full, wilson_one_sided_lcb
 from minimax_flow.katago_gtp import _parse_gtp_score_value, _strip_dead_stones
 from minimax_flow.pb_bvw import GumbelSearchAgent
-from minimax_flow.xiangqi import XiangqiGame
 from scripts.hub_external_eval import (
-    REPO,
     MAX_SAMPLE_GAMES,
+    PAIRED_FIELDS,
     _GOMOKU_RULES,
-    load_rule_eval_moves,
-    load_xq_eval_openings,
+    internal_go_score,
+    internal_row,
+    internal_tiers,
+    move_coordinate,
+    opening_setup,
+    paired_color,
+    stops_ladder,
 )
 
 
@@ -69,33 +71,20 @@ def equal(actual, expected, label):
 def tier_setup(name, tier):
     if name == "gomoku15_multirule":
         rule = tier["rule_name"]
-        rule_id = _GOMOKU_RULES[rule][0]
-        openings = load_rule_eval_moves(REPO / "data" / f"gomoku15_eval_{rule}_50.json", rule_id)
-        game = GAMES[name]
-        return game, game.initial_state(rule_id), openings, rule, f"Rapfi (nodes={tier['rapfi_max_node']})"
-    if name == "xiangqi":
-        game = XiangqiGame(max_moves=0)
-        _, texts = load_xq_eval_openings(REPO / "data/xiangqi_balanced_eval_50.json")
-        openings = []
-        for moves in texts:
-            st, actions = game.initial_state(), []
-            for move in moves:
-                actions.append(game.uci_to_action(st, move))
-                st = game.step(st, actions[-1])
-            openings.append(actions)
-        return game, game.initial_state(), openings, "standard", f"Pikafish (nodes={tier['pikafish_nodes']})"
-    game = Go9Game(max_moves=200)
-    openings = json.loads((REPO / "data/go9_eval_50.json").read_text())["openings"]
-    return (
-        game,
-        game.initial_state(),
-        [r["moves"] for r in openings],
-        "tromp_taylor",
-        f"{tier['opponent_label']} (visits={tier['opponent_visits']})",
-    )
+        opponent = f"Rapfi (nodes={tier['rapfi_max_node']})"
+    elif name == "xiangqi":
+        rule = "standard"
+        opponent = f"Pikafish (nodes={tier['pikafish_nodes']})"
+    else:
+        rule = "tromp_taylor"
+        opponent = f"{tier['opponent_label']} (visits={tier['opponent_visits']})"
+    return (*opening_setup(name, rule), rule, opponent)
 
 
-def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *, timings=None):
+def verify_report(
+    path: Path, name, run_id, milestone, ladder, model, device, *,
+    opponents=(), opponent_models=(), timings=None,
+):
     started = perf_counter()
     try:
         with path.open(encoding="utf8") as stream:
@@ -111,7 +100,7 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *,
             wall_sec=perf_counter() - started,
         )
     try:
-        game, tiers, positions = _verify(report, name, run_id, milestone, ladder)
+        game, tiers, groups = _verify(report, name, run_id, milestone, ladder, opponents)
     except (ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError) as exc:
         if timings is not None:
             timings["verify"] = dict(replay=perf_counter()-started)
@@ -123,47 +112,72 @@ def verify_report(path: Path, name, run_id, milestone, ladder, model, device, *,
             wall_sec=perf_counter() - started,
         )
     research_started = perf_counter()
-    agent = GumbelSearchAgent(
-        game, model, device, budget_evals=ladder["games"][name]["our_evals"], use_proof_bounds=name != "go9"
-    )
-    for ti, st, action in positions:
-        tiers[ti]["N"] += 1
-        tiers[ti]["k"] += int(agent.select_action(st) != action)
+    agents = [
+        GumbelSearchAgent(game, weights, device, budget_evals=ladder["games"][name]["our_evals"],
+                          use_proof_bounds=name != "go9")
+        for weights in (model, *opponent_models)
+    ]
+    audit = []
+    evidence = []
+    cutoffs = ladder.get("eval_move_thresholds", {}).get(name)
+    for opponent, side, sample in groups:
+        agent = agents[opponent + 1] if side == "opponent" else agents[0]
+        n, k = len(sample.moves), 0
+        for ti, st, action in sample.moves:
+            differs = int(agent.select_action(st) != action)
+            tiers[ti]["N"] += 1
+            tiers[ti]["k"] += differs
+            k += differs
+        audit.append(dict(opponent_milestone=opponents[opponent]["milestone"] if opponent >= 0 else None,
+                          side=side, N=n, k=k))
+        if cutoffs is not None and n >= MOVE_SAMPLE_SIZE:
+            evidence.append(move_log_e(n, k, **cutoffs))
+    n = sum(group["N"] for group in audit)
+    k = sum(group["k"] for group in audit)
     if timings is not None:
         timings.update(verify=dict(replay=research_started-started,research=perf_counter()-research_started,recompute=None),
-                       games=len(report["games"]),spotcheck_moves=len(positions),evals=agent.stats_nn_rows,
+                       games=len(report["games"]),spotcheck_moves=n,evals=sum(a.stats_nn_rows for a in agents),
                        avg_game_length=sum(len(g["moves"]) for g in report["games"])/len(report["games"]))
-    n = sum(t["N"] for t in tiers)
-    k = sum(t["k"] for t in tiers)
-    cutoffs = ladder.get("eval_move_thresholds", {}).get(name)
-    log_e = move_log_e(n, k, **cutoffs) if cutoffs is not None and n >= MOVE_SAMPLE_SIZE else None
+    # Mean likelihood ratio keeps the existing report threshold without multiple chances to reject.
+    log_e = float(np.logaddexp.reduce(evidence)) - math.log(len(evidence)) if evidence else None
     rejected = log_e is not None and log_e >= LOG_REJECT
-    print(
-        "[verified_eval_scores] "
-        + json.dumps(dict(run_id=run_id, milestone=milestone, N=n, k=k, tiers=tiers, log_e=log_e)),
-        flush=True,
-    )
+    summary = dict(run_id=run_id, milestone=milestone, N=n, k=k, tiers=tiers, log_e=log_e)
+    if opponents:
+        summary["move_groups"] = audit
+    print("[verified_eval_scores] " + json.dumps(summary), flush=True)
     return dict(
         outcome="rejected" if rejected else "accepted",
-        reason=f"sampled Tengen moves: N={n}, k={k}",
+        reason=f"sampled {'checkpoint' if opponents else 'Tengen'} moves: N={n}, k={k}",
         reason_code="numeric" if rejected else None,
         log_e=log_e,
         wall_sec=perf_counter() - started,
     )
 
 
-def _verify(report, name, run_id, milestone, ladder):
+def _verify(report, name, run_id, milestone, ladder, opponents):
     spec = ladder["games"][name]
     pairs, budget = spec["pairs"], spec["our_evals"]
     games = report["games"]
     rows = report[spec["rows_key"]]
-    equal(len(games), len(spec["tiers"]) * 2 * pairs, "game count")
-    equal(len(rows), len(spec["tiers"]), "tier count")
-    positions = MoveSample(MOVE_SAMPLE_SIZE, np.random.default_rng())
+    require(0 < len(rows) <= len(spec["tiers"]), "invalid external tier count")
+    internal = internal_tiers(name, opponents)
+    internal_rows = report["internal_rows"] if opponents else []
+    equal(len(internal_rows), len(internal), "internal tier count")
+    equal(len(games), (len(rows) + len(internal)) * 2 * pairs, "game count")
+    rng = np.random.default_rng()
+    positions = MoveSample(MOVE_SAMPLE_SIZE, rng)
+    internal_positions = [(MoveSample(MOVE_SAMPLE_SIZE, rng), MoveSample(MOVE_SAMPLE_SIZE, rng)) for _ in opponents]
     sample_map = {}
     all_points = []
-    for ti, tier in enumerate(spec["tiers"]):
-        game, initial, openings, rule, opponent = tier_setup(name, tier)
+    layouts = [tier_setup(name, tier) for tier in spec["tiers"][:len(rows)]]
+    internal_layouts = {rule: opening_setup(name, rule) for rule in dict.fromkeys(rule for _, rule in internal)}
+    for index, rule in internal:
+        layouts.append((*internal_layouts[rule], rule, f"Checkpoint r{opponents[index]['milestone']}"))
+    for ti, (game, initial, openings, rule, opponent) in enumerate(layouts):
+        is_internal = ti >= len(rows)
+        if is_internal:
+            opponent_index, _ = internal[ti - len(rows)]
+            our_sample, their_sample = internal_positions[opponent_index]
         points, colors, lengths, signatures = [], [], [], set()
         verified = capped = dead_diffs = 0
         sides = []
@@ -171,7 +185,7 @@ def _verify(report, name, run_id, milestone, ladder):
             rec = games[ti * 2 * pairs + i]
             op = openings[i // 2]
             first = i % 2 == 0
-            black = first if name == "go9" else first == (len(op) % 2 == 0)
+            black = paired_color(name, i, op)
             moves = rec["moves"]
             gid = f"{run_id}_m{milestone}_t{ti}_g{i}"
             expected = dict(
@@ -192,15 +206,14 @@ def _verify(report, name, run_id, milestone, ladder):
                     f"{gid} illegal move at {ply}",
                 )
                 ours = (ply % 2 == 0) == black
-                if ply >= len(op) and ours:
-                    positions.add((ti, st, action))
-                if name == "xiangqi":
-                    coords.append(game.action_to_uci(st, action))
-                elif name == "go9":
-                    coords.append(game.action_to_gtp(action))
-                else:
-                    coords.append(f"{chr(65 + action % 15)}{action // 15 + 1}")
-                seq.append((None if ply < len(op) else ours, action))
+                if ply >= len(op):
+                    if is_internal:
+                        (our_sample if ours else their_sample).add((ti, st, action))
+                    elif ours:
+                        positions.add((ti, st, action))
+                coords.append(move_coordinate(game, st, action))
+                if not is_internal:
+                    seq.append((None if ply < len(op) else ours, action))
                 st = game.step(st, action)
             equal(rec["moves_uci"], coords, f"{gid} coordinates")
             term = game.terminal_value(st)
@@ -208,6 +221,13 @@ def _verify(report, name, run_id, milestone, ladder):
             v = term if (len(moves) % 2 == 0) == black else -term
             result = "win" if v > 0 else "loss" if v < 0 else "draw"
             equal(rec["result"], result, f"{gid} result")
+            points.append(float((np.sign(v) + 1) / 2))
+            lengths.append(len(moves) - (len(op) if name == "xiangqi" else 0))
+            if is_internal:
+                if name == "go9":
+                    equal(rec["final_score"], internal_go_score(game, st), f"{gid} final score")
+                    equal(rec["dead"], [], f"{gid} dead stones")
+                continue
             if name == "go9":
                 if st[3] >= 2:
                     verified += 1
@@ -222,12 +242,16 @@ def _verify(report, name, run_id, milestone, ladder):
             sample_map[gid] = {
                 k: rec[k] for k in ("game_id", "opponent", "rule", "result", "tengen_color", "moves", "moves_uci")
             }
-            points.append(float((np.sign(v) + 1) / 2))
-            lengths.append(len(moves) - (len(op) if name == "xiangqi" else 0))
             colors.append(black)
             sides.append(first)
             signatures.add(tuple(moves) if name == "go9" else tuple(seq))
 
+        if is_internal:
+            row = internal_row(name, spec, opponents[opponent_index], rule, points, lengths)
+            equal(internal_rows[ti - len(rows)], row, f"tier {ti} statistics")
+            continue
+
+        tier = spec["tiers"][ti]
         n = len(points)
         score = sum(points) / n
         scores = [(points[j] + points[j + 1]) / 2 for j in range(0, n, 2)]
@@ -249,7 +273,7 @@ def _verify(report, name, run_id, milestone, ladder):
             {
                 k: v
                 for k, v in stats.items()
-                if k in ("paired_se", "paired_lcb95", "paired_lcb95_normal", "paired_lcb95_conservative")
+                if k in PAIRED_FIELDS
             }
         )
         if name == "go9":
@@ -287,6 +311,10 @@ def _verify(report, name, run_id, milestone, ladder):
                 distinct_games=len(signatures),
             )
         equal(rows[ti], row, f"tier {ti} statistics")
+        if stops_ladder(spec, score):
+            equal(ti + 1, len(rows), "external tier count after early stop")
+        elif ti + 1 == len(rows):
+            equal(len(rows), len(spec["tiers"]), "external tier count without early stop")
         all_points.extend(points)
     equal(report["engine"]["name"], spec["engine"], "external engine")
     require(re.fullmatch("[a-f0-9]{64}", report["engine"]["binary_sha256"]) is not None, "invalid engine digest")
@@ -294,19 +322,19 @@ def _verify(report, name, run_id, milestone, ladder):
         milestone=milestone,
         game=name,
         ladder_version=ladder["version"],
-        games_played=len(games),
+        games_played=len(all_points),
         wins=all_points.count(1),
         draws=all_points.count(0.5),
         losses=all_points.count(0),
-        win_rate=sum(all_points) / len(games),
+        win_rate=sum(all_points) / len(all_points),
         elo_estimate=None,
     )
     for k, v in expected.items():
         equal(report[k], v, k)
-    require(
-        set(report) == set(expected) | {"engine", "games", "sample_games", spec["rows_key"]},
-        "unexpected report fields",
-    )
+    fields = set(expected) | {"engine", "games", "sample_games", spec["rows_key"]}
+    if opponents:
+        fields.add("internal_rows")
+    require(set(report) == fields, "unexpected report fields")
     samples = report["sample_games"]
     require(
         type(samples) is list
@@ -316,5 +344,8 @@ def _verify(report, name, run_id, milestone, ladder):
     )
     for sample in samples:
         equal(sample, sample_map[sample["game_id"]], "sample game")
-    tiers = [dict(tier=i, score=row["score"], N=0, k=0) for i, row in enumerate(rows)]
-    return game, tiers, positions.moves
+    tiers = [dict(tier=i, score=row["score"], N=0, k=0) for i, row in enumerate([*rows, *internal_rows])]
+    groups = [(-1, "current", positions)]
+    for i, (ours, theirs) in enumerate(internal_positions):
+        groups.extend(((i, "current", ours), (i, "opponent", theirs)))
+    return game, tiers, groups

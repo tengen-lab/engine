@@ -69,11 +69,17 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点
 
 评测只派给管理员或有 can_evaluate 权限的账号。R2 的报告是所有训练线唯一的成绩来源。报告给出 milestone、game、elo_estimate（混合引擎档位时为 null）、win_rate、games_played、wins、draws、losses、逐档明细、最多六盘 sample_games 和全部 games。每盘含档位、开局编号、先后手、动作和可显示坐标。
 
+天梯 v2 的象棋档位按每步 1、10、100、500、2000 节点排列。某档得分率低于或等于 5% 时，保留该档并跳过后面的档位。五子棋和围棋保持全部原档位。复核按重放得分判断应有的外部档位数。
+
+每个内战对手使用同一训练线的原始权重，双方各用本棋种天梯的 our_evals。每组取固定开局库的前 20 个开局，每个开局换色下两盘。五子棋在 freestyle、standard 和 renju 各下 40 盘，三个规则分别计分。internal_rows 按对手里程碑从新到旧排列，五子棋同一对手的三行按上述规则排序并标注 rule_name。每行登记对手里程碑、下载文件的 SHA-256 和成对成绩。内战棋谱紧接实际进行的外部档位，opponent 为 `Checkpoint r<里程碑>`。顶层场数、胜平负、得分率和展示样局仍按外部档位生成。
+
 正式外部引擎线先进入待校验状态。学习节点不需要安装外部引擎，它用固定开局库核对每盘前缀、双方换色、全谱与终局，核对展示用坐标，重新统计顶层和各档位分数、置信区间，并比对样局与全谱。规则、终局、比分和统计一处矛盾即拒收。象棋、五子棋分别最多同时进行 16 盘，每个外部引擎进程同一时间只负责一盘，报告按开局编号和换色顺序写出。围棋沿用 KataGo 的逐局路径。
 
-学习节点在全报告所有档位、固定开局结束后的天元决策中等概率抽 64 手，按单局搜索重算。小规模测试报告不足 64 手时复核全部。日志中的 N 是实际抽查手数，k 是不同着数，每档同时给出 N、k 和得分；现有 verify_eval_done.reason 回传总 N、k。
+内战的当前权重合批处理与所有对手的对局，对手的着法按各自权重合批。每批最多 128 个待搜索局面，搜索期间每份权重留在显卡。Rust 搜索每轮把待评估局面交给 PyTorch，再收回策略和价值。较大的批次让更多局面共用一次前向和一次搜索往返。评测节点对当前权重和每个对手分别采集真实搜索根，在 CPU 上载入对应权重做设备自查。计算能力低于 7.0 的 CUDA 设备使用未编译的 PyTorch 路径。
 
-数值判罚按棋种在 `data/external_eval_ladder.json` 的 `eval_move_thresholds` 配置。当前映射为空，正常报告与有着法分歧的报告都回传 `log_e=null`。启用某棋种前须在实际设备上找到可分的 p0、p1。样本满 64 手时，`log_e = k ln(p1/p0) + (N−k) ln((1−p1)/(1−p0))`；达到 ln(50) 拒收为 numeric，低于阈值接受并回传实际证据。确定性错误仍直接拒收。
+学习节点逐盘重放内战并核对对手身份和成绩。外部对局沿用同一个抽样组，从开局后的天元决策等概率抽 64 手。每个内战对手的两方各有一个抽样组，用各自权重按同样口径抽查并逐手重搜。不足 64 手时复核该组全部着法。日志中的 N 是实际抽查手数，k 是不同着数。每档记录 N、k 和得分，内战还按对手和双方记录 N、k。verify_eval_done.reason 回传总 N、k。
+
+数值判罚按棋种在 `data/external_eval_ladder.json` 的 `eval_move_thresholds` 配置。当前映射为空，报告回传 `log_e=null`，有着法分歧时在日志记录。启用前须在实际设备上标定 p0、p1。样本满 64 手的组按 `log_e = k ln(p1/p0) + (N−k) ln((1−p1)/(1−p0))` 计算。整份报告的证据为各组似然比的算术平均再取对数，达到 ln(50) 以 numeric 拒收。规则、对手身份及统计错误直接拒收。
 
 正式评测交给可信节点。评测报告的走法不足以证明每手实际使用的搜索次数或确认两份相近权重的身份，目前不能据此检出半预算或相近权重。异常成绩依靠其他机器复测。跨里程碑变化由 Hub 用已公布成绩展示，不作为拒收条件。评测结束时报告上传的字节数和 SHA-256 必须与登记值相同。
 
@@ -86,7 +92,8 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点
 - self_play_done 含 model_round、仅有生产轮次的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。每份至少有一盘完局。
 - learn_round 每个分片含 node_id、target_evals、model_rounds、check_level；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。Hub 至少保留最大权重滞后范围内的对弈权重。
 - learn_done 返回每个输入的 shard_verdicts。每项含 shard_id、outcome、reason_code、reason、log_e、evals_verified、games_verified、games_skipped、outcomes。outcomes 按最后一手的 model_round 和 rule 汇总 first_wins、draws、second_wins。reason 最长 500 字。
-- eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 交付 run、milestone、checkpoint_download、report_download、config_overrides。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。
+- 支持内战评测和复核的节点注册时上报 `internal_eval=true`。eval_milestone 和 verify_eval 可带 `opponents`，缺省为空。每项含 milestone 和 checkpoint_download，后者提供 url、sha256、size_bytes 和 filename。客户端检查下载指纹和大小并缓存文件。Hub 将同一组对手用于评测和复核，并保留相应权重。
+- eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 还带 report_download。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。
 - Hub 将最近 32 轮按训练线、轮次、规则分层，比较每个节点与其余节点的先胜、和、后胜分布。使用各层超几何协方差之和作广义 CMH 检验，在协方差退化时降维。有足够样本和至少两台机器时，以 0.001 除以参与节点数作为标记阈值。
 - rust-rollout 仅处理 mini，使用独立的试跑格式、传输完整性检查和结构化结论，训练线不能与 PyTorch 混用。试跑自对弈到达预算后下完当前一盘，用终局结果生成各手的训练值，试跑评测报告也包含完整对局。
 
@@ -95,6 +102,59 @@ Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点
 在仓库根目录使用指定的 Python 执行 `python -W error -m unittest discover`，Rust 执行 `cargo test --offline --workspace`。更改 Rust 搜索后需重建 PyO3 扩展。在 macOS 上可用 `cargo rustc --offline --release -p pgrm_core --features pyo3/extension-module -- -C link-arg=-undefined -C link-arg=dynamic_lookup`，将 `target/release/libpgrm_core.dylib` 复制为本工作区的 `pgrm_core/pgrm_core.so`。
 
 数值和统计验收见 `minimax_flow/test_shard_verification.py`。测试包括真实棋局、逐元素训练行回放、CPU bfloat16 / float32、修改过的文件、自然重复、独立重搜和短分片。评测测试使用小网络和本地协议引擎，覆盖三个正式棋种的全报告与被改动的对局。
+
+### Linux 显卡离线验证
+
+在已授权的 Linux 显卡机用支持该设备的 PyTorch 环境执行。选择空闲且已授权的卡，设置 `CUDA_VISIBLE_DEVICES` 和 `TENGEN_PIKAFISH_BIN`。命令示例使用同一训练线的六份已解压 `XQ_b6c512` 权重。按实际输入替换种子、轮次和文件名。每次执行 200 盘内战，第二次再复核完整报告。
+
+```bash
+export PYO3_PYTHON="$(command -v python)"
+cargo build --release --locked -p pgrm_core --features pyo3/extension-module
+install -m 755 "${CARGO_TARGET_DIR:-target}/release/libpgrm_core.so" pgrm_core/pgrm_core.so
+eval_dir=$(mktemp -d)
+for batch in 16 128; do
+  python -W error - "$eval_dir" "$batch" 17 650 checkpoints/r650.pt \
+    624:checkpoints/r624.pt 598:checkpoints/r598.pt 572:checkpoints/r572.pt \
+    546:checkpoints/r546.pt 520:checkpoints/r520.pt <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import torch
+from minimax_flow.idea30_kit import compute_file_sha256
+from scripts import hub_external_eval as arena, run_hub_task as hub
+
+output, batch, seed, milestone, current, *previous = sys.argv[1:]
+arena.INTERNAL_BATCH_SIZE = int(batch)
+opponents = []
+for item in previous:
+    rnd, checkpoint = item.split(":", 1)
+    opponents.append(dict(milestone=int(rnd), sha256=compute_file_sha256(checkpoint),
+                          checkpoint_path=checkpoint))
+report = Path(output) / f"eval-{batch}.json"
+task = dict(kind="eval_milestone", device="cuda:0", config_overrides={},
+            run=dict(id="offline", game="xiangqi", arm="XQ_b6c512",
+                     seed=int(seed), samples_per_round=65536),
+            milestone=int(milestone), checkpoint_path=current, opponents=opponents,
+            output_report_path=str(report))
+hub._active.set(hub.HubExecutor())
+hub._active_digest.set(compute_file_sha256(current))
+print(hub.execute(task))
+print(f"batch={batch} peak_allocated_bytes={torch.cuda.max_memory_allocated()}")
+doc = json.loads(report.read_text())
+assert [row["games"] for row in doc["internal_rows"]] == [40] * 5
+assert len(doc["games"]) == doc["games_played"] + 200
+if batch == "128":
+    verdict = hub.execute({**task, "kind": "verify_eval", "report_path": str(report)})
+    print(verdict)
+    assert verdict["outcome"] == "accepted", verdict
+PY
+done
+```
+
+对照两次 `[hub_internal_eval:xiangqi]` 的前向次数、前向局面数和耗时，结合显存峰值判断批次的影响。首次执行的耗时包含对应批次形状的编译。前向局面数受棋局长度和着法缓存影响，可用 `nn_rows / seconds` 一并比较。
+
+### 本机回归与统计校准
 
 本机 Mac 的小网络回归得到以下数值。三个正式棋种使用正式规则和默认训练手数上限，权重取小网络；另外用缩短盘长的配置覆盖 bfloat16 前向。
 

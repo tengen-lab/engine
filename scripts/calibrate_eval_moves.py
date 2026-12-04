@@ -34,9 +34,12 @@ from scripts.run_hub_task import resolve_run_setup
 
 def sample_positions(report, spec, count, seed):
     name = report["game"]
-    setups = [tier_setup(name, tier) for tier in spec["tiers"]]
+    tier_count = len(report[spec["rows_key"]])
+    setups = [tier_setup(name, tier) for tier in spec["tiers"][:tier_count]]
     sample = MoveSample(count, np.random.default_rng(seed))
     for rec in report["games"]:
+        if rec["tier"] >= tier_count:
+            continue
         game, st, openings, _, _ = setups[rec["tier"]]
         prefix = len(openings[rec["opening_id"]])
         for ply, action in enumerate(rec["moves"]):

@@ -26,7 +26,7 @@ import scripts.run_hub_task as hub
 import scripts.run_xiangqi_scale as xq_scale
 from minimax_flow.games import GAMES
 from minimax_flow.go9 import Go9Game
-from minimax_flow.idea30_kit import compute_file_sha256
+from minimax_flow.idea30_kit import compute_file_sha256, paired_stats_full
 from minimax_flow.pb_bvw import CONTINUAL_DEFAULT_ROUNDS, _build_gumbel_model_and_eval
 from minimax_flow.xiangqi import XiangqiGame
 
@@ -220,7 +220,8 @@ class HubContinualConfigTests(unittest.TestCase):
                 self.assertLessEqual(diff, network, f"{game}/{arm}")
                 self.assertEqual(cfg.pass_token_mode, "cls")
 
-    def test_cuda_training_defaults_and_explicit_overrides(self):
+    @mock.patch("torch.cuda.get_device_capability", return_value=(7, 5))
+    def test_cuda_training_defaults_and_explicit_overrides(self, capability):
         run = _run_meta("xiangqi", "XQ_b4c384")
         cuda = torch.device("cuda:0")
         cfg = hub.resolve_run_setup(run, {}, cuda).cfg
@@ -233,6 +234,18 @@ class HubContinualConfigTests(unittest.TestCase):
         self.assertTrue(cfg.use_grad_checkpoint)
         self.assertFalse(cfg.compile_train)
         self.assertFalse(hub.resolve_run_setup(run, {}, CPU).cfg.compile_train)
+        capability.assert_called_with(cuda)
+
+    @mock.patch("torch.cuda.get_device_capability", return_value=(6, 1))
+    def test_pascal_disables_compile_in_run_setup(self, capability):
+        for name, arm in (("xiangqi", "XQ_b6c512"), ("gomoku15_multirule", "GM15_b3c320"), ("go9", "mini")):
+            cuda = torch.device("cuda:2")
+            cfg = hub.resolve_run_setup(
+                _run_meta(name, arm), {"compile_eval": "reduce-overhead", "compile_train": "default"}, cuda,
+            ).cfg
+            self.assertFalse(cfg.compile_eval)
+            self.assertFalse(cfg.compile_train)
+            capability.assert_called_with(cuda)
 
     def test_train_steps_follow_samples_per_round_and_overrides_are_strict(self) -> None:
         self.assertEqual(hub.resolve_run_setup(_run_meta("xiangqi", "XQ_b3c320"), {}, CPU).train_steps, 128)
@@ -399,32 +412,55 @@ class HubExternalEvalTests(unittest.TestCase):
             "config_overrides": {},
         }  # fmt: skip
 
-    def _evaluate(self, game: str, arm: str, ladder: dict) -> dict:
+    def _checkpoint(self, game, arm, seed, filename):
         setup = hub.resolve_run_setup(_run_meta(game, arm), {}, CPU)
-        torch.manual_seed(3)
-        ckpt = self.root / "ms.pt"
+        torch.manual_seed(seed)
+        ckpt = self.root / filename
         torch.save(_build_gumbel_model_and_eval(setup.game, setup.cfg, CPU)[0].state_dict(), ckpt)
+        return ckpt
+
+    def _evaluate(self, game: str, arm: str, ladder: dict, *, opponents=()) -> dict:
+        setup = hub.resolve_run_setup(_run_meta(game, arm), {}, CPU)
+        ckpt = self._checkpoint(game, arm, 3, "ms.pt")
+        task = self._eval_task(game, arm, ckpt)
+        if opponents:
+            task["opponents"] = opponents
         with mock.patch.object(hub, "load_ladder", return_value=ladder):
-            res = hub._handle_eval(self._eval_task(game, arm, ckpt), CPU)
+            with mock.patch.object(hub, "check_device", wraps=hub.check_device) as checked:
+                res = hub._handle_eval(task, CPU)
+                self.assertEqual(checked.call_count, 1 + len(opponents))
+                self.assertTrue(all(call.args[0] for call in checked.call_args_list))
         self.assertEqual(set(res), {"wall_sec", "self_check_sec"})
         from scripts.hub_verify_eval import verify_report
         path = self.root / "out" / "report.json"
         report = json.loads(path.read_text())
         model = hub._load_eval_model(setup, ckpt, CPU)
+        opponent_models = [hub._load_opponent_model(setup, opp, CPU) for opp in opponents]
         def verify():
-            return verify_report(path, game, _run_meta(game, arm)["id"], 8, ladder, model, CPU)
+            return verify_report(
+                path, game, _run_meta(game, arm)["id"], 8, ladder, model, CPU,
+                opponents=opponents, opponent_models=opponent_models,
+            )
         with redirect_stdout(io.StringIO()) as log:
             verdict = verify()
         self.assertEqual(verdict["outcome"], "accepted", verdict)
         self.assertIsNone(verdict["log_e"])
         audit = json.loads(log.getvalue().split("[verified_eval_scores] ")[-1])
-        self.assertEqual(len(audit["tiers"]), len(ladder["games"][game]["tiers"]))
+        self.assertEqual(len(audit["tiers"]), len(report[ladder["games"][game]["rows_key"]])
+                         + len(report.get("internal_rows", [])))
         self.assertEqual(sum(t["k"] for t in audit["tiers"]), audit["k"])
         self.assertEqual(sum(t["N"] for t in audit["tiers"]), audit["N"])
         self.assertGreater(audit["N"], 0)
-        self.assertLessEqual(audit["N"], 64)
-        self.assertEqual(verdict["reason"], f"sampled Tengen moves: N={audit['N']}, k={audit['k']}")
-        if game == "xiangqi":
+        self.assertLessEqual(audit["N"], 64 * (1 + 2 * len(opponents)))
+        label = "checkpoint" if opponents else "Tengen"
+        self.assertEqual(verdict["reason"], f"sampled {label} moves: N={audit['N']}, k={audit['k']}")
+        if opponents:
+            self.assertEqual(
+                [(r["opponent_milestone"], r["side"]) for r in audit["move_groups"]],
+                [(None, "current")] + [(opp["milestone"], side) for opp in opponents for side in ("current", "opponent")],
+            )
+            self.assertTrue(all(r["N"] > 0 for r in audit["move_groups"]))
+        if game == "xiangqi" and not opponents:
             self.assertEqual(audit["N"], 64)
             torch.manual_seed(32)
             other = _build_gumbel_model_and_eval(setup.game, setup.cfg, CPU)[0].eval()
@@ -543,11 +579,11 @@ class HubExternalEvalTests(unittest.TestCase):
     def test_xiangqi_pikafish_rows_and_samples(self) -> None:
         self._fake_engine("pikafish", FAKE_PIKAFISH)
         ladder = ladder_mod.load_ladder()
-        ladder["games"]["xiangqi"].update(pairs=1, our_evals=4)
+        ladder["games"]["xiangqi"].update(pairs=1, our_evals=4, early_stop=False)
         with mock.patch.dict(xq_scale.XQ_SPECS, {"XQ_b3c320": _tiny_spec(xq_scale.XQ_SPECS["XQ_b3c320"])}):
             res = self._evaluate("xiangqi", "XQ_b3c320", ladder)
-        samples = self._check(res, "pikafish_rows", 3, 1)
-        self.assertEqual([r["pikafish_nodes"] for r in res["pikafish_rows"]], [100, 500, 2000])
+        samples = self._check(res, "pikafish_rows", 5, 1)
+        self.assertEqual([r["pikafish_nodes"] for r in res["pikafish_rows"]], [1, 10, 100, 500, 2000])
         game = XiangqiGame(max_moves=0)
         for s in samples:
             self._assert_replays(s, game, game.initial_state())
@@ -570,7 +606,10 @@ class HubExternalEvalTests(unittest.TestCase):
         with self.assertRaisesRegex(ladder_mod.ExternalEngineMissingError, "SHA-256"):
             self._evaluate("go9", "mini", ladder)
         ladder["katago_nets"] = {name: compute_file_sha256(nets / name) for name in ladder["katago_nets"]}
-        res = self._evaluate("go9", "mini", ladder)
+        opponent = self._checkpoint("go9", "mini", 10, "opp.pt")
+        res = self._evaluate("go9", "mini", ladder, opponents=[
+            dict(milestone=7, sha256=compute_file_sha256(opponent), checkpoint_path=str(opponent))
+        ])
         samples = self._check(res, "katago_rows", 4, 1)
         for row in res["katago_rows"]:
             self.assertRegex(row["opponent_label"], "(?i)katago")  # the Hub classifies external anchors by this name
@@ -579,6 +618,185 @@ class HubExternalEvalTests(unittest.TestCase):
         for s in samples:
             self.assertEqual(s["rule"], "tromp_taylor")
             self._assert_replays(s, game, game.initial_state())
+        self.assertEqual(res["internal_rows"][0]["opponent_milestone"], 7)
+        self.assertEqual(res["internal_rows"][0]["opponent_evals"], 4)
+        self.assertEqual([g["tier"] for g in res["games"][-2:]], [4, 4])
+
+    def test_internal_xiangqi_replay(self):
+        from scripts.calibrate_eval_moves import sample_positions
+
+        name, arm = "xiangqi", "XQ_b3c320"
+        self._fake_engine("pikafish", FAKE_PIKAFISH)
+        ladder = ladder_mod.load_ladder()
+        spec = ladder["games"][name]
+        spec.update(pairs=1, our_evals=4, tiers=spec["tiers"][:1])
+        with (
+            mock.patch.dict(xq_scale.XQ_SPECS, {arm: _tiny_spec(xq_scale.XQ_SPECS[arm])}),
+            mock.patch.object(hub, "load_ladder", return_value=ladder),
+        ):
+            weights = self._checkpoint(name, arm, 10, "opp.pt")
+            opponents = [dict(milestone=7, sha256=compute_file_sha256(weights), checkpoint_path=str(weights))]
+            report = self._evaluate(name, arm, ladder, opponents=opponents)
+            task = self._eval_task(name, arm, self.root / "ms.pt")
+            verdict = hub.execute({**task, "kind": "verify_eval", "report_path": task["output_report_path"],
+                                   "opponents": opponents})
+            self.assertEqual(verdict["outcome"], "accepted", verdict)
+        self.assertEqual(report["games_played"], 2)
+        self.assertEqual([g["tier"] for g in report["games"]], [0, 0, 1, 1])
+        self.assertEqual({g["tengen_color"] for g in report["games"][2:]}, {"black", "white"})
+        self.assertGreater(report["internal_rows"][0]["mean_plies"], 0)
+        _, positions = sample_positions(report, spec, 64, 17)
+        _, external_only = sample_positions({**report, "games": report["games"][:2]}, spec, 64, 17)
+        self.assertEqual(positions, external_only)
+
+    def test_internal_gomoku_replay_order_fingerprints_and_opponent_moves(self):
+        from scripts.hub_verify_eval import verify_report
+
+        name, arm = "gomoku15_multirule", "GM15_b3c320"
+        self._fake_engine("rapfi", FAKE_RAPFI)
+        ladder = ladder_mod.load_ladder()
+        spec = ladder["games"][name]
+        spec.update(pairs=2, our_evals=4, tiers=spec["tiers"][:1])
+        tiny = {arm: _tiny_spec(gm_scale.SPECS[arm])}
+        with mock.patch.dict(gm_scale.SPECS, tiny), mock.patch.object(hub, "load_ladder", return_value=ladder):
+            opponents = []
+            for i in range(2):
+                weights = self._checkpoint(name, arm, 10 + i, f"opp{i}.pt")
+                opponents.append(dict(milestone=7 - i, sha256=compute_file_sha256(weights), checkpoint_path=str(weights)))
+            report = self._evaluate(name, arm, ladder, opponents=opponents)
+            self.assertEqual(
+                [(r["opponent_milestone"], r["rule_name"]) for r in report["internal_rows"]],
+                [(i, rule) for i in (7, 6) for rule in ("freestyle", "standard", "renju")],
+            )
+            self.assertEqual(report["games_played"], 4)
+            self.assertEqual([g["tier"] for g in report["games"]], [i for i in range(7) for _ in range(4)])
+            self.assertEqual([g["opponent"] for g in report["games"][4:]], ["Checkpoint r7"] * 12 + ["Checkpoint r6"] * 12)
+
+            setup = hub.resolve_run_setup(_run_meta(name, arm), {}, CPU)
+            ckpt = self.root / "ms.pt"
+            model = hub._load_eval_model(setup, ckpt, CPU)
+            models = [hub._load_opponent_model(setup, opp, CPU) for opp in opponents]
+            task = self._eval_task(name, arm, ckpt)
+            path = Path(task["output_report_path"])
+
+            def verify():
+                return verify_report(
+                    path, name, task["run"]["id"], 8, ladder, model, CPU,
+                    opponents=opponents, opponent_models=models,
+                )
+
+            for key, index, field, value in (
+                ("internal_rows", 0, "opponent_sha256", "f" * 64),
+                ("internal_rows", 0, "score", -1.0),
+                ("games", 4, "result", "loss" if report["games"][4]["result"] == "win" else "win"),
+                ("games", 5, "opponent", "Checkpoint r6"),
+            ):
+                with self.subTest(field=field):
+                    changed = json.loads(json.dumps(report))
+                    changed[key][index][field] = value
+                    path.write_text(json.dumps(changed))
+                    self.assertEqual(verify()["reason_code"], "violation")
+            changed = json.loads(json.dumps(report))
+            del changed["internal_rows"][-1]
+            del changed["games"][-4:]
+            path.write_text(json.dumps(changed))
+            self.assertEqual(verify()["reason_code"], "violation")
+
+            # Keep the leased fingerprint and play a different legal move for just one opponent.
+            select_batch = ladder_mod.GumbelSearchAgent.select_actions_batch
+
+            def choose(agent, states, *, max_batch):
+                actions = select_batch(agent, states, max_batch=max_batch)
+                if agent.model is models[0]:
+                    return [
+                        next((a for a in agent.game.legal_actions(state) if a != action), action)
+                        for state, action in zip(states, actions)
+                    ]
+                return actions
+
+            task["opponents"] = opponents
+            with (
+                mock.patch.object(hub, "_load_opponent_model", side_effect=[*models, *models]),
+                mock.patch.object(ladder_mod.GumbelSearchAgent, "select_actions_batch", new=choose),
+            ):
+                hub._handle_eval(task, CPU)
+            ladder["eval_move_thresholds"][name] = dict(p0=0.01, p1=0.25)
+            with redirect_stdout(io.StringIO()) as log:
+                verdict = verify()
+            audit = json.loads(log.getvalue().split("[verified_eval_scores] ")[-1])
+            values = {(r["opponent_milestone"], r["side"]): r["k"] for r in audit["move_groups"]}
+            self.assertEqual(values[(7, "current")], 0, audit)
+            self.assertEqual(values[(6, "opponent")], 0, audit)
+            self.assertGreater(values[(7, "opponent")], 0, audit)
+            self.assertEqual(verdict["reason_code"], "numeric", verdict)
+
+    def test_early_stop_and_empty_opponents(self):
+        import scripts.hub_verify_eval as verify_mod
+
+        name, arm = "gomoku15_multirule", "GM15_b3c320"
+        game = GAMES[name]
+        initial = game.initial_state(0)
+        ladder = ladder_mod.load_ladder()
+        spec = ladder["games"][name]
+        spec.update(pairs=1, our_evals=4, tiers=[spec["tiers"][0], spec["tiers"][3]])
+        self._fake_engine("rapfi", FAKE_RAPFI)
+
+        def play_losing_tier(_model, _device, _engine, tier, _spec):
+            games = []
+            for i in range(2):
+                ours, theirs = [0, 2, 4, 6, 8], [15, 16, 17, 18, 19]
+                black, white = (ours, theirs) if i == 0 else (theirs, ours)
+                moves = [m for pair in zip(black, white) for m in pair][:10 - i]
+                games.append(dict(
+                    our_res=-1, our_is_black=i == 0, moves=moves, rule="freestyle",
+                    moves_uci=[ladder_mod.move_coordinate(game, initial, m) for m in moves],
+                    opponent=f"Rapfi (nodes={tier['rapfi_max_node']})",
+                ))
+            paired = paired_stats_full([0.0])
+            row = dict(
+                rule_name="freestyle", rapfi_max_node=tier["rapfi_max_node"], rule=0, pairs=1,
+                games=2, wins=0, draws=0, losses=2, score=0.0, elo_diff=-400.0, avg_plies=9.5,
+                distinct_games=2, opening_scores=[0.0], **{k: paired[k] for k in ladder_mod.PAIRED_FIELDS},
+            )
+            return row, games, 0
+
+        with (
+            mock.patch.dict(gm_scale.SPECS, {arm: _tiny_spec(gm_scale.SPECS[arm])}),
+            mock.patch.object(hub, "load_ladder", return_value=ladder),
+            mock.patch.dict(ladder_mod._PLAY_TIER, {"rapfi": play_losing_tier}),
+            mock.patch.object(verify_mod, "opening_setup", return_value=(game, initial, [[]])),
+        ):
+            setup = hub.resolve_run_setup(_run_meta(name, arm), {}, CPU)
+            ckpt = self._checkpoint(name, arm, 3, "ms.pt")
+            model = hub._load_eval_model(setup, ckpt, CPU)
+            task = self._eval_task(name, arm, ckpt)
+            path = Path(task["output_report_path"])
+
+            def play(stop):
+                spec["early_stop"] = stop
+                hub._handle_eval(task, CPU)
+                return json.loads(path.read_text())
+
+            def verify(report, stop, **kwargs):
+                spec["early_stop"] = stop
+                path.write_text(json.dumps(report))
+                verdict = verify_mod.verify_report(path, name, task["run"]["id"], 8, ladder, model, CPU, **kwargs)
+                return {k: v for k, v in verdict.items() if k != "wall_sec"}
+
+            stopped = play(True)
+            full = play(False)
+            task["opponents"] = []
+            self.assertEqual(play(False), full)
+            self.assertNotIn("internal_rows", full)
+            self.assertEqual(stopped["games_played"], 2)
+            self.assertEqual(full["games_played"], 4)
+            self.assertEqual(verify(stopped, True)["outcome"], "accepted")
+            self.assertEqual(verify(full, False)["outcome"], "accepted")
+            self.assertEqual(verify(full, False), verify(full, False, opponents=[]))
+            self.assertIn("without early stop", verify(stopped, False)["reason"])
+            self.assertIn("after early stop", verify(full, True)["reason"])
+            self.assertTrue(ladder_mod.stops_ladder({"early_stop": True}, 0.05))
+            self.assertFalse(ladder_mod.stops_ladder({"early_stop": True}, 0.05001))
 
     def test_missing_engine_fails_instead_of_playing_the_untrained_network(self) -> None:
         not_exec = self.root / "plain"

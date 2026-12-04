@@ -1,5 +1,5 @@
 {
- "version": 1,
+ "version": 2,
  "eval_move_thresholds": {},
  "katago_nets": {
   "lionffen_b6c64_3x3_v10.txt.gz": "2d728ee0ae1fbeab264e682d60d3c6665aa566db559c28ef6d63dabb92ed56dc",
@@ -12,6 +12,7 @@
    "rows_key": "rapfi_rows",
    "our_evals": 64,
    "pairs": 20,
+   "early_stop": false,
    "tiers": [
     {"rule_name": "freestyle", "rapfi_max_node": 64, "sample": true},
     {"rule_name": "standard", "rapfi_max_node": 64, "sample": true},
@@ -30,7 +31,10 @@
    "rows_key": "pikafish_rows",
    "our_evals": 64,
    "pairs": 20,
+   "early_stop": true,
    "tiers": [
+    {"pikafish_nodes": 1, "sample": true},
+    {"pikafish_nodes": 10, "sample": true},
     {"pikafish_nodes": 100, "sample": true},
     {"pikafish_nodes": 500, "sample": true},
     {"pikafish_nodes": 2000, "sample": true}
@@ -41,6 +45,7 @@
    "rows_key": "katago_rows",
    "our_evals": 64,
    "pairs": 20,
+   "early_stop": false,
    "tiers": [
     {"opponent_label": "KataGo lionffen-b6c64", "net": "lionffen_b6c64_3x3_v10.txt.gz", "opponent_visits": 1, "sample": true},
     {"opponent_label": "KataGo lionffen-b6c64", "net": "lionffen_b6c64_3x3_v10.txt.gz", "opponent_visits": 16, "sample": true},

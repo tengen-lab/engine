@@ -58,6 +58,8 @@ pub struct NodeCapabilities {
     /// External engines this node can run evaluations against: "rapfi", "pikafish", "katago".
     #[serde(default)]
     pub external_engines: Vec<String>,
+    #[serde(default)]
+    pub internal_eval: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +108,12 @@ pub struct ArtifactDownload {
     pub sha256: Option<String>,
     pub size_bytes: Option<u64>,
     pub filename: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvalOpponent {
+    pub milestone: i64,
+    pub checkpoint_download: ArtifactDownload,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,6 +214,8 @@ pub enum TaskPayload {
         milestone: i64,
         checkpoint_download: ArtifactDownload,
         config_overrides: Value,
+        #[serde(default)]
+        opponents: Vec<EvalOpponent>,
     },
     VerifyEval {
         run: RunSummary,
@@ -213,6 +223,8 @@ pub enum TaskPayload {
         checkpoint_download: ArtifactDownload,
         report_download: ArtifactDownload,
         config_overrides: Value,
+        #[serde(default)]
+        opponents: Vec<EvalOpponent>,
     },
     LearnRound {
         verify_models: Vec<VerifyModel>,
@@ -438,9 +450,40 @@ mod tests {
         });
         let mut caps: NodeCapabilities = serde_json::from_value(legacy).unwrap();
         assert!(caps.external_engines.is_empty());
+        assert!(!caps.internal_eval);
 
         caps.external_engines = vec!["rapfi".to_string(), "katago".to_string()];
+        caps.internal_eval = true;
         let v = serde_json::to_value(&caps).unwrap();
         assert_eq!(v["external_engines"], json!(["rapfi", "katago"]));
+        assert_eq!(v["internal_eval"], json!(true));
+    }
+
+    #[test]
+    fn test_eval_opponents_default_and_roundtrip() {
+        let artifact = json!({"url": "/checkpoint", "sha256": "11".repeat(32), "size_bytes": 128, "filename": "model.pt"});
+        let run = json!({
+            "epoch": 0, "id": "r", "title": "Run", "game": "xiangqi", "arm": "XQ_b6c512",
+            "seed": 0, "status": "active", "current_round": 650, "target_rounds": 1000,
+            "samples_per_round": 64000, "reuse": 1, "sample_credit": 0, "milestone_interval": 26,
+            "max_model_lag_rounds": 3, "total_evals": 0, "total_games": 0, "total_rows": 0
+        });
+        for kind in ["eval_milestone", "verify_eval"] {
+            let mut payload = json!({
+                "kind": kind, "run": run, "milestone": 650,
+                "checkpoint_download": artifact, "config_overrides": {}
+            });
+            if kind == "verify_eval" {
+                payload["report_download"] = artifact.clone();
+            }
+            let legacy: TaskPayload = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap()["opponents"], json!([]));
+            payload["opponents"] = json!([
+                {"milestone": 624, "checkpoint_download": artifact},
+                {"milestone": 598, "checkpoint_download": artifact}
+            ]);
+            let updated: TaskPayload = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(serde_json::to_value(updated).unwrap(), payload);
+        }
     }
 }

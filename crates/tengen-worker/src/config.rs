@@ -165,6 +165,8 @@ pub fn nvidia_smi() -> &'static str {
 #[derive(Default, Deserialize)]
 pub struct TorchDevice {
     pub version: Option<String>,
+    #[serde(default)]
+    pub internal_eval: bool,
     pub name: Option<String>,
     pub vram_mib: Option<u64>,
     pub uuid: Option<String>,
@@ -174,8 +176,11 @@ fn probe_engine(python: &str, device: &str, checkout: Option<&Path>) -> TorchDev
     const PROBE: &str = r#"import json, sys, torch, numpy
 device = sys.argv[1]
 if len(sys.argv) > 2:
-    from scripts.run_hub_task import resolve_run_setup
+    from scripts import run_hub_task
+    assert callable(run_hub_task.resolve_run_setup)
 result = {"version": torch.__version__}
+if len(sys.argv) > 2:
+    result["internal_eval"] = getattr(run_hub_task, "INTERNAL_EVAL", False)
 if device == "auto":
     device = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.device(device).type == "cuda" and torch.cuda.is_available():
@@ -254,5 +259,6 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         supported_games,
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         external_engines,
+        internal_eval: probe.internal_eval,
     }, gpu_uuid)
 }

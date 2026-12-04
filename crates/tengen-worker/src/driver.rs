@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use tengen_protocol::LiveSession;
 use crate::executor::Executor;
 use tengen_games::{find_game_descriptor, GameKind, GameState};
-use tengen_protocol::{ArtifactKind, CompletionReport, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
+use tengen_protocol::{ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
 use tokio::sync::watch;
 
 use crate::artifacts::{download_model,unpack,download_resume,Corrupt};
@@ -22,6 +22,24 @@ pub struct ProgressSample {
     pub evals_done: u64,
     pub games_done: u64,
     pub sps: f64,
+}
+
+async fn download_eval_opponents(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    dir: &Path,
+    opponents: &[EvalOpponent],
+) -> Result<Vec<Value>> {
+    let mut inputs = Vec::with_capacity(opponents.len());
+    for (index, opponent) in opponents.iter().enumerate() {
+        let artifact = &opponent.checkpoint_download;
+        let digest = artifact.sha256.as_deref().context("Missing eval opponent fingerprint")?;
+        let path = dir.join(format!("opponent-{index}.pt"));
+        download_model(client, hub_url, cache_dir, artifact, &path).await?;
+        inputs.push(json!({"milestone":opponent.milestone, "sha256":digest, "checkpoint_path":path}));
+    }
+    Ok(inputs)
 }
 
 /// Download one shard; `false` when its content is not what its producer declared. One bad shard must not fail the
@@ -410,7 +428,7 @@ impl RuntimeDriver for NetworkDriver {
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
     ) -> Result<CompletionReport> {
-        if let TaskPayload::VerifyEval { run, milestone, checkpoint_download, report_download, config_overrides } = &lease.payload {
+        if let TaskPayload::VerifyEval { run, milestone, checkpoint_download, report_download, config_overrides, opponents } = &lease.payload {
             let start = std::time::Instant::now();
             let dir = work_dir.join("leases").join(&lease.lease_id);
             let checkpoint = dir.join("checkpoint.pt");
@@ -428,9 +446,10 @@ impl RuntimeDriver for NetworkDriver {
             };
             let (outcome, reason_code, log_e, reason) = if intact {
                 download_model(client,hub_url,cache_dir,checkpoint_download,&checkpoint).await?;
+                let opponents = download_eval_opponents(client, hub_url, cache_dir, &dir, opponents).await?;
                 let result = self.invoke_python_runner(json!({"kind":"verify_eval", "run":run,
                     "milestone":milestone, "checkpoint_path":checkpoint,"model_digest":checkpoint_download.sha256, "report_path":report,
-                    "device":self.device, "config_overrides":config_overrides}), progress).await?;
+                    "device":self.device, "config_overrides":config_overrides, "opponents":opponents}), progress).await?;
                 (serde_json::from_value(result["outcome"].clone())?,serde_json::from_value(result["reason_code"].clone())?,
                  serde_json::from_value(result["log_e"].clone())?,serde_json::from_value(result["reason"].clone())?)
             } else {
@@ -444,6 +463,7 @@ impl RuntimeDriver for NetworkDriver {
             milestone,
             checkpoint_download,
             config_overrides,
+            opponents,
         } = &lease.payload
         else {
             return Err(anyhow!("Expected EvalMilestone payload"));
@@ -456,6 +476,7 @@ impl RuntimeDriver for NetworkDriver {
 
         let ckpt_path = input_dir.join(&checkpoint_download.filename);
         download_model(client,hub_url,cache_dir,checkpoint_download,&ckpt_path).await?;
+        let opponents = download_eval_opponents(client, hub_url, cache_dir, &input_dir, opponents).await?;
 
         let report_out = output_dir.join("eval_report.json");
         let spec = json!({
@@ -469,6 +490,7 @@ impl RuntimeDriver for NetworkDriver {
             "diagnostics_dir":work_dir.join("logs"),
             "output_report_path": report_out,
             "config_overrides": config_overrides,
+            "opponents": opponents,
         });
 
         let res = self.invoke_python_runner(spec, progress).await?;
@@ -829,6 +851,7 @@ impl RuntimeDriver for RustRolloutDriver {
             run,
             milestone,
             checkpoint_download,
+            opponents,
             ..
         } = &lease.payload
         else {
@@ -836,6 +859,7 @@ impl RuntimeDriver for RustRolloutDriver {
         };
 
         anyhow::ensure!(run.arm == "mini", "rust-rollout requires a mini run");
+        anyhow::ensure!(opponents.is_empty(), "rust-rollout does not support checkpoint opponents");
         let t0 = std::time::Instant::now();
         let lease_dir = work_dir.join("leases").join(&lease.lease_id);
         let input_dir = lease_dir.join("inputs");
