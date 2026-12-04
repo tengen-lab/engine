@@ -13,6 +13,7 @@ import numpy as np
 from minimax_flow.idea30_kit import paired_stats_full, wilson_one_sided_lcb
 from minimax_flow.katago_gtp import _parse_gtp_score_value, _strip_dead_stones
 from minimax_flow.pb_bvw import GumbelSearchAgent
+from scripts.hub_eval_inference import LadderInference
 from scripts.hub_external_eval import (
     INTERNAL_BATCH_SIZE,
     MAX_SAMPLE_GAMES,
@@ -117,13 +118,14 @@ def verify_report(
     research_started = perf_counter()
     spec = ladder["games"][name]
     evals = 0
+    inference = LadderInference(name, device, enabled=bool(opponents) and not plays_external(spec, opponents))
 
     def research(weights, samples, max_batch):
         nonlocal evals
         agent = GumbelSearchAgent(game, weights, device, budget_evals=spec["our_evals"],
                                  use_proof_bounds=name != "go9")
         states = [state for sample in samples for _, state, _ in sample.moves]
-        actions = iter(agent.select_actions_batch(states, max_batch=max_batch))
+        actions = iter(inference.select_actions(agent, states, max_batch=max_batch))
         evals += agent.stats_nn_rows
         counts = []
         for sample in samples:

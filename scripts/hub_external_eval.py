@@ -28,6 +28,7 @@ from minimax_flow.pb_bvw import GumbelSearchAgent
 from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.gomoku_recipe import load_rule_eval_moves
 from minimax_flow.xiangqi_recipe import load_xq_eval_openings
+from scripts.hub_eval_inference import LadderInference
 
 # Bump the version when changing the published ladder. The worker also reads this file for its KataGo networks.
 LADDER_PATH = REPO / "data" / "external_eval_ladder.json"
@@ -285,7 +286,7 @@ class _InternalGame:
 
 def run_internal_ladder(
     name, model, device, *, spec, opponents, opponent_models, game_id_prefix,
-    first_tier, inference_counts, on_batch_done,
+    first_tier, inference_counts, on_batch_done, use_cuda_graphs=True,
 ):
     """Batch current-weight decisions across all opponents, and reply in batches per checkpoint."""
     started = perf_counter()
@@ -316,6 +317,7 @@ def run_internal_ladder(
         GumbelSearchAgent(game, weights, device, budget_evals=spec["our_evals"], use_proof_bounds=name != "go9")
         for weights in (model, *opponent_models)
     ]
+    inference = LadderInference(name, device, enabled=use_cuda_graphs)
     done = 0
     with ExitStack() as stack:
         contexts, samples = [copy_context()], []
@@ -336,7 +338,7 @@ def run_internal_ladder(
                 if not batch:
                     continue
                 actions = ctx.run(
-                    agent.select_actions_batch, [slot.state for _, slot in batch], max_batch=INTERNAL_BATCH_SIZE,
+                    inference.select_actions, agent, [slot.state for _, slot in batch], max_batch=INTERNAL_BATCH_SIZE,
                 )
                 for (opponent_index, slot), action in zip(batch, actions):
                     slot.coords.append(move_coordinate(game, slot.state, action))
