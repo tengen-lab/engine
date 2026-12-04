@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import signal
@@ -2194,6 +2195,53 @@ class RootReplayBuffer:
         self.size = 0
         self.cursor = 0
         self.total_rows_added = 0
+        self._version: int = 0
+        self._frozen_depth: int = 0
+        self._sampling_cdf_cache: tuple[int, int, int, int, np.ndarray] | None = None
+
+    @contextlib.contextmanager
+    def frozen_sampling_window(self):
+        """Cache normalized surprise CDF across repeated draws while buffer contents stay unchanged."""
+        self._frozen_depth += 1
+        try:
+            yield self
+        finally:
+            self._frozen_depth -= 1
+            if self._frozen_depth == 0:
+                self._sampling_cdf_cache = None
+
+    def _build_window_cdf(self, start: int, n_pool: int) -> np.ndarray:
+        cdf = np.empty(n_pool, dtype=np.float64)
+        if start + n_pool <= self.maxlen:
+            cdf[:] = self.surprise_w[start : start + n_pool]
+        else:
+            first = self.maxlen - start
+            cdf[:first] = self.surprise_w[start:]
+            cdf[first:] = self.surprise_w[: n_pool - first]
+        np.clip(cdf, 0.05, 5.0, out=cdf)
+        np.cumsum(cdf, out=cdf)
+        total = float(cdf[-1])
+        if total > 0.0:
+            cdf /= total
+            cdf[-1] = 1.0
+        return cdf
+
+    def _get_window_cdf(self, start: int, n_pool: int) -> np.ndarray:
+        if self._frozen_depth > 0:
+            sw_id = id(self.surprise_w)
+            cache = self._sampling_cdf_cache
+            if (
+                cache is not None
+                and cache[0] == self._version
+                and cache[1] == sw_id
+                and cache[2] == start
+                and cache[3] == n_pool
+            ):
+                return cache[4]
+            cdf = self._build_window_cdf(start, n_pool)
+            self._sampling_cdf_cache = (self._version, sw_id, start, n_pool, cdf)
+            return cdf
+        return self._build_window_cdf(start, n_pool)
 
     def active_window_size(self) -> int:
         """Return effective newest-row sampling window size (`self.size` when power-law window is disabled)."""
@@ -2287,6 +2335,8 @@ class RootReplayBuffer:
             _assign(slice(None), slice(k - self.maxlen, k))
             self.size = self.maxlen
             self.cursor = 0
+            self._version += 1
+            self._sampling_cdf_cache = None
             return
         first = min(k, self.maxlen - self.cursor)
         _assign(slice(self.cursor, self.cursor + first), slice(0, first))
@@ -2295,6 +2345,8 @@ class RootReplayBuffer:
             _assign(slice(0, rem), slice(first, k))
         self.cursor = (self.cursor + k) % self.maxlen
         self.size = min(self.maxlen, self.size + k)
+        self._version += 1
+        self._sampling_cdf_cache = None
 
     def _draw_from_indices(
         self,
@@ -2305,37 +2357,71 @@ class RootReplayBuffer:
     ) -> np.ndarray:
         if k_draw <= 0 or self.size <= 0:
             return np.empty(0, dtype=np.int64)
-        if pool is None and (self.window_enabled or self.window_c > 0.0):
-            w_eff = self.active_window_size()
-            if w_eff <= 0:
+        if pool is None:
+            use_window = bool(self.window_enabled or self.window_c > 0.0)
+            n_pool = self.active_window_size() if use_window else self.size
+            if n_pool <= 0:
                 return np.empty(0, dtype=np.int64)
-            if surprise_frac <= 0.0:
-                rel = rng.integers(0, w_eff, size=k_draw, dtype=np.int64)
-                return (self.cursor - w_eff + rel) % self.maxlen
-            pool = (self.cursor - w_eff + np.arange(w_eff, dtype=np.int64)) % self.maxlen
-        n_pool = self.size if pool is None else len(pool)
+            start = (self.cursor - n_pool) % self.maxlen if use_window else 0
+            if surprise_frac > 0.0:
+                frac = min(1.0, max(0.0, float(surprise_frac)))
+                n_surp = int(round(frac * k_draw))
+                n_unif = k_draw - n_surp
+                if n_surp > 0:
+                    cdf = self._get_window_cdf(start, n_pool)
+                    rel_s = np.clip(
+                        np.searchsorted(cdf, rng.random(n_surp), side="right"),
+                        0,
+                        n_pool - 1,
+                    ).astype(np.int64, copy=False)
+                    idx_s = (start + rel_s) % self.maxlen if use_window else rel_s
+                else:
+                    idx_s = np.empty(0, dtype=np.int64)
+                if n_unif > 0:
+                    rel_u = rng.integers(0, n_pool, size=n_unif, dtype=np.int64)
+                    idx_u = (start + rel_u) % self.maxlen if use_window else rel_u
+                else:
+                    idx_u = np.empty(0, dtype=np.int64)
+                if len(idx_s) > 0 and len(idx_u) > 0:
+                    return np.concatenate([idx_s, idx_u])
+                return idx_s if len(idx_s) > 0 else idx_u
+            rel = rng.integers(0, n_pool, size=k_draw, dtype=np.int64)
+            return (start + rel) % self.maxlen if use_window else rel
+
+        n_pool = len(pool)
         if n_pool <= 0:
             return np.empty(0, dtype=np.int64)
         if surprise_frac > 0.0:
             frac = min(1.0, max(0.0, float(surprise_frac)))
             n_surp = int(round(frac * k_draw))
             n_unif = k_draw - n_surp
-            w_src = self.surprise_w[:self.size] if pool is None else self.surprise_w[pool]
-            w = np.clip(w_src.astype(np.float64), 0.05, 5.0)
-            w_sum = float(np.sum(w))
-            if n_surp > 0 and w_sum > 0.0:
-                rel_s = rng.choice(n_pool, size=n_surp, p=(w / w_sum))
-                idx_s = rel_s if pool is None else pool[rel_s]
+            if n_surp > 0:
+                w = np.clip(self.surprise_w[pool].astype(np.float64), 0.05, 5.0)
+                cdf = np.cumsum(w)
+                total = float(cdf[-1])
+                if total > 0.0:
+                    cdf /= total
+                    cdf[-1] = 1.0
+                    rel_s = np.clip(
+                        np.searchsorted(cdf, rng.random(n_surp), side="right"),
+                        0,
+                        n_pool - 1,
+                    ).astype(np.int64, copy=False)
+                    idx_s = pool[rel_s]
+                else:
+                    idx_s = np.empty(0, dtype=np.int64)
             else:
                 idx_s = np.empty(0, dtype=np.int64)
             if n_unif > 0:
                 rel_u = rng.integers(0, n_pool, size=n_unif, dtype=np.int64)
-                idx_u = rel_u if pool is None else pool[rel_u]
+                idx_u = pool[rel_u]
             else:
                 idx_u = np.empty(0, dtype=np.int64)
-            return np.concatenate([idx_s, idx_u]) if (len(idx_s) > 0 and len(idx_u) > 0) else (idx_s if len(idx_s) > 0 else idx_u)
+            if len(idx_s) > 0 and len(idx_u) > 0:
+                return np.concatenate([idx_s, idx_u])
+            return idx_s if len(idx_s) > 0 else idx_u
         rel = rng.integers(0, n_pool, size=k_draw, dtype=np.int64)
-        return rel if pool is None else pool[rel]
+        return pool[rel]
 
     @staticmethod
     def _split_tids_random(tids: np.ndarray, rng: np.random.Generator) -> np.ndarray | None:
@@ -2483,6 +2569,8 @@ class RootReplayBuffer:
                 f"RootReplayBuffer size out of bounds on resume: size={n_raw} vs saved_maxlen={saved_maxlen}"
             )
         self.total_rows_added = max(n_raw, int(sd.get("total_rows_added", n_raw)))
+        self._version += 1
+        self._sampling_cdf_cache = None
         if saved_maxlen != self.maxlen:
             if not allow_resize:
                 raise ValueError(
@@ -2541,27 +2629,187 @@ def _trunk_grad_norm_scoped(loss_t: torch.Tensor, params: list[torch.Tensor], *,
     return float(sq ** 0.5)
 
 
+def _to_device(val: np.ndarray | torch.Tensor, device: torch.device) -> torch.Tensor:
+    if isinstance(val, torch.Tensor):
+        if val.device == device:
+            return val
+        return val.to(device, non_blocking=(device.type == "cuda" and val.is_pinned()))
+    return torch.from_numpy(val).to(device)
+
+
+def _count_true_cpu(arr: np.ndarray | torch.Tensor) -> int:
+    if isinstance(arr, np.ndarray):
+        return int(np.count_nonzero(arr))
+    if arr.device.type == "cpu":
+        return int(arr.count_nonzero().item())
+    return int(arr.sum().item())
+
+
+def _stage_train_batch(
+    b: dict,
+    *,
+    cfg: PBBVWConfig,
+    use_field: bool,
+    pin_memory: bool,
+) -> dict:
+    """Convert sampled replay batch into CPU (optionally pinned) tensors with precomputed CPU counts/indices."""
+    def _to_cpu_tensor(arr: np.ndarray) -> torch.Tensor:
+        t = torch.from_numpy(np.ascontiguousarray(arr))
+        return t.pin_memory() if pin_memory else t
+
+    has_pi_np = b["has_pi"]
+    n_has_pi = int(np.count_nonzero(has_pi_np))
+    has_any_pi = n_has_pi > 0
+    staged: dict[str, Any] = {
+        "tokens": _to_cpu_tensor(b["tokens"]),
+        "masks": _to_cpu_tensor(b["masks"]),
+        "pi_tgt": _to_cpu_tensor(b["pi_tgt"]),
+        "v_tgt": _to_cpu_tensor(b["v_tgt"]),
+        "has_pi": _to_cpu_tensor(has_pi_np),
+        "n_has_pi": n_has_pi,
+        "has_any_pi": has_any_pi,
+        "fold_split": int(b.get("fold_split", 0)),
+        "folds_disjoint": bool(b.get("folds_disjoint", False)),
+        "persistent_ok": bool(b.get("persistent_ok", False)),
+        "sub_half": b.get("sub_half"),
+    }
+    if cfg.value_bins == 3:
+        staged["draw_prob"] = _to_cpu_tensor(b["draw_prob"])
+    if use_field:
+        staged["field_tgt"] = _to_cpu_tensor(b["field_tgt"])
+    if cfg.use_ews_flow and cfg.ews_weight > 0.0 and has_any_pi:
+        staged["log_work_tgt"] = _to_cpu_tensor(b["log_work_tgt"])
+    if cfg.enable_aux_heads:
+        if cfg.score_loss_weight > 0.0:
+            staged["score_tgt"] = _to_cpu_tensor(b["score_tgt"])
+        if cfg.st_value_weight > 0.0:
+            staged["st_v_tgt"] = _to_cpu_tensor(b["st_v_tgt"])
+        if cfg.opp_policy_weight > 0.0 and "opp_pi_tgt" in b:
+            has_opp_np = b["has_opp_pi"]
+            n_has_opp = int(np.count_nonzero(has_opp_np))
+            staged["n_has_opp"] = n_has_opp
+            if n_has_opp > 0:
+                staged["has_opp_pi"] = _to_cpu_tensor(has_opp_np)
+                staged["opp_pi_tgt"] = _to_cpu_tensor(b["opp_pi_tgt"])
+    if cfg.intra_tree_policy and "intra_w" in b:
+        valid_intra_idx = np.flatnonzero(b["intra_w"] > 0.0)
+        staged["valid_intra_idx"] = valid_intra_idx
+        if len(valid_intra_idx) > 0:
+            staged["_intra_tokens"] = _to_cpu_tensor(b["intra_tokens"][valid_intra_idx])
+            staged["_intra_masks"] = _to_cpu_tensor(b["intra_masks"][valid_intra_idx])
+            staged["_intra_pi_tgt"] = _to_cpu_tensor(b["intra_pi_tgt"][valid_intra_idx])
+            staged["_intra_w"] = _to_cpu_tensor(b["intra_w"][valid_intra_idx])
+    return staged
+
+
+def _iter_prefetched_train_batches(
+    buf: RootReplayBuffer,
+    *,
+    batch_size: int,
+    step_rngs: list[np.random.Generator],
+    d4,
+    cfg: PBBVWConfig,
+    use_field: bool,
+    use_two_fold: bool,
+    exact_size: bool,
+    pin_memory: bool,
+    queue_depth: int = 2,
+):
+    """Yield sampled & staged batches from a single background thread with bounded pinned buffers."""
+    q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(1, int(queue_depth)))
+    stop_event = threading.Event()
+
+    def _put(item: tuple[str, Any]) -> bool:
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _worker() -> None:
+        try:
+            for step_rng in step_rngs:
+                if stop_event.is_set():
+                    return
+                raw_b = buf.sample(
+                    batch_size,
+                    step_rng,
+                    d4=d4,
+                    surprise_frac=cfg.policy_surprise_weight,
+                    two_fold_disjoint=use_two_fold,
+                    persistent_fold_parity=False,
+                    exact_size=exact_size,
+                )
+                staged = _stage_train_batch(
+                    raw_b,
+                    cfg=cfg,
+                    use_field=use_field,
+                    pin_memory=pin_memory,
+                )
+                if not _put(("batch", staged)):
+                    return
+            _put(("done", None))
+        except BaseException as exc:
+            _put(("error", exc))
+
+    worker = threading.Thread(target=_worker, name="replay-prefetch", daemon=True)
+    worker.start()
+    try:
+        while True:
+            kind, payload = q.get()
+            if kind == "batch":
+                yield payload
+            elif kind == "done":
+                break
+            else:
+                raise payload
+    finally:
+        stop_event.set()
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        worker.join()
+
+
 def compute_root_losses(
     out_b: dict[str, torch.Tensor],
     batch: dict,
     cfg: PBBVWConfig,
     device: torch.device,
+    *,
+    msk_b: torch.Tensor | None = None,
+    has_pi_b: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     """Compute value loss, masked policy CE, and weighted main root loss from one forward pass."""
-    msk_b = torch.from_numpy(batch["masks"]).to(device)
-    pi_b = torch.from_numpy(batch["pi_tgt"]).to(device)
-    v_b = torch.from_numpy(batch["v_tgt"]).to(device)
-    has_pi_b = torch.from_numpy(batch["has_pi"]).to(device)
+    if msk_b is None:
+        msk_b = _to_device(batch["masks"], device)
+    pi_b = _to_device(batch["pi_tgt"], device)
+    v_b = _to_device(batch["v_tgt"], device)
+    if has_pi_b is None:
+        has_pi_b = _to_device(batch["has_pi"], device)
     if cfg.value_bins == 3 and "v_logits" in out_b:
-        v_loss = wdl_value_loss(out_b["v_logits"], v_b, draw_prob=torch.from_numpy(batch["draw_prob"]).to(device))
+        v_loss = wdl_value_loss(out_b["v_logits"], v_b, draw_prob=_to_device(batch["draw_prob"], device))
     elif cfg.value_bins > 0 and "v_logits" in out_b:
         v_loss = hl_gauss_loss(out_b["v_logits"], v_b)
     else:
         v_loss = F.huber_loss(out_b["v"], v_b, delta=cfg.huber_delta)
-    has_any_pi = bool(has_pi_b.any().item())
+    if "n_has_pi" in batch:
+        n_has_pi = int(batch["n_has_pi"])
+    elif "has_any_pi" in batch and not bool(batch["has_any_pi"]):
+        n_has_pi = 0
+    else:
+        n_has_pi = _count_true_cpu(batch["has_pi"])
+    has_any_pi = n_has_pi > 0
     if has_any_pi:
         ce_pi = -(pi_b * out_b["log_pi"].masked_fill(~msk_b, 0.0)).sum(dim=-1)
-        pi_loss = ce_pi[has_pi_b].mean()
+        if n_has_pi == int(ce_pi.shape[0]):
+            pi_loss = ce_pi.mean()
+        else:
+            pi_loss = torch.where(has_pi_b, ce_pi, ce_pi.new_zeros(())).sum() / float(n_has_pi)
     else:
         pi_loss = v_loss.new_zeros(())
     main_loss = cfg.value_loss_weight * v_loss + pi_loss
@@ -2795,23 +3043,24 @@ class _GumbelStepRunner:
         hook_metrics: dict[str, float],
         pending_ema: dict[str, float],
         pending_fold_dirs: dict[str, torch.Tensor],
-    ) -> tuple[int, float, float | None]:
-        tok_b = torch.from_numpy(b["tokens"]).to(self.device)
-        msk_b = torch.from_numpy(b["masks"]).to(self.device)
-        fld_b = torch.from_numpy(b["field_tgt"]).to(self.device)
-        has_pi_b = torch.from_numpy(b["has_pi"]).to(self.device)
-        lw_b = torch.from_numpy(b["log_work_tgt"]).to(self.device)
+    ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        tok_b = _to_device(b["tokens"], self.device)
+        msk_b = _to_device(b["masks"], self.device)
+        has_pi_b = _to_device(b["has_pi"], self.device)
         root_bsz = int(tok_b.shape[0])
 
         out_b = _forward_model(
             self.model, tok_b, msk_b, tau=tau_m, amp_dtype=self.amp_dtype,
             return_interface=self.is_iface_mode, n_iters=step_n_iters,
         )
-        main_loss, v_loss, pi_loss, has_any_pi = compute_root_losses(out_b, b, self.cfg, self.device)
+        main_loss, v_loss, pi_loss, has_any_pi = compute_root_losses(
+            out_b, b, self.cfg, self.device, msk_b=msk_b, has_pi_b=has_pi_b,
+        )
         loss = main_loss
         fld_loss_priv: torch.Tensor | None = None
         hook_handle = None
         if self.use_field:
+            fld_b = _to_device(b["field_tgt"], self.device)
             if self.is_iface_mode:
                 fld_loss_priv, f_cells = _private_field_forward_and_grad(
                     out_b["h"][:, 1:, :], fld_b, self.model.field_head,
@@ -2857,31 +3106,44 @@ class _GumbelStepRunner:
                     loss = loss + self.cfg.field_weight * fld_loss
 
         if self.cfg.use_ews_flow and self.cfg.ews_weight > 0.0 and "log_work" in out_b and has_any_pi:
-            loss = loss + self.cfg.ews_weight * F.huber_loss(out_b["log_work"][has_pi_b], lw_b[has_pi_b], delta=0.5)
+            lw_b = _to_device(b["log_work_tgt"], self.device)
+            n_has_pi = int(b["n_has_pi"]) if "n_has_pi" in b else _count_true_cpu(b["has_pi"])
+            if n_has_pi == root_bsz:
+                ews_loss = F.huber_loss(out_b["log_work"], lw_b, delta=0.5)
+            else:
+                huber_all = F.huber_loss(out_b["log_work"], lw_b, delta=0.5, reduction="none")
+                ews_loss = torch.where(has_pi_b, huber_all, huber_all.new_zeros(())).sum() / float(n_has_pi)
+            loss = loss + self.cfg.ews_weight * ews_loss
         if self.cfg.enable_aux_heads:
             if self.cfg.score_loss_weight > 0.0 and "score_logits" in out_b:
-                sc_b = torch.from_numpy(b["score_tgt"]).to(self.device)
+                sc_b = _to_device(b["score_tgt"], self.device)
                 loss = loss + self.cfg.score_loss_weight * (hl_gauss_loss(out_b["score_logits"], sc_b) + 2.0 * F.huber_loss(out_b["score_mean"], sc_b, delta=0.25))
             if self.cfg.st_value_weight > 0.0 and "st_v_logits" in out_b:
-                loss = loss + self.cfg.st_value_weight * wdl_value_loss(out_b["st_v_logits"], torch.from_numpy(b["st_v_tgt"]).to(self.device))
+                loss = loss + self.cfg.st_value_weight * wdl_value_loss(out_b["st_v_logits"], _to_device(b["st_v_tgt"], self.device))
             if self.cfg.opp_policy_weight > 0.0 and "opp_pi_logits" in out_b and "opp_pi_tgt" in b:
-                has_opp_b = torch.from_numpy(b["has_opp_pi"]).to(self.device)
-                if bool(has_opp_b.any().item()):
+                n_has_opp = int(b["n_has_opp"]) if "n_has_opp" in b else _count_true_cpu(b["has_opp_pi"])
+                if n_has_opp > 0:
+                    has_opp_b = _to_device(b["has_opp_pi"], self.device)
                     opp_log_p = F.log_softmax(out_b["opp_pi_logits"], dim=-1)
-                    opp_pi_b = torch.from_numpy(b["opp_pi_tgt"]).to(self.device)
-                    loss = loss + self.cfg.opp_policy_weight * (-(opp_pi_b * opp_log_p).sum(dim=-1))[has_opp_b].mean()
+                    opp_pi_b = _to_device(b["opp_pi_tgt"], self.device)
+                    ce_opp = -(opp_pi_b * opp_log_p).sum(dim=-1)
+                    if n_has_opp == root_bsz:
+                        opp_loss = ce_opp.mean()
+                    else:
+                        opp_loss = torch.where(has_opp_b, ce_opp, ce_opp.new_zeros(())).sum() / float(n_has_opp)
+                    loss = loss + self.cfg.opp_policy_weight * opp_loss
 
-        root_loss_val = float(loss.item())
-        self.last_policy_loss = float(pi_loss.item())
-        self.last_value_loss = float(v_loss.item())
-        priv_ce_val = float(fld_loss_priv.detach().item()) if (self.is_iface_mode and fld_loss_priv is not None) else None
+        root_loss_t = loss.detach().float()
+        pi_loss_t = pi_loss.detach().float()
+        v_loss_t = v_loss.detach().float()
+        priv_ce_t = fld_loss_priv.detach().float() if (self.is_iface_mode and fld_loss_priv is not None) else None
         backward_loss = (loss + fld_loss_priv) if fld_loss_priv is not None else loss
         try:
             self.scaler.scale(backward_loss).backward()
         finally:
             if hook_handle is not None:
                 hook_handle.remove()
-        return root_bsz, root_loss_val, priv_ce_val
+        return root_bsz, root_loss_t, pi_loss_t, v_loss_t, priv_ce_t
 
     def _resolve_intra_n_iters(self, step_n_iters: int | None) -> int | None:
         """Return actual generator loop depth for intra-tree non-root nodes."""
@@ -2898,23 +3160,60 @@ class _GumbelStepRunner:
             return max(1, int(self.cfg.adaptive_loop_root_iters))
         return max(1, int(self.cfg.loop_mid_iters))
 
-    def _backward_intra(self, b: dict, intra_n_iters: int | None, tau_m: float, root_bsz: int) -> tuple[float, int]:
-        if not (self.cfg.intra_tree_policy and "intra_w" in b):
-            return 0.0, 0
-        iw_b = torch.from_numpy(b["intra_w"]).to(self.device)
-        valid_i = iw_b > 0.0
-        if not bool(valid_i.any().item()):
-            return 0.0, 0
-        itok_b = torch.from_numpy(b["intra_tokens"]).to(self.device)[valid_i]
-        imsk_b = torch.from_numpy(b["intra_masks"]).to(self.device)[valid_i]
-        ipi_b = torch.from_numpy(b["intra_pi_tgt"]).to(self.device)[valid_i]
+    def _backward_intra(
+        self,
+        b: dict,
+        intra_n_iters: int | None,
+        tau_m: float,
+        root_bsz: int,
+    ) -> tuple[torch.Tensor | None, int]:
+        if not (self.cfg.intra_tree_policy and ("valid_intra_idx" in b or "intra_w" in b)):
+            return None, 0
+        if "valid_intra_idx" in b:
+            k_valid = int(len(b["valid_intra_idx"]))
+            if k_valid == 0:
+                return None, 0
+            itok_b = _to_device(b["_intra_tokens"], self.device)
+            imsk_b = _to_device(b["_intra_masks"], self.device)
+            ipi_b = _to_device(b["_intra_pi_tgt"], self.device)
+            iw_valid = _to_device(b["_intra_w"], self.device)
+        else:
+            iw_raw = b["intra_w"]
+            if isinstance(iw_raw, np.ndarray):
+                valid_idx = np.flatnonzero(iw_raw > 0.0)
+                k_valid = int(len(valid_idx))
+                if k_valid == 0:
+                    return None, 0
+                itok_b = torch.from_numpy(np.ascontiguousarray(b["intra_tokens"][valid_idx])).to(self.device)
+                imsk_b = torch.from_numpy(np.ascontiguousarray(b["intra_masks"][valid_idx])).to(self.device)
+                ipi_b = torch.from_numpy(np.ascontiguousarray(b["intra_pi_tgt"][valid_idx])).to(self.device)
+                iw_valid = torch.from_numpy(np.ascontiguousarray(iw_raw[valid_idx])).to(self.device)
+            else:
+                iw_t = _to_device(iw_raw, self.device)
+                valid_i = iw_t > 0.0
+                if not bool(valid_i.any().item()):
+                    return None, 0
+                itok_b = _to_device(b["intra_tokens"], self.device)[valid_i]
+                imsk_b = _to_device(b["intra_masks"], self.device)[valid_i]
+                ipi_b = _to_device(b["intra_pi_tgt"], self.device)[valid_i]
+                iw_valid = iw_t[valid_i]
+                k_valid = int(itok_b.shape[0])
+
+        if getattr(self.model, "_compiled_train_outer", None) is not None and 0 < k_valid < root_bsz:
+            bucket_size = min(root_bsz, ((k_valid + 63) // 64) * 64)
+            pad = bucket_size - k_valid
+            if pad > 0:
+                itok_b = torch.cat((itok_b, itok_b[:1].expand(pad, -1)), dim=0)
+                imsk_b = torch.cat((imsk_b, imsk_b[:1].expand(pad, -1)), dim=0)
+                ipi_b = torch.cat((ipi_b, ipi_b.new_zeros((pad, ipi_b.shape[1]))), dim=0)
+                iw_valid = torch.cat((iw_valid, iw_valid.new_zeros((pad,))), dim=0)
+
         out_i = _forward_model(self.model, itok_b, imsk_b, tau=tau_m, amp_dtype=self.amp_dtype, n_iters=intra_n_iters)
         ce_i = -(ipi_b * out_i["log_pi"].masked_fill(~imsk_b, 0.0)).sum(dim=-1)
-        intra_loss = (iw_b[valid_i] * ce_i).sum() / float(root_bsz)
-        val = float(intra_loss.item())
-        rows = int(itok_b.shape[0])
+        intra_loss = (iw_valid * ce_i).sum() / float(root_bsz)
+        intra_loss_t = intra_loss.detach().float()
         self.scaler.scale(intra_loss).backward()
-        return val, rows
+        return intra_loss_t, k_valid
 
     def train_step(
         self,
@@ -2952,10 +3251,10 @@ class _GumbelStepRunner:
             pending_ema = {}
             pending_fold_dirs = {}
             try:
-                root_bsz, root_loss_val, priv_ce_val = self._backward_root(
+                root_bsz, root_loss_t, pi_loss_t, v_loss_t, priv_ce_t = self._backward_root(
                     b, step_n_iters, tau_m, hook_metrics, pending_ema, pending_fold_dirs,
                 )
-                intra_loss_val, intra_rows = self._backward_intra(b, intra_n_iters, tau_m, root_bsz)
+                intra_loss_t, intra_rows = self._backward_intra(b, intra_n_iters, tau_m, root_bsz)
                 break
             except torch.cuda.OutOfMemoryError:
                 if not self.auto_grad_checkpoint or self.model.use_grad_checkpoint:
@@ -2976,14 +3275,40 @@ class _GumbelStepRunner:
             self.flop_ledger.record_train_rows(intra_rows, intra_n_iters)
 
         self.scaler.unscale_(self.optimizer)
+        zero_t = root_loss_t.new_zeros(())
+        intra_t = intra_loss_t if intra_loss_t is not None else zero_t
+        priv_t = priv_ce_t if priv_ce_t is not None else zero_t
         if self.is_iface_mode:
             norm_nf = torch.nn.utils.clip_grad_norm_(self.non_field_params, 1.0)
             norm_f = torch.nn.utils.clip_grad_norm_(self.field_head_params, 1.0)
-            grads_finite = bool(torch.isfinite(norm_nf).item() and torch.isfinite(norm_f).item())
+            packed = torch.stack((
+                root_loss_t,
+                pi_loss_t,
+                v_loss_t,
+                intra_t,
+                priv_t,
+                norm_nf.detach().to(device=root_loss_t.device, dtype=torch.float32),
+                norm_f.detach().to(device=root_loss_t.device, dtype=torch.float32),
+            )).cpu().tolist()
+            root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, priv_ce_raw, nf_val, f_val = packed
+            grads_finite = bool(math.isfinite(nf_val) and math.isfinite(f_val))
+            self.last_grad_norm = math.hypot(nf_val, f_val)
         else:
             norm_all = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            grads_finite = bool(torch.isfinite(norm_all).item())
-        self.last_grad_norm = math.hypot(float(norm_nf), float(norm_f)) if self.is_iface_mode else float(norm_all)
+            packed = torch.stack((
+                root_loss_t,
+                pi_loss_t,
+                v_loss_t,
+                intra_t,
+                priv_t,
+                norm_all.detach().to(device=root_loss_t.device, dtype=torch.float32),
+            )).cpu().tolist()
+            root_loss_val, pi_loss_val, v_loss_val, intra_loss_val, priv_ce_raw, norm_val = packed
+            grads_finite = bool(math.isfinite(norm_val))
+            self.last_grad_norm = float(norm_val)
+        self.last_policy_loss = float(pi_loss_val)
+        self.last_value_loss = float(v_loss_val)
+        priv_ce_val = float(priv_ce_raw) if priv_ce_t is not None else None
         if self.use_scaler:
             prev_scale = float(self.scaler.get_scale())
             if grads_finite:
@@ -3012,7 +3337,7 @@ class _GumbelStepRunner:
             self.skipped_nonfinite_steps += 1
         if self.is_iface_mode:
             self.iface_tracker.record_step(hook_metrics, priv_ce_val, pending_ema, pending_fold_dirs, step_ok)
-        return root_loss_val + intra_loss_val, step_rows, step_ok
+        return float(root_loss_val) + float(intra_loss_val), step_rows, step_ok
 
     def eval_grad_ratios(
         self,
@@ -5333,25 +5658,46 @@ def train_gumbel_rounds(
                 eff_train_steps = min(int(train_steps_per_round), max_steps_by_buf)
             else:
                 eff_train_steps = int(train_steps_per_round)
-            for _ in range(eff_train_steps):
-                b = buf.sample(
-                    gumbel_batch_size,
-                    rng,
-                    d4=d4,
-                    surprise_frac=cfg.policy_surprise_weight,
-                    two_fold_disjoint=use_two_fold,
-                    persistent_fold_parity=False,
-                    exact_size=live_round is not None,
-                )
-                loss_val, step_rows, step_ok = runner.train_step(
-                    b, rng, tau_m, round_idx=r, loop_depth_rng=loop_depth_rng,
-                )
-                train_rows += step_rows
-                if step_ok:
-                    round_steps_applied += 1
-                losses.append(loss_val)
-                policy_losses.append(runner.last_policy_loss)
-                value_losses.append(runner.last_value_loss)
+            with buf.frozen_sampling_window():
+                if device.type == "cuda" and eff_train_steps > 1:
+                    step_seeds = rng.integers(0, 2**63 - 1, size=eff_train_steps, dtype=np.int64)
+                    step_rngs = [np.random.default_rng(int(s)) for s in step_seeds]
+                    batch_iter = _iter_prefetched_train_batches(
+                        buf,
+                        batch_size=gumbel_batch_size,
+                        step_rngs=step_rngs,
+                        d4=d4,
+                        cfg=cfg,
+                        use_field=use_field,
+                        use_two_fold=use_two_fold,
+                        exact_size=live_round is not None,
+                        pin_memory=True,
+                        queue_depth=2,
+                    )
+                else:
+                    batch_iter = (
+                        buf.sample(
+                            gumbel_batch_size,
+                            rng,
+                            d4=d4,
+                            surprise_frac=cfg.policy_surprise_weight,
+                            two_fold_disjoint=use_two_fold,
+                            persistent_fold_parity=False,
+                            exact_size=live_round is not None,
+                        )
+                        for _ in range(eff_train_steps)
+                    )
+                with contextlib.closing(batch_iter):
+                    for b in batch_iter:
+                        loss_val, step_rows, step_ok = runner.train_step(
+                            b, rng, tau_m, round_idx=r, loop_depth_rng=loop_depth_rng,
+                        )
+                        train_rows += step_rows
+                        if step_ok:
+                            round_steps_applied += 1
+                        losses.append(loss_val)
+                        policy_losses.append(runner.last_policy_loss)
+                        value_losses.append(runner.last_value_loss)
 
         train_seconds = perf_counter() - train_started
         if losses:
