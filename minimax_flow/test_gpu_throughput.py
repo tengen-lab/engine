@@ -366,25 +366,49 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
         exclusively_unmeasured = unmeasured_states - measured_states
         self.assertTrue(exclusively_unmeasured)
 
+        unpacked = list(sv.unpack_games(arrays, self.game, self.cfg))
+        all_full_states = {step[1] for steps, *_ in unpacked for step in steps if step[4] != 0}
+        step_list = [step for steps, *_ in unpacked for step in steps]
+
         non_audited_idx = None
-        fast_sampled_idx = None
+        for idx, step in enumerate(step_list):
+            if step[4] != 0 and step[1] in exclusively_unmeasured:
+                non_audited_idx = idx
+                break
+        self.assertIsNotNone(non_audited_idx)
+        assert non_audited_idx is not None
+
+        # Pick a seed whose fast_sample state has >=2 legal moves and never appears as a full-search root
+        # (e.g. ply-0 initial_state can appear as fast in one game and full in another).
+        new_steps = np.zeros(len(arrays["steps"]), dtype=bool)
+        seen_digests: set = set()
+        step_off = 0
+        for steps, _, _, _, _, digest in unpacked:
+            n_s = len(steps)
+            if digest not in seen_digests:
+                new_steps[step_off : step_off + n_s] = True
+                seen_digests.add(digest)
+            step_off += n_s
+        fast_indices = np.flatnonzero(new_steps & (arrays["steps"]["mode"] == 0))
+        full_indices = np.flatnonzero(new_steps & (arrays["steps"]["mode"] != 0))
+        fast_seed = None
         fast_sampled_state = None
         fast_sampled_act = None
-        idx = 0
-        for steps, *_ in sv.unpack_games(arrays, self.game, self.cfg):
-            for step in steps:
-                st, act, mode = step[1], step[2], step[4]
-                if non_audited_idx is None and mode != 0 and st in exclusively_unmeasured:
-                    non_audited_idx = idx
-                if fast_sampled_idx is None and mode == 0 and st in measured_states:
-                    fast_sampled_idx = idx
-                    fast_sampled_state = st
-                    fast_sampled_act = act
-                idx += 1
-        self.assertIsNotNone(non_audited_idx)
-        self.assertIsNotNone(fast_sampled_idx)
-        assert non_audited_idx is not None and fast_sampled_idx is not None
-        assert fast_sampled_state is not None and fast_sampled_act is not None
+        for cand_seed in range(1, 512):
+            cand_rng = np.random.default_rng(cand_seed)
+            _ = cand_rng.choice(full_indices, min(1, len(full_indices)), replace=False)
+            picked = cand_rng.choice(fast_indices, min(1, len(fast_indices)), replace=False)
+            if len(picked) == 0:
+                continue
+            f_step = step_list[int(picked[0])]
+            f_st, f_act = f_step[1], f_step[2]
+            if f_st not in all_full_states and len(self.game.legal_actions(f_st)) >= 2:
+                fast_seed = cand_seed
+                fast_sampled_state = f_st
+                fast_sampled_act = f_act
+                break
+        self.assertIsNotNone(fast_seed, "Expected at least one fast step disjoint from full-search states")
+        assert fast_seed is not None and fast_sampled_state is not None and fast_sampled_act is not None
 
         def _make_leaf_vs_root_forward(*, leaf_delta: float, leaf_v_bias: float = 0.0, fast_gap_state=None, fast_gap_act=None):
             def _wrapped(
@@ -508,7 +532,7 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
                 {},
                 check_level="normal",
                 tau_play=0.0,
-                rng=np.random.default_rng(888),
+                rng=np.random.default_rng(fast_seed),
             )
         self.assertIsNotNone(st_fast["numeric_error"])
         self.assertIn("greedy fast move", st_fast["numeric_error"])
