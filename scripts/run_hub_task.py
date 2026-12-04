@@ -25,6 +25,7 @@ import queue
 import signal
 import threading
 import traceback
+from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -41,7 +42,8 @@ import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
 from minimax_flow.actor_weights import load_actor_weights
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
-from minimax_flow.shard_verification import verifier_self_test
+from minimax_flow.shard_records import max_game_plies
+from minimax_flow.shard_verification import PrefetchCancelled, PreparedShard, prepare_shard, verifier_self_test
 from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
 from minimax_flow.games import GAMES, Game
 from minimax_flow.idea30_kit import read_ckpt_state_dict_with_sha, save_json_atomic
@@ -59,6 +61,10 @@ INTERNAL_EVAL = True
 EVAL_OPPONENT_PAIRS = True
 
 
+MAX_PREFETCHED_SHARDS = 12
+MAX_PREFETCHED_BYTES = 1536 * 1024 * 1024
+
+
 class HubExecutor:
     def __init__(self):
         self.sessions = {}
@@ -67,6 +73,46 @@ class HubExecutor:
         self.models = {}
         self.load_sec = 0.0
         self.peak_working_bytes = {}
+        self.prefetched_shards: OrderedDict[tuple[Any, ...], PreparedShard] = OrderedDict()
+        self.prefetched_bytes = 0
+        self.prefetch_lock = threading.Lock()
+
+    def store_prefetched_shard(
+        self,
+        key: tuple[Any, ...],
+        prepared: PreparedShard,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        if prepared.est_bytes > MAX_PREFETCHED_BYTES:
+            return
+        with self.prefetch_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            old = self.prefetched_shards.pop(key, None)
+            if old is not None:
+                self.prefetched_bytes -= old.est_bytes
+            self.prefetched_shards[key] = prepared
+            self.prefetched_bytes += prepared.est_bytes
+            while (
+                len(self.prefetched_shards) > MAX_PREFETCHED_SHARDS
+                or self.prefetched_bytes > MAX_PREFETCHED_BYTES
+            ) and len(self.prefetched_shards) > 0:
+                _, evicted = self.prefetched_shards.popitem(last=False)
+                self.prefetched_bytes -= evicted.est_bytes
+
+    def take_prefetched_shard(self, key: tuple[Any, ...]) -> PreparedShard | None:
+        with self.prefetch_lock:
+            item = self.prefetched_shards.pop(key, None)
+            if item is not None:
+                self.prefetched_bytes -= item.est_bytes
+            return item
+
+    def clear_prefetched_run(self, run_id: str) -> None:
+        with self.prefetch_lock:
+            for k in [k for k in self.prefetched_shards if k[0] == run_id]:
+                evicted = self.prefetched_shards.pop(k)
+                self.prefetched_bytes -= evicted.est_bytes
 
     def inventory(self):
         return [s["descriptor"] for s in self.sessions.values()]
@@ -74,6 +120,9 @@ class HubExecutor:
     def release_models(self):
         self.actors.clear()
         self.models.clear()
+        with self.prefetch_lock:
+            self.prefetched_shards.clear()
+            self.prefetched_bytes = 0
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -368,6 +417,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         ):
             raise ValueError("learning session does not match the leased state")
     elif previous:
+        executor.clear_prefetched_run(run["id"])
         previous["rounds"].close()
         del executor.sessions[run["id"]]
     if target_round != from_round + 1:
@@ -383,8 +433,110 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     for idx, sh in enumerate(task.get("shards") or []):
         src = Path(sh["path"])
         dst_name = f"shard_r{int(sh.get('model_round', 0)):05d}_hub_{idx:04d}.npz"
-        shutil.copy2(src, spool.incoming_dir / dst_name)
+        dst = spool.incoming_dir / dst_name
+        dst.unlink(missing_ok=True)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
         shard_inputs[dst_name] = sh
+
+    def _take_prepared(_path: Path, lease: dict[str, Any]) -> PreparedShard | None:
+        sha = lease.get("sha256")
+        if not sha or "target_evals" not in lease:
+            return None
+        key = (
+            run["id"],
+            int(run["epoch"]),
+            str(sha).lower(),
+            int(lease["target_evals"]),
+            repr(cfg),
+            game.name,
+        )
+        return executor.take_prefetched_shard(key)
+
+    prefetch_ready_raw = task.get("prefetch_ready_dir")
+    prefetch_ready_dir = Path(prefetch_ready_raw) if prefetch_ready_raw else None
+    stop_prefetch = threading.Event()
+    prefetch_thread: threading.Thread | None = None
+
+    def _pre_unpack_worker() -> None:
+        assert prefetch_ready_dir is not None
+        seen_bad: set[str] = set()
+        while not stop_prefetch.is_set():
+            found_work = False
+            try:
+                entries = sorted(prefetch_ready_dir.glob("*.json")) if prefetch_ready_dir.is_dir() else []
+            except OSError:
+                entries = []
+            for meta_fp in entries:
+                if stop_prefetch.is_set():
+                    return
+                if meta_fp.name in seen_bad:
+                    continue
+                stem = meta_fp.stem.lower()
+                if len(stem) != 64 or not all(c in "0123456789abcdef" for c in stem):
+                    seen_bad.add(meta_fp.name)
+                    continue
+                npz_fp = prefetch_ready_dir / f"{stem}.npz"
+                remove_staged = True
+                try:
+                    info = json.loads(meta_fp.read_text(encoding="utf-8"))
+                    if str(info.get("sha256", "")).lower() != stem:
+                        seen_bad.add(meta_fp.name)
+                        continue
+                    target_ev = int(info["target_evals"])
+                    if not npz_fp.is_file():
+                        seen_bad.add(meta_fp.name)
+                        continue
+                    key = (run["id"], int(run["epoch"]), stem, target_ev, repr(cfg), game.name)
+                    with executor.prefetch_lock:
+                        already = key in executor.prefetched_shards
+                    if not already:
+                        prepared = prepare_shard(
+                            npz_fp,
+                            game,
+                            cfg,
+                            target_ev,
+                            complete=True,
+                            cancel_event=stop_prefetch,
+                        )
+                        executor.store_prefetched_shard(key, prepared, cancel_event=stop_prefetch)
+                    found_work = True
+                except PrefetchCancelled:
+                    remove_staged = False
+                    return
+                except Exception:
+                    seen_bad.add(meta_fp.name)
+                finally:
+                    if remove_staged:
+                        try:
+                            meta_fp.unlink(missing_ok=True)
+                            npz_fp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if stop_prefetch.wait(0.005):
+                    return
+            if not found_work:
+                stop_prefetch.wait(0.25)
+
+    def _on_train_start() -> None:
+        nonlocal prefetch_thread
+        payload = {
+            "parallel": int(cfg.n_parallel_sp),
+            "plies": int(max_game_plies(game)),
+            "search": int(max(cfg.n_evals_full, cfg.n_evals_fast)),
+            "n_actions": int(game.n_actions),
+        }
+        if _protocol.get() is not None:
+            print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
+        if prefetch_ready_dir is not None and prefetch_thread is None:
+            prefetch_thread = threading.Thread(
+                target=_pre_unpack_worker,
+                name="shard-preunpack",
+                daemon=True,
+            )
+            prefetch_thread.start()
 
     def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
         _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
@@ -397,6 +549,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     inputs = dict(
         verification_model=verification_model,
+        prepared_shards=_take_prepared,
+        on_train_start=_on_train_start,
         auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
         from_round=from_round,
         save_dir=save_dir,
@@ -430,12 +584,21 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     else:
         rounds = previous["rounds"]
         request = inputs
+    def _stop_prefetch_worker() -> None:
+        stop_prefetch.set()
+        if prefetch_thread is not None:
+            prefetch_thread.join(timeout=5.0)
+
     try:
         res = rounds.send(request)
     except BaseException:
+        _stop_prefetch_worker()
+        executor.clear_prefetched_run(run["id"])
         executor.sessions.pop(run["id"], None)
         rounds.close()
         raise
+    else:
+        _stop_prefetch_worker()
     executor.sessions[run["id"]] = dict(
         rounds=rounds,
         recipe=(repr(cfg), run["samples_per_round"], run["reuse"], run["seed"], str(device)),
@@ -675,7 +838,12 @@ def execute(task):
         from scripts.hub_import import prepare_import
         return prepare_import(task,resolve_run_setup(task["run"],task["config_overrides"],torch.device("cpu")))
     if kind == "discard_learning_session":
-        session = _active.get().sessions.pop(task["run"]["id"], None)
+        active = _active.get()
+        if active is not None:
+            active.clear_prefetched_run(task["run"]["id"])
+            session = active.sessions.pop(task["run"]["id"], None)
+        else:
+            session = None
         if session:
             session["rounds"].close()
         return {}

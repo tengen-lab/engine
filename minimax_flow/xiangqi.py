@@ -81,6 +81,15 @@ class XiangqiGame(Game):
         raw = self._core.xiangqi_encode_tokens(state)
         return np.frombuffer(raw, dtype=np.uint8).astype(np.int64).copy()
 
+    def encode_and_mask_batch(self, states: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
+        n = len(states)
+        if n == 0:
+            return np.empty((0, self.n_cells), dtype=np.int64), np.empty((0, self.n_actions), dtype=bool)
+        raw_toks, raw_msks = self._core.xiangqi_encode_and_mask_batch(states, self.max_moves)
+        toks = np.frombuffer(raw_toks, dtype=np.uint8).reshape(n, self.n_cells).astype(np.int64)
+        msks = np.frombuffer(raw_msks, dtype=bool).reshape(n, self.n_actions).copy()
+        return toks, msks
+
     def flip_tokens(self, tokens: np.ndarray) -> np.ndarray:
         """Flip canonical 3-class `{0, 1, 2}` ownership tokens (`terminal_field_tokens`) and 180-deg orientation."""
         return super().flip_tokens(tokens)[::-1].copy()

@@ -95,6 +95,16 @@ class Gomoku15MultiRuleGame(Game):
         rc = _require_rust()
         return np.frombuffer(rc.gomoku15_encode_tokens(state), dtype=np.uint8).astype(np.int64).copy()
 
+    def encode_and_mask_batch(self, states: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
+        n = len(states)
+        if n == 0:
+            return np.empty((0, self.n_cells), dtype=np.int64), np.empty((0, self.n_actions), dtype=bool)
+        rc = _require_rust()
+        raw_toks, raw_msks = rc.gomoku15_encode_and_mask_batch(states)
+        toks = np.frombuffer(raw_toks, dtype=np.uint8).reshape(n, self.n_cells).astype(np.int64)
+        msks = np.frombuffer(raw_msks, dtype=bool).reshape(n, self.n_actions).copy()
+        return toks, msks
+
     def flip_tokens(self, tokens: np.ndarray) -> np.ndarray:
         """Flip turn perspective (1 <-> 2) AND Renju mover mode (2 <-> 3); keep Freestyle/Standard mode unchanged."""
         mode = tokens // 3

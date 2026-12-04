@@ -5113,57 +5113,44 @@ def finished_game_rows(game, cfg, sl, nxt):
         else game.terminal_field_tokens(nxt).astype(np.uint8)
     )
     t_odd = game.flip_tokens(t_even).astype(np.uint8)
-    is_draw_term = 1.0 if abs(float(term)) <= 0.5 else 0.0
+    term_f64 = float(term)
+    is_draw_term = 1.0 if abs(term_f64) <= 0.5 else 0.0
     term_margin = float(game.terminal_score_margin(nxt))
-    scores_all = np.array(
-        [term_margin if ((length - t) % 2 == 0) else -term_margin for t in range(length)],
-        dtype=np.float32,
-    )
+    rem_par_arr = (length - np.arange(length, dtype=np.int64)) & 1
+    scores_all = np.where(rem_par_arr == 0, term_margin, -term_margin).astype(np.float32)
     gamma = max(0.0, min(0.99, 1.0 - 1.0 / max(1.0, float(cfg.st_value_horizon))))
+    hps = np.asarray(sl["is_full"], dtype=bool)
     st_vs_all = np.zeros((length,), dtype=np.float32)
     if cfg.enable_aux_heads and cfg.st_value_weight > 0:
-        running_st = float(term)
+        running_st = term_f64
         for t in range(length - 1, -1, -1):
-            v_step_t = float(sl["vmix"][t]) if sl["is_full"][t] else float(sl["vraw"][t])
+            v_step_t = float(sl["vmix"][t]) if hps[t] else float(sl["vraw"][t])
             running_st = (1.0 - gamma) * v_step_t + gamma * (-running_st)
             st_vs_all[t] = float(max(-1.0, min(1.0, running_st)))
-    has_opp_all = np.array(
-        [bool(t + 1 < length and sl["is_full"][t + 1]) for t in range(length)],
-        dtype=bool,
-    )
+    has_opp_all = np.zeros((length,), dtype=bool)
+    if length > 1:
+        has_opp_all[:-1] = hps[1:]
     opp_pis_all = np.zeros((length, game.n_actions), dtype=np.float32) if store_opp else None
     if opp_pis_all is not None:
-        for t in range(length - 1):
-            if sl["is_full"][t + 1]:
-                opp_pis_all[t] = sl["pis"][t + 1]
-    surp_all = np.clip(np.array(sl["kl"], dtype=np.float32), 0.05, 5.0)
+        for t in np.flatnonzero(has_opp_all).tolist():
+            opp_pis_all[t] = sl["pis"][t + 1]
+    surp_all = np.clip(np.asarray(sl["kl"], dtype=np.float32), 0.05, 5.0)
     batch_dict: dict[str, Any] | None = None
     if cfg.train_fast_value_field:
-        rem_par = [(length - t) % 2 for t in range(length)]
-        vs = np.array([
-            (0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t])
-            if sl["is_full"][t] else (float(term) if rp == 0 else -float(term))
-            for t, rp in enumerate(rem_par)
-        ], dtype=np.float32)
+        signed_term = np.where(rem_par_arr == 0, term_f64, -term_f64)
+        vmix_f64 = np.asarray(sl["vmix"], dtype=np.float64)
+        vs = np.where(hps, 0.5 * signed_term + 0.5 * vmix_f64, signed_term).astype(np.float32)
         pis_all = np.zeros((length, game.n_actions), dtype=np.float32)
-        hps = np.array(sl["is_full"], dtype=bool)
-        for t in range(length):
-            if sl["is_full"][t]:
-                pis_all[t] = sl["pis"][t]
-        flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
-        lws = np.array(sl["log_work"], dtype=np.float32)
-        dps = np.array([
-            (
-                0.5 * is_draw_term
-                + 0.5 * min(float(sl["draw_raw"][t]), max(0.0, 1.0 - abs(float(sl["vmix"][t]))))
-            )
-            if sl["is_full"][t]
-            else is_draw_term
-            for t in range(length)
-        ], dtype=np.float32)
+        for t in np.flatnonzero(hps).tolist():
+            pis_all[t] = sl["pis"][t]
+        flds = np.where((rem_par_arr == 0)[:, None], t_even, t_odd).astype(np.uint8, copy=False)
+        lws = np.asarray(sl["log_work"], dtype=np.float32)
+        draw_f64 = np.asarray(sl["draw_raw"], dtype=np.float64)
+        capped_draw = np.minimum(draw_f64, np.maximum(0.0, 1.0 - np.abs(vmix_f64)))
+        dps = np.where(hps, 0.5 * is_draw_term + 0.5 * capped_draw, is_draw_term).astype(np.float32)
         batch_dict = {
-            "tokens": np.stack(sl["tokens"], axis=0).astype(np.uint8),
-            "masks": np.stack(sl["masks"], axis=0).astype(bool),
+            "tokens": np.stack(sl["tokens"], axis=0).astype(np.uint8, copy=False),
+            "masks": np.stack(sl["masks"], axis=0).astype(bool, copy=False),
             "pis": pis_all,
             "vs": vs,
             "fields": flds,
@@ -5175,35 +5162,33 @@ def finished_game_rows(game, cfg, sl, nxt):
             "opp_pis": opp_pis_all,
             "has_opp_pi": has_opp_all,
             "surprise_ws": surp_all,
-            "intra_tokens": np.stack(sl["intra_tokens"], axis=0).astype(np.uint8) if store_intra else None,
-            "intra_masks": np.stack(sl["intra_masks"], axis=0).astype(bool) if store_intra else None,
-            "intra_pis": np.stack(sl["intra_pis"], axis=0).astype(np.float32) if store_intra else None,
-            "intra_ws": np.array(sl["intra_w"], dtype=np.float32) if store_intra else None,
+            "intra_tokens": np.stack(sl["intra_tokens"], axis=0).astype(np.uint8, copy=False) if store_intra else None,
+            "intra_masks": np.stack(sl["intra_masks"], axis=0).astype(bool, copy=False) if store_intra else None,
+            "intra_pis": np.stack(sl["intra_pis"], axis=0).astype(np.float32, copy=False) if store_intra else None,
+            "intra_ws": np.asarray(sl["intra_w"], dtype=np.float32) if store_intra else None,
         }
     else:
-        keep_idx = [idx for idx, fl in enumerate(sl["is_full"]) if fl]
-        if keep_idx:
-            rem_par = [(length - t) % 2 for t in keep_idx]
+        keep_arr = np.flatnonzero(hps)
+        if len(keep_arr):
+            keep_list = keep_arr.tolist()
+            rem_par_kept = rem_par_arr[keep_arr]
             if str(cfg.value_target_mode) == "mix50":
-                vs = np.array([
-                    0.5 * (float(term) if rp == 0 else -float(term)) + 0.5 * sl["vmix"][t]
-                    for t, rp in zip(keep_idx, rem_par)
-                ], dtype=np.float32)
-                dps = np.array([
-                    0.5 * is_draw_term
-                    + 0.5 * min(float(sl["draw_raw"][t]), max(0.0, 1.0 - abs(float(sl["vmix"][t]))))
-                    for t in keep_idx
-                ], dtype=np.float32)
+                signed_term = np.where(rem_par_kept == 0, term_f64, -term_f64)
+                vmix_kept = np.asarray([sl["vmix"][t] for t in keep_list], dtype=np.float64)
+                draw_kept = np.asarray([sl["draw_raw"][t] for t in keep_list], dtype=np.float64)
+                vs = (0.5 * signed_term + 0.5 * vmix_kept).astype(np.float32)
+                capped_draw = np.minimum(draw_kept, np.maximum(0.0, 1.0 - np.abs(vmix_kept)))
+                dps = (0.5 * is_draw_term + 0.5 * capped_draw).astype(np.float32)
             else:
                 vs_all = _compute_consistent_traj_values(
-                    float(term),
+                    term_f64,
                     sl["is_full"],
                     sl["vmix"],
                     sl["vraw"],
                     mode=str(cfg.value_target_mode),
                     td_lambda=float(cfg.value_td_lambda),
                 )
-                vs = vs_all[keep_idx]
+                vs = vs_all[keep_arr]
                 dps_all = _compute_consistent_traj_draws(
                     is_draw_term,
                     sl["is_full"],
@@ -5211,27 +5196,27 @@ def finished_game_rows(game, cfg, sl, nxt):
                     mode=str(cfg.value_target_mode),
                     td_lambda=float(cfg.value_td_lambda),
                 )
-                dps = dps_all[keep_idx]
-            flds = np.stack([t_even if rp == 0 else t_odd for rp in rem_par], axis=0)
-            lws = np.array([sl["log_work"][t] for t in keep_idx], dtype=np.float32)
+                dps = dps_all[keep_arr]
+            flds = np.where((rem_par_kept == 0)[:, None], t_even, t_odd).astype(np.uint8, copy=False)
+            lws = np.asarray([sl["log_work"][t] for t in keep_list], dtype=np.float32)
             batch_dict = {
-                "tokens": np.stack([sl["tokens"][t] for t in keep_idx], axis=0).astype(np.uint8),
-                "masks": np.stack([sl["masks"][t] for t in keep_idx], axis=0).astype(bool),
-                "pis": np.stack([sl["pis"][t] for t in keep_idx], axis=0).astype(np.float32),
+                "tokens": np.stack([sl["tokens"][t] for t in keep_list], axis=0).astype(np.uint8, copy=False),
+                "masks": np.stack([sl["masks"][t] for t in keep_list], axis=0).astype(bool, copy=False),
+                "pis": np.stack([sl["pis"][t] for t in keep_list], axis=0).astype(np.float32, copy=False),
                 "vs": vs,
                 "fields": flds,
                 "has_pi": None,
                 "log_works": lws,
                 "draw_probs": dps,
-                "scores": scores_all[keep_idx],
-                "st_vs": st_vs_all[keep_idx],
-                "opp_pis": opp_pis_all[keep_idx] if opp_pis_all is not None else None,
-                "has_opp_pi": has_opp_all[keep_idx],
-                "surprise_ws": surp_all[keep_idx],
-                "intra_tokens": np.stack([sl["intra_tokens"][t] for t in keep_idx], axis=0).astype(np.uint8) if store_intra else None,
-                "intra_masks": np.stack([sl["intra_masks"][t] for t in keep_idx], axis=0).astype(bool) if store_intra else None,
-                "intra_pis": np.stack([sl["intra_pis"][t] for t in keep_idx], axis=0).astype(np.float32) if store_intra else None,
-                "intra_ws": np.array([sl["intra_w"][t] for t in keep_idx], dtype=np.float32) if store_intra else None,
+                "scores": scores_all[keep_arr],
+                "st_vs": st_vs_all[keep_arr],
+                "opp_pis": opp_pis_all[keep_arr] if opp_pis_all is not None else None,
+                "has_opp_pi": has_opp_all[keep_arr],
+                "surprise_ws": surp_all[keep_arr],
+                "intra_tokens": np.stack([sl["intra_tokens"][t] for t in keep_list], axis=0).astype(np.uint8, copy=False) if store_intra else None,
+                "intra_masks": np.stack([sl["intra_masks"][t] for t in keep_list], axis=0).astype(bool, copy=False) if store_intra else None,
+                "intra_pis": np.stack([sl["intra_pis"][t] for t in keep_list], axis=0).astype(np.float32, copy=False) if store_intra else None,
+                "intra_ws": np.asarray([sl["intra_w"][t] for t in keep_list], dtype=np.float32) if store_intra else None,
             }
     return batch_dict
 
@@ -6534,6 +6519,7 @@ def train_gumbel_rounds(
                 traj_counter_start=traj_counter, game=game, device=device, recent=recent_games,
                 verify_models=verify_models, shard_inputs=shard_inputs,
                 verification_model=live_round["verification_model"] if live_round is not None else None,
+                prepared_shards=live_round.get("prepared_shards") if live_round is not None else None,
             )
             ingested_shards = int(ing["shards_consumed"])
             ingested_evals = int(ing["ingested_evals"])
@@ -6645,6 +6631,10 @@ def train_gumbel_rounds(
                 eff_train_steps = min(int(train_steps_per_round), max_steps_by_buf)
             else:
                 eff_train_steps = int(train_steps_per_round)
+            if live_round is not None and eff_train_steps > 0:
+                on_train_start = live_round.get("on_train_start")
+                if on_train_start is not None:
+                    on_train_start()
             with buf.frozen_sampling_window():
                 if device.type == "cuda" and eff_train_steps > 1:
                     batch_iter = _iter_prefetched_train_batches(

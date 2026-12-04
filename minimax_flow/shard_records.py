@@ -41,12 +41,21 @@ DTYPES = {
 }
 
 
+_INITIAL_FINGERPRINT_PREFIX: dict[tuple[str, type, int, int], bytes] = {}
+
+
 def game_fingerprint(game, rule, start, moves):
-    initial = game.initial_state(rule) if game.name == "gomoku15_multirule" else game.initial_state()
+    gdict = getattr(game, "__dict__", {})
+    can_cache = "encode_tokens" not in gdict and "initial_state" not in gdict
+    cache_key = (game.name, type(game), int(game.n_cells), int(rule))
+    prefix = _INITIAL_FINGERPRINT_PREFIX.get(cache_key) if can_cache else None
+    if prefix is None:
+        initial = game.initial_state(rule) if game.name == "gomoku15_multirule" else game.initial_state()
+        prefix = game.name.encode() + bytes([rule]) + game.encode_tokens(initial).tobytes()
+        if can_cache and len(_INITIAL_FINGERPRINT_PREFIX) < 64:
+            _INITIAL_FINGERPRINT_PREFIX[cache_key] = prefix
     return hashlib.sha256(
-        game.name.encode()
-        + bytes([rule])
-        + game.encode_tokens(initial).tobytes()
+        prefix
         + int(start).to_bytes(4, "little")
         + np.asarray(moves, dtype=DTYPES["moves"]).tobytes()
     ).digest()

@@ -328,6 +328,20 @@ pub struct ResumeCommitRequest {
     pub node_id: String,
 }
 
+/// `POST /api/v1/tasks/{lease_id}/prefetch`, read-only poll for next-round pending shards during training.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskPrefetchRequest {
+    pub node_id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskPrefetchResponse {
+    #[serde(default)]
+    pub shards: Vec<ShardInput>,
+    #[serde(default)]
+    pub verify_models: Vec<VerifyModel>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SampleGameRecord {
     pub game_id: String,

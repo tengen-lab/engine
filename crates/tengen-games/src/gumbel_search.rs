@@ -1540,6 +1540,20 @@ impl RootWitness {
     pub fn targets(self, c_visit: f64, c_scale: f64, proof: bool, used: usize, pi: &[f64], vm: f64)
         -> (f64, Vec<f64>, f64)
     {
+        let (value, policy, work, _) =
+            self.targets_and_admissible(c_visit, c_scale, proof, used, pi, vm);
+        (value, policy, work)
+    }
+
+    pub fn targets_and_admissible(
+        self,
+        c_visit: f64,
+        c_scale: f64,
+        proof: bool,
+        used: usize,
+        pi: &[f64],
+        vm: f64,
+    ) -> (f64, Vec<f64>, f64, Vec<bool>) {
         let node = GNode {
             state: self.state, is_terminal: false, v_raw: self.raw, node_v_sum: 0.0, node_n: 1,
             l: self.lower.iter().copied().fold(-1.0, f64::max),
@@ -1547,9 +1561,14 @@ impl RootWitness {
             acts: self.acts, pi_prior: softmax_slice(&self.logits), logits: self.logits,
             q_sum: self.q_sum, visits: self.visits, l_child: self.lower, u_child: self.upper, children: Vec::new(),
         };
+        let adm = if proof {
+            admissible_gumbel_edges(&node)
+        } else {
+            Vec::new()
+        };
         let (value, policy, _) = compute_v_mix_and_completed(&node, c_visit, c_scale, proof);
         let work = root_ews_log_work(&node, used, proof, pi, vm);
-        (value, policy, work)
+        (value, policy, work, adm)
     }
 }
 

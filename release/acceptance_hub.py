@@ -201,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
             reports.append(report)
             (root / "results.json").write_text(json.dumps(reports))
             return self.payload(dict(ok=True, next=None, quarantined_shards=[]))
+        if self.path.endswith("/prefetch"):
+            return self.payload(dict(ok=True, shards=[], verify_models=[]))
         if self.path.endswith("/fail"):
             (root / "failure").write_text(body["error"])
             return self.payload(dict(ok=True))

@@ -5,22 +5,284 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
-use tokio::sync::Mutex;
-use tengen_protocol::{LiveSession, VerifyModel};
+use std::collections::{HashMap, HashSet};
+use tokio::sync::{oneshot, watch, Mutex};
+use tengen_protocol::{LiveSession, TaskPrefetchRequest, TaskPrefetchResponse, VerifyModel};
 use crate::executor::Executor;
 use crate::resume_uploader::{stage_resume_file, ResumeUploadJob, ResumeUploader};
 use tengen_games::{find_game_descriptor, GameKind, GameState};
 use tengen_protocol::{ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
-use tokio::sync::watch;
 
-use crate::artifacts::{download_model,unpack,download_resume,Corrupt};
+use crate::artifacts::{download_model, unpack, download_resume, Corrupt, MODEL_LIMIT, SHARD_WIRE_LIMIT};
 use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
 
 const MAX_SHARD_DOWNLOAD_CONCURRENCY: usize = 6;
 const MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY: usize = 4;
+const MAX_PREFETCH_SHARDS_PER_ROUND: usize = 12;
+const PREFETCH_POLL_INTERVAL_SECS: u64 = 8;
+const PREFETCH_STALE_SECS: u64 = 600;
+
+pub(crate) fn complete_shard_raw_limit(
+    target_evals: i64,
+    parallel: u64,
+    plies: u64,
+    search: u64,
+    n_actions: u64,
+) -> u64 {
+    let target = target_evals.max(0) as u128;
+    let parallel = parallel as u128;
+    let plies = plies as u128;
+    let search = search as u128;
+    let n_actions = n_actions as u128;
+
+    let games = target.saturating_add(parallel);
+    let steps = target.saturating_add(parallel.saturating_mul(plies));
+    let moves = games.saturating_mul(plies);
+    let capped_steps = steps.min(65_536);
+
+    let meta_bytes = (4096u128.saturating_add(parallel.saturating_mul(32))).saturating_add(1024);
+    let games_bytes = games.saturating_mul(11).saturating_add(1024);
+    let moves_bytes = moves.saturating_mul(2).saturating_add(1024);
+    let rounds_bytes = moves.saturating_mul(8).saturating_add(1024);
+    let steps_bytes = steps.saturating_mul(30).saturating_add(1024);
+    let edges_bytes = (2u128.saturating_mul(search).saturating_mul(steps))
+        .saturating_mul(14)
+        .saturating_add(1024);
+    let root_q_bytes = (search.saturating_mul(steps))
+        .saturating_mul(4)
+        .saturating_add(1024);
+    let policies_bytes = (2u128.saturating_mul(n_actions).saturating_mul(capped_steps))
+        .saturating_mul(8)
+        .saturating_add(1024);
+
+    meta_bytes
+        .saturating_add(games_bytes)
+        .saturating_add(moves_bytes)
+        .saturating_add(rounds_bytes)
+        .saturating_add(steps_bytes)
+        .saturating_add(edges_bytes)
+        .saturating_add(root_q_bytes)
+        .saturating_add(policies_bytes)
+        .saturating_add(256 * 8 + 22)
+        .min(u64::MAX as u128) as u64
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn prepare_prefetch_dir(prefetch_dir: &Path, seen_shards: &HashSet<String>) {
+    let _ = tokio::fs::remove_dir_all(prefetch_dir.join("wire")).await;
+    let _ = tokio::fs::remove_dir_all(prefetch_dir.join("staging")).await;
+    let ready = prefetch_dir.join("ready");
+    let _ = tokio::fs::create_dir_all(&ready).await;
+    if let Ok(mut rd) = tokio::fs::read_dir(&ready).await {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(PREFETCH_STALE_SECS));
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            let already_leased = seen_shards.contains(&stem);
+            let orphan_npz = ext == "npz" && !ready.join(format!("{stem}.json")).exists();
+            let stale = entry
+                .metadata()
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .zip(cutoff)
+                .is_some_and(|(m, c)| m < c);
+            if already_leased || orphan_npz || stale {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_learn_prefetch(
+    client: Client,
+    hub_url: String,
+    api_token: String,
+    node_id: String,
+    lease_id: String,
+    cache_dir: PathBuf,
+    prefetch_dir: PathBuf,
+    mut seen_shards: HashSet<String>,
+    mut seen_models: HashSet<String>,
+    train_rx: oneshot::Receiver<Value>,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let Ok(info) = train_rx.await else {
+            return;
+        };
+        let (Some(parallel), Some(plies), Some(search), Some(n_actions)) = (
+            info["parallel"].as_u64(),
+            info["plies"].as_u64(),
+            info["search"].as_u64(),
+            info["n_actions"].as_u64(),
+        ) else {
+            return;
+        };
+        let url = format!(
+            "{}/api/v1/tasks/{lease_id}/prefetch",
+            hub_url.trim_end_matches('/')
+        );
+        let wire_dir = prefetch_dir.join("wire");
+        let staging_dir = prefetch_dir.join("staging");
+        let ready_dir = prefetch_dir.join("ready");
+        if tokio::fs::create_dir_all(&wire_dir).await.is_err()
+            || tokio::fs::create_dir_all(&staging_dir).await.is_err()
+            || tokio::fs::create_dir_all(&ready_dir).await.is_err()
+        {
+            return;
+        }
+        let mut staged_count = 0usize;
+        for poll_idx in 0..3usize {
+            if poll_idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(PREFETCH_POLL_INTERVAL_SECS))
+                    .await;
+            }
+            if staged_count >= MAX_PREFETCH_SHARDS_PER_ROUND {
+                break;
+            }
+            let Ok(resp) = client
+                .post(&url)
+                .bearer_auth(&api_token)
+                .timeout(std::time::Duration::from_secs(10))
+                .json(&TaskPrefetchRequest {
+                    node_id: node_id.clone(),
+                })
+                .send()
+                .await
+            else {
+                break;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            let Ok(payload) = resp.json::<TaskPrefetchResponse>().await else {
+                break;
+            };
+            for model in &payload.verify_models {
+                if model.sha256.len() == 64
+                    && model.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    && model.size_bytes <= MODEL_LIMIT
+                    && seen_models.insert(model.sha256.to_ascii_lowercase())
+                {
+                    let tmp_wire = wire_dir.join(format!("model_{}.zst", model.sha256));
+                    let _ = ensure_downloaded(
+                        &client,
+                        &hub_url,
+                        &cache_dir,
+                        &model.url,
+                        Some(&model.sha256),
+                        Some(model.size_bytes),
+                        &tmp_wire,
+                    )
+                    .await;
+                    let _ = tokio::fs::remove_file(&tmp_wire).await;
+                }
+            }
+            let mut batch = Vec::new();
+            for sh in payload.shards {
+                if staged_count + batch.len() >= MAX_PREFETCH_SHARDS_PER_ROUND {
+                    break;
+                }
+                let Some(sha) = sh
+                    .sha256
+                    .as_deref()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase)
+                else {
+                    continue;
+                };
+                if !sh.size_bytes.is_some_and(|n| n <= SHARD_WIRE_LIMIT) {
+                    continue;
+                }
+                if seen_shards.insert(sha.clone()) {
+                    batch.push((sh, sha));
+                }
+            }
+            staged_count += batch.len();
+            stream::iter(batch)
+                .for_each_concurrent(4, |(sh, sha)| {
+                    let client = &client;
+                    let hub_url = hub_url.as_str();
+                    let cache_dir = cache_dir.as_path();
+                    let wire_dir = wire_dir.as_path();
+                    let staging_dir = staging_dir.as_path();
+                    let ready_dir = ready_dir.as_path();
+                    async move {
+                        let wire_fp = wire_dir.join(format!("{sha}.zst"));
+                        let dl = ensure_downloaded(
+                            client,
+                            hub_url,
+                            cache_dir,
+                            &sh.url,
+                            Some(&sha),
+                            sh.size_bytes,
+                            &wire_fp,
+                        )
+                        .await;
+                        let Ok((_, got_size)) = dl else {
+                            let _ = tokio::fs::remove_file(&wire_fp).await;
+                            return;
+                        };
+                        if Some(got_size) != sh.size_bytes {
+                            let _ = tokio::fs::remove_file(&wire_fp).await;
+                            return;
+                        }
+                        let raw_limit = complete_shard_raw_limit(
+                            sh.target_evals,
+                            parallel,
+                            plies,
+                            search,
+                            n_actions,
+                        );
+                        let staging_npz = staging_dir.join(format!("{sha}.npz"));
+                        let unpacked =
+                            unpack(&wire_fp, &staging_npz, ArtifactKind::Shard, raw_limit).await;
+                        let _ = tokio::fs::remove_file(&wire_fp).await;
+                        if unpacked.is_err() {
+                            let _ = tokio::fs::remove_file(&staging_npz).await;
+                            return;
+                        }
+                        let ready_npz = ready_dir.join(format!("{sha}.npz"));
+                        if tokio::fs::rename(&staging_npz, &ready_npz).await.is_err() {
+                            let _ = tokio::fs::remove_file(&staging_npz).await;
+                            return;
+                        }
+                        let staging_meta = staging_dir.join(format!("{sha}.json"));
+                        let meta_bytes = serde_json::to_vec(&json!({
+                            "sha256": sha,
+                            "target_evals": sh.target_evals,
+                        }))
+                        .unwrap_or_default();
+                        if tokio::fs::write(&staging_meta, meta_bytes).await.is_ok() {
+                            let _ = tokio::fs::rename(
+                                &staging_meta,
+                                ready_dir.join(format!("{sha}.json")),
+                            )
+                            .await;
+                        }
+                        let _ = tokio::fs::remove_file(&staging_meta).await;
+                    }
+                })
+                .await;
+        }
+    }))
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProgressSample {
@@ -406,9 +668,20 @@ impl NetworkDriver {
     }
 
     pub(crate) async fn invoke_python_runner(&self,task_spec:Value,progress:&watch::Sender<ProgressSample>) -> Result<Value> {
+        self.invoke_python_runner_with_train_hook(task_spec, progress, None).await
+    }
+
+    pub(crate) async fn invoke_python_runner_with_train_hook(
+        &self,
+        task_spec: Value,
+        progress: &watch::Sender<ProgressSample>,
+        on_train_started: Option<oneshot::Sender<Value>>,
+    ) -> Result<Value> {
         crate::telemetry::actor_backend("pytorch");
         let engine = self.engine_dir.as_deref().context("This task needs a Python engine. Run tengen setup --with-learner or provide --engine-dir")?;
-        self.executor.invoke(&self.python_bin,engine,&self.engines,task_spec,progress).await
+        self.executor
+            .invoke(&self.python_bin, engine, &self.engines, task_spec, progress, on_train_started)
+            .await
     }
 
 }
@@ -669,6 +942,7 @@ impl RuntimeDriver for NetworkDriver {
             shard_specs.push(json!({
                 "shard_id": sh.shard_id,
                 "path": p,
+                "sha256": sh.sha256,
                 "model_round": sh.model_round,
                 "actor_id": sh.actor_id, "node_id": sh.node_id, "target_evals": sh.target_evals,
                 "producer_epoch":sh.producer_epoch, "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent, "rows_count":sh.rows_count,
@@ -687,6 +961,17 @@ impl RuntimeDriver for NetworkDriver {
         let actor_out = output_dir.join("latest_actor_model.safetensors");
         let resume_out = output_dir.join("resume.pt");
 
+        let prefetch_dir = work_dir.join("prefetch").join(&run.id);
+        let seen_shards: HashSet<String> = shards
+            .iter()
+            .filter_map(|s| s.sha256.as_deref().map(str::to_ascii_lowercase))
+            .collect();
+        let seen_models: HashSet<String> = verify_models
+            .iter()
+            .map(|m| m.sha256.to_ascii_lowercase())
+            .collect();
+        prepare_prefetch_dir(&prefetch_dir, &seen_shards).await;
+
         let spec = json!({
             "kind": "learn_round",
             "run": run,
@@ -695,13 +980,32 @@ impl RuntimeDriver for NetworkDriver {
             "from_round": from_round,
             "target_round": target_round,
             "shards": shard_specs, "verify_models":models,
+            "prefetch_ready_dir": prefetch_dir.join("ready"),
             "resume_path": resume_path_opt, "session_id":session_id, "upload_resume":upload_resume,
             "output_actor_model_path": actor_out,
             "output_resume_path": resume_out,
             "config_overrides": config_overrides,
         });
 
-        let res = self.invoke_python_runner(spec, progress).await?;
+        let (train_tx, train_rx) = oneshot::channel();
+        let mut prefetch_guard = spawn_learn_prefetch(
+            client.clone(),
+            hub_url.to_owned(),
+            api_token.to_owned(),
+            self.node_id.clone(),
+            lease.lease_id.clone(),
+            cache_dir.to_path_buf(),
+            prefetch_dir,
+            seen_shards,
+            seen_models,
+            train_rx,
+        );
+        let learn_res = self
+            .invoke_python_runner_with_train_hook(spec, progress, Some(train_tx))
+            .await;
+        prefetch_guard.0.abort();
+        let _ = (&mut prefetch_guard.0).await;
+        let res = learn_res?;
 
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
         if *upload_resume {
@@ -1468,5 +1772,233 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn complete_shard_raw_limit_matches_python_schema_formula() {
+        // Formula in minimax_flow/shard_records.py::limits(..., complete=True) + 256*8 + 22:
+        let py_ref = |target: u64, parallel: u64, plies: u64, search: u64, n_actions: u64| -> u64 {
+            let games = target + parallel;
+            let steps = target + parallel * plies;
+            let moves = games * plies;
+            let capped = steps.min(65_536);
+            let meta = (4096 + parallel * 32) + 1024;
+            let g_b = games * 11 + 1024;
+            let m_b = moves * 2 + 1024;
+            let r_b = moves * 8 + 1024;
+            let s_b = steps * 30 + 1024;
+            let e_b = 2 * search * steps * 14 + 1024;
+            let q_b = search * steps * 4 + 1024;
+            let p_b = 2 * n_actions * capped * 8 + 1024;
+            meta + g_b + m_b + r_b + s_b + e_b + q_b + p_b + 256 * 8 + 22
+        };
+        for &(target, parallel, plies, search, n_actions) in &[
+            (64u64, 16, 400, 64, 2062),
+            (250_000, 128, 400, 64, 2062),
+            (500_000, 256, 225, 64, 225),
+        ] {
+            assert_eq!(
+                complete_shard_raw_limit(target as i64, parallel, plies, search, n_actions),
+                py_ref(target, parallel, plies, search, n_actions)
+            );
+        }
+        // Negative target clamps safely to 0 without overflow.
+        assert_eq!(
+            complete_shard_raw_limit(-5, 16, 400, 64, 2062),
+            py_ref(0, 16, 400, 64, 2062)
+        );
+    }
+
+    #[tokio::test]
+    async fn learn_prefetch_stages_ready_shards_and_warms_cache_ignoring_seen_and_corrupt() {
+        let (seen_wire, seen_sha) = compress_bytes(b"already-leased-shard", ArtifactKind::Shard);
+        let (fresh_wire, fresh_sha) = compress_bytes(b"next-round-shard-npz-bytes", ArtifactKind::Shard);
+        let (model_wire, model_sha) = compress_bytes(b"next-round-model-bytes", ArtifactKind::ActorModel);
+        let bogus = b"corrupt-zstd-frame".to_vec();
+        let bogus_sha = hex::encode(Sha256::digest(&bogus));
+
+        let prefetch_json = serde_json::to_vec(&json!({
+            "shards": [
+                {
+                    "producer_epoch": 0, "node_id": "n1", "target_evals": 64, "model_rounds": [1],
+                    "check_level": "normal", "shard_id": "s_seen", "url": "/blob/seen",
+                    "sha256": seen_sha, "size_bytes": seen_wire.len(), "model_round": 1,
+                    "actor_id": "n1", "evals_spent": 64, "games_count": 1, "rows_count": 10,
+                    "signature_json": "{}"
+                },
+                {
+                    "producer_epoch": 0, "node_id": "n1", "target_evals": 64, "model_rounds": [1],
+                    "check_level": "normal", "shard_id": "s_fresh", "url": "/blob/fresh",
+                    "sha256": fresh_sha, "size_bytes": fresh_wire.len(), "model_round": 1,
+                    "actor_id": "n1", "evals_spent": 64, "games_count": 1, "rows_count": 10,
+                    "signature_json": "{}"
+                },
+                {
+                    "producer_epoch": 0, "node_id": "n2", "target_evals": 64, "model_rounds": [1],
+                    "check_level": "normal", "shard_id": "s_corrupt", "url": "/blob/corrupt",
+                    "sha256": bogus_sha, "size_bytes": bogus.len(), "model_round": 1,
+                    "actor_id": "n2", "evals_spent": 64, "games_count": 1, "rows_count": 10,
+                    "signature_json": "{}"
+                }
+            ],
+            "verify_models": [
+                {
+                    "round": 1, "url": "/blob/model1", "sha256": model_sha,
+                    "size_bytes": model_wire.len(), "filename": "model_r1.pt"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut objects = HashMap::new();
+        objects.insert("/api/v1/tasks/lease_test/prefetch".to_string(), (prefetch_json, 0));
+        objects.insert("/blob/fresh".to_string(), (fresh_wire.clone(), 0));
+        objects.insert("/blob/corrupt".to_string(), (bogus, 0));
+        objects.insert("/blob/model1".to_string(), (model_wire.clone(), 0));
+        // Deliberately omit /blob/seen: if prefetch tries to download seen_sha, it would fail!
+
+        let (hub_url, _, server) = start_object_server(objects).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let prefetch_dir = dir.path().join("prefetch");
+        let mut seen_shards = HashSet::new();
+        seen_shards.insert(seen_sha.clone());
+        prepare_prefetch_dir(&prefetch_dir, &seen_shards).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (train_tx, train_rx) = oneshot::channel();
+
+        let mut handle = spawn_learn_prefetch(
+            client,
+            hub_url,
+            "tok".into(),
+            "node_1".into(),
+            "lease_test".into(),
+            cache_dir.clone(),
+            prefetch_dir.clone(),
+            seen_shards,
+            HashSet::new(),
+            train_rx,
+        );
+        train_tx
+            .send(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81}))
+            .unwrap();
+
+        // Wait until ready/<fresh_sha>.json appears (before the 8s second poll).
+        let ready_json = prefetch_dir.join("ready").join(format!("{fresh_sha}.json"));
+        let ready_npz = prefetch_dir.join("ready").join(format!("{fresh_sha}.npz"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready_json.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        handle.0.abort();
+        let _ = (&mut handle.0).await;
+        server.abort();
+
+        assert!(ready_json.is_file(), "expected prefetched json metadata");
+        assert_eq!(
+            std::fs::read(&ready_npz).unwrap(),
+            b"next-round-shard-npz-bytes"
+        );
+        assert!(
+            !prefetch_dir
+                .join("ready")
+                .join(format!("{bogus_sha}.npz"))
+                .exists(),
+            "corrupt shard must not be staged as ready"
+        );
+        assert!(
+            cache_dir
+                .join("blobs")
+                .join(&fresh_sha[..2])
+                .join(&fresh_sha)
+                .is_file(),
+            "expected prefetched shard wire cached in blobs"
+        );
+        assert!(
+            cache_dir
+                .join("blobs")
+                .join(&model_sha[..2])
+                .join(&model_sha)
+                .is_file(),
+            "expected prefetched verify_model wire cached in blobs"
+        );
+
+        // Next round leases fresh_sha: prepare_prefetch_dir must prune ready/<fresh_sha>.* and orphan .npz!
+        std::fs::write(prefetch_dir.join("ready").join("orphan123.npz"), b"half").unwrap();
+        let mut next_seen = HashSet::new();
+        next_seen.insert(fresh_sha.clone());
+        prepare_prefetch_dir(&prefetch_dir, &next_seen).await;
+        assert!(!ready_json.exists(), "leased shard json must be cleaned from ready");
+        assert!(!ready_npz.exists(), "leased shard npz must be cleaned from ready");
+        assert!(
+            !prefetch_dir.join("ready").join("orphan123.npz").exists(),
+            "orphan npz without json must be cleaned"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_learn_prefetch_guard_aborts_inflight_download() {
+        let (fresh_wire, fresh_sha) = compress_bytes(b"slow-next-shard", ArtifactKind::Shard);
+        let prefetch_json = serde_json::to_vec(&json!({
+            "shards": [{
+                "producer_epoch": 0, "node_id": "n1", "target_evals": 64, "model_rounds": [1],
+                "check_level": "normal", "shard_id": "s_slow", "url": "/blob/slow",
+                "sha256": fresh_sha, "size_bytes": fresh_wire.len(), "model_round": 1,
+                "actor_id": "n1", "evals_spent": 64, "games_count": 1, "rows_count": 10,
+                "signature_json": "{}"
+            }],
+            "verify_models": []
+        }))
+        .unwrap();
+
+        let mut objects = HashMap::new();
+        objects.insert("/api/v1/tasks/lease_cancel/prefetch".to_string(), (prefetch_json, 0));
+        objects.insert("/blob/slow".to_string(), (fresh_wire, 400));
+
+        let (hub_url, _, server) = start_object_server(objects).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let prefetch_dir = dir.path().join("prefetch");
+        prepare_prefetch_dir(&prefetch_dir, &HashSet::new()).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (train_tx, train_rx) = oneshot::channel();
+        let guard = spawn_learn_prefetch(
+            client,
+            hub_url,
+            "tok".into(),
+            "node_1".into(),
+            "lease_cancel".into(),
+            cache_dir.clone(),
+            prefetch_dir.clone(),
+            HashSet::new(),
+            HashSet::new(),
+            train_rx,
+        );
+        train_tx
+            .send(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81}))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // Simulate run_leased_task cancelling execute_learn by dropping the guard.
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        server.abort();
+
+        assert!(
+            !prefetch_dir
+                .join("ready")
+                .join(format!("{fresh_sha}.json"))
+                .exists(),
+            "aborted prefetch must not finish writing ready shard after drop"
+        );
+        assert!(
+            !cache_dir
+                .join("blobs")
+                .join(&fresh_sha[..2])
+                .join(&fresh_sha)
+                .exists(),
+            "aborted prefetch must not populate cache after drop"
+        );
     }
 }

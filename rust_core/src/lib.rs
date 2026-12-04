@@ -967,6 +967,33 @@ fn gomoku15_encode_tokens<'py>(py: Python<'py>, state: &[u8]) -> PyResult<Bound<
 }
 
 #[pyfunction]
+fn gomoku15_encode_and_mask_batch<'py>(
+    py: Python<'py>,
+    states: Vec<Bound<'py, PyBytes>>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    let state_slices: Vec<&[u8]> = states.iter().map(|b| b.as_bytes()).collect();
+    let n = state_slices.len();
+    let n_cells = crate::gomoku15::N_CELLS;
+    let n_acts = crate::gomoku15::N_ACTIONS;
+    let mut toks = vec![0u8; n * n_cells];
+    let mut msks = vec![0u8; n * n_acts];
+    py.allow_threads(|| {
+        state_slices
+            .par_iter()
+            .zip(toks.par_chunks_mut(n_cells))
+            .zip(msks.par_chunks_mut(n_acts))
+            .try_for_each(|((&raw, t_dst), m_dst)| -> Result<(), String> {
+                let st = Gomoku15State::from_bytes(raw)?;
+                st.encode_tokens_into(t_dst);
+                st.legal_mask_into(m_dst);
+                Ok(())
+            })
+    })
+    .map_err(PyValueError::new_err)?;
+    Ok((PyBytes::new(py, &toks), PyBytes::new(py, &msks)))
+}
+
+#[pyfunction]
 fn gomoku15_terminal_field_pair<'py>(
     py: Python<'py>,
     state: &[u8],
@@ -1031,7 +1058,10 @@ fn pgrm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xiangqi_initial_state, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_from_fen, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_verify_trees, m)?)?;
+    m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_verify_trees_fast, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_replay_game, m)?)?;
+    m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_replay_games_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(xiangqi_verify::xiangqi_encode_and_mask_batch, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_legal_actions, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_step, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_terminal_value, m)?)?;
@@ -1048,6 +1078,7 @@ fn pgrm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gomoku15_step, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_terminal_value, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_encode_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(gomoku15_encode_and_mask_batch, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_terminal_field_pair, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_state_info, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_immediate_win, m)?)?;

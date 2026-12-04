@@ -673,6 +673,11 @@ class ShardVerificationSinglePassTests(unittest.TestCase):
                 xq_tree_calls += 1
                 return orig_core.xiangqi_verify_trees(*args, **kwargs)
 
+            def xiangqi_verify_trees_fast(self, *args, **kwargs):
+                nonlocal xq_tree_calls
+                xq_tree_calls += 1
+                return orig_core.xiangqi_verify_trees_fast(*args, **kwargs)
+
         def _spy_encode(st):
             nonlocal tok_calls_cached
             tok_calls_cached += 1
@@ -2444,6 +2449,240 @@ class AdaptiveGPUTierAndCUDAGraphTests(unittest.TestCase):
                 self.assertTrue(math.isfinite(r_cmp.last_grad_norm))
                 self.assertAlmostEqual(l_c, l_e, delta=3e-2)
                 self.assertAlmostEqual(r_cmp.last_grad_norm, r_eag.last_grad_norm, delta=0.15)
+
+
+class ShardPrefetchAndBatchVerifyEquivalenceTests(unittest.TestCase):
+    def test_encode_and_mask_batch_xiangqi_and_gomoku_exact_parity(self) -> None:
+        from minimax_flow.gomoku_multirule import Gomoku15MultiRuleGame
+
+        rng = np.random.default_rng(2026)
+        for game in (XiangqiGame(max_moves=40), Gomoku15MultiRuleGame()):
+            states = []
+            for _ in range(4):
+                st = game.sample_initial_state(rng)
+                for _ in range(8):
+                    states.append(st)
+                    if game.terminal_value(st) is not None:
+                        break
+                    acts = game.legal_actions(st)
+                    st = game.step(st, int(rng.choice(acts)))
+            toks_b, msks_b = game.encode_and_mask_batch(states)
+            self.assertEqual(toks_b.shape, (len(states), game.n_cells))
+            self.assertEqual(msks_b.shape, (len(states), game.n_actions))
+            self.assertEqual(toks_b.dtype, np.int64)
+            self.assertEqual(msks_b.dtype, bool)
+            for i, st in enumerate(states):
+                np.testing.assert_array_equal(toks_b[i], game.encode_tokens(st))
+                np.testing.assert_array_equal(msks_b[i], game.legal_mask(st))
+
+    def test_prepared_shard_ingest_and_packed_verify_bitwise_identical_to_sync(self) -> None:
+        import hashlib
+        import shutil
+        from tempfile import TemporaryDirectory
+        from minimax_flow.distributed import ingest_shards_for_round
+        from minimax_flow.shard_verification import prepare_shard
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool_src = root / "src_spool"
+            xq_game = XiangqiGame(max_moves=24)
+            xq_cfg = _mini_cfg(n_parallel_sp=2)
+            xq_cfg.use_proof_bounds = True
+            xq_cfg.n_evals_full = 4
+            xq_cfg.p_full_search = 0.75
+            xq_cfg.train_fast_value_field = True
+            xq_cfg.intra_tree_policy = True
+            xq_cfg.intra_tree_min_visits = 1
+            xq_cfg.enable_aux_heads = True
+            xq_cfg.st_value_weight = 0.25
+            xq_cfg.opp_policy_weight = 0.25
+
+            device = torch.device("cpu")
+            xq_model = _build_gumbel_model_and_eval(xq_game, xq_cfg, device)[0].eval()
+            publish_actor_model(
+                spool_src,
+                model=xq_model,
+                round_idx=1,
+                cum_evals=0,
+                game_name=xq_game.name,
+                arm_name="xq_pref",
+                cfg=xq_cfg,
+            )
+            model_fp = ActorSpool(spool_src).models_dir / "round_1.safetensors"
+            actor = SelfPlayActorWorker(
+                xq_game,
+                xq_cfg,
+                spool_dir=spool_src,
+                device=device,
+                seed=1337,
+                epoch=3,
+                evals_per_shard=320,
+                max_pending_shards=8,
+            )
+            actor.maybe_reload_model()
+            shard_fp, _ = actor.run_complete_shard(None)
+            meta, _ = read_shard(shard_fp, xq_game, xq_cfg, 320, complete=True)
+            sha = hashlib.sha256(shard_fp.read_bytes()).hexdigest()
+
+            lease_spec = {
+                "shard_id": "sh_01",
+                "sha256": sha,
+                "model_round": 1,
+                "model_rounds": [1],
+                "producer_epoch": 3,
+                "target_evals": 320,
+                "check_level": "normal",
+                "rows_count": int(meta["rows"]),
+                "evals_spent": int(meta["evals"]),
+            }
+
+            def _make_buf() -> RootReplayBuffer:
+                return RootReplayBuffer(
+                    512,
+                    xq_game.n_cells,
+                    xq_game.n_actions,
+                    store_opp_pi=True,
+                    store_intra=True,
+                )
+
+            # 1. Synchronous baseline ingest
+            spool_sync = ActorSpool(root / "sync_spool")
+            shutil.copy2(shard_fp, spool_sync.incoming_dir / "s0.npz")
+            buf_sync = _make_buf()
+            recent_sync: dict = {}
+            with mock.patch("minimax_flow.distributed.np.random.default_rng", return_value=np.random.default_rng(4242)):
+                out_sync = ingest_shards_for_round(
+                    spool_sync.root,
+                    buf=buf_sync,
+                    game_name=xq_game.name,
+                    cfg=xq_cfg,
+                    current_round=1,
+                    target_evals=320,
+                    max_model_lag_rounds=4,
+                    traj_counter_start=10,
+                    game=xq_game,
+                    device=device,
+                    recent=recent_sync,
+                    verify_models={1: model_fp},
+                    shard_inputs={"s0.npz": lease_spec},
+                    verification_model=None,
+                )
+
+            # 2. Pre-unpacked (background-prepared) ingest: read_shard and unpack_games must NOT run in ingest!
+            prepared = prepare_shard(shard_fp, xq_game, xq_cfg, 320, complete=True)
+            spool_pref = ActorSpool(root / "pref_spool")
+            shutil.copy2(shard_fp, spool_pref.incoming_dir / "s0.npz")
+            buf_pref = _make_buf()
+            recent_pref: dict = {}
+            with (
+                mock.patch("minimax_flow.distributed.np.random.default_rng", return_value=np.random.default_rng(4242)),
+                mock.patch("minimax_flow.distributed.read_shard", side_effect=AssertionError("read_shard called despite prepared_shards")),
+                mock.patch.object(sv, "unpack_games", side_effect=AssertionError("unpack_games called despite prepared_shards")),
+            ):
+                out_pref = ingest_shards_for_round(
+                    spool_pref.root,
+                    buf=buf_pref,
+                    game_name=xq_game.name,
+                    cfg=xq_cfg,
+                    current_round=1,
+                    target_evals=320,
+                    max_model_lag_rounds=4,
+                    traj_counter_start=10,
+                    game=xq_game,
+                    device=device,
+                    recent=recent_pref,
+                    verify_models={1: model_fp},
+                    shard_inputs={"s0.npz": lease_spec},
+                    verification_model=None,
+                    prepared_shards=lambda _p, _l: prepared,
+                )
+
+            self.assertEqual(out_sync["shards_consumed"], 1)
+            self.assertEqual(out_pref["shards_consumed"], 1)
+            self.assertEqual(out_sync["shard_verdicts"], out_pref["shard_verdicts"])
+            self.assertEqual(out_sync["new_traj_counter"], out_pref["new_traj_counter"])
+            self.assertEqual(list(recent_sync.keys()), list(recent_pref.keys()))
+            self.assertEqual(buf_sync.size, buf_pref.size)
+            self.assertGreater(buf_sync.size, 0)
+            for attr in (
+                "tokens",
+                "masks",
+                "pi_tgt",
+                "v_tgt",
+                "field_tgt",
+                "has_pi",
+                "log_work_tgt",
+                "draw_prob",
+                "score_tgt",
+                "st_v_tgt",
+                "has_opp_pi",
+                "surprise_w",
+                "traj_id",
+                "opp_pi_tgt",
+                "intra_tokens",
+                "intra_masks",
+                "intra_pi_tgt",
+                "intra_w",
+            ):
+                a_s = getattr(buf_sync, attr)[: buf_sync.size]
+                a_p = getattr(buf_pref, attr)[: buf_pref.size]
+                np.testing.assert_array_equal(a_s, a_p, err_msg=attr)
+
+    def test_adversarial_zero_step_xiangqi_shard_and_tuple_verify_trees(self) -> None:
+        from minimax_flow.shard_records import DTYPES
+
+        xq_game = XiangqiGame(max_moves=400)
+        xq_cfg = _mini_cfg(n_parallel_sp=1)
+        xq_cfg.rgsc_prob = 0.2
+
+        # 1. Legacy 1-element Python tuple passed to xiangqi_verify_trees must work cleanly.
+        init_st = xq_game.initial_state()
+        act0 = xq_game.legal_actions(init_st)[0]
+        legacy_tuple = ((init_st, [(0, act0, 1, 1)], 4, 0, None),)
+        proofs = xq_game._core.xiangqi_verify_trees(legacy_tuple, 400, True, 16, 1, 50.0, 1.0)
+        self.assertEqual(len(proofs), 1)
+        self.assertGreaterEqual(proofs[0].nn_evals, 1)
+
+        # 2. Adversarial shard with 500 long games and 0 steps must fail immediately without batch-replay OOM.
+        rng_m = np.random.default_rng(77)
+        legal_seq = []
+        st_cur = init_st
+        for _ in range(12):
+            acts_cur = xq_game.legal_actions(st_cur)
+            if not acts_cur:
+                break
+            m_leg = int(rng_m.choice(acts_cur))
+            legal_seq.append(m_leg)
+            st_cur = xq_game.step(st_cur, m_leg)
+        self.assertGreaterEqual(len(legal_seq), 6)
+        moves_one = np.array(legal_seq, dtype="<u2")
+        n_games = 500
+        bad_arrays = {
+            "games": np.array([(0, 4, len(legal_seq) - 1, len(legal_seq), 0)] * n_games, dtype=DTYPES["games"]),
+            "moves": np.tile(moves_one, n_games),
+            "rounds": np.zeros(len(legal_seq) * n_games, dtype=DTYPES["rounds"]),
+            "steps": np.empty(0, dtype=DTYPES["steps"]),
+            "edges": np.empty(0, dtype=DTYPES["edges"]),
+            "root_q": np.empty(0, dtype=DTYPES["root_q"]),
+            "policies": np.empty(0, dtype=DTYPES["policies"]),
+        }
+        orig_core = xq_game._core
+
+        class _NoBatchReplayCore:
+            def __getattr__(self, name):
+                return getattr(orig_core, name)
+
+            def xiangqi_replay_games_batch(self, *args, **kwargs):
+                raise AssertionError("batch replay must not run on mismatched steps count")
+
+        with mock.patch.object(
+            XiangqiGame,
+            "_core",
+            new_callable=mock.PropertyMock,
+            return_value=_NoBatchReplayCore(),
+        ):
+            with self.assertRaisesRegex(ValueError, "truncated steps array"):
+                list(sv.unpack_games(bad_arrays, xq_game, xq_cfg))
 
 
 if __name__ == "__main__":

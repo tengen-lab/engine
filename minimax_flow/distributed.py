@@ -294,6 +294,7 @@ def ingest_shards_for_round(
     shard_inputs=None,
     recent=None,
     verification_model=None,
+    prepared_shards=None,
 ) -> dict[str, Any]:
     """Verify each complete shard before changing the replay buffer."""
     started = perf_counter()
@@ -326,22 +327,7 @@ def ingest_shards_for_round(
         match = re.match(r"shard_r([0-9]+)_", path.name)
         return -int(match[1]) if match else 0, path.name
 
-    def files():
-        for path in sorted((p for p in spool.incoming_dir.glob("*.npz") if not p.name.startswith(".")), key=priority):
-            with tempfile.TemporaryFile(dir=spool.root) if shard_inputs is not None else nullcontext() as stage:
-                yield path, stage
-
-    for path, stage in files():
-        def stage_batch(batch):
-            if batch is None:
-                return None
-            offset = stage.tell()
-            keys = [key for key, value in batch.items() if value is not None]
-            np.save(stage, keys, allow_pickle=False)
-            for key in keys:
-                np.save(stage, batch[key], allow_pickle=False)
-            return offset
-
+    for path in sorted((p for p in spool.incoming_dir.glob("*.npz") if not p.name.startswith(".")), key=priority):
         lease = shard_inputs[path.name] if shard_inputs is not None else {}
         verdict = dict(
             shard_id=lease.get("shard_id", path.name),
@@ -356,7 +342,19 @@ def ingest_shards_for_round(
         )
         verdicts[path.name] = verdict
         try:
-            meta, arrays = read_shard(path, game, cfg, lease.get("target_evals", max(1, target_evals)), complete=bool(lease))
+            prepared = prepared_shards(path, lease) if prepared_shards is not None else None
+            if prepared is not None:
+                meta, arrays = prepared.meta, prepared.arrays
+                pre_unpacked = (prepared.unpacked, prepared.token_cache, prepared.mask_cache)
+            else:
+                meta, arrays = read_shard(
+                    path,
+                    game,
+                    cfg,
+                    lease.get("target_evals", max(1, target_evals)),
+                    complete=bool(lease),
+                )
+                pre_unpacked = None
             if lease and meta["epoch"] != lease["producer_epoch"]:
                 raise ValueError("record epoch differs from original actor lease")
             for k, expected in (
@@ -395,9 +393,9 @@ def ingest_shards_for_round(
                 verification_model or load_model,
                 recent,
                 check_level=lease.get("check_level", "normal"),
-                stage_batch=stage_batch if stage is not None else None,
                 tau_play=cfg.tau_play_start if lease else meta["tau_play"],
                 rng=rng,
+                pre_unpacked=pre_unpacked,
             )
             verdict["max_numeric_ratio"] = stats.pop("max_numeric_ratio")
             skips = stats.pop("duplicates")
@@ -424,9 +422,6 @@ def ingest_shards_for_round(
             continue
         for batch in batches:
             if batch is not None:
-                if stage is not None:
-                    stage.seek(batch)
-                    batch = {key: np.load(stage, allow_pickle=False) for key in np.load(stage, allow_pickle=False)}
                 traj_counter += 1
                 buf.add_batch(**batch, traj_id=traj_counter)
         recent.update(dict.fromkeys(digests))

@@ -314,7 +314,16 @@ pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> std::io::Result<()> {
     for prefix in std::fs::read_dir(root)? {
         for entry in std::fs::read_dir(prefix?.path())? {
             let entry = entry?;
-            let meta = entry.metadata()?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             blobs.push((meta.modified()?, meta.len(), entry.path()));
         }
     }
@@ -323,7 +332,11 @@ pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> std::io::Result<()> {
     for (_, len, path) in blobs {
         kept += len;
         if kept > max_bytes {
-            std::fs::remove_file(path)?;
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
