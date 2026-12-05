@@ -30,6 +30,7 @@ pub struct ResumeUploadJob {
 struct ActiveJob {
     run_id: String,
     staged_path: PathBuf,
+    replay_chunk_ids: Vec<String>,
 }
 
 #[derive(Default)]
@@ -130,7 +131,7 @@ impl ResumeUploader {
 
     /// Enqueue a resume upload job, superseding any unstarted queued job for the same `run_id`.
     pub async fn enqueue(&self, job: ResumeUploadJob) {
-        let mut to_delete: Option<(String, String, i64, PathBuf, i64)> = None;
+        let mut to_delete: Option<(String, String, i64, PathBuf, i64, Vec<PathBuf>)> = None;
         {
             let mut st = self.inner.state.lock().unwrap();
             let new_key = (job.epoch, job.target_round);
@@ -141,20 +142,34 @@ impl ResumeUploader {
                         .queued_by_run
                         .insert(job.run_id.clone(), job)
                         .expect("existing queued job must be present");
+                    let orphan_chunks = collect_unreferenced_job_chunks(
+                        &st,
+                        &old.run_id,
+                        old.replay_chunks_dir.as_deref(),
+                        &old.replay_chunk_ids,
+                    );
                     to_delete = Some((
                         old.run_id,
                         old.lease_id,
                         old.target_round,
                         old.staged_path,
                         new_key.1,
+                        orphan_chunks,
                     ));
                 } else {
+                    let orphan_chunks = collect_unreferenced_job_chunks(
+                        &st,
+                        &job.run_id,
+                        job.replay_chunks_dir.as_deref(),
+                        &job.replay_chunk_ids,
+                    );
                     to_delete = Some((
                         job.run_id,
                         job.lease_id,
                         job.target_round,
                         job.staged_path,
                         old_key.1,
+                        orphan_chunks,
                     ));
                 }
             } else {
@@ -175,15 +190,19 @@ impl ResumeUploader {
             }
         }
 
-        if let Some((run_id, dropped_lease, dropped_round, path, kept_round)) = to_delete {
+        if let Some((run_id, dropped_lease, dropped_round, path, kept_round, orphan_chunks)) = to_delete {
             tracing::info!(
                 run_id = %run_id,
                 dropped_lease_id = %dropped_lease,
                 dropped_round,
                 kept_round,
+                orphan_chunks = orphan_chunks.len(),
                 "Superseded queued resume upload; removing obsolete staged file"
             );
             remove_file_quiet(&path).await;
+            for chunk_path in orphan_chunks {
+                remove_file_quiet(&chunk_path).await;
+            }
         }
     }
 
@@ -350,6 +369,7 @@ async fn run_upload_worker(inner: Arc<UploaderInner>, generation: u64) {
                     st.active = Some(ActiveJob {
                         run_id: job.run_id.clone(),
                         staged_path: job.staged_path.clone(),
+                        replay_chunk_ids: job.replay_chunk_ids.clone(),
                     });
                     next = Some(job);
                     break;
@@ -422,12 +442,67 @@ async fn run_upload_worker(inner: Arc<UploaderInner>, generation: u64) {
                 Vec::new()
             }
         } else {
-            Vec::new()
+            let st = inner.state.lock().unwrap();
+            if st.generation != generation {
+                break;
+            }
+            collect_unreferenced_job_chunks(
+                &st,
+                &job.run_id,
+                job.replay_chunks_dir.as_deref(),
+                &job.replay_chunk_ids,
+            )
         };
         for path in prune_targets {
             remove_file_quiet(&path).await;
         }
     }
+}
+
+fn collect_unreferenced_job_chunks(
+    st: &UploaderState,
+    dropped_run_id: &str,
+    dropped_dir: Option<&Path>,
+    dropped_chunk_ids: &[String],
+) -> Vec<PathBuf> {
+    let Some(dir) = dropped_dir else {
+        return Vec::new();
+    };
+    if dropped_chunk_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut keep = std::collections::HashSet::new();
+    for (r, _ep, cid) in st.committed_chunks.keys() {
+        if r == dropped_run_id {
+            keep.insert(cid.as_str());
+        }
+    }
+    if let Some(a) = &st.active {
+        if a.run_id == dropped_run_id {
+            for cid in &a.replay_chunk_ids {
+                keep.insert(cid.as_str());
+            }
+        }
+    }
+    for s in st.staged.values() {
+        if s.run_id == dropped_run_id {
+            for cid in &s.replay_chunk_ids {
+                keep.insert(cid.as_str());
+            }
+        }
+    }
+    for q in st.queued_by_run.values() {
+        if q.run_id == dropped_run_id {
+            for cid in &q.replay_chunk_ids {
+                keep.insert(cid.as_str());
+            }
+        }
+    }
+    dropped_chunk_ids
+        .iter()
+        .filter(|cid| !keep.contains(cid.as_str()))
+        .map(|cid| dir.join(format!("{cid}.rc")))
+        .collect()
 }
 
 async fn process_resume_job(

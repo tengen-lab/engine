@@ -3487,7 +3487,8 @@ class RootReplayBuffer:
         chunks_dir = Path(chunks_dir)
         chunks_dir.mkdir(parents=True, exist_ok=True)
 
-        step = max(1, int(max_chunk_rows))
+        # Auto-scale chunk size for very large buffers so total chunks stay well below Hub's 32/64 caps.
+        step = max(1, int(max_chunk_rows), (m + 15) // 16)
         kept = [
             dict(c)
             for c in self._sealed_chunks

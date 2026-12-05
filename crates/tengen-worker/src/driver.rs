@@ -2185,19 +2185,19 @@ mod tests {
         );
         assert!(
             cache_dir
-                .join("blobs")
+                .join("shared_blobs")
                 .join(&fresh_sha[..2])
                 .join(&fresh_sha)
                 .is_file(),
-            "expected prefetched shard wire cached in blobs"
+            "expected prefetched shard wire cached in shared_blobs"
         );
         assert!(
             cache_dir
-                .join("blobs")
+                .join("shared_blobs")
                 .join(&model_sha[..2])
                 .join(&model_sha)
                 .is_file(),
-            "expected prefetched verify_model wire cached in blobs"
+            "expected prefetched verify_model wire cached in shared_blobs"
         );
 
         // Next round leases fresh_sha: prepare_prefetch_dir must prune ready/<fresh_sha>.* and orphan .npz!
@@ -2270,7 +2270,7 @@ mod tests {
         );
         assert!(
             !cache_dir
-                .join("blobs")
+                .join("shared_blobs")
                 .join(&fresh_sha[..2])
                 .join(&fresh_sha)
                 .exists(),

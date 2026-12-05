@@ -94,7 +94,7 @@ fn is_valid_sha256(s: &str) -> bool {
 fn blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     let clean = sha256.trim().to_ascii_lowercase();
     let prefix = clean.get(0..2).unwrap_or("00");
-    cache_dir.join("blobs").join(prefix).join(clean)
+    cache_dir.join("shared_blobs").join(prefix).join(clean)
 }
 
 /// Discover non-loopback local IPv4 addresses without external crates by inspecting
@@ -545,18 +545,30 @@ fn validate_proxy_origin_url(raw_url: &str, allow_hosts: &[String]) -> anyhow::R
         .ok_or_else(|| anyhow::anyhow!("missing host"))?
         .to_ascii_lowercase();
 
+    let req_port = parsed.port_or_known_default();
     let matches_entry = |entry: &str| -> (bool, bool) {
         let e = entry.trim().to_ascii_lowercase();
-        let (allow_http, pattern) = if let Some(rest) = e.strip_prefix("http://") {
-            (true, rest.split('/').next().unwrap_or(""))
-        } else if let Some(rest) = e.strip_prefix("https://") {
-            (false, rest.split('/').next().unwrap_or(""))
+        let (allow_http, rest) = if let Some(r) = e.strip_prefix("http://") {
+            (true, r.split('/').next().unwrap_or(""))
+        } else if let Some(r) = e.strip_prefix("https://") {
+            (false, r.split('/').next().unwrap_or(""))
         } else {
             (false, e.split('/').next().unwrap_or(""))
         };
-        let pattern = pattern.split(':').next().unwrap_or("");
+        let (pattern, expected_port) = match rest.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h, Some(port)),
+                Err(_) => return (false, false),
+            },
+            None => (rest, None),
+        };
         if pattern.is_empty() {
             return (false, false);
+        }
+        if let Some(port) = expected_port {
+            if req_port != Some(port) {
+                return (false, false);
+            }
         }
         let host_ok = if let Some(suffix) = pattern.strip_prefix("*.") {
             host == suffix || host.ends_with(&format!(".{suffix}"))
@@ -721,7 +733,10 @@ async fn handle_cache_proxy_conn(
         );
         writer.write_all(header.as_bytes()).await?;
         if method != "HEAD" {
-            let _ = tokio::io::copy(&mut file, &mut writer).await;
+            let write_budget = Duration::from_secs(
+                (len / MIN_LAN_BYTES_PER_SEC).saturating_add(15).max(30),
+            );
+            let _ = tokio::time::timeout(write_budget, tokio::io::copy(&mut file, &mut writer)).await;
         }
         let _ = writer.shutdown().await;
         return Ok(());
@@ -811,7 +826,10 @@ async fn handle_cache_proxy_conn(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
         );
         writer.write_all(header.as_bytes()).await?;
-        let _ = tokio::io::copy(&mut file, &mut writer).await;
+        let write_budget = Duration::from_secs(
+            (len / MIN_LAN_BYTES_PER_SEC).saturating_add(15).max(30),
+        );
+        let _ = tokio::time::timeout(write_budget, tokio::io::copy(&mut file, &mut writer)).await;
         let _ = writer.shutdown().await;
         return Ok(());
     }
@@ -843,12 +861,18 @@ async fn download_from_peer(
 }
 
 async fn serve_http_blobs(listener: TcpListener, cache_dir: PathBuf) {
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let cache = cache_dir.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_http_conn(stream, &cache).await;
         });
     }
@@ -907,7 +931,10 @@ async fn handle_http_conn(stream: TcpStream, cache_dir: &Path) -> anyhow::Result
     );
     writer.write_all(header.as_bytes()).await?;
     if !is_head {
-        let _ = tokio::io::copy(&mut file, &mut writer).await;
+        let write_budget = Duration::from_secs(
+            (len / MIN_LAN_BYTES_PER_SEC).saturating_add(15).max(30),
+        );
+        let _ = tokio::time::timeout(write_budget, tokio::io::copy(&mut file, &mut writer)).await;
     }
     let _ = writer.shutdown().await;
     Ok(())

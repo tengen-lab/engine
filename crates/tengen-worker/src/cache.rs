@@ -58,7 +58,7 @@ pub async fn sha256_file(path: &Path) -> Result<(String, u64)> {
 pub(crate) fn cache_blob_path_for(cache_dir: &Path, sha256: &str, private: bool) -> PathBuf {
     let clean = sha256.trim().to_ascii_lowercase();
     let prefix = clean.get(0..2).unwrap_or("00");
-    let root = if private { "private_blobs" } else { "blobs" };
+    let root = if private { "private_blobs" } else { "shared_blobs" };
     cache_dir.join(root).join(prefix).join(clean)
 }
 
@@ -564,7 +564,7 @@ async fn upload_once(
 /// Delete the oldest cached files until at most `max_bytes` remain.
 pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> std::io::Result<()> {
     let mut blobs = Vec::new();
-    for subdir in ["blobs", "private_blobs"] {
+    for subdir in ["shared_blobs", "private_blobs", "blobs"] {
         let root = cache_dir.join(subdir);
         if !root.is_dir() {
             continue;
