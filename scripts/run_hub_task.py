@@ -947,7 +947,9 @@ def execute(task):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 # CUDAGraph / Dynamo pools may keep multi-GiB CUDA memory reserved after closing the last session.
-                if active is not None and not active.sessions and torch.cuda.memory_reserved() > 2 * 1024**3:
+                if active is not None and not active.sessions and any(
+                    torch.cuda.memory_reserved(i) > 2 * 1024**3 for i in range(torch.cuda.device_count())
+                ):
                     restart_recommended = True
         return {"restart_recommended": restart_recommended}
     if kind == "shard_limits":

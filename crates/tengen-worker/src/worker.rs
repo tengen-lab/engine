@@ -497,6 +497,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             let sampler = gpu_uuid.clone().map(|uuid|
                 tokio::spawn(crate::telemetry::sample_gpu(metrics.clone(), uuid))
             );
+            let mut pre_task_sessions = driver.live_sessions().await;
             // Older hubs can grant a run they were asked to skip. Return it without downloading again.
             let already_excluded = request.exclude_runs.contains(&lease.run_id);
             let result = if already_excluded {
@@ -609,7 +610,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 TaskEnd::Failed(e) => {
                     driver.discard_staged_resume(&lease.lease_id).await;
                     if *shutdown_rx.borrow() {
-                        shutdown_sessions_to_release = driver.live_sessions().await;
+                        let live = driver.live_sessions().await;
+                        shutdown_sessions_to_release = if live.is_empty() {
+                            std::mem::take(&mut pre_task_sessions)
+                        } else {
+                            live
+                        };
                     }
                     if *force_abort_rx.borrow() {
                         return Err(e);
