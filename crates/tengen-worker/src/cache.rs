@@ -55,16 +55,27 @@ pub async fn sha256_file(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-pub(crate) fn cache_blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
+pub(crate) fn cache_blob_path_for(cache_dir: &Path, sha256: &str, private: bool) -> PathBuf {
     let clean = sha256.trim().to_ascii_lowercase();
     let prefix = clean.get(0..2).unwrap_or("00");
-    cache_dir.join("blobs").join(prefix).join(clean)
+    let root = if private { "private_blobs" } else { "blobs" };
+    cache_dir.join(root).join(prefix).join(clean)
+}
+
+pub(crate) fn cache_blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
+    cache_blob_path_for(cache_dir, sha256, false)
 }
 
 pub(crate) fn cache_lock_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     let clean = sha256.trim().to_ascii_lowercase();
     let prefix = clean.get(0..2).unwrap_or("00");
     cache_dir.join("blobs").join(prefix).join(format!(".{clean}.lock"))
+}
+
+pub(crate) fn proxy_lock_path(cache_dir: &Path, sha256: &str) -> PathBuf {
+    let clean = sha256.trim().to_ascii_lowercase();
+    let prefix = clean.get(0..2).unwrap_or("00");
+    cache_dir.join("blobs").join(prefix).join(format!(".{clean}.proxy.lock"))
 }
 
 async fn try_serve_from_cache(
@@ -157,6 +168,29 @@ pub async fn ensure_downloaded(
     .await
 }
 
+pub async fn ensure_downloaded_private(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    raw_url: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    dest_path: &Path,
+) -> Result<(String, u64)> {
+    ensure_downloaded_inner(
+        client,
+        hub_url,
+        cache_dir,
+        raw_url,
+        expected_sha256,
+        expected_size,
+        dest_path,
+        None,
+        true,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_downloaded_with_p2p(
     client: &Client,
@@ -168,6 +202,32 @@ pub async fn ensure_downloaded_with_p2p(
     dest_path: &Path,
     p2p: Option<&crate::p2p::P2pNode>,
 ) -> Result<(String, u64)> {
+    ensure_downloaded_inner(
+        client,
+        hub_url,
+        cache_dir,
+        raw_url,
+        expected_sha256,
+        expected_size,
+        dest_path,
+        p2p,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_downloaded_inner(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    raw_url: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    dest_path: &Path,
+    p2p: Option<&crate::p2p::P2pNode>,
+    private: bool,
+) -> Result<(String, u64)> {
     let size_limit = expected_size.context("missing artifact size")?;
     let digest = expected_sha256.context("missing artifact SHA-256")?;
     anyhow::ensure!(
@@ -177,7 +237,7 @@ pub async fn ensure_downloaded_with_p2p(
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let blob = cache_blob_path(cache_dir, digest);
+    let blob = cache_blob_path_for(cache_dir, digest, private);
     if let Some(hit) = try_serve_from_cache(&blob, digest, size_limit, dest_path).await? {
         return Ok(hit);
     }
@@ -191,31 +251,33 @@ pub async fn ensure_downloaded_with_p2p(
 
     let tmp_path = dest_path.with_added_extension("download.partial");
     let url = resolve_hub_or_signed_url(hub_url, raw_url);
-    if let Some(mirror) = crate::p2p::blob_mirror() {
-        if let Some((got_sha, size)) = crate::p2p::fetch_from_blob_mirror(
-            &mirror,
-            &url,
-            digest,
-            size_limit,
-            &tmp_path,
-        )
-        .await
-        {
-            crate::telemetry::bytes("download_bytes", 0);
-            cache_wire(&tmp_path, &blob).await?;
-            tokio::fs::rename(&tmp_path, dest_path).await?;
-            return Ok((got_sha, size));
-        }
-    }
-    if let Some(peer_node) = p2p {
-        if let Some((got_sha, size)) = peer_node
-            .try_fetch_blob(digest, size_limit, &tmp_path)
+    if !private {
+        if let Some(mirror) = crate::p2p::blob_mirror() {
+            if let Some((got_sha, size)) = crate::p2p::fetch_from_blob_mirror(
+                &mirror,
+                &url,
+                digest,
+                size_limit,
+                &tmp_path,
+            )
             .await
-        {
-            crate::telemetry::bytes("download_bytes", 0);
-            cache_wire(&tmp_path, &blob).await?;
-            tokio::fs::rename(&tmp_path, dest_path).await?;
-            return Ok((got_sha, size));
+            {
+                crate::telemetry::bytes("download_bytes", 0);
+                cache_wire(&tmp_path, &blob).await?;
+                tokio::fs::rename(&tmp_path, dest_path).await?;
+                return Ok((got_sha, size));
+            }
+        }
+        if let Some(peer_node) = p2p {
+            if let Some((got_sha, size)) = peer_node
+                .try_fetch_blob(digest, size_limit, &tmp_path)
+                .await
+            {
+                crate::telemetry::bytes("download_bytes", 0);
+                cache_wire(&tmp_path, &blob).await?;
+                tokio::fs::rename(&tmp_path, dest_path).await?;
+                return Ok((got_sha, size));
+            }
         }
     }
 
@@ -332,7 +394,7 @@ pub async fn upload_actor_model(
     if let Some(hint) = delta_base {
         let base_blob = cache_blob_path(cache_dir, &hint.sha256);
         if base_blob.is_file() {
-            match crate::artifacts::pack_model_delta(local_path, &base_blob).await {
+            match crate::artifacts::pack_model_delta(local_path, &base_blob, &hint.sha256).await {
                 Ok(Some(delta_wire)) => {
                     let delta_size = tokio::fs::metadata(&delta_wire).await.map(|m| m.len()).unwrap_or(u64::MAX);
                     if delta_size.saturating_mul(10) < hint.size_bytes.saturating_mul(9) {
@@ -445,7 +507,8 @@ pub async fn upload_wire_with_delta(
     };
     connection::retry(|| upload_once(client, hub_url, api_token, &grant_url, &req, local_path))
         .await?;
-    let blob = cache_blob_path(cache_dir, &req.sha256);
+    let is_private = matches!(kind, ArtifactKind::Resume | ArtifactKind::ReplayChunk);
+    let blob = cache_blob_path_for(cache_dir, &req.sha256, is_private);
     if let Err(error) = cache_wire(local_path, &blob).await {
         tracing::warn!(%error, "Uploaded artifact could not be cached");
     }
@@ -501,24 +564,26 @@ async fn upload_once(
 /// Delete the oldest cached files until at most `max_bytes` remain.
 pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> std::io::Result<()> {
     let mut blobs = Vec::new();
-    let root = cache_dir.join("blobs");
-    if !root.is_dir() {
-        return Ok(());
-    }
-    for prefix in std::fs::read_dir(root)? {
-        for entry in std::fs::read_dir(prefix?.path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
-                continue;
+    for subdir in ["blobs", "private_blobs"] {
+        let root = cache_dir.join(subdir);
+        if !root.is_dir() {
+            continue;
+        }
+        for prefix in std::fs::read_dir(root)? {
+            for entry in std::fs::read_dir(prefix?.path())? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') {
+                    continue;
+                }
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                blobs.push((meta.modified()?, meta.len(), entry.path()));
             }
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            blobs.push((meta.modified()?, meta.len(), entry.path()));
         }
     }
     blobs.sort_by(|a, b| b.0.cmp(&a.0));

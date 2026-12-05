@@ -271,6 +271,8 @@ pub enum TaskPayload {
         resume_download: Option<ArtifactDownload>,
         #[serde(default)]
         resume_replay_chunks: Vec<ArtifactDownload>,
+        #[serde(default)]
+        chunked_resume: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delta_base: Option<DeltaBaseHint>,
         upload_resume: bool,

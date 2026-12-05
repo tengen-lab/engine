@@ -162,9 +162,10 @@ impl P2pNode {
             .filter_map(|s| normalize_peer_addr(s))
             .collect();
 
-        // Critical: LAN / Tailscale peers must bypass any system HTTP proxy.
+        // Critical: LAN / Tailscale peers must bypass any system HTTP proxy and never follow redirects.
         let peer_client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(PEER_PROBE_TIMEOUT)
             .build()
             .ok()?;
@@ -298,12 +299,13 @@ impl P2pNode {
         }
 
         let mut peers = self.candidate_peers();
+        // Prefer configured static / Hub same-account peers before unauthenticated UDP discovery.
         if self.udp_discovery_port > 0 {
             if let Some(udp_hit) = self.udp_probe_blob(&sha).await {
                 if !self.is_self_addr(&udp_hit) {
                     self.remember_discovered(udp_hit.clone());
                     if !peers.contains(&udp_hit) {
-                        peers.insert(0, udp_hit);
+                        peers.push(udp_hit);
                     }
                 }
             }
@@ -424,8 +426,12 @@ impl Drop for P2pNode {
 
 const MAX_PROXY_BODY_BYTES: usize = 8192;
 const MAX_PROXY_BLOB_BYTES: u64 = 4 << 30;
+const MAX_PROXY_CONNECTIONS: usize = 64;
+const MAX_PROXY_UPSTREAM_FETCHES: usize = 8;
 const MIRROR_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MIRROR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+const MIN_LAN_BYTES_PER_SEC: u64 = 256 * 1024;
+const MIN_UPSTREAM_BYTES_PER_SEC: u64 = 128 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CacheProxyOptions {
@@ -451,6 +457,7 @@ pub async fn fetch_from_blob_mirror(
     }
     let client = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(MIRROR_CONNECT_TIMEOUT)
         .build()
         .ok()?;
@@ -459,6 +466,11 @@ pub async fn fetch_from_blob_mirror(
         "url": origin_url,
         "size_bytes": expected_size,
     });
+    let total_budget = Duration::from_secs(
+        (expected_size / MIN_LAN_BYTES_PER_SEC)
+            .saturating_add(15)
+            .max(30),
+    );
     let resp = tokio::time::timeout(
         MIRROR_RESPONSE_TIMEOUT,
         client.post(&url).json(&body).send(),
@@ -470,15 +482,25 @@ pub async fn fetch_from_blob_mirror(
         tracing::debug!(mirror = %mirror_base, status = %resp.status(), "LAN blob mirror returned non-200; falling back");
         return None;
     }
-    match stream_verified_response(resp, tmp_path, &sha, expected_size, Duration::from_secs(30)).await {
-        Ok((got_sha, size)) => {
+    match tokio::time::timeout(
+        total_budget,
+        stream_verified_response(resp, tmp_path, &sha, expected_size, Duration::from_secs(30)),
+    )
+    .await
+    {
+        Ok(Ok((got_sha, size))) => {
             crate::telemetry::bytes("p2p_hit_bytes", size);
             tracing::info!(mirror = %mirror_base, sha256 = %&sha[..12], size_bytes = size, "Fetched artifact from LAN blob mirror");
             Some((got_sha, size))
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let _ = tokio::fs::remove_file(tmp_path).await;
             tracing::debug!(mirror = %mirror_base, error = %e, "LAN blob mirror transfer failed; falling back");
+            None
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_file(tmp_path).await;
+            tracing::debug!(mirror = %mirror_base, "LAN blob mirror transfer exceeded overall deadline; falling back");
             None
         }
     }
@@ -539,7 +561,7 @@ fn validate_proxy_origin_url(raw_url: &str, allow_hosts: &[String]) -> anyhow::R
         let host_ok = if let Some(suffix) = pattern.strip_prefix("*.") {
             host == suffix || host.ends_with(&format!(".{suffix}"))
         } else {
-            host == pattern || host.ends_with(&format!(".{pattern}"))
+            host == pattern
         };
         (host_ok, allow_http)
     };
@@ -596,10 +618,12 @@ fn spawn_cache_proxy_on_listener(
     allow_hosts: Vec<String>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let upstream = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
         .build()?;
     let allow = Arc::new(allow_hosts);
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
+    let upstream_sem = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_UPSTREAM_FETCHES));
     let prune_dir = cache_dir.clone();
     let pruner = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));
@@ -616,11 +640,17 @@ fn spawn_cache_proxy_on_listener(
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
+            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let cache = cache_dir.clone();
             let client = upstream.clone();
             let allow_c = allow.clone();
+            let up_sem = upstream_sem.clone();
             tokio::spawn(async move {
-                let _ = handle_cache_proxy_conn(stream, &cache, &client, &allow_c).await;
+                let _permit = permit;
+                let _ = handle_cache_proxy_conn(stream, &cache, &client, &allow_c, &up_sem).await;
             });
         }
     });
@@ -642,6 +672,7 @@ async fn handle_cache_proxy_conn(
     cache_dir: &Path,
     upstream: &Client,
     allow_hosts: &[String],
+    upstream_sem: &Arc<tokio::sync::Semaphore>,
 ) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader.take((MAX_HTTP_REQ_BYTES + MAX_PROXY_BODY_BYTES) as u64));
@@ -725,29 +756,44 @@ async fn handle_cache_proxy_conn(
         let sha_lc = sha.to_ascii_lowercase();
         let fp = blob_path(cache_dir, &sha_lc);
         if !fp.is_file() {
-            let _lock = crate::cache::acquire_download_lock(crate::cache::cache_lock_path(cache_dir, &sha_lc)).await?;
+            // Separate proxy lock avoids deadlocking when a worker and cache-proxy share cache_dir on one host.
+            let _lock = crate::cache::acquire_download_lock(crate::cache::proxy_lock_path(cache_dir, &sha_lc)).await?;
             if !fp.is_file() {
-                if let Some(parent) = fp.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                let tmp = fp.with_added_extension("proxy.partial");
-                let fetch_res = async {
-                    let resp = upstream.get(origin_url).send().await?;
-                    if !resp.status().is_success() {
-                        anyhow::bail!("upstream HTTP {}", resp.status());
+                let _up_permit = upstream_sem.acquire().await?;
+                if !fp.is_file() {
+                    if let Some(parent) = fp.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
                     }
-                    stream_verified_response(resp, &tmp, &sha_lc, size_bytes, Duration::from_secs(60)).await
-                }
-                .await;
-                match fetch_res {
-                    Ok(_) => {
-                        if tokio::fs::rename(&tmp, &fp).await.is_err() {
-                            let _ = tokio::fs::remove_file(&tmp).await;
+                    let tmp = fp.with_added_extension("proxy.partial");
+                    let upstream_budget = Duration::from_secs(
+                        (size_bytes / MIN_UPSTREAM_BYTES_PER_SEC)
+                            .saturating_add(60)
+                            .max(60),
+                    );
+                    let fetch_res = tokio::time::timeout(upstream_budget, async {
+                        let resp = upstream.get(origin_url).send().await?;
+                        if !resp.status().is_success() {
+                            anyhow::bail!("upstream HTTP {}", resp.status());
                         }
-                    }
-                    Err(e) => {
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                        return write_http_status(&mut writer, "502 Bad Gateway", &e.to_string()).await;
+                        stream_verified_response(resp, &tmp, &sha_lc, size_bytes, Duration::from_secs(60)).await
+                    })
+                    .await;
+                    match fetch_res {
+                        Ok(Ok(_)) => {
+                            if tokio::fs::rename(&tmp, &fp).await.is_err() {
+                                let _ = tokio::fs::remove_file(&tmp).await;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            tracing::warn!(sha256 = %&sha_lc[..12], error = %e, "cache-proxy upstream fetch failed");
+                            return write_http_status(&mut writer, "502 Bad Gateway", "upstream fetch failed").await;
+                        }
+                        Err(_) => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            tracing::warn!(sha256 = %&sha_lc[..12], "cache-proxy upstream fetch timed out");
+                            return write_http_status(&mut writer, "504 Gateway Timeout", "upstream fetch timed out").await;
+                        }
                     }
                 }
             }
@@ -784,7 +830,16 @@ async fn download_from_peer(
     if !resp.status().is_success() {
         anyhow::bail!("peer returned HTTP {}", resp.status());
     }
-    stream_verified_response(resp, tmp_path, expected_sha256, expected_size, PEER_STALL_TIMEOUT).await
+    let total_budget = Duration::from_secs(
+        (expected_size / MIN_LAN_BYTES_PER_SEC)
+            .saturating_add(15)
+            .max(30),
+    );
+    tokio::time::timeout(
+        total_budget,
+        stream_verified_response(resp, tmp_path, expected_sha256, expected_size, PEER_STALL_TIMEOUT),
+    )
+    .await?
 }
 
 async fn serve_http_blobs(listener: TcpListener, cache_dir: PathBuf) {

@@ -104,19 +104,19 @@ class IncrementalReplayChunksTest(unittest.TestCase):
             c0_path = chunks_dir / f"{m1['chunks'][0]['id']}.rc"
             c0_mtime = os.stat(c0_path).st_mtime_ns
 
-            # Save 2: add 40 rows (total=85 < maxlen=100). Previous 2 chunks must be reused untouched, only [45,85) split/added.
+            # Save 2: add 40 rows (total=85 < maxlen=100). Full chunk [0,30) is reused untouched;
+            # unsealed tail [30,45) coalesces with new rows into full [30,60) + rolling tail [60,85).
             _populate_batch(buf, rng, 40, 45)
             m2 = buf.export_incremental_chunks(chunks_dir, max_chunk_rows=30)
             self.assertEqual(
                 [(c["start_row"], c["end_row"]) for c in m2["chunks"]],
-                [(0, 30), (30, 45), (45, 75), (75, 85)],
+                [(0, 30), (30, 60), (60, 85)],
             )
             self.assertEqual(m2["chunks"][0]["id"], m1["chunks"][0]["id"])
-            self.assertEqual(m2["chunks"][1]["id"], m1["chunks"][1]["id"])
             self.assertEqual(os.stat(c0_path).st_mtime_ns, c0_mtime, "existing immutable chunk must not be rewritten")
 
             # Save 3: add 55 rows (total=140 > maxlen=100, live window is [40, 140), cursor=40).
-            # Chunk [0,30) is completely evicted; chunk [30,45) partially overlaps [40,45) and is retained WITHOUT rewriting!
+            # Chunk [0,30) is completely evicted; full chunk [30,60) partially overlaps [40,60) and is retained WITHOUT rewriting!
             _populate_batch(buf, rng, 55, 85)
             m3 = buf.export_incremental_chunks(chunks_dir, max_chunk_rows=30)
             self.assertEqual(m3["size"], 100)
@@ -124,9 +124,9 @@ class IncrementalReplayChunksTest(unittest.TestCase):
             self.assertEqual(m3["total_rows_added"], 140)
             self.assertEqual(
                 [(c["start_row"], c["end_row"]) for c in m3["chunks"]],
-                [(30, 45), (45, 75), (75, 85), (85, 115), (115, 140)],
+                [(30, 60), (60, 90), (90, 120), (120, 140)],
             )
-            self.assertEqual(m3["chunks"][0]["id"], m1["chunks"][1]["id"])
+            self.assertEqual(m3["chunks"][0]["id"], m2["chunks"][1]["id"])
 
             # Restore from chunked manifest and verify 100% bit-exact parity with monolithic state_dict restore.
             chunk_paths = {c["id"]: chunks_dir / f"{c['id']}.rc" for c in m3["chunks"]}
@@ -157,14 +157,15 @@ class IncrementalReplayChunksTest(unittest.TestCase):
                 else:
                     self.assertEqual(s1[k], s2[k])
 
-            # Next incremental save after cold-start restore must reuse all 5 loaded chunks and only append [140,160).
+            # Next incremental save after cold-start restore must reuse full chunks [60,90) and [90,120),
+            # coalesce tail [120,140)+[140,160) into full [120,150) + rolling tail [150,160).
             _populate_batch(restored_chunked, rng, 20, 140)
             m4 = restored_chunked.export_incremental_chunks(chunks_dir, max_chunk_rows=30)
             self.assertEqual(
                 [(c["start_row"], c["end_row"]) for c in m4["chunks"]],
-                [(45, 75), (75, 85), (85, 115), (115, 140), (140, 160)],
+                [(60, 90), (90, 120), (120, 150), (150, 160)],
             )
-            self.assertEqual([c["id"] for c in m4["chunks"][:4]], [c["id"] for c in m3["chunks"][1:]])
+            self.assertEqual([c["id"] for c in m4["chunks"][:2]], [c["id"] for c in m3["chunks"][1:3]])
 
     def test_chunked_restore_supports_allow_resize_grow_and_shrink(self) -> None:
         rng = np.random.default_rng(999)
@@ -210,6 +211,33 @@ class IncrementalReplayChunksTest(unittest.TestCase):
             torch.save(mono_sd, p_mono)
             torch.save(manifest, p_chunk)
             self.assertLess(p_chunk.stat().st_size, p_mono.stat().st_size)
+
+    def test_many_small_saves_coalesce_tail_and_never_exceed_chunk_cap(self) -> None:
+        rng = np.random.default_rng(777)
+        with tempfile.TemporaryDirectory() as td:
+            chunks_dir = Path(td) / "chunks"
+            buf = RootReplayBuffer(
+                maxlen=200,
+                n_cells=12,
+                n_actions=13,
+                store_opp_pi=False,
+                store_intra=False,
+                window_enabled=False,
+            )
+            manifest = None
+            for step_idx in range(80):
+                _populate_batch(buf, rng, 7, step_idx * 7)
+                manifest = buf.export_incremental_chunks(chunks_dir, max_chunk_rows=50)
+                # ceil(200 / 50) + 1 = 5 max chunks forever, regardless of how many small saves occur.
+                self.assertLessEqual(len(manifest["chunks"]), 5)
+
+            assert manifest is not None
+            chunk_paths = {c["id"]: chunks_dir / f"{c['id']}.rc" for c in manifest["chunks"]}
+            restored = RootReplayBuffer(
+                maxlen=200, n_cells=12, n_actions=13, store_opp_pi=False, store_intra=False, window_enabled=False
+            )
+            restored.load_state_dict(manifest, chunk_paths=chunk_paths)
+            _assert_buffers_bit_exact(self, buf, restored)
 
 
 if __name__ == "__main__":

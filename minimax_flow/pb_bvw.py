@@ -3487,7 +3487,12 @@ class RootReplayBuffer:
         chunks_dir = Path(chunks_dir)
         chunks_dir.mkdir(parents=True, exist_ok=True)
 
-        kept = [dict(c) for c in self._sealed_chunks if int(c["end_row"]) > live_start]
+        step = max(1, int(max_chunk_rows))
+        kept = [
+            dict(c)
+            for c in self._sealed_chunks
+            if int(c["end_row"]) > live_start and (int(c["end_row"]) - int(c["start_row"])) == step
+        ]
         contiguous = bool(kept)
         if contiguous:
             if int(kept[0]["start_row"]) > live_start or int(kept[-1]["end_row"]) > live_end:
@@ -3502,10 +3507,12 @@ class RootReplayBuffer:
 
         covered_end = int(kept[-1]["end_row"]) if kept else live_start
         base = 0 if n < m else cur
-        step = max(1, int(max_chunk_rows))
+        sealed = list(kept)
+        manifest_chunks = list(kept)
 
         while covered_end < live_end:
             chunk_end = min(live_end, covered_end + step)
+            is_full = (chunk_end - covered_end) == step
             o0 = covered_end - live_start
             o1 = chunk_end - live_start
             idxs = (base + np.arange(o0, o1, dtype=np.int64)) % m
@@ -3539,17 +3546,20 @@ class RootReplayBuffer:
                     except OSError:
                         pass
                     raise
-            kept.append({"id": chunk_id, "start_row": int(covered_end), "end_row": int(chunk_end)})
+            entry = {"id": chunk_id, "start_row": int(covered_end), "end_row": int(chunk_end)}
+            manifest_chunks.append(entry)
+            if is_full:
+                sealed.append(entry)
             covered_end = chunk_end
 
-        self._sealed_chunks = kept
+        self._sealed_chunks = sealed
         return {
             "format": "chunked_v1",
             "size": n,
             "cursor": cur,
             "maxlen": m,
             "total_rows_added": live_end,
-            "chunks": [dict(c) for c in kept],
+            "chunks": [dict(c) for c in manifest_chunks],
         }
 
     def load_state_dict(

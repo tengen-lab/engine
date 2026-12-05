@@ -403,13 +403,18 @@ async fn run_upload_worker(inner: Arc<UploaderInner>, generation: u64) {
                         .collect();
                     // Only prune previously committed chunks for this run that are no longer referenced,
                     // so a freshly written chunk for a newer round can never be deleted by an older save.
-                    let mut obsolete = Vec::new();
-                    for (r, _ep, cid) in st.committed_chunks.keys() {
+                    let mut obsolete_keys = Vec::new();
+                    let mut obsolete_paths = Vec::new();
+                    for key_entry @ (r, _ep, cid) in st.committed_chunks.keys() {
                         if r == &job.run_id && !keep_all.contains(cid) {
-                            obsolete.push(dir.join(format!("{cid}.rc")));
+                            obsolete_keys.push(key_entry.clone());
+                            obsolete_paths.push(dir.join(format!("{cid}.rc")));
                         }
                     }
-                    obsolete
+                    for k in obsolete_keys {
+                        st.committed_chunks.remove(&k);
+                    }
+                    obsolete_paths
                 } else {
                     Vec::new()
                 }
@@ -475,42 +480,6 @@ async fn execute_resume_upload(
     inner: &Arc<UploaderInner>,
     job: &ResumeUploadJob,
 ) -> Result<Vec<(String, String)>> {
-    let mut chunk_wire_shas = Vec::with_capacity(job.replay_chunk_ids.len());
-    let mut chunk_pairs = Vec::with_capacity(job.replay_chunk_ids.len());
-    for chunk_id in &job.replay_chunk_ids {
-        let existing = {
-            let st = inner.state.lock().unwrap();
-            st.committed_chunks
-                .get(&(job.run_id.clone(), job.epoch, chunk_id.clone()))
-                .cloned()
-        };
-        let wire_sha = if let Some(sha) = existing {
-            sha
-        } else {
-            let chunks_dir = job
-                .replay_chunks_dir
-                .as_ref()
-                .ok_or_else(|| anyhow!("Missing replay_chunks_dir for uncommitted chunk {chunk_id}"))?;
-            let raw_chunk = chunks_dir.join(format!("{chunk_id}.rc"));
-            let wire_chunk = crate::artifacts::pack(&raw_chunk, ArtifactKind::ReplayChunk).await?;
-            let upload_res = crate::cache::upload_wire(
-                &job.client,
-                &job.hub_url,
-                &job.api_token,
-                &job.cache_dir,
-                &job.node_id,
-                &job.lease_id,
-                ArtifactKind::ReplayChunk,
-                &wire_chunk,
-            )
-            .await;
-            remove_file_quiet(&wire_chunk).await;
-            upload_res?
-        };
-        chunk_wire_shas.push(wire_sha.clone());
-        chunk_pairs.push((chunk_id.clone(), wire_sha));
-    }
-
     let wire_path = crate::artifacts::pack(&job.staged_path, ArtifactKind::Resume).await?;
     // Release the uncompressed checkpoint early while uploading the compressed stream.
     remove_file_quiet(&job.staged_path).await;
@@ -525,16 +494,78 @@ async fn execute_resume_upload(
         &wire_path,
     )
     .await?;
-    commit_resume(
-        &job.client,
-        &job.hub_url,
-        &job.api_token,
-        &job.lease_id,
-        &job.node_id,
-        chunk_wire_shas,
-    )
-    .await?;
-    Ok(chunk_pairs)
+    remove_file_quiet(&wire_path).await;
+
+    for attempt in 0..2usize {
+        let mut chunk_wire_shas = Vec::with_capacity(job.replay_chunk_ids.len());
+        let mut chunk_pairs = Vec::with_capacity(job.replay_chunk_ids.len());
+        for chunk_id in &job.replay_chunk_ids {
+            let existing = if attempt == 0 {
+                let st = inner.state.lock().unwrap();
+                st.committed_chunks
+                    .get(&(job.run_id.clone(), job.epoch, chunk_id.clone()))
+                    .cloned()
+            } else {
+                None
+            };
+            let wire_sha = if let Some(sha) = existing {
+                sha
+            } else {
+                let chunks_dir = job
+                    .replay_chunks_dir
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Missing replay_chunks_dir for uncommitted chunk {chunk_id}"))?;
+                let raw_chunk = chunks_dir.join(format!("{chunk_id}.rc"));
+                let wire_chunk = crate::artifacts::pack(&raw_chunk, ArtifactKind::ReplayChunk).await?;
+                let upload_res = crate::cache::upload_wire(
+                    &job.client,
+                    &job.hub_url,
+                    &job.api_token,
+                    &job.cache_dir,
+                    &job.node_id,
+                    &job.lease_id,
+                    ArtifactKind::ReplayChunk,
+                    &wire_chunk,
+                )
+                .await;
+                remove_file_quiet(&wire_chunk).await;
+                upload_res?
+            };
+            chunk_wire_shas.push(wire_sha.clone());
+            chunk_pairs.push((chunk_id.clone(), wire_sha));
+        }
+
+        match commit_resume(
+            &job.client,
+            &job.hub_url,
+            &job.api_token,
+            &job.lease_id,
+            &job.node_id,
+            chunk_wire_shas,
+        )
+        .await
+        {
+            Ok(()) => return Ok(chunk_pairs),
+            Err(err)
+                if attempt == 0
+                    && !job.replay_chunk_ids.is_empty()
+                    && (err.to_string().contains("missing_artifact")
+                        || err.to_string().contains("invalid_replay_chunks")) =>
+            {
+                tracing::warn!(
+                    run_id = %job.run_id,
+                    epoch = job.epoch,
+                    error = %err,
+                    "Hub rejected cached replay_chunks on commit; invalidating local cache and re-uploading chunks"
+                );
+                let mut st = inner.state.lock().unwrap();
+                st.committed_chunks
+                    .retain(|(r, ep, _), _| !(r == &job.run_id && *ep == job.epoch));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
 }
 
 async fn commit_resume(

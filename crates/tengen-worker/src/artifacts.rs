@@ -6,7 +6,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use tengen_protocol::{ArtifactDownload, ArtifactKind};
 
-use crate::cache::ensure_downloaded;
+use crate::cache::{ensure_downloaded, ensure_downloaded_private};
 
 pub const MODEL_LIMIT: u64 = 2 << 30;
 pub const SHARD_WIRE_LIMIT: u64 = 256 << 20;
@@ -183,14 +183,51 @@ fn shuffle_block(src: &[u8], dst: &mut [u8], decode: bool) {
     }
 }
 
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_hex(mut self) -> Result<String> {
+        let mut sink = [0u8; 8192];
+        while self.read(&mut sink)? > 0 {}
+        Ok(hex::encode(self.hasher.finalize()))
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 /// Encode a lossless anchor-relative model delta:
 /// `zstd( "TGDELTA1" || raw_len_le64 || block_shuffle_2B(raw XOR base_raw) || raw_sha256_32B )`.
-/// Returns `Ok(false)` if `base_wire` does not have the exact same raw length as `raw_src`.
-pub fn compress_model_delta(raw_src: &Path, base_wire: &Path, dst: &Path) -> Result<bool> {
+/// Verifies `base_wire`'s actual compressed SHA-256 against `expected_base_wire_sha256` on the fly
+/// so a damaged local cache file can never produce an undecodable delta.
+/// Returns `Ok(false)` if `base_wire` length differs or fails SHA-256 verification.
+pub fn compress_model_delta(
+    raw_src: &Path,
+    base_wire: &Path,
+    expected_base_wire_sha256: &str,
+    dst: &Path,
+) -> Result<bool> {
     let start = std::time::Instant::now();
     let raw_len = File::open(raw_src)?.metadata()?.len();
     let mut raw_reader = BufReader::new(File::open(raw_src)?);
-    let mut base_decoder = zstd::Decoder::new(File::open(base_wire)?)?;
+    let mut base_decoder = zstd::Decoder::new(HashingReader::new(File::open(base_wire)?))?;
     base_decoder.window_log_max(27)?;
 
     let level = compression_level(ArtifactKind::ActorModel);
@@ -228,11 +265,22 @@ pub fn compress_model_delta(raw_src: &Path, base_wire: &Path, dst: &Path) -> Res
         remaining -= want as u64;
     }
 
-    // Ensure neither base nor raw has trailing bytes past raw_len.
+    // Ensure neither base nor raw has trailing bytes past raw_len, and verify the local anchor's wire SHA-256.
     let mut extra = [0u8; 1];
     if read_block(&mut base_decoder, &mut extra, false)? != 0
         || read_block(&mut raw_reader, &mut extra, false)? != 0
     {
+        drop(encoder);
+        let _ = std::fs::remove_file(dst);
+        return Ok(false);
+    }
+    let got_base_sha = base_decoder.finish().into_inner().finish_hex()?;
+    if !got_base_sha.eq_ignore_ascii_case(expected_base_wire_sha256) {
+        tracing::warn!(
+            expected = expected_base_wire_sha256,
+            got = %got_base_sha,
+            "Local delta anchor failed wire SHA-256 verification; falling back to full model upload"
+        );
         drop(encoder);
         let _ = std::fs::remove_file(dst);
         return Ok(false);
@@ -250,14 +298,21 @@ pub fn compress_model_delta(raw_src: &Path, base_wire: &Path, dst: &Path) -> Res
     Ok(true)
 }
 
-pub async fn pack_model_delta(raw_src: &Path, base_wire: &Path) -> Result<Option<PathBuf>> {
+pub async fn pack_model_delta(
+    raw_src: &Path,
+    base_wire: &Path,
+    expected_base_wire_sha256: &str,
+) -> Result<Option<PathBuf>> {
     let _clock = crate::telemetry::timer("compress");
     let source = raw_src.to_path_buf();
     let base = base_wire.to_path_buf();
+    let expected_sha = expected_base_wire_sha256.to_owned();
     let path = raw_src.with_added_extension("delta.zst");
     let dest = path.clone();
-    let ok = tokio::task::spawn_blocking(move || compress_model_delta(&source, &base, &dest))
-        .await??;
+    let ok = tokio::task::spawn_blocking(move || {
+        compress_model_delta(&source, &base, &expected_sha, &dest)
+    })
+    .await??;
     Ok(ok.then_some(path))
 }
 
@@ -433,7 +488,7 @@ pub async fn download_resume(
         return Ok(None);
     };
     let wire = raw.with_added_extension("zst");
-    ensure_downloaded(
+    ensure_downloaded_private(
         client,
         hub,
         cache,
@@ -455,7 +510,7 @@ pub async fn download_replay_chunk(
     raw: &Path,
 ) -> Result<(String, PathBuf)> {
     let wire = raw.with_added_extension("zst");
-    let (sha, n) = ensure_downloaded(
+    let (sha, n) = ensure_downloaded_private(
         client,
         hub,
         cache,
@@ -572,7 +627,15 @@ mod tests {
         compress(&base_raw, &base_wire, ArtifactKind::ActorModel).unwrap();
         compress(&next_raw, &next_full_wire, ArtifactKind::ActorModel).unwrap();
 
-        let delta_wire = pack_model_delta(&next_raw, &base_wire)
+        let base_wire_sha = hex::encode(Sha256::digest(std::fs::read(&base_wire).unwrap()));
+        // Mismatched expected base wire SHA must refuse delta encoding cleanly and leave no output file.
+        assert!(
+            pack_model_delta(&next_raw, &base_wire, &"00".repeat(32))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let delta_wire = pack_model_delta(&next_raw, &base_wire, &base_wire_sha)
             .await
             .unwrap()
             .expect("delta should encode");

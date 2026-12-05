@@ -883,7 +883,7 @@ impl RuntimeDriver for NetworkDriver {
             *target_evals,
             progress.subscribe(),
             cache_dir.to_path_buf(),
-            work_dir.to_path_buf(),
+            lease_dir.clone(),
         );
 
         let shard_out = output_dir.join("shard.npz");
@@ -1062,6 +1062,7 @@ impl RuntimeDriver for NetworkDriver {
             verify_models,
             resume_download,
             resume_replay_chunks,
+            chunked_resume,
             delta_base,
             upload_resume, session_id,
             config_overrides, ..
@@ -1129,8 +1130,14 @@ impl RuntimeDriver for NetworkDriver {
             }));
         }
         let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
-        let replay_chunks_dir = work_dir.join("replay_chunks").join(&run.id);
-        tokio::fs::create_dir_all(&replay_chunks_dir).await?;
+        let use_chunked_resume = *chunked_resume || !resume_replay_chunks.is_empty();
+        let replay_chunks_dir = if use_chunked_resume {
+            let dir = work_dir.join("replay_chunks").join(&run.id);
+            tokio::fs::create_dir_all(&dir).await?;
+            Some(dir)
+        } else {
+            None
+        };
         let downloaded_replay_chunks: Vec<Value> = if resume_replay_chunks.is_empty() {
             Vec::new()
         } else {
@@ -1237,15 +1244,18 @@ impl RuntimeDriver for NetworkDriver {
         if *upload_resume {
             let staged_path =
                 stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
-            let replay_chunk_ids: Vec<String> = res
-                .get("resume_replay_chunk_ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let replay_chunk_ids: Vec<String> = if use_chunked_resume {
+                res.get("resume_replay_chunk_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             self.resume_uploader
                 .stage(ResumeUploadJob {
                     lease_id: lease.lease_id.clone(),
@@ -1253,11 +1263,9 @@ impl RuntimeDriver for NetworkDriver {
                     epoch: run.epoch,
                     target_round: *target_round,
                     staged_path,
-                    replay_chunks_dir: if replay_chunk_ids.is_empty() {
-                        None
-                    } else {
-                        Some(replay_chunks_dir)
-                    },
+                    replay_chunks_dir: replay_chunks_dir
+                        .clone()
+                        .filter(|_| !replay_chunk_ids.is_empty()),
                     replay_chunk_ids,
                     client: client.clone(),
                     hub_url: hub_url.to_owned(),
@@ -1397,7 +1405,7 @@ impl RuntimeDriver for RustRolloutDriver {
             *target_evals,
             progress.subscribe(),
             cache_dir.to_path_buf(),
-            work_dir.to_path_buf(),
+            lease_dir.clone(),
         );
 
         let compute = crate::telemetry::timer("run");
