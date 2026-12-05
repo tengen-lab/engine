@@ -36,9 +36,12 @@ PACKAGE_ROOTS = ("minimax_flow", "small_exact", "scripts", "pgrm_core", "release
 EXT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust_core/", "crates/tengen-games/")
 RUST_INPUTS = ("Cargo.toml", "Cargo.lock", "rust_core/", "crates/")
 NOT_GLOBAL = re.compile(
-    r"(\.py$|\.rs$|\.md$|^docs/|^crates/|^rust_core/|^\.github/|^LICENSE$|^scripts/test_durations\.json$)"
+    r"(\.py$|\.rs$|\.md$|^docs/|^crates/|^rust_core/|^release/|^\.github/|^LICENSE$|^scripts/test_durations\.json$)"
 )
-EXTRA_GLOBAL = (".github/workflows/test.yml", ".github/actions/")
+EXTRA_GLOBAL = (".github/workflows/test.yml", ".github/actions/", "release/locks/cpu.txt")
+# Release packaging files (install script template, sources, runtime wrappers) are read only
+# by the release tests and compiled into the Rust client.
+RELEASE_INPUTS = "release/"
 WORKER_ROOTS = ("scripts.run_hub_task", "scripts.hub_verify_eval", "scripts.hub_import", "scripts.check_gpu_runtime")
 
 
@@ -160,8 +163,10 @@ def units():
     ext = [p for p in files if p.startswith(EXT_INPUTS) or p in EXT_INPUTS]
     base = digest(glob + ext)
     result = {}
+    release = [p for p in files if p.startswith(RELEASE_INPUTS) and not p.endswith(".py")]
     for mod in test_modules(files):
-        result["py:" + mod] = hashlib.sha256(f"{SCHEMA}\0{base}\0{digest(graph.closure([mod]))}".encode()).hexdigest()
+        own = graph.closure([mod]) | (set(release) if mod.startswith("release.") else set())
+        result["py:" + mod] = hashlib.sha256(f"{SCHEMA}\0{base}\0{digest(own)}".encode()).hexdigest()
     rust = [p for p in files if p.startswith(RUST_INPUTS) or p in RUST_INPUTS]
     referenced = set(WORKER_ROOTS)
     for p in rust:
@@ -169,7 +174,7 @@ def units():
             referenced |= graph.strings((ROOT / p).read_text(encoding="utf-8", errors="replace"))
     referenced |= {graph.by_path[p] for p in rust if p in graph.by_path}
     rust_py = graph.closure(referenced)
-    result["rust"] = hashlib.sha256(f"{SCHEMA}\0{digest(glob + rust)}\0{digest(rust_py)}".encode()).hexdigest()
+    result["rust"] = hashlib.sha256(f"{SCHEMA}\0{digest(glob + rust + release)}\0{digest(rust_py)}".encode()).hexdigest()
     return result
 
 
