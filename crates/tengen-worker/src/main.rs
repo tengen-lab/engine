@@ -204,6 +204,15 @@ enum Commands {
         /// Run one task if immediately available, else exit 0 right away
         #[arg(long)]
         once_if_available: bool,
+        /// Disable filling idle wait windows with public engine ladder games
+        #[arg(long, env = "TENGEN_NO_IDLE_LADDER", default_value_t = false)]
+        no_idle_ladder: bool,
+        /// CPU external-engine worker count for idle public ladder fill
+        #[arg(long)]
+        idle_ladder_workers: Option<usize>,
+        /// Concurrent neural-network games for idle public ladder fill (0 disables NN ladder play)
+        #[arg(long, default_value_t = 2)]
+        idle_ladder_gpu_workers: usize,
     },
     /// Run a standalone LAN pull-through blob cache proxy (singleflight R2 fetch + SHA-256 verified)
     CacheProxy {
@@ -425,6 +434,9 @@ async fn main() -> Result<()> {
             p2p_advertise,
             once,
             once_if_available,
+            no_idle_ladder,
+            idle_ladder_workers,
+            idle_ladder_gpu_workers,
         } => {
             let parsed_roles = roles
                 .as_deref()
@@ -487,6 +499,9 @@ async fn main() -> Result<()> {
                 },
                 once,
                 once_if_available,
+                no_idle_ladder,
+                idle_ladder_workers,
+                idle_ladder_gpu_workers,
             })
             .await;
             managed::handle_required_update(result, &device, with_engine, installed).await
@@ -603,5 +618,29 @@ mod tests {
             "abc123",
         ])
         .is_err());
+
+        let cli = Cli::try_parse_from([
+            "tengen",
+            "join",
+            "--no-idle-ladder",
+            "--idle-ladder-workers",
+            "3",
+            "--idle-ladder-gpu-workers",
+            "0",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Join {
+                no_idle_ladder,
+                idle_ladder_workers,
+                idle_ladder_gpu_workers,
+                ..
+            } => {
+                assert!(no_idle_ladder);
+                assert_eq!(idle_ladder_workers, Some(3));
+                assert_eq!(idle_ladder_gpu_workers, 0);
+            }
+            _ => panic!("expected Join command"),
+        }
     }
 }

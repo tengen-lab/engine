@@ -150,6 +150,9 @@ pub struct JoinOptions<'a> {
     pub p2p: crate::p2p::P2pOptions,
     pub once: bool,
     pub once_if_available: bool,
+    pub no_idle_ladder: bool,
+    pub idle_ladder_workers: Option<usize>,
+    pub idle_ladder_gpu_workers: usize,
 }
 
 async fn refresh_account_peers(
@@ -373,6 +376,34 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         driver: driver.driver_name().to_owned(),
         live_sessions: vec![],
     };
+    let mut idle_ladder = if !opts.no_idle_ladder
+        && !opts.once
+        && !opts.once_if_available
+        && python
+        && checkout.is_some()
+        && request.roles.contains(&WorkerRole::Evaluator)
+        && request.games.iter().any(|g| g == "xiangqi")
+    {
+        match crate::ladder::IdleLadderRunner::new(crate::ladder::IdleLadderOptions {
+            python_bin: opts.python_bin,
+            engine_dir: checkout.as_deref(),
+            config_path: opts.config_path,
+            cache_dir: &cfg.cache_dir,
+            work_dir: &cfg.work_dir,
+            device,
+            workers: opts.idle_ladder_workers,
+            gpu_workers: opts.idle_ladder_gpu_workers,
+        }) {
+            Ok(runner) => Some(runner),
+            Err(err) => {
+                tracing::warn!(error = %err, "Idle public-ladder fill disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut supplied: Option<TaskLeaseResponse> = None;
     let mut last_wait = None;
     let mut previous_end: Option<Instant> = None;
@@ -380,6 +411,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let loop_result: Result<()> = async {
         loop {
             if *shutdown_rx.borrow() {
+                if let Some(il) = &mut idle_ladder {
+                    il.stop_and_drain(&mut force_abort_rx).await;
+                }
                 if let Some(lease) = supplied.take().and_then(|r| r.lease) {
                     report_fail(
                         &client,
@@ -402,6 +436,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     .iter()
                     .all(|s| driver.is_session_saved(&s.run_id, s.epoch, s.round))
             {
+                if let Some(il) = &mut idle_ladder {
+                    il.stop_and_drain(&mut force_abort_rx).await;
+                }
                 crate::managed::refresh(opts.device, opts.engine_dir.is_some(), false).await?;
             }
             if Instant::now() >= next_probe {
@@ -482,7 +519,23 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     last_wait = Some(reason.to_owned());
                 }
                 if opts.once_if_available {
+                    if let Some(il) = &mut idle_ladder {
+                        il.stop_and_drain(&mut force_abort_rx).await;
+                    }
                     break;
+                }
+                let can_fill_ladder =
+                    matches!(reason, "enough_workers" | "waiting_for_work" | "no_active_runs")
+                        && !driver.has_pending_uploads()
+                        && driver.live_sessions().await.is_empty();
+                if let Some(il) = &mut idle_ladder {
+                    if can_fill_ladder {
+                        if let Err(e) = il.ensure_running() {
+                            tracing::warn!(error = %e, "Failed to start idle public-ladder runner");
+                        }
+                    } else {
+                        il.stop_and_drain(&mut force_abort_rx).await;
+                    }
                 }
                 tokio::select! {
                     _=tokio::time::sleep(connection::idle_wait(response.retry_after_sec))=>{},
@@ -491,6 +544,11 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 continue;
             };
             last_wait = None;
+            if let Some(il) = &mut idle_ladder {
+                if il.stop_and_drain(&mut force_abort_rx).await {
+                    previous_end = Some(Instant::now());
+                }
+            }
             if *shutdown_rx.borrow() {
                 report_fail(
                     &client,
@@ -669,6 +727,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         Ok(())
     }
     .await;
+    if let Some(il) = &mut idle_ladder {
+        il.stop_and_drain(&mut force_abort_rx).await;
+    }
     finish_pending_uploads(
         &driver,
         loop_result.is_err(),
