@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -173,6 +173,10 @@ class PBBVWConfig:
     c_visit: float = 50.0
     c_scale: float = 1.0
     root_buf_cap: int = 0
+    auto_scale_evals_full: bool = False
+    evals_scale_r0_rows: int = 4_000_000
+    evals_scale_gamma: float = 0.20
+    evals_scale_max: int = 257
     pass_token_mode: str = "legacy"
     value_loss_weight: float = 1.0
     ownership_mode: str = "stones"
@@ -304,7 +308,7 @@ _CONTINUAL_OPENING_PRESETS: dict[str, dict[str, Any]] = {
         "random_opening_max_plies": 2,
         "random_opening_box_margin": 0,
         "rgsc_prob": 0.15,
-        "default_buf_cap": 250000,
+        "default_buf_cap": 0,
     },
     "gomoku15_multirule": {
         "balanced_opening_prob": 0.60,
@@ -312,7 +316,7 @@ _CONTINUAL_OPENING_PRESETS: dict[str, dict[str, Any]] = {
         "random_opening_max_plies": 4,
         "random_opening_box_margin": 3,
         "rgsc_prob": 0.15,
-        "default_buf_cap": 500000,
+        "default_buf_cap": 0,
     },
 }
 
@@ -324,6 +328,7 @@ def apply_continual_selfplay_preset(
     lr_decay_rounds: int = 256,
     root_buf_cap: int = 0,
     allow_schedule_migration: bool = False,
+    auto_scale_evals_full: bool = False,
 ) -> PBBVWConfig:
     """Configure `cfg` for open-ended continual self-play without fixed round horizons."""
     op = _CONTINUAL_OPENING_PRESETS.get(
@@ -334,7 +339,7 @@ def apply_continual_selfplay_preset(
             "random_opening_max_plies": 2,
             "random_opening_box_margin": 0,
             "rgsc_prob": 0.15,
-            "default_buf_cap": 250000,
+            "default_buf_cap": 0,
         },
     )
     cfg.lr_schedule = "inv_sqrt"
@@ -355,6 +360,7 @@ def apply_continual_selfplay_preset(
     cfg.root_buf_cap = int(root_buf_cap) if int(root_buf_cap) > 0 else int(op["default_buf_cap"])
     cfg.allow_buf_resize = True
     cfg.allow_schedule_migration = bool(allow_schedule_migration)
+    cfg.auto_scale_evals_full = bool(auto_scale_evals_full)
     cfg.tau_play_start = 0.25
     cfg.tau_play_end = 0.25
     cfg.tau_schedule_evals = 0
@@ -371,6 +377,27 @@ def apply_continual_selfplay_preset(
     cfg.random_opening_box_margin = int(op["random_opening_box_margin"])
     cfg.rgsc_prob = float(op["rgsc_prob"])
     return cfg
+
+
+_GUMBEL_SH_GRID_K16: tuple[int, ...] = (17, 32, 49, 65, 97, 129, 193, 257)
+
+
+def compute_continual_evals_full(cfg: PBBVWConfig, total_rows: int) -> int:
+    """Return configured `n_evals_full`, or snap opt-in continual scaling onto the exact SH grid."""
+    base = max(1, int(cfg.n_evals_full))
+    if not cfg.auto_scale_evals_full:
+        return base
+    cap = max(base, int(cfg.evals_scale_max))
+    r0 = max(1, int(cfg.evals_scale_r0_rows))
+    raw = float(base) * ((1.0 + max(0, int(total_rows)) / float(r0)) ** float(cfg.evals_scale_gamma))
+    target = min(float(cap), raw)
+    if int(cfg.max_considered_actions) == 16 and 16 <= base <= _GUMBEL_SH_GRID_K16[-1]:
+        candidates = sorted(g for g in _GUMBEL_SH_GRID_K16 if g <= cap)
+        grid_le = [g for g in candidates if g <= target + 1e-9]
+        return max(grid_le) if grid_le else base
+    step = 8 if base >= 16 else 1
+    scaled = int(step * math.floor(target / step))
+    return min(cap, max(base, scaled))
 
 
 class NodeReplayBuffer:
@@ -2269,8 +2296,10 @@ class RegretStatePool:
         self._seq = int(sd.get("seq", max((e[3] for e in norm_entries), default=0)))
 
 
-def _pack_replay_array(arr: np.ndarray) -> dict[str, Any]:
+def _pack_replay_array(arr: np.ndarray | "_PackedBoolMatrix" | "_SparsePolicyMatrix") -> dict[str, Any]:
     """Losslessly pack replay buffer arrays (packbits masks, CSR sparse policies, zlib raw)."""
+    if isinstance(arr, (_PackedBoolMatrix, _SparsePolicyMatrix)):
+        return arr.to_packed_dict(arr.shape[0])
     c_arr = np.ascontiguousarray(arr)
     if c_arr.size == 0:
         return {
@@ -2362,8 +2391,551 @@ def _unpack_replay_array(val: Any, shape: tuple[int, ...], dtype: np.dtype) -> n
     raise ValueError(f"Replay encoding {enc!r} does not match expected dtype {dtype}")
 
 
+def _slice_to_index_array(row_sel: Any, limit: int) -> tuple[np.ndarray, bool]:
+    if isinstance(row_sel, (int, np.integer)):
+        r = int(row_sel)
+        if r < 0:
+            r += limit
+        if r < 0 or r >= limit:
+            raise IndexError(f"Row index {row_sel} out of bounds for axis 0 with size {limit}")
+        return np.asarray([r], dtype=np.int64), True
+    if isinstance(row_sel, slice):
+        start, stop, step = row_sel.indices(limit)
+        return np.arange(start, stop, step, dtype=np.int64), False
+    arr = np.asarray(row_sel)
+    if arr.size == 0:
+        if arr.dtype == np.bool_ and arr.shape == (limit,):
+            return np.empty(0, dtype=np.int64), False
+        return np.empty(arr.shape, dtype=np.int64), False
+    if arr.dtype == np.bool_:
+        if arr.ndim != 1 or arr.shape[0] != limit:
+            raise IndexError("Boolean row index shape mismatch")
+        return np.flatnonzero(arr).astype(np.int64, copy=False), False
+    idx = arr.astype(np.int64, copy=False)
+    if np.any(idx < 0):
+        idx = np.where(idx < 0, idx + limit, idx)
+    if np.any((idx < 0) | (idx >= limit)):
+        raise IndexError("Row index out of bounds")
+    return idx, False
+
+
+def _dedup_last_rows(r_1d: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return deduplicated 1D row indices preserving the last write per row."""
+    if len(r_1d) <= 1:
+        return r_1d, None
+    rev_uniq, rev_pos = np.unique(r_1d[::-1], return_index=True)
+    if len(rev_uniq) == len(r_1d):
+        return r_1d, None
+    keep_pos = (len(r_1d) - 1) - rev_pos
+    order = np.argsort(keep_pos)
+    keep_pos = keep_pos[order]
+    return r_1d[keep_pos], keep_pos
+
+
+class _PackedBoolMatrix:
+    """Bit-packed 2D boolean matrix storing 8 columns per uint8 byte."""
+
+    def __init__(self, rows: int, cols: int) -> None:
+        self.rows = int(rows)
+        self.cols = int(cols)
+        self.packed_cols = (self.cols + 7) // 8
+        self.packed = np.zeros((self.rows, self.packed_cols), dtype=np.uint8)
+        self.dtype = np.dtype(bool)
+        self.ndim = 2
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.rows, self.cols)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.packed.nbytes)
+
+    def __len__(self) -> int:
+        return self.rows
+
+    def _unpack_rows(self, packed_slice: np.ndarray) -> np.ndarray:
+        if packed_slice.shape[0] == 0:
+            return np.empty((0, self.cols), dtype=np.bool_)
+        return np.unpackbits(packed_slice, axis=-1, count=self.cols).view(np.bool_)
+
+    def copy(self) -> "_PackedBoolMatrix":
+        out = _PackedBoolMatrix(self.rows, self.cols)
+        out.packed[...] = self.packed
+        return out
+
+    def resize_rows(self, new_rows: int, keep_indices: np.ndarray | None = None) -> "_PackedBoolMatrix":
+        out = _PackedBoolMatrix(new_rows, self.cols)
+        if keep_indices is not None and len(keep_indices) > 0:
+            out.packed[: len(keep_indices)] = self.packed[keep_indices]
+        return out
+
+    def __getitem__(self, idx: Any) -> np.ndarray:
+        if isinstance(idx, tuple):
+            if len(idx) != 2:
+                raise IndexError("Too many indices for 2D matrix")
+            row_sel, col_sel = idx
+            if isinstance(row_sel, (int, np.integer)):
+                return self[row_sel][col_sel]
+            if isinstance(row_sel, slice) or isinstance(col_sel, (slice, int, np.integer)):
+                sub = self[row_sel]
+                return sub[:, col_sel] if isinstance(row_sel, slice) else sub[..., col_sel]
+            r_idx, _ = _slice_to_index_array(row_sel, self.rows)
+            c_arr = np.asarray(col_sel)
+            c_idx = np.flatnonzero(c_arr).astype(np.int64, copy=False) if c_arr.dtype == np.bool_ else c_arr.astype(np.int64, copy=False)
+            r_b, c_b = np.broadcast_arrays(r_idx, c_idx)
+            uniq_r, inv_r = np.unique(r_b.ravel(), return_inverse=True)
+            dense_u = self._unpack_rows(self.packed[uniq_r])
+            return dense_u[inv_r, c_b.ravel()].reshape(r_b.shape)
+
+        r_idx, is_scalar = _slice_to_index_array(idx, self.rows)
+        if is_scalar:
+            r = int(r_idx[0])
+            return self._unpack_rows(self.packed[r : r + 1])[0]
+        if r_idx.ndim == 1:
+            return self._unpack_rows(self.packed[r_idx])
+        uniq_r, inv_r = np.unique(r_idx.ravel(), return_inverse=True)
+        return self._unpack_rows(self.packed[uniq_r])[inv_r].reshape(*r_idx.shape, self.cols)
+
+    def __setitem__(self, idx: Any, val: Any) -> None:
+        if isinstance(idx, tuple):
+            if len(idx) != 2:
+                raise IndexError("Too many indices for 2D matrix")
+            row_sel, col_sel = idx
+            if isinstance(row_sel, (int, np.integer)):
+                r_arr, _ = _slice_to_index_array(row_sel, self.rows)
+                row = self._unpack_rows(self.packed[int(r_arr[0]) : int(r_arr[0]) + 1])[0].copy()
+                row[col_sel] = val
+                self.packed[int(r_arr[0])] = np.packbits(row)
+                return
+            r_idx, _ = _slice_to_index_array(row_sel, self.rows)
+            if isinstance(row_sel, slice) or isinstance(col_sel, (slice, int, np.integer)):
+                r_1d = r_idx.ravel()
+                if r_1d.size == 0:
+                    return
+                rows = self._unpack_rows(self.packed[r_1d]).copy().reshape(*r_idx.shape, self.cols)
+                rows[..., col_sel] = val
+                rows_flat = rows.reshape(len(r_1d), self.cols)
+                r_keep, keep_pos = _dedup_last_rows(r_1d)
+                if keep_pos is not None:
+                    rows_flat = rows_flat[keep_pos]
+                self.packed[r_keep] = np.packbits(rows_flat, axis=1)
+                return
+            c_arr = np.asarray(col_sel)
+            c_idx = np.flatnonzero(c_arr).astype(np.int64, copy=False) if c_arr.dtype == np.bool_ else c_arr.astype(np.int64, copy=False)
+            r_b, c_b = np.broadcast_arrays(r_idx, c_idx)
+            uniq_r, inv_r = np.unique(r_b.ravel(), return_inverse=True)
+            if uniq_r.size == 0:
+                return
+            dense_u = self._unpack_rows(self.packed[uniq_r]).copy()
+            dense_u[inv_r, c_b.ravel()] = np.broadcast_to(np.asarray(val, dtype=bool), r_b.shape).ravel()
+            self.packed[uniq_r] = np.packbits(dense_u, axis=1)
+            return
+
+        r_idx, is_scalar = _slice_to_index_array(idx, self.rows)
+        if np.isscalar(val):
+            bval = bool(val)
+            if isinstance(idx, slice) and idx.step in (None, 1):
+                dst = self.packed[idx]
+            else:
+                dst = None
+            if not bval:
+                if dst is not None:
+                    dst[:] = 0
+                else:
+                    self.packed[r_idx] = 0
+            else:
+                full_row = np.packbits(np.ones((self.cols,), dtype=np.bool_))
+                if dst is not None:
+                    dst[:] = full_row
+                else:
+                    self.packed[r_idx] = full_row
+            return
+        b = np.asarray(val, dtype=np.bool_)
+        if is_scalar:
+            if b.shape != (self.cols,):
+                b = np.broadcast_to(b, (self.cols,))
+            self.packed[int(r_idx[0])] = np.packbits(b)
+            return
+        if b.shape != (*r_idx.shape, self.cols):
+            b = np.broadcast_to(b, (*r_idx.shape, self.cols))
+        r_1d = r_idx.ravel()
+        b_flat = b.reshape(len(r_1d), self.cols)
+        r_keep, keep_pos = _dedup_last_rows(r_1d)
+        if keep_pos is not None:
+            b_flat = b_flat[keep_pos]
+        self.packed[r_keep] = np.packbits(b_flat, axis=-1)
+
+    def to_packed_dict(self, n: int) -> dict[str, Any]:
+        n = int(n)
+        if n == 0 or self.cols == 0:
+            return {
+                "__enc__": "raw_zlib_v1",
+                "shape": (n, self.cols),
+                "dtype": self.dtype.str,
+                "data": b"",
+            }
+        return {
+            "__enc__": "packbits_zlib_v1",
+            "shape": (n, self.cols),
+            "data": zlib.compress(np.ascontiguousarray(self.packed[:n]).tobytes(), level=1),
+        }
+
+    def load_packed_dict(self, val: Any, n_raw: int, keep: np.ndarray | None = None) -> None:
+        n_raw = int(n_raw)
+        if n_raw == 0:
+            _unpack_replay_array(val, (0, self.cols), self.dtype)
+            return
+        if isinstance(val, dict) and val.get("__enc__") == "packbits_zlib_v1":
+            if tuple(val.get("shape", ())) != (n_raw, self.cols):
+                raise ValueError("Packed replay shape differs from its layout")
+            data = _replay_bytes(val["data"], n_raw * self.packed_cols)
+            src = np.frombuffer(data, dtype=np.uint8).reshape(n_raw, self.packed_cols)
+            if keep is not None:
+                self.packed[: len(keep)] = src[keep]
+            else:
+                self.packed[:n_raw] = src[:n_raw]
+            return
+        dense = _unpack_replay_array(val, (n_raw, self.cols), self.dtype)
+        sel = dense[keep] if keep is not None else dense[:n_raw]
+        self[: len(sel)] = sel
+
+
+class _SparsePolicyMatrix:
+    """Inline+overflow sparse 2D float32 matrix preserving IEEE-754 negative zero and CSR wire compatibility."""
+
+    def __init__(self, rows: int, cols: int, inline_k: int = 48) -> None:
+        self.rows = int(rows)
+        self.cols = int(cols)
+        self.inline_k = min(self.cols, int(inline_k))
+        self.idx_u16 = self.cols <= 65535
+        self.idx_dtype = np.dtype(np.uint16 if self.idx_u16 else np.uint32)
+        self.counts = np.zeros((self.rows,), dtype=self.idx_dtype)
+        self.inline_idx = np.zeros((self.rows, self.inline_k), dtype=self.idx_dtype)
+        self.inline_val = np.zeros((self.rows, self.inline_k), dtype=np.float32)
+        self.overflow: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self.dtype = np.dtype(np.float32)
+        self.ndim = 2
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.rows, self.cols)
+
+    @property
+    def nbytes(self) -> int:
+        ov_bytes = sum(int(c.nbytes) + int(v.nbytes) for c, v in self.overflow.values())
+        return int(self.counts.nbytes + self.inline_idx.nbytes + self.inline_val.nbytes + ov_bytes)
+
+    def __len__(self) -> int:
+        return self.rows
+
+    def copy(self) -> "_SparsePolicyMatrix":
+        out = _SparsePolicyMatrix(self.rows, self.cols, inline_k=self.inline_k)
+        out.counts[...] = self.counts
+        out.inline_idx[...] = self.inline_idx
+        out.inline_val[...] = self.inline_val
+        out.overflow = {k: (c.copy(), v.copy()) for k, v in self.overflow.items()}
+        return out
+
+    def resize_rows(self, new_rows: int, keep_indices: np.ndarray | None = None) -> "_SparsePolicyMatrix":
+        out = _SparsePolicyMatrix(new_rows, self.cols, inline_k=self.inline_k)
+        if keep_indices is not None and len(keep_indices) > 0:
+            n_keep = len(keep_indices)
+            out.counts[:n_keep] = self.counts[keep_indices]
+            if self.inline_k > 0:
+                out.inline_idx[:n_keep] = self.inline_idx[keep_indices]
+                out.inline_val[:n_keep] = self.inline_val[keep_indices]
+            if self.overflow:
+                for new_i, old_i in enumerate(keep_indices.tolist()):
+                    ov = self.overflow.get(old_i)
+                    if ov is not None:
+                        out.overflow[new_i] = (ov[0].copy(), ov[1].copy())
+        return out
+
+    def _gather_rows(self, row_indices: np.ndarray) -> np.ndarray:
+        m = int(len(row_indices))
+        out = np.zeros((m, self.cols), dtype=np.float32)
+        if m == 0:
+            return out
+        if self.inline_k > 0:
+            cnt = self.counts[row_indices]
+            max_c = min(self.inline_k, int(cnt.max()))
+            if max_c > 0:
+                slot_mask = np.arange(max_c, dtype=np.int64)[None, :] < np.minimum(cnt, max_c)[:, None]
+                nz_r, slot = np.nonzero(slot_mask)
+                phys_r = row_indices[nz_r]
+                out[nz_r, self.inline_idx[phys_r, slot]] = self.inline_val[phys_r, slot]
+        if self.overflow:
+            for local_r, phys_r in enumerate(row_indices.tolist()):
+                ov = self.overflow.get(phys_r)
+                if ov is not None:
+                    out[local_r, ov[0]] = ov[1]
+        return out
+
+    def _scatter_rows(self, row_indices: np.ndarray, val: Any) -> None:
+        m = int(len(row_indices))
+        if m == 0:
+            return
+        if np.isscalar(val):
+            row_indices = np.unique(row_indices)
+            if self.overflow:
+                for r in row_indices.tolist():
+                    self.overflow.pop(r, None)
+            fv = float(val)
+            if fv == 0.0 and math.copysign(1.0, fv) > 0.0:
+                self.counts[row_indices] = 0
+                if self.inline_k > 0:
+                    self.inline_idx[row_indices] = 0
+                    self.inline_val[row_indices] = 0.0
+                return
+            arr = np.broadcast_to(np.asarray(val, dtype=np.float32), (len(row_indices), self.cols))
+        else:
+            arr = np.asarray(val, dtype=np.float32)
+            if arr.shape != (m, self.cols):
+                arr = np.broadcast_to(arr, (m, self.cols))
+            row_indices, keep_pos = _dedup_last_rows(row_indices)
+            if keep_pos is not None:
+                arr = arr[keep_pos]
+            if self.overflow:
+                for r in row_indices.tolist():
+                    self.overflow.pop(r, None)
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        nz_mask = arr.view(np.uint32) != 0
+        row_nnz = nz_mask.sum(axis=1)
+        self.counts[row_indices] = row_nnz.astype(self.idx_dtype, copy=False)
+        if self.inline_k > 0:
+            self.inline_idx[row_indices] = 0
+            self.inline_val[row_indices] = 0.0
+            nz_r, nz_c = np.nonzero(nz_mask)
+            if nz_r.size > 0:
+                csum = np.cumsum(row_nnz, dtype=np.int64)
+                pos = np.arange(nz_r.size, dtype=np.int64) - np.repeat(csum - row_nnz, row_nnz)
+                in_inline = pos < self.inline_k
+                if bool(np.any(in_inline)):
+                    ir = row_indices[nz_r[in_inline]]
+                    ip = pos[in_inline]
+                    self.inline_idx[ir, ip] = nz_c[in_inline].astype(self.idx_dtype, copy=False)
+                    self.inline_val[ir, ip] = arr[nz_r[in_inline], nz_c[in_inline]]
+        ov_local = np.flatnonzero(row_nnz > self.inline_k)
+        for lr in ov_local.tolist():
+            c_all = np.flatnonzero(nz_mask[lr]).astype(self.idx_dtype, copy=False)
+            extra_c = c_all[self.inline_k :].astype(self.idx_dtype, copy=True)
+            extra_v = arr[lr, extra_c].astype(np.float32, copy=True)
+            self.overflow[int(row_indices[lr])] = (extra_c, extra_v)
+
+    def __getitem__(self, idx: Any) -> np.ndarray:
+        if isinstance(idx, tuple):
+            if len(idx) != 2:
+                raise IndexError("Too many indices for 2D matrix")
+            row_sel, col_sel = idx
+            if isinstance(row_sel, (int, np.integer)):
+                return self[row_sel][col_sel]
+            if isinstance(row_sel, slice) or isinstance(col_sel, (slice, int, np.integer)):
+                sub = self[row_sel]
+                return sub[:, col_sel] if isinstance(row_sel, slice) else sub[..., col_sel]
+            r_idx, _ = _slice_to_index_array(row_sel, self.rows)
+            c_arr = np.asarray(col_sel)
+            c_idx = np.flatnonzero(c_arr).astype(np.int64, copy=False) if c_arr.dtype == np.bool_ else c_arr.astype(np.int64, copy=False)
+            r_b, c_b = np.broadcast_arrays(r_idx, c_idx)
+            uniq_r, inv_r = np.unique(r_b.ravel(), return_inverse=True)
+            dense_u = self._gather_rows(uniq_r)
+            return dense_u[inv_r, c_b.ravel()].reshape(r_b.shape)
+
+        r_idx, is_scalar = _slice_to_index_array(idx, self.rows)
+        if is_scalar:
+            return self._gather_rows(r_idx)[0]
+        if r_idx.ndim == 1:
+            return self._gather_rows(r_idx)
+        uniq_r, inv_r = np.unique(r_idx.ravel(), return_inverse=True)
+        return self._gather_rows(uniq_r)[inv_r].reshape(*r_idx.shape, self.cols)
+
+    def __setitem__(self, idx: Any, val: Any) -> None:
+        if isinstance(idx, tuple):
+            if len(idx) != 2:
+                raise IndexError("Too many indices for 2D matrix")
+            row_sel, col_sel = idx
+            if isinstance(row_sel, (int, np.integer)):
+                r_arr, _ = _slice_to_index_array(row_sel, self.rows)
+                row = self._gather_rows(r_arr)
+                row[0, col_sel] = val
+                self._scatter_rows(r_arr, row)
+                return
+            r_idx, _ = _slice_to_index_array(row_sel, self.rows)
+            if isinstance(row_sel, slice) or isinstance(col_sel, (slice, int, np.integer)):
+                r_1d = r_idx.ravel()
+                if r_1d.size == 0:
+                    return
+                rows = self._gather_rows(r_1d).reshape(*r_idx.shape, self.cols)
+                rows[..., col_sel] = val
+                self._scatter_rows(r_1d, rows.reshape(len(r_1d), self.cols))
+                return
+            c_arr = np.asarray(col_sel)
+            c_idx = np.flatnonzero(c_arr).astype(np.int64, copy=False) if c_arr.dtype == np.bool_ else c_arr.astype(np.int64, copy=False)
+            r_b, c_b = np.broadcast_arrays(r_idx, c_idx)
+            uniq_r, inv_r = np.unique(r_b.ravel(), return_inverse=True)
+            if uniq_r.size == 0:
+                return
+            dense_u = self._gather_rows(uniq_r)
+            dense_u[inv_r, c_b.ravel()] = np.broadcast_to(np.asarray(val, dtype=np.float32), r_b.shape).ravel()
+            self._scatter_rows(uniq_r, dense_u)
+            return
+
+        r_idx, is_scalar = _slice_to_index_array(idx, self.rows)
+        if is_scalar:
+            v_arr = np.broadcast_to(np.asarray(val, dtype=np.float32), (self.cols,)).reshape(1, self.cols)
+            self._scatter_rows(r_idx, v_arr)
+            return
+        if r_idx.ndim == 1:
+            self._scatter_rows(r_idx, val)
+            return
+        flat_r = r_idx.ravel()
+        v_arr = np.broadcast_to(np.asarray(val, dtype=np.float32), (*r_idx.shape, self.cols)).reshape(len(flat_r), self.cols)
+        self._scatter_rows(flat_r, v_arr)
+
+    def to_packed_dict(self, n: int) -> dict[str, Any]:
+        n = int(n)
+        if n == 0 or self.cols == 0:
+            return {
+                "__enc__": "raw_zlib_v1",
+                "shape": (n, self.cols),
+                "dtype": self.dtype.str,
+                "data": b"",
+            }
+        counts_n = self.counts[:n]
+        nnz_total = int(counts_n.sum(dtype=np.uint64))
+        bytes_per_nz = 6 if self.idx_u16 else 8
+        if nnz_total * bytes_per_nz < (n * self.cols * 4) // 2:
+            cols_stream = zlib.compressobj(level=1)
+            vals_stream = zlib.compressobj(level=1)
+            cols_chunks: list[bytes] = []
+            vals_chunks: list[bytes] = []
+            ov_keys = {r for r in self.overflow if r < n} if self.overflow else set()
+            for s in range(0, n, 65536):
+                e = min(n, s + 65536)
+                c_chunk = counts_n[s:e]
+                c_nnz = int(c_chunk.sum(dtype=np.uint64))
+                if c_nnz == 0:
+                    continue
+                if not ov_keys or not any(s <= r < e for r in ov_keys):
+                    sm = np.arange(self.inline_k, dtype=self.idx_dtype)[None, :] < c_chunk[:, None]
+                    c_out = np.ascontiguousarray(self.inline_idx[s:e][sm], dtype=self.idx_dtype)
+                    v_out = np.ascontiguousarray(self.inline_val[s:e][sm], dtype=np.float32)
+                else:
+                    offsets = np.zeros((e - s) + 1, dtype=np.int64)
+                    np.cumsum(c_chunk, out=offsets[1:])
+                    c_out = np.empty((c_nnz,), dtype=self.idx_dtype)
+                    v_out = np.empty((c_nnz,), dtype=np.float32)
+                    ic = np.minimum(c_chunk, self.inline_k)
+                    max_i = int(ic.max())
+                    if max_i > 0:
+                        slots = np.arange(max_i, dtype=np.int64)[None, :]
+                        sm = slots < ic[:, None]
+                        flat_dst = (offsets[:-1][:, None] + slots)[sm]
+                        inl_r, inl_s = np.nonzero(sm)
+                        c_out[flat_dst] = self.inline_idx[s + inl_r, inl_s]
+                        v_out[flat_dst] = self.inline_val[s + inl_r, inl_s]
+                    for r in ov_keys:
+                        if s <= r < e:
+                            ov_c, ov_v = self.overflow[r]
+                            st = int(offsets[r - s]) + self.inline_k
+                            c_out[st : st + len(ov_c)] = ov_c
+                            v_out[st : st + len(ov_v)] = ov_v
+                cols_chunks.append(cols_stream.compress(c_out.tobytes()))
+                vals_chunks.append(vals_stream.compress(v_out.tobytes()))
+            cols_chunks.append(cols_stream.flush())
+            vals_chunks.append(vals_stream.flush())
+            return {
+                "__enc__": "csr_zlib_v1",
+                "shape": (n, self.cols),
+                "idx_dtype": ("u2" if self.idx_u16 else "u4"),
+                "counts": zlib.compress(np.ascontiguousarray(counts_n, dtype=self.idx_dtype).tobytes(), level=1),
+                "cols": b"".join(cols_chunks),
+                "vals": b"".join(vals_chunks),
+            }
+        raw_stream = zlib.compressobj(level=1)
+        raw_chunks: list[bytes] = []
+        for s in range(0, n, 16384):
+            e = min(n, s + 16384)
+            raw_chunks.append(raw_stream.compress(np.ascontiguousarray(self[s:e], dtype=np.float32).tobytes()))
+        raw_chunks.append(raw_stream.flush())
+        return {
+            "__enc__": "raw_zlib_v1",
+            "shape": (n, self.cols),
+            "dtype": self.dtype.str,
+            "data": b"".join(raw_chunks),
+        }
+
+    def load_packed_dict(self, val: Any, n_raw: int, keep: np.ndarray | None = None) -> None:
+        n_raw = int(n_raw)
+        if n_raw == 0:
+            _unpack_replay_array(val, (0, self.cols), self.dtype)
+            return
+        n_keep = len(keep) if keep is not None else n_raw
+        self.counts[:n_keep] = 0
+        if self.inline_k > 0:
+            self.inline_idx[:n_keep] = 0
+            self.inline_val[:n_keep] = 0.0
+        if self.overflow:
+            for k_row in [r for r in self.overflow if r < n_keep]:
+                self.overflow.pop(k_row, None)
+        if n_keep == 0:
+            if not isinstance(val, np.ndarray):
+                _unpack_replay_array(val, (n_raw, self.cols), self.dtype)
+            return
+        if isinstance(val, dict) and val.get("__enc__") == "csr_zlib_v1":
+            if tuple(val.get("shape", ())) != (n_raw, self.cols):
+                raise ValueError("Packed replay shape differs from its layout")
+            if val.get("idx_dtype") != self.idx_dtype.str[1:]:
+                raise ValueError("Invalid sparse replay index dtype")
+            counts = np.frombuffer(
+                _replay_bytes(val["counts"], n_raw * self.idx_dtype.itemsize),
+                dtype=self.idx_dtype,
+            )
+            if np.any(counts > self.cols):
+                raise ValueError("Sparse replay row exceeds the action count")
+            nnz = int(counts.sum(dtype=np.uint64))
+            indices = np.frombuffer(_replay_bytes(val["cols"], nnz * self.idx_dtype.itemsize), dtype=self.idx_dtype)
+            values = np.frombuffer(_replay_bytes(val["vals"], nnz * self.dtype.itemsize), dtype=self.dtype)
+            if np.any(indices >= self.cols):
+                raise ValueError("Sparse replay index outside the action space")
+            offsets = np.zeros((n_raw + 1,), dtype=np.int64)
+            np.cumsum(counts, out=offsets[1:])
+            src_rows = np.arange(n_raw, dtype=np.int64) if keep is None else np.asarray(keep, dtype=np.int64)
+            sel_counts = counts[src_rows]
+            self.counts[:n_keep] = sel_counts
+            for d0 in range(0, n_keep, 65536):
+                d1 = min(n_keep, d0 + 65536)
+                srows = src_rows[d0:d1]
+                scounts = sel_counts[d0:d1]
+                icounts = np.minimum(scounts, self.inline_k)
+                max_c = int(icounts.max()) if len(icounts) else 0
+                if max_c > 0 and self.inline_k > 0:
+                    slots = np.arange(max_c, dtype=np.int64)[None, :]
+                    valid = slots < icounts[:, None]
+                    flat_src = (offsets[srows][:, None] + slots)[valid]
+                    dst_mask = np.zeros((len(srows), self.inline_k), dtype=np.bool_)
+                    dst_mask[:, :max_c] = valid
+                    self.inline_idx[d0:d1][dst_mask] = indices[flat_src]
+                    self.inline_val[d0:d1][dst_mask] = values[flat_src]
+                ov_pos = np.flatnonzero(scounts > self.inline_k)
+                for p in ov_pos.tolist():
+                    sr = int(srows[p])
+                    st = int(offsets[sr]) + self.inline_k
+                    en = int(offsets[sr + 1])
+                    self.overflow[d0 + p] = (
+                        indices[st:en].astype(self.idx_dtype, copy=True),
+                        values[st:en].astype(np.float32, copy=True),
+                    )
+            return
+        dense = _unpack_replay_array(val, (n_raw, self.cols), self.dtype)
+        sel = dense[keep] if keep is not None else dense[:n_raw]
+        for s in range(0, len(sel), 65536):
+            e = min(len(sel), s + 65536)
+            self[s:e] = sel[s:e]
+
+
 class RootReplayBuffer:
-    """Fixed-capacity replay buffer for KataGo/Gumbel-AZ root, fast value/field, UOS aux & EWS work targets."""
+    """Replay buffer for KataGo/Gumbel-AZ root, fast value/field, UOS aux & EWS work targets."""
 
     def __init__(
         self,
@@ -2379,7 +2951,10 @@ class RootReplayBuffer:
         window_beta: float = 0.72,
         window_min: int = 8192,
     ) -> None:
-        self.maxlen = int(maxlen)
+        raw_maxlen = int(maxlen)
+        self.n_cells = int(n_cells)
+        self.n_actions = int(n_actions)
+        self.store_opp_pi = bool(store_opp_pi)
         self.window_enabled = bool(window_enabled)
         self.window_r0 = float(window_r0)
         self.window_c = float(window_c)
@@ -2391,25 +2966,28 @@ class RootReplayBuffer:
             raise ValueError(f"window_beta must be finite and > 0.0 when replay window is enabled, got {window_beta!r}")
         if not self.window_enabled and self.window_c > 0.0 and (not math.isfinite(self.window_beta) or self.window_beta < 0.0):
             raise ValueError(f"window_beta must be finite and >= 0.0 when window_c > 0, got {window_beta!r}")
-        self.tokens = np.empty((maxlen, n_cells), dtype=np.uint8)
-        self.masks = np.empty((maxlen, n_actions), dtype=bool)
-        self.pi_tgt = np.empty((maxlen, n_actions), dtype=np.float32)
-        self.v_tgt = np.empty((maxlen,), dtype=np.float32)
-        self.field_tgt = np.empty((maxlen, n_cells), dtype=np.uint8)
-        self.has_pi = np.ones((maxlen,), dtype=bool)
-        self.log_work_tgt = np.zeros((maxlen,), dtype=np.float32)
-        self.draw_prob = np.zeros((maxlen,), dtype=np.float32)
-        self.score_tgt = np.zeros((maxlen,), dtype=np.float32)
-        self.st_v_tgt = np.zeros((maxlen,), dtype=np.float32)
-        self.surprise_w = np.ones((maxlen,), dtype=np.float32)
-        self.traj_id = np.zeros((maxlen,), dtype=np.int64)
-        self.has_opp_pi = np.zeros((maxlen,), dtype=bool)
-        self.opp_pi_tgt = np.zeros((maxlen, n_actions), dtype=np.float32) if store_opp_pi else None
+        self.unbounded = raw_maxlen <= 0
+        phys = max(65536, self.window_min) if self.unbounded else raw_maxlen
+        self.maxlen = phys
+        self.tokens = np.empty((phys, n_cells), dtype=np.uint8)
+        self.masks = _PackedBoolMatrix(phys, n_actions)
+        self.pi_tgt = _SparsePolicyMatrix(phys, n_actions)
+        self.v_tgt = np.empty((phys,), dtype=np.float32)
+        self.field_tgt = np.empty((phys, n_cells), dtype=np.uint8)
+        self.has_pi = np.ones((phys,), dtype=bool)
+        self.log_work_tgt = np.zeros((phys,), dtype=np.float32)
+        self.draw_prob = np.zeros((phys,), dtype=np.float32)
+        self.score_tgt = np.zeros((phys,), dtype=np.float32)
+        self.st_v_tgt = np.zeros((phys,), dtype=np.float32)
+        self.surprise_w = np.ones((phys,), dtype=np.float32)
+        self.traj_id = np.zeros((phys,), dtype=np.int64)
+        self.has_opp_pi = np.zeros((phys,), dtype=bool)
+        self.opp_pi_tgt = _SparsePolicyMatrix(phys, n_actions) if store_opp_pi else None
         self.store_intra = bool(store_intra)
-        self.intra_tokens = np.zeros((maxlen, n_cells), dtype=np.uint8) if store_intra else None
-        self.intra_masks = np.zeros((maxlen, n_actions), dtype=bool) if store_intra else None
-        self.intra_pi_tgt = np.zeros((maxlen, n_actions), dtype=np.float32) if store_intra else None
-        self.intra_w = np.zeros((maxlen,), dtype=np.float32) if store_intra else None
+        self.intra_tokens = np.zeros((phys, n_cells), dtype=np.uint8) if store_intra else None
+        self.intra_masks = _PackedBoolMatrix(phys, n_actions) if store_intra else None
+        self.intra_pi_tgt = _SparsePolicyMatrix(phys, n_actions) if store_intra else None
+        self.intra_w = np.zeros((phys,), dtype=np.float32) if store_intra else None
         self.size = 0
         self.cursor = 0
         self.total_rows_added = 0
@@ -2461,6 +3039,23 @@ class RootReplayBuffer:
             return cdf
         return self._build_window_cdf(start, n_pool)
 
+    def _raw_window_size(self, n_tot: int) -> int:
+        if not self.window_enabled and self.window_c <= 0.0:
+            return max(0, int(n_tot))
+        w_min = max(1, int(self.window_min))
+        if self.window_enabled:
+            if n_tot <= w_min:
+                return max(0, int(n_tot))
+            dyn = int(
+                float(w_min)
+                + float(self.window_r0)
+                * ((float(n_tot) ** self.window_beta) - (float(w_min) ** self.window_beta))
+                / (float(self.window_beta) * (float(w_min) ** (self.window_beta - 1.0)))
+            )
+            return max(w_min, dyn)
+        dyn = int(self.window_c * (float(n_tot) ** self.window_beta))
+        return max(w_min, dyn)
+
     def active_window_size(self) -> int:
         """Return effective newest-row sampling window size (`self.size` when power-law window is disabled)."""
         if self.size <= 0:
@@ -2469,20 +3064,81 @@ class RootReplayBuffer:
             return int(self.size)
         n_tot = max(int(self.size), int(self.total_rows_added))
         w_min = max(1, int(self.window_min))
-        if self.window_enabled:
-            if n_tot <= w_min:
-                return int(self.size)
-            dyn = int(
-                float(w_min)
-                + float(self.window_r0)
-                * ((float(n_tot) ** self.window_beta) - (float(w_min) ** self.window_beta))
-                / (float(self.window_beta) * (float(w_min) ** (self.window_beta - 1.0)))
-            )
-            floor = min(int(self.size), w_min)
-            return min(int(self.size), max(floor, dyn))
-        dyn = int(self.window_c * (float(n_tot) ** self.window_beta))
         floor = min(int(self.size), w_min)
-        return min(int(self.size), max(floor, dyn))
+        return min(int(self.size), max(floor, self._raw_window_size(n_tot)))
+
+    def _resize_physical(self, new_maxlen: int) -> None:
+        new_maxlen = max(1, int(new_maxlen))
+        if new_maxlen == self.maxlen:
+            return
+        n = int(self.size)
+        if n > 0:
+            chrono = (
+                np.arange(n, dtype=np.int64)
+                if n < self.maxlen
+                else (int(self.cursor) + np.arange(n, dtype=np.int64)) % self.maxlen
+            )
+            n_keep = min(n, new_maxlen)
+            keep = chrono[-n_keep:]
+        else:
+            n_keep = 0
+            keep = None
+        for name in (
+            "tokens",
+            "v_tgt",
+            "field_tgt",
+            "has_pi",
+            "log_work_tgt",
+            "draw_prob",
+            "score_tgt",
+            "st_v_tgt",
+            "surprise_w",
+            "traj_id",
+            "has_opp_pi",
+            "intra_tokens",
+            "intra_w",
+        ):
+            arr = getattr(self, name, None)
+            if arr is None:
+                continue
+            new_arr = (
+                np.ones((new_maxlen, *arr.shape[1:]), dtype=arr.dtype)
+                if name in ("has_pi", "surprise_w")
+                else np.zeros((new_maxlen, *arr.shape[1:]), dtype=arr.dtype)
+            )
+            if keep is not None:
+                new_arr[:n_keep] = arr[keep]
+            setattr(self, name, new_arr)
+        for name in ("masks", "pi_tgt", "opp_pi_tgt", "intra_masks", "intra_pi_tgt"):
+            mat = getattr(self, name, None)
+            if mat is not None:
+                setattr(self, name, mat.resize_rows(new_maxlen, keep))
+        self.maxlen = new_maxlen
+        self.size = int(n_keep)
+        self.cursor = int(n_keep % new_maxlen)
+        self._version += 1
+        self._sampling_cdf_cache = None
+
+    def _ensure_unbounded_capacity(self, n_tot_after: int, incoming_k: int) -> None:
+        if not self.unbounded:
+            return
+        w_need = self._raw_window_size(n_tot_after)
+        needed = min(int(n_tot_after), max(int(self.window_min), int(w_need)) + int(incoming_k))
+        if needed > self.maxlen:
+            self._resize_physical(max(needed, int(self.maxlen * 1.5), 65536))
+
+    def configure_capacity(self, root_buf_cap: int) -> None:
+        """Apply runtime capacity changes (`<= 0` selects unbounded dynamic sizing)."""
+        cap = int(root_buf_cap)
+        if 0 < cap < 16:
+            raise ValueError("root_buf_cap must be 0 (auto) or >= 16")
+        if cap <= 0:
+            self.unbounded = True
+            self._ensure_unbounded_capacity(max(int(self.size), int(self.total_rows_added)), 0)
+            return
+        self.unbounded = False
+        if cap != self.maxlen:
+            self._resize_physical(cap)
 
     def add_batch(
         self,
@@ -2508,6 +3164,7 @@ class RootReplayBuffer:
         k = int(tokens.shape[0])
         if k <= 0:
             return
+        self._ensure_unbounded_capacity(int(self.total_rows_added) + k, k)
         self.total_rows_added += k
         hp = np.ones((k,), dtype=bool) if has_pi is None else has_pi.astype(bool, copy=False)
         lw = np.zeros((k,), dtype=np.float32) if log_works is None else log_works.astype(np.float32, copy=False)
@@ -2775,7 +3432,10 @@ class RootReplayBuffer:
         ):
             arr = getattr(self, name, None)
             if arr is not None:
-                sd[name] = _pack_replay_array(arr[:n])
+                if isinstance(arr, (_PackedBoolMatrix, _SparsePolicyMatrix)):
+                    sd[name] = arr.to_packed_dict(n)
+                else:
+                    sd[name] = _pack_replay_array(arr[:n])
         return sd
 
     def load_state_dict(self, sd: dict, *, allow_resize: bool = False) -> None:
@@ -2789,8 +3449,16 @@ class RootReplayBuffer:
         self.total_rows_added = max(n_raw, int(sd.get("total_rows_added", n_raw)))
         self._version += 1
         self._sampling_cdf_cache = None
+        if self.unbounded:
+            w_need = self._raw_window_size(self.total_rows_added)
+            phys = max(self.maxlen, n_raw, min(self.total_rows_added, max(int(self.window_min), w_need)))
+            if phys != self.maxlen:
+                self.size = 0
+                self.cursor = 0
+                self._resize_physical(phys)
+        eff_allow_resize = bool(allow_resize or self.unbounded)
         if saved_maxlen != self.maxlen:
-            if not allow_resize:
+            if not eff_allow_resize:
                 raise ValueError(
                     f"RootReplayBuffer maxlen mismatch on resume: checkpoint={saved_maxlen} vs configured={self.maxlen}"
                 )
@@ -2815,8 +3483,11 @@ class RootReplayBuffer:
                 dst = getattr(self, name, None)
                 src_raw = sd.get(name)
                 if dst is not None and src_raw is not None:
-                    src = _unpack_replay_array(src_raw, (n_raw, *dst.shape[1:]), dst.dtype)
-                    dst[:n_keep] = src[keep]
+                    if isinstance(dst, (_PackedBoolMatrix, _SparsePolicyMatrix)):
+                        dst.load_packed_dict(src_raw, n_raw, keep=keep)
+                    else:
+                        src = _unpack_replay_array(src_raw, (n_raw, *dst.shape[1:]), dst.dtype)
+                        dst[:n_keep] = src[keep]
             return
         n = n_raw
         self.size = n
@@ -2831,8 +3502,11 @@ class RootReplayBuffer:
             dst = getattr(self, name, None)
             src_raw = sd.get(name)
             if dst is not None and src_raw is not None:
-                src = _unpack_replay_array(src_raw, (n_raw, *dst.shape[1:]), dst.dtype)
-                dst[:n] = src[:n]
+                if isinstance(dst, (_PackedBoolMatrix, _SparsePolicyMatrix)):
+                    dst.load_packed_dict(src_raw, n_raw, keep=None)
+                else:
+                    src = _unpack_replay_array(src_raw, (n_raw, *dst.shape[1:]), dst.dtype)
+                    dst[:n] = src[:n]
 
 
 def _trunk_grad_norm_scoped(loss_t: torch.Tensor, params: list[torch.Tensor], *, retain_graph: bool) -> float:
@@ -4461,12 +5135,15 @@ def _validate_gumbel_resume(
     swa_enabled: bool,
     opt_group_names: list[str] | None = None,
     opt_group_param_counts: list[int] | None = None,
+    allow_hot_patch: bool = False,
 ) -> None:
     """Validate strict checkpoint compatibility before restoring state."""
     ck_round = int(ck.get("round", 0))
     if ck_round > int(rounds):
         raise ValueError(f"Resume checkpoint already at round={ck_round} > requested rounds={rounds}")
     for key, requested in (("train_steps", train_steps_per_round), ("evals_per_round", evals_per_round)):
+        if allow_hot_patch and key == "train_steps":
+            continue
         if requested is not None and key in ck and int(ck[key]) != requested:
             raise ValueError(f"Resume {key} mismatch: checkpoint={ck[key]} vs requested={requested}")
     ck_has_intra = bool(ck["intra_tree_policy"]) if "intra_tree_policy" in ck else (
@@ -4532,7 +5209,7 @@ def _validate_gumbel_resume(
                 raise ValueError(f"Resume lr_min_ratio mismatch: checkpoint={ck['lr_min_ratio']!r} vs configured={cfg.lr_min_ratio!r}")
             if "lr_warmup_rounds" in ck and int(ck["lr_warmup_rounds"]) != int(cfg.lr_warmup_rounds):
                 raise ValueError(f"Resume lr_warmup_rounds mismatch: checkpoint={ck['lr_warmup_rounds']} vs configured={cfg.lr_warmup_rounds}")
-            if "lr_decay_rounds" in ck and int(ck["lr_decay_rounds"]) != int(cfg.lr_decay_rounds):
+            if not allow_hot_patch and "lr_decay_rounds" in ck and int(ck["lr_decay_rounds"]) != int(cfg.lr_decay_rounds):
                 raise ValueError(f"Resume lr_decay_rounds mismatch: checkpoint={ck['lr_decay_rounds']} vs configured={cfg.lr_decay_rounds}")
             if "lr_power_alpha" in ck and not math.isclose(float(ck["lr_power_alpha"]), float(cfg.lr_power_alpha), rel_tol=1e-9, abs_tol=1e-12):
                 raise ValueError(f"Resume lr_power_alpha mismatch: checkpoint={ck['lr_power_alpha']!r} vs configured={cfg.lr_power_alpha!r}")
@@ -5953,10 +6630,15 @@ def train_gumbel_rounds(
 
     # Match total gradient rows per step cleanly (node_batch_size + td_batch_size)
     gumbel_batch_size = int(cfg.node_batch_size + cfg.td_batch_size)
-    buf_cap = int(cfg.root_buf_cap) if cfg.root_buf_cap > 0 else max(
-        cfg.node_buf_maxlen * 3 if cfg.train_fast_value_field else cfg.node_buf_maxlen,
-        200000,
-    )
+    if int(cfg.root_buf_cap) > 0:
+        buf_cap = int(cfg.root_buf_cap)
+    elif cfg.replay_window_enabled:
+        buf_cap = 0
+    else:
+        buf_cap = max(
+            cfg.node_buf_maxlen * 3 if cfg.train_fast_value_field else cfg.node_buf_maxlen,
+            200000,
+        )
     store_opp = bool(cfg.enable_aux_heads and cfg.opp_policy_weight > 0.0)
     store_intra = bool(cfg.intra_tree_policy)
     buf = RootReplayBuffer(
@@ -6090,6 +6772,7 @@ def train_gumbel_rounds(
             swa_enabled=swa_enabled,
             opt_group_names=opt_group_names,
             opt_group_param_counts=opt_group_param_counts,
+            allow_hot_patch=(live_round is not None),
         )
         ck_round = int(ck.get("round", 0))
         ck_cum_evals = int(ck.get("cum_evals", 0))
@@ -6509,7 +7192,7 @@ def train_gumbel_rounds(
                 cum_evals=cum_evals,
                 game_name=game.name,
                 arm_name=actor_arm or arm_name,
-                cfg=cfg,
+                cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
                 tau_play=float(init_tau),
             )
 
@@ -6532,6 +7215,21 @@ def train_gumbel_rounds(
         if live_round is not None:
             if live_round["from_round"] != r:
                 raise ValueError(f"expected round {r}, got {live_round['from_round']}")
+            if "cfg" in live_round:
+                cfg = live_round["cfg"]
+                runner.cfg = cfg
+                if "auto_grad_checkpoint" in live_round:
+                    runner.auto_grad_checkpoint = bool(live_round["auto_grad_checkpoint"])
+                buf.window_enabled = bool(cfg.replay_window_enabled)
+                buf.window_r0 = float(cfg.replay_window_r0)
+                buf.window_c = float(cfg.replay_window_c)
+                buf.window_beta = float(cfg.replay_window_beta)
+                buf.window_min = int(cfg.replay_window_min)
+                buf.configure_capacity(cfg.root_buf_cap)
+            if "train_steps" in live_round:
+                train_steps_per_round = int(live_round["train_steps"])
+            if "max_model_lag_rounds" in live_round:
+                max_model_lag_rounds = int(live_round["max_model_lag_rounds"])
             save_dir,spool_path = live_round["save_dir"],live_round["spool"]
             verify_models,shard_inputs = live_round["models"],live_round["shards"]
             round_callback = live_round["callback"]
@@ -6595,6 +7293,7 @@ def train_gumbel_rounds(
                 verify_models=verify_models, shard_inputs=shard_inputs,
                 verification_model=live_round["verification_model"] if live_round is not None else None,
                 prepared_shards=live_round.get("prepared_shards") if live_round is not None else None,
+                shard_cfg_resolver=live_round.get("shard_cfg_resolver") if live_round is not None else None,
             )
             ingested_shards = int(ing["shards_consumed"])
             ingested_evals = int(ing["ingested_evals"])
@@ -6633,7 +7332,7 @@ def train_gumbel_rounds(
             model.eval()
             sp_st = collect_gumbel_selfplay_batch(
                 game,
-                cfg,
+                replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
                 eval_model,
                 device,
                 amp_dtype,
@@ -6980,7 +7679,7 @@ def train_gumbel_rounds(
                 cum_evals=cum_evals,
                 game_name=game.name,
                 arm_name=actor_arm or arm_name,
-                cfg=cfg,
+                cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
                 tau_play=float(cur_tau_play),
             )
 
@@ -7089,11 +7788,18 @@ def train_gumbel_rounds(
                 "history": history, "completed_rounds": r + 1, "shard_verdicts": ing["shard_verdicts"],
                 "training_metrics": training_metrics,
             }
-            wall_start = perf_counter()
-            torch.set_rng_state(cpu_rng)
-            np.random.set_state(np_rng)
-            if cuda_rng is not None:
-                torch.cuda.set_rng_state(cuda_rng,device)
+            while True:
+                wall_start = perf_counter()
+                torch.set_rng_state(cpu_rng)
+                np.random.set_state(np_rng)
+                if cuda_rng is not None:
+                    torch.cuda.set_rng_state(cuda_rng, device)
+                if live_round is None or not live_round.get("flush_resume_only"):
+                    break
+                save_dir = live_round["save_dir"]
+                _save_round_resume(r + 1)
+                wall_offset += perf_counter() - wall_start
+                live_round = yield {"flushed_round": r + 1}
 
     if _is_main_thread and _prev_sigterm is not None:
         signal.signal(signal.SIGTERM, _prev_sigterm)

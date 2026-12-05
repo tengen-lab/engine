@@ -125,6 +125,7 @@ def build_gm15_cfg(
     continual: bool = False,
     lr_decay_rounds: int = 256,
     migrate_continual: bool = False,
+    auto_scale_evals_full: bool = False,
 ) -> PBBVWConfig:
     cfg = PBBVWConfig(
         arch=str(spec["arch"]),
@@ -200,6 +201,7 @@ def build_gm15_cfg(
             lr_decay_rounds=int(lr_decay_rounds),
             root_buf_cap=int(root_buf_cap),
             allow_schedule_migration=bool(migrate_continual),
+            auto_scale_evals_full=bool(auto_scale_evals_full),
         )
     return cfg
 
@@ -216,7 +218,7 @@ def resolve_round_horizon(args: argparse.Namespace) -> tuple[int, int]:
 def train_cfg_from_args(args: argparse.Namespace, device: torch.device) -> PBBVWConfig:
     """Build the exact training config of `--mode train`; the Hub task runner calls this too, so both stay identical."""
     _, lr_total_rounds = resolve_round_horizon(args)
-    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else 500000
+    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (0 if args.continual else 500000)
     use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
     compile_eval = args.compile_eval != "off"
     compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
@@ -242,6 +244,7 @@ def train_cfg_from_args(args: argparse.Namespace, device: torch.device) -> PBBVW
         continual=bool(args.continual),
         lr_decay_rounds=int(args.lr_decay_rounds),
         migrate_continual=bool(args.migrate_continual) or (args.migrate_from is not None),
+        auto_scale_evals_full=bool(getattr(args, "auto_scale_evals_full", False)),
     )
 
 
@@ -260,6 +263,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--checkpoint-every", type=int, default=8)
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
+    ap.add_argument("--auto-scale-evals-full", action="store_true")
     ap.add_argument("--milestones", default="")
     ap.add_argument("--continual", action="store_true", help="Enable horizon-free inv_sqrt LR, power-law replay window, and pure-rule openings.")
     ap.add_argument("--lr-decay-rounds", type=int, default=256)

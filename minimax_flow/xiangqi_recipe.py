@@ -128,6 +128,7 @@ def build_xq_cfg(
     continual: bool = False,
     lr_decay_rounds: int = 256,
     migrate_continual: bool = False,
+    auto_scale_evals_full: bool = False,
     game_name: str = "xiangqi",
 ) -> PBBVWConfig:
     cfg = PBBVWConfig(
@@ -204,6 +205,7 @@ def build_xq_cfg(
             lr_decay_rounds=int(lr_decay_rounds),
             root_buf_cap=int(root_buf_cap),
             allow_schedule_migration=bool(migrate_continual),
+            auto_scale_evals_full=bool(auto_scale_evals_full),
         )
     return cfg
 
@@ -233,7 +235,7 @@ def train_cfg_from_args(
     `spec` / `game_name` let the Hub apply the same recipe to small networks of games without their own scale script.
     """
     _, lr_total_rounds = resolve_round_horizon(args)
-    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (250000 if args.continual else 500000)
+    eff_buf_cap = int(args.root_buf_cap) if int(args.root_buf_cap) > 0 else (0 if args.continual else 500000)
     use_grad_ckpt = (device.type == "cuda") if args.grad_checkpoint == "auto" else (args.grad_checkpoint == "on")
     compile_eval = args.compile_eval != "off"
     compile_eval_mode = "reduce-overhead" if args.compile_eval == "on" else args.compile_eval
@@ -260,6 +262,7 @@ def train_cfg_from_args(
         continual=bool(args.continual),
         lr_decay_rounds=int(args.lr_decay_rounds),
         migrate_continual=bool(args.migrate_continual) or (args.migrate_from is not None),
+        auto_scale_evals_full=bool(getattr(args, "auto_scale_evals_full", False)),
         game_name=game_name,
     )
 
@@ -279,6 +282,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--checkpoint-every", type=int, default=8)
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
+    ap.add_argument("--auto-scale-evals-full", action="store_true")
     ap.add_argument("--milestones", default="")
     ap.add_argument("--continual", action="store_true", help="Enable horizon-free inv_sqrt LR, power-law replay window, and pure-rule openings.")
     ap.add_argument("--lr-decay-rounds", type=int, default=256)

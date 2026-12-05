@@ -40,7 +40,7 @@ if str(REPO) not in sys.path:
 
 import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
-from minimax_flow.actor_weights import load_actor_weights
+from minimax_flow.actor_weights import load_actor_weights, read_actor_config
 from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
 from minimax_flow.shard_records import max_game_plies
 from minimax_flow.shard_verification import PrefetchCancelled, PreparedShard, prepare_shard, verifier_self_test
@@ -51,6 +51,7 @@ from minimax_flow.pb_bvw import (
     GumbelSearchAgent,
     PBBVWConfig,
     _build_gumbel_model_and_eval,
+    compute_continual_evals_full,
     train_gumbel_rounds,
 )
 from scripts.hub_external_eval import (
@@ -270,7 +271,47 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
             cfg.compile_train = cfg.compile_eval = False
     rounds, _ = scale.resolve_round_horizon(args)
     train_steps = run["samples_per_round"] // (cfg.node_batch_size + cfg.td_batch_size)
+    if train_steps < 1:
+        raise ValueError(
+            f"samples_per_round ({run['samples_per_round']}) must be >= {cfg.node_batch_size + cfg.td_batch_size}"
+        )
     return RunSetup(game=GAMES[game_name], cfg=cfg, save_tag=save_tag, rounds=rounds, train_steps=train_steps)
+
+
+def _verify_model_max_evals_full(models_by_round: dict[int, Path]) -> int:
+    """Return max `n_evals_full` recorded across verification weights (0 when legacy/unset)."""
+    max_ev = 0
+    for mp in models_by_round.values():
+        mcfg = read_actor_config(mp)
+        if mcfg is not None and "n_evals_full" in mcfg:
+            max_ev = max(max_ev, int(mcfg["n_evals_full"]))
+    return max_ev
+
+
+def _resolve_shard_cfg(
+    run: dict[str, Any],
+    default_cfg: PBBVWConfig,
+    default_overrides: dict[str, Any],
+    shard_overrides: Any,
+    *,
+    model_path: Path | None = None,
+    unpack_search_floor: int = 0,
+    device: torch.device,
+) -> PBBVWConfig:
+    ov = dict(shard_overrides) if isinstance(shard_overrides, dict) else default_overrides
+    scfg = default_cfg if ov == default_overrides else resolve_run_setup(run, ov, device).cfg
+    if "n_evals_full" not in ov:
+        if model_path is not None:
+            mcfg = read_actor_config(model_path)
+            if mcfg is not None and "n_evals_full" in mcfg:
+                return replace(scfg, n_evals_full=int(mcfg["n_evals_full"]), auto_scale_evals_full=False)
+        scaled = compute_continual_evals_full(scfg, int(run.get("total_rows", 0)))
+        if model_path is None:
+            if scfg.auto_scale_evals_full:
+                scaled = max(scaled, int(scfg.evals_scale_max))
+            scaled = max(scaled, int(unpack_search_floor))
+        scfg = replace(scfg, n_evals_full=max(int(scfg.n_evals_full), scaled))
+    return scfg
 
 
 def _task_seed(task: dict[str, Any]) -> int:
@@ -283,8 +324,13 @@ def _task_seed(task: dict[str, Any]) -> int:
 def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
-    setup = resolve_run_setup(run, dict(task.get("config_overrides") or {}), device)
+    overrides = dict(task.get("config_overrides") or {})
+    setup = resolve_run_setup(run, overrides, device)
     game, cfg = setup.game, setup.cfg
+    if "n_evals_full" not in overrides:
+        mcfg = read_actor_config(Path(task["model_path"]))
+        if mcfg is not None and "n_evals_full" in mcfg:
+            cfg = replace(cfg, n_evals_full=int(mcfg["n_evals_full"]), auto_scale_evals_full=False)
     model_round = int(task["model_round"])
     out_shard = Path(task["output_shard_path"])
     out_shard.parent.mkdir(parents=True, exist_ok=True)
@@ -407,15 +453,33 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     executor = _active.get() or HubExecutor()
     previous = executor.sessions.get(run["id"])
     session_id = task["session_id"]
+    structural_key = (
+        run["game"],
+        run["arm"],
+        cfg.arch,
+        cfg.d_model,
+        cfg.depth,
+        cfg.compile_eval,
+        cfg.compile_eval_mode,
+        cfg.compile_train,
+        cfg.compile_train_mode,
+        cfg.use_grad_checkpoint,
+        int(run["seed"]),
+        str(device),
+    )
+    reopened_session = False
     if session_id is not None:
         expected = dict(run_id=run["id"], epoch=run["epoch"], round=from_round, session_id=session_id)
-        if (
-            not previous
-            or previous["descriptor"] != expected
-            or previous["recipe"]
-            != (repr(cfg), run["samples_per_round"], run["reuse"], run["seed"], str(device))
-        ):
+        if not previous or previous["descriptor"] != expected:
             raise ValueError("learning session does not match the leased state")
+        if previous["structural_key"] != structural_key:
+            executor.clear_prefetched_run(run["id"])
+            try:
+                previous["rounds"].send({"flush_resume_only": True, "save_dir": save_dir})
+            finally:
+                previous["rounds"].close()
+                executor.sessions.pop(run["id"], None)
+            reopened_session = True
     elif previous:
         executor.clear_prefetched_run(run["id"])
         previous["rounds"].close()
@@ -450,10 +514,13 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             int(run["epoch"]),
             str(sha).lower(),
             int(lease["target_evals"]),
-            repr(cfg),
             game.name,
         )
         return executor.take_prefetched_shard(key)
+
+    verification_weights = {int(m["round"]): m for m in task["verify_models"]}
+    models_by_round = {int(m["round"]): Path(m["path"]) for m in task["verify_models"]}
+    verify_model_max = _verify_model_max_evals_full(models_by_round)
 
     prefetch_ready_raw = task.get("prefetch_ready_dir")
     prefetch_ready_dir = Path(prefetch_ready_raw) if prefetch_ready_raw else None
@@ -489,14 +556,18 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                     if not npz_fp.is_file():
                         seen_bad.add(meta_fp.name)
                         continue
-                    key = (run["id"], int(run["epoch"]), stem, target_ev, repr(cfg), game.name)
+                    key = (run["id"], int(run["epoch"]), stem, target_ev, game.name)
                     with executor.prefetch_lock:
                         already = key in executor.prefetched_shards
                     if not already:
+                        scfg = _resolve_shard_cfg(
+                            run, cfg, overrides, info.get("config_overrides"),
+                            unpack_search_floor=verify_model_max, device=device,
+                        )
                         prepared = prepare_shard(
                             npz_fp,
                             game,
-                            cfg,
+                            scfg,
                             target_ev,
                             complete=True,
                             cancel_event=stop_prefetch,
@@ -522,10 +593,18 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     def _on_train_start() -> None:
         nonlocal prefetch_thread
+        search_cap = max(
+            int(cfg.n_evals_full),
+            int(cfg.n_evals_fast),
+            compute_continual_evals_full(cfg, int(run.get("total_rows", 0))),
+            int(verify_model_max),
+        )
+        if cfg.auto_scale_evals_full:
+            search_cap = max(search_cap, int(cfg.evals_scale_max))
         payload = {
             "parallel": int(cfg.n_parallel_sp),
             "plies": int(max_game_plies(game)),
-            "search": int(max(cfg.n_evals_full, cfg.n_evals_fast)),
+            "search": int(search_cap),
             "n_actions": int(game.n_actions),
         }
         if _protocol.get() is not None:
@@ -541,29 +620,37 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
         _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
 
-    verification_weights = {m["round"]: m for m in task["verify_models"]}
-
     def verification_model(r):
         item = verification_weights[r]
         return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
 
+    def shard_cfg_resolver(lease: dict[str, Any], model_round: int | None) -> PBBVWConfig:
+        sh_ov = lease.get("config_overrides") if isinstance(lease, dict) else None
+        model_path = models_by_round.get(model_round) if model_round is not None else None
+        return _resolve_shard_cfg(run, cfg, overrides, sh_ov, model_path=model_path, device=device)
+
     inputs = dict(
         verification_model=verification_model,
         prepared_shards=_take_prepared,
+        shard_cfg_resolver=shard_cfg_resolver,
         on_train_start=_on_train_start,
         report_training_metrics=_measurements.get() is not None,
         auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
+        cfg=cfg,
+        train_steps=setup.train_steps,
+        max_model_lag_rounds=int(run["max_model_lag_rounds"]),
         from_round=from_round,
         save_dir=save_dir,
         spool=spool_dir,
         shards=shard_inputs,
-        models={m["round"]: Path(m["path"]) for m in task["verify_models"]},
+        models=models_by_round,
         callback=_on_round,
         upload_resume=task["upload_resume"],
         sample_credit=run["sample_credit"], reuse=run["reuse"], samples_per_round=run["samples_per_round"],
     )
-    if session_id is None:
-        session_id = uuid.uuid4().hex
+    if session_id is None or reopened_session:
+        if session_id is None:
+            session_id = uuid.uuid4().hex
         rounds = train_gumbel_rounds(
             game,
             cfg,
@@ -603,6 +690,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     executor.sessions[run["id"]] = dict(
         rounds=rounds,
         recipe=(repr(cfg), run["samples_per_round"], run["reuse"], run["seed"], str(device)),
+        structural_key=structural_key,
         descriptor=dict(run_id=run["id"], epoch=run["epoch"], round=target_round, session_id=session_id),
     )
     if device.type == "cuda":
@@ -853,12 +941,29 @@ def execute(task):
     if kind == "shard_limits":
         from minimax_flow.shard_records import limits, DTYPES
 
-        setup = resolve_run_setup(task["run"], task["config_overrides"], device)
-        res = {
-            "limits": [
-                sum(limits(setup.game, setup.cfg, n, complete=True)[1].values()) + 256 * len(DTYPES) + 22 for n in task["targets"]
-            ]
-        }
+        run = task["run"]
+        default_ov = dict(task.get("config_overrides") or {})
+        setup = resolve_run_setup(run, default_ov, device)
+        shard_ovs = task.get("shard_overrides") or []
+        shard_rounds = task.get("shard_rounds") or []
+        models_by_round = {int(m["round"]): Path(m["path"]) for m in (task.get("verify_models") or [])}
+        verify_model_max = _verify_model_max_evals_full(models_by_round)
+        computed = []
+        for idx, n in enumerate(task["targets"]):
+            sh_ov = shard_ovs[idx] if idx < len(shard_ovs) else None
+            raw_round = shard_rounds[idx] if idx < len(shard_rounds) else None
+            mp = models_by_round.get(int(raw_round)) if raw_round is not None else None
+            scfg = _resolve_shard_cfg(
+                run,
+                setup.cfg,
+                default_ov,
+                sh_ov,
+                model_path=mp,
+                unpack_search_floor=verify_model_max,
+                device=device,
+            )
+            computed.append(sum(limits(setup.game, scfg, n, complete=True)[1].values()) + 256 * len(DTYPES) + 22)
+        res = {"limits": computed}
     elif kind == "self_play_batch":
         res = _handle_selfplay(task, device)
     elif kind == "learn_round":

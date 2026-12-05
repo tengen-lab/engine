@@ -163,6 +163,11 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
             .with_context(|| format!("Invalid positive integer {k}"))?;
         Ok(n)
     };
+    let model_full_evals = cfg
+        .get("n_evals_full")
+        .map(|v| integer(v, "n_evals_full"))
+        .transpose()?
+        .unwrap_or(32);
     Ok(Recipe {
         width: integer(&cfg["d_model"], "d_model")?,
         depth: integer(&cfg["depth"], "depth")?,
@@ -175,7 +180,7 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
             .get("n_evals_full")
             .map(|v| integer(v, "n_evals_full"))
             .transpose()?
-            .unwrap_or(32),
+            .unwrap_or(model_full_evals),
     })
 }
 
@@ -446,5 +451,64 @@ mod tests {
             (history.epoch, history.cost, history.sequence),
             (2, Some(500.0), 3)
         );
+    }
+
+    #[test]
+    fn read_recipe_uses_model_evals_full_unless_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("model.safetensors");
+        let cfg = json!({
+            "arch": "u_dw_ray",
+            "d_model": 384,
+            "depth": 4,
+            "value_bins": 3,
+            "n_evals_full": 96,
+            "replay_window_enabled": true,
+            "p_full_mode": "uniform",
+            "p_full_search": 0.25,
+            "n_evals_fast": 1,
+            "max_considered_actions": 16,
+            "c_visit": 50.0,
+            "c_scale": 1.0,
+            "use_proof_bounds": true,
+            "use_dag": false,
+            "intra_tree_policy": true,
+            "intra_tree_min_visits": 2,
+            "intra_scale_mode": "prop",
+            "tau_play_start": 0.25,
+            "tau_play_end": 0.25,
+            "fast_move_temp_early": 0.0,
+            "fast_move_temp_end": 0.0,
+            "promote_voluntary_end_fast": false,
+            "train_fast_value_field": false,
+            "balanced_opening_prob": 0.35,
+            "balanced_opening_candidates": 8,
+            "balanced_opening_draw_penalty": 0.30,
+            "balanced_opening_temp": 0.15,
+            "balanced_opening_eps": 0.15,
+            "random_opening_prob": 0.15,
+            "random_opening_max_plies": 2,
+            "rgsc_prob": 0.15,
+            "adaptive_loop_root_iters": null,
+            "adaptive_loop_leaf_iters": null,
+        });
+        let header = serde_json::to_vec(&json!({
+            "__metadata__": {
+                "format": "tengen-actor-1",
+                "game": "xiangqi",
+                "arm": "XQ_b4c384",
+                "config": cfg.to_string(),
+            }
+        }))
+        .unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&header);
+        std::fs::write(&weights, &bytes).unwrap();
+
+        let auto_recipe = read_recipe(&weights, "xiangqi", "XQ_b4c384", &json!({})).unwrap();
+        assert_eq!(auto_recipe.full_evals, 96);
+
+        let pinned = read_recipe(&weights, "xiangqi", "XQ_b4c384", &json!({"n_evals_full": 128})).unwrap();
+        assert_eq!(pinned.full_evals, 128);
     }
 }

@@ -874,8 +874,6 @@ def _verify_games(
     selected = (arrays["steps"]["mode"] != 0).copy()
     if needs_fast:
         selected[:] = True
-    else:
-        selected[list(fast_sample)] = True
     measure_roots = audited | fast_sample
     unmeasured_roots = np.zeros(len(arrays["steps"]), dtype=bool)
     if pre_unpacked is None:
@@ -896,6 +894,8 @@ def _verify_games(
         return _cached_array(mask_cache, st, game.legal_mask)
 
     outputs_by_step: list[tuple[np.ndarray, float, float] | None] = [None] * len(arrays["steps"])
+    fast_lp_by_step: dict[int, np.ndarray] = {}
+    fast_sample_steps: list[tuple[int, Any]] = []
     chunk = []
 
     def flush():
@@ -1004,8 +1004,35 @@ def _verify_games(
                             flush_delta_roots(key)
                     else:
                         unmeasured_roots[index] = True
+            elif index in fast_sample:
+                fast_sample_steps.append((index, step))
+                if step[5] != "float32":
+                    delta_batches[key].append(step[1])
+                    if len(delta_batches[key]) == 256:
+                        flush_delta_roots(key)
             index += 1
     flush()
+    if fast_sample_steps:
+        started = perf_counter()
+        _populate_state_caches(game, (s[1][1] for s in fast_sample_steps), token_cache, mask_cache)
+        for key in dict.fromkeys((s[1][0], s[1][5]) for s in fast_sample_steps):
+            indices = [i for i, s in enumerate(fast_sample_steps) if (s[1][0], s[1][5]) == key]
+            r, precision = key
+            outputs = forward(
+                game,
+                cfg,
+                load_model(r),
+                [fast_sample_steps[i][1][1] for i in indices],
+                precision,
+                fixed_batch=True,
+                measure_delta=False,
+                token_cache=token_cache,
+                mask_cache=mask_cache,
+            )
+            for i, (lp, _, _, _) in zip(indices, outputs):
+                fast_lp_by_step[fast_sample_steps[i][0]] = lp
+        root_positions += len(fast_sample_steps)
+        root_seconds += perf_counter() - started
     for key in list(delta_batches):
         flush_delta_roots(key)
     for key in list(leaf_batches):
@@ -1310,7 +1337,9 @@ def _verify_games(
                 needs_row = mode or cfg.train_fast_value_field
                 raw = draw = 0.0
                 if selected[index]:
-                    lp, raw, draw = outputs_by_step[index]
+                    lp, step_raw, step_draw = outputs_by_step[index]
+                    if mode or needs_fast:
+                        raw, draw = step_raw, step_draw
                 work = kl = 0.0
                 pi = empty_policy
                 itok, imask, ipi = zero_tokens, zero_mask, zero_policy
@@ -1476,7 +1505,8 @@ def _verify_games(
                         verified += 1
                     if index in fast_sample:
                         errors["precision"] = torch_prec_by_name[precision]
-                        p = fast_p(game, cfg, st, act, ply, lp, tau_play, rng, delta)
+                        spot_lp = fast_lp_by_step[index] if index in fast_lp_by_step else lp
+                        p = fast_p(game, cfg, st, act, ply, spot_lp, tau_play, rng, delta)
                         if p is not None:
                             pass_p_values.append(p)
 

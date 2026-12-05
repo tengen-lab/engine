@@ -200,6 +200,8 @@ pub struct ShardInput {
     pub games_count: i64,
     pub rows_count: i64,
     pub signature_json: String,
+    #[serde(default)]
+    pub config_overrides: Value,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

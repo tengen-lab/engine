@@ -33,6 +33,33 @@ def actor_file_format(path):
         return "pt" if _legacy(stream.read(8)) else "safetensors"
 
 
+def read_actor_config(source) -> dict | None:
+    """Return the parsed JSON `config` metadata from a `tengen-actor-1` safetensors file, or None for legacy `.pt`."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        raw = bytes(source)
+        if _legacy(raw[:8]) or len(raw) < 8:
+            return None
+        hdr_len = int.from_bytes(raw[:8], "little")
+        if hdr_len <= 0 or 8 + hdr_len > len(raw):
+            return None
+        header = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+    else:
+        with open(source, "rb") as stream:
+            prefix = stream.read(8)
+            if _legacy(prefix) or len(prefix) < 8:
+                return None
+            hdr_len = int.from_bytes(prefix, "little")
+            if hdr_len <= 0:
+                return None
+            header = json.loads(stream.read(hdr_len).decode("utf-8"))
+    meta = header.get("__metadata__") if isinstance(header, dict) else None
+    cfg_raw = meta.get("config") if isinstance(meta, dict) else None
+    if not cfg_raw:
+        return None
+    parsed = json.loads(cfg_raw)
+    return parsed if isinstance(parsed, dict) else None
+
+
 def save_actor_weights(path, model, game, arm, cfg):
     path = Path(path)
     raw = getattr(model, "_orig_mod", model)

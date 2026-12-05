@@ -243,11 +243,19 @@ fn spawn_learn_prefetch(
                             let _ = tokio::fs::remove_file(&wire_fp).await;
                             return;
                         }
+                        let ov_search = sh
+                            .config_overrides
+                            .get("n_evals_full")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                            })
+                            .unwrap_or(0);
                         let raw_limit = complete_shard_raw_limit(
                             sh.target_evals,
                             parallel,
                             plies,
-                            search,
+                            search.max(ov_search),
                             n_actions,
                         );
                         let staging_npz = staging_dir.join(format!("{sha}.npz"));
@@ -267,6 +275,7 @@ fn spawn_learn_prefetch(
                         let meta_bytes = serde_json::to_vec(&json!({
                             "sha256": sha,
                             "target_evals": sh.target_evals,
+                            "config_overrides": sh.config_overrides,
                         }))
                         .unwrap_or_default();
                         if tokio::fs::write(&staging_meta, meta_bytes).await.is_ok() {
@@ -915,6 +924,15 @@ impl RuntimeDriver for NetworkDriver {
         tokio::fs::create_dir_all(&shards_dir).await?;
         tokio::fs::create_dir_all(&output_dir).await?;
 
+        let models = download_verify_models_concurrent(
+            client,
+            hub_url,
+            cache_dir,
+            &input_dir,
+            verify_models,
+        )
+        .await?;
+
         let mut shard_verdicts = Vec::new();
         let mut shard_specs = Vec::with_capacity(shards.len());
         let limits: Vec<u64> = if shards.is_empty() {
@@ -924,6 +942,9 @@ impl RuntimeDriver for NetworkDriver {
                 self.invoke_python_runner(
                     json!({"kind":"shard_limits","run":run,
                         "config_overrides":config_overrides,"device":self.device,
+                        "shard_overrides":shards.iter().map(|s| &s.config_overrides).collect::<Vec<_>>(),
+                        "shard_rounds":shards.iter().map(|s| s.model_round).collect::<Vec<_>>(),
+                        "verify_models":&models,
                         "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),
                     progress,
                 )
@@ -945,18 +966,10 @@ impl RuntimeDriver for NetworkDriver {
                 "sha256": sh.sha256,
                 "model_round": sh.model_round,
                 "actor_id": sh.actor_id, "node_id": sh.node_id, "target_evals": sh.target_evals,
+                "config_overrides": sh.config_overrides,
                 "producer_epoch":sh.producer_epoch, "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent, "rows_count":sh.rows_count,
             }));
         }
-
-        let models = download_verify_models_concurrent(
-            client,
-            hub_url,
-            cache_dir,
-            &input_dir,
-            verify_models,
-        )
-        .await?;
         let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
         let actor_out = output_dir.join("latest_actor_model.safetensors");
         let resume_out = output_dir.join("resume.pt");
@@ -1674,6 +1687,7 @@ mod tests {
                 games_count: 1,
                 rows_count: 10,
                 signature_json: "{}".into(),
+                config_overrides: json!({}),
             });
             limits.push(1024);
         }

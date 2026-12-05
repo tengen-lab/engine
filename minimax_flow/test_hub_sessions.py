@@ -15,7 +15,13 @@ import torch
 from minimax_flow.test_hub_continual_eval import _learn_task, _run_meta, _selfplay_task
 from minimax_flow.games import GAMES
 from minimax_flow.model import BoardTransformer
-from minimax_flow.pb_bvw import PBBVWConfig, RootReplayBuffer, _measure_replay_sample
+from minimax_flow.pb_bvw import (
+    PBBVWConfig,
+    RootReplayBuffer,
+    _PackedBoolMatrix,
+    _SparsePolicyMatrix,
+    _measure_replay_sample,
+)
 from scripts import run_hub_task as hub
 
 
@@ -199,7 +205,7 @@ class HubSessions(unittest.TestCase):
         def capture(round_done, model, swa, buf, entry):
             if round_done == source_round and entry.get("post_checkpoint"):
                 for name, array in vars(buf).items():
-                    if isinstance(array, np.ndarray):
+                    if isinstance(array, (np.ndarray, _PackedBoolMatrix, _SparsePolicyMatrix)):
                         dense_arrays[name] = array[:buf.size].copy()
 
         with tempfile.TemporaryDirectory() as td:
@@ -397,3 +403,145 @@ class HubSessions(unittest.TestCase):
                 self.assertEqual(result["data"]["model_rounds"], [2])
             finally:
                 stop(p)
+
+    def test_hot_patch_warm_session_and_structural_flush_preserves_session_id(self):
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        run["milestone_interval"] = 0
+        opts1 = {"n_parallel_sp": 1, "n_evals_full": 4}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = hub.HubExecutor()
+            token = hub._active.set(executor)
+            try:
+                r1 = hub._handle_learn(
+                    _learn_task(root / "r1", run, from_round=0, target_round=1, config_overrides=opts1),
+                    torch.device("cpu"),
+                )
+                sid = r1["data"]["session_id"] if "data" in r1 else r1["session_id"]
+                actor1 = root / "r1" / "actor.pt"
+
+                sp1_task = _selfplay_task(root, run, actor1, "sp1", target_evals=1300, model_round=1, config_overrides=opts1)
+                sp1 = hub._handle_selfplay(sp1_task, torch.device("cpu"))
+                shard1 = dict(
+                    shard_id="s1",
+                    path=sp1_task["output_shard_path"],
+                    model_round=1,
+                    producer_epoch=0,
+                    target_evals=1300,
+                    config_overrides=opts1,
+                    **{k: sp1[k] for k in ("rows_count", "model_rounds", "evals_spent")},
+                )
+
+                # In-place non-structural hot-patch: change n_evals_full, root_buf_cap, lr_decay_rounds, reuse, and samples_per_round
+                opts2 = {"n_parallel_sp": 1, "n_evals_full": 8, "root_buf_cap": 1024, "lr_decay_rounds": 128}
+                run2 = {**run, "samples_per_round": 1024, "reuse": 10, "max_model_lag_rounds": 4}
+                r2 = hub._handle_learn(
+                    _learn_task(
+                        root / "r2",
+                        run2,
+                        shards=[shard1],
+                        verify_models=[dict(round=1, path=str(actor1))],
+                        from_round=1,
+                        target_round=2,
+                        session_id=sid,
+                        config_overrides=opts2,
+                    ),
+                    torch.device("cpu"),
+                )
+                self.assertEqual(r2["session_id"], sid)
+                self.assertEqual(r2["shard_verdicts"][0]["outcome"], "ingested")
+                self.assertEqual(r2["samples_trained"], 1024)
+                actor2 = root / "r2" / "actor.pt"
+                from minimax_flow.actor_weights import read_actor_config
+
+                self.assertEqual(read_actor_config(actor2)["n_evals_full"], 8)
+
+                # Self-play without n_evals_full override inherits n_evals_full=8 from published actor weights
+                sp2_task = _selfplay_task(
+                    root,
+                    run2,
+                    actor2,
+                    "sp2",
+                    target_evals=1600,
+                    model_round=2,
+                    config_overrides={"n_parallel_sp": 1},
+                )
+                sp2 = hub._handle_selfplay(sp2_task, torch.device("cpu"))
+                self.assertEqual(json.loads(sp2["signature_json"])["n_evals_full"], 8)
+                shard2 = dict(
+                    shard_id="s2",
+                    path=sp2_task["output_shard_path"],
+                    model_round=2,
+                    producer_epoch=0,
+                    target_evals=1600,
+                    config_overrides={"n_parallel_sp": 1},
+                    **{k: sp2[k] for k in ("rows_count", "model_rounds", "evals_spent")},
+                )
+
+                # Structural hot-patch (`grad_checkpoint` auto -> on): flush via flush_resume_only & reopen with SAME session_id
+                opts3 = {**opts2, "grad_checkpoint": "on"}
+                r3 = hub._handle_learn(
+                    _learn_task(
+                        root / "r3",
+                        run2,
+                        shards=[shard2],
+                        verify_models=[dict(round=2, path=str(actor2))],
+                        from_round=2,
+                        target_round=3,
+                        session_id=sid,
+                        config_overrides=opts3,
+                    ),
+                    torch.device("cpu"),
+                )
+                self.assertEqual(r3["session_id"], sid)
+                self.assertEqual(r3["new_round"], 3)
+                self.assertEqual(r3["shard_verdicts"][0]["outcome"], "ingested")
+                self.assertEqual(r3["samples_trained"], 1024)
+            finally:
+                for sess in list(executor.sessions.values()):
+                    sess["rounds"].close()
+                hub._active.reset(token)
+
+    def test_shard_limits_honors_verify_models_explicit_high_budget_and_legacy_weights(self):
+        from dataclasses import replace
+        from minimax_flow.actor_weights import save_actor_weights
+        from minimax_flow.pb_bvw import _build_gumbel_model_and_eval
+        from minimax_flow.shard_records import DTYPES, limits
+
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        dev = torch.device("cpu")
+        setup = hub.resolve_run_setup(run, {}, dev)
+        model, _, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, dev)
+        model.eval()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            m_high = root / "m1.safetensors"
+            m_low = root / "m2.safetensors"
+            m_legacy = root / "m0_legacy.pt"
+            save_actor_weights(m_high, model, setup.game.name, "mini", replace(setup.cfg, n_evals_full=129))
+            save_actor_weights(m_low, model, setup.game.name, "mini", replace(setup.cfg, n_evals_full=32))
+            torch.save(model.state_dict(), m_legacy)
+
+            res = hub.execute(
+                {
+                    "kind": "shard_limits",
+                    "run": run,
+                    "config_overrides": {},
+                    "device": "cpu",
+                    "verify_models": [
+                        {"round": 1, "path": str(m_high)},
+                        {"round": 2, "path": str(m_low)},
+                        {"round": 0, "path": str(m_legacy)},
+                    ],
+                    "shard_rounds": [1, 2, 0, None, None],
+                    "shard_overrides": [{}, {}, {}, {}, {"n_evals_full": 512}],
+                    "targets": [100, 100, 100, 100, 100],
+                }
+            )
+            expected = [
+                sum(limits(setup.game, replace(setup.cfg, n_evals_full=ev), 100, complete=True)[1].values())
+                + 256 * len(DTYPES)
+                + 22
+                for ev in (129, 32, 32, 129, 512)
+            ]
+            self.assertEqual(res["limits"], expected)

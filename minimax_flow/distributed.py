@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
 import gzip
@@ -25,9 +26,9 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from minimax_flow.actor_weights import actor_file_format, load_actor_weights, save_actor_weights
+from minimax_flow.actor_weights import actor_file_format, load_actor_weights, read_actor_config, save_actor_weights
 from minimax_flow.games import Game, GAMES
-from minimax_flow.shard_records import MAX_HUB_ROOTS, max_game_plies, encode, read_shard, trim_recent_games
+from minimax_flow.shard_records import MAX_HUB_ROOTS, limits, max_game_plies, encode, read_shard, trim_recent_games
 from minimax_flow.shard_verification import verify_games
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
@@ -296,6 +297,7 @@ def ingest_shards_for_round(
     recent=None,
     verification_model=None,
     prepared_shards=None,
+    shard_cfg_resolver=None,
 ) -> dict[str, Any]:
     """Verify each complete shard before changing the replay buffer."""
     started = perf_counter()
@@ -314,6 +316,24 @@ def ingest_shards_for_round(
             for p in spool.models_dir.glob(f"round_*.{suffix}")
             if 0 <= current_round - int(p.stem.split("_")[1]) <= max_model_lag_rounds
         }
+
+    def _cfg_for_shard(path: Path, lease: dict[str, Any], model_round: int | None) -> PBBVWConfig:
+        if shard_cfg_resolver is not None:
+            return shard_cfg_resolver(lease, model_round)
+        scfg = cfg
+        r_cand = model_round
+        if r_cand is None:
+            if "model_round" in lease:
+                r_cand = int(lease["model_round"])
+            else:
+                match = re.match(r"shard_r([0-9]+)_", path.name)
+                if match:
+                    r_cand = int(match[1])
+        if r_cand is not None and r_cand in verify_models:
+            mcfg = read_actor_config(verify_models[r_cand])
+            if mcfg is not None and "n_evals_full" in mcfg:
+                scfg = replace(scfg, n_evals_full=int(mcfg["n_evals_full"]), auto_scale_evals_full=False)
+        return scfg
 
     @lru_cache(maxsize=2)
     def load_model(r):
@@ -343,15 +363,20 @@ def ingest_shards_for_round(
         )
         verdicts[path.name] = verdict
         try:
+            pre_cfg = _cfg_for_shard(path, lease, int(lease["model_round"]) if "model_round" in lease else None)
             prepared = prepared_shards(path, lease) if prepared_shards is not None else None
             if prepared is not None:
                 meta, arrays = prepared.meta, prepared.arrays
                 pre_unpacked = (prepared.unpacked, prepared.token_cache, prepared.mask_cache)
+                _, lim = limits(game, pre_cfg, lease.get("target_evals", max(1, target_evals)), complete=bool(lease))
+                for k, max_b in lim.items():
+                    if k in arrays and arrays[k].nbytes > max_b:
+                        raise ValueError(f"{k} exceeds shard limit")
             else:
                 meta, arrays = read_shard(
                     path,
                     game,
-                    cfg,
+                    pre_cfg,
                     lease.get("target_evals", max(1, target_evals)),
                     complete=bool(lease),
                 )
@@ -360,10 +385,10 @@ def ingest_shards_for_round(
                 raise ValueError("record epoch differs from original actor lease")
             for k, expected in (
                 ("game_name", game_name),
-                ("arch", cfg.arch),
-                ("d_model", cfg.d_model),
-                ("depth", cfg.depth),
-                ("continual", bool(cfg.replay_window_enabled)),
+                ("arch", pre_cfg.arch),
+                ("d_model", pre_cfg.d_model),
+                ("depth", pre_cfg.depth),
+                ("continual", bool(pre_cfg.replay_window_enabled)),
             ):
                 if meta.get(k) != expected:
                     raise ValueError(f"{k} differs from training recipe")
@@ -387,14 +412,15 @@ def ingest_shards_for_round(
             if current_round - r > max_model_lag_rounds or any(t not in verify_models for t in rounds):
                 verdict["reason_code"] = "stale"
                 raise ValueError(f"weights outside accepted rounds: produced={r}, used={rounds}")
+            ver_cfg = _cfg_for_shard(path, lease, r)
             batches, digests, verified, stats = verify_games(
                 arrays,
                 game,
-                cfg,
+                ver_cfg,
                 verification_model or load_model,
                 recent,
                 check_level=lease.get("check_level", "normal"),
-                tau_play=cfg.tau_play_start if lease else meta["tau_play"],
+                tau_play=ver_cfg.tau_play_start if lease else meta["tau_play"],
                 rng=rng,
                 pre_unpacked=pre_unpacked,
             )
@@ -612,6 +638,10 @@ class SelfPlayActorWorker:
         # assign=False copies tensor contents in-place so CompiledEvalWrapper CUDA Graphs remain valid
         raw_mod.load_state_dict(sd, strict=True, assign=False)
         self.model.eval()
+        if self.cfg.auto_scale_evals_full:
+            mcfg = read_actor_config(raw_bytes)
+            if mcfg is not None and "n_evals_full" in mcfg:
+                self.cfg = replace(self.cfg, n_evals_full=int(mcfg["n_evals_full"]))
         self.loaded_sha256 = target_sha
         self.loaded_round = int(meta.get("round", 0))
         self.loaded_cum_evals = int(meta.get("cum_evals", 0))
@@ -923,7 +953,9 @@ class EvaluatorDaemon:
                         *self.extra_args,
                     ]
                     print(f"[eval_daemon:{self.save_tag}] Running milestone={mv}: {' '.join(cmd)}", flush=True)
-                    proc = subprocess.run(cmd, env={**os.environ, "PYTHONPATH": str(REPO)})
+                    existing_pp = os.environ.get("PYTHONPATH", "")
+                    child_pp = f"{REPO}{os.pathsep}{existing_pp}" if existing_pp else str(REPO)
+                    proc = subprocess.run(cmd, env={**os.environ, "PYTHONPATH": child_pp})
                     if proc.returncode != 0:
                         raise RuntimeError(f"Milestone {mv} eval failed with returncode={proc.returncode}")
                     out_fp = self.save_dir / f"eval_{self.save_tag}_m{mv}.json"

@@ -9,6 +9,8 @@ import torch
 from minimax_flow.actor_weights import save_actor_weights
 from minimax_flow.pb_bvw import (
     RootReplayBuffer,
+    _PackedBoolMatrix,
+    _SparsePolicyMatrix,
     _build_adamw_optimizer,
     _build_gumbel_model_and_eval,
     _validate_gumbel_resume,
@@ -138,7 +140,13 @@ def prepare_import(task, setup):
     steps = run["samples_per_round"] // step_rows
     check(ck, "train_steps", steps, "resume")
     check(meta, "train_steps", steps, "meta")
-    check(ck["buf"], "maxlen", cfg.root_buf_cap, "resume.buf")
+    if cfg.root_buf_cap > 0:
+        check(ck["buf"], "maxlen", cfg.root_buf_cap, "resume.buf")
+        max_buf = cfg.root_buf_cap
+    else:
+        max_buf = ck["buf"].get("maxlen")
+        if not isinstance(max_buf, int) or max_buf < 1:
+            issues.append("resume.buf.maxlen invalid")
     for key in (
         "arch",
         "lr_schedule",
@@ -157,17 +165,22 @@ def prepare_import(task, setup):
         store_opp_pi=cfg.enable_aux_heads and cfg.opp_policy_weight > 0,
     )
     size = ck["buf"].get("size")
-    if not isinstance(size, int) or not 0 <= size <= cfg.root_buf_cap:
+    if not isinstance(size, int) or not isinstance(max_buf, int) or max_buf < 1 or not 0 <= size <= max_buf:
         issues.append("resume.buf.size")
     else:
         for key, prototype in vars(layout).items():
-            if isinstance(prototype, np.ndarray):
+            if isinstance(prototype, (np.ndarray, _PackedBoolMatrix, _SparsePolicyMatrix)):
                 value = ck["buf"].get(key)
                 try:
-                    decoded = _unpack_replay_array(value, (size, *prototype.shape[1:]), prototype.dtype)
-                    if isinstance(value, np.ndarray):
-                        ck["buf"][key] = _pack_replay_array(decoded)
-                    del decoded
+                    if isinstance(prototype, (_PackedBoolMatrix, _SparsePolicyMatrix)) and not isinstance(value, np.ndarray):
+                        mat = type(prototype)(size, prototype.shape[1])
+                        mat.load_packed_dict(value, size)
+                        del mat
+                    else:
+                        decoded = _unpack_replay_array(value, (size, *prototype.shape[1:]), prototype.dtype)
+                        if isinstance(value, np.ndarray):
+                            ck["buf"][key] = _pack_replay_array(decoded)
+                        del decoded
                 except (KeyError, TypeError, ValueError) as exc:
                     issues.append(f"resume.buf.{key}: {exc}")
     model = _build_gumbel_model_and_eval(setup.game, cfg, torch.device("cpu"))[0]

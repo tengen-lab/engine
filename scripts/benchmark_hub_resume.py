@@ -66,7 +66,9 @@ def main():
     torch.manual_seed(127)
     cpu = torch.device("cpu")
     setup = resolve_run_setup(
-        dict(game="xiangqi", arm="XQ_b4c384", seed=17, samples_per_round=65536), {}, cpu
+        dict(game="xiangqi", arm="XQ_b4c384", seed=17, samples_per_round=65536),
+        {"root_buf_cap": 250000},
+        cpu,
     )
     cfg, game = setup.cfg, setup.game
     buf = RootReplayBuffer(

@@ -22,7 +22,13 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from minimax_flow.distributed import EvaluatorDaemon, SelfPlayActorWorker  # noqa: E402
+from minimax_flow.actor_weights import read_actor_config, save_actor_weights  # noqa: E402
+from minimax_flow.distributed import (  # noqa: E402
+    EvaluatorDaemon,
+    SelfPlayActorWorker,
+    ingest_shards_for_round,
+    publish_actor_model,
+)
 from minimax_flow.games import GAMES  # noqa: E402
 import minimax_flow.gomoku_multirule  # noqa: F401, E402
 from minimax_flow.pb_bvw import (  # noqa: E402
@@ -32,6 +38,8 @@ from minimax_flow.pb_bvw import (  # noqa: E402
     PBBVWConfig,
     RegretStatePool,
     RootReplayBuffer,
+    _PackedBoolMatrix,
+    _SparsePolicyMatrix,
     _build_adamw_optimizer,
     _build_gumbel_model_and_eval,
     _compute_lr_multiplier,
@@ -40,6 +48,7 @@ from minimax_flow.pb_bvw import (  # noqa: E402
     _spawn_gumbel_sp_slot,
     apply_continual_selfplay_preset,
     collect_gumbel_selfplay_batch,
+    compute_continual_evals_full,
     continual_milestones_crossed,
     train_gumbel_az,
 )
@@ -1147,6 +1156,246 @@ class ContinualOpenEndedTests(unittest.TestCase):
                     (3, True, True, 3, 3),
                 ],
             )
+
+    def test_packed_bool_and_sparse_policy_matrix_exact_and_memory_footprint(self) -> None:
+        rng = np.random.default_rng(2026)
+        rows, cols = 64, 96
+        dense_masks = rng.random((rows, cols)) < 0.35
+        dense_pi = np.zeros((rows, cols), dtype=np.float32)
+        for r in range(rows):
+            nnz = 60 if r in (5, 42) else int(rng.integers(0, 44))
+            if nnz > 0:
+                chosen = rng.choice(cols, size=nnz, replace=False)
+                vals = rng.random(nnz, dtype=np.float32) + np.float32(0.01)
+                dense_pi[r, chosen] = vals
+        dense_pi[7, 13] = np.float32(-0.0)
+        dense_pi[5, 0] = np.float32(-0.0)
+
+        pmat = _PackedBoolMatrix(rows, cols)
+        smat = _SparsePolicyMatrix(rows, cols, inline_k=48)
+        pmat[:rows] = dense_masks
+        smat[:rows] = dense_pi
+        np.testing.assert_array_equal(pmat[:], dense_masks)
+        np.testing.assert_array_equal(smat[:].view(np.uint32), dense_pi.view(np.uint32))
+        self.assertEqual(pmat[5, 3], dense_masks[5, 3])
+        self.assertTrue(np.array_equal(smat[[5, 7, 42]], dense_pi[[5, 7, 42]]))
+
+        # 2-tuple assignment like benchmark_hub_resume
+        col_pick = np.stack([rng.choice(cols, size=8, replace=False) for _ in range(4)])
+        row_pick = np.array([1, 3, 9, 12])[:, None]
+        upd_vals = rng.random((4, 8), dtype=np.float32)
+        dense_masks[row_pick, col_pick] = True
+        pmat[row_pick, col_pick] = True
+        dense_pi[row_pick, col_pick] = upd_vals
+        smat[row_pick, col_pick] = upd_vals
+        np.testing.assert_array_equal(pmat[:], dense_masks)
+        np.testing.assert_array_equal(smat[:].view(np.uint32), dense_pi.view(np.uint32))
+
+        # Xiangqi replay buffer memory footprint (< 1.5 KB/row with store_intra=True)
+        xq = GAMES["xiangqi"]
+        xq_buf = RootReplayBuffer(4096, xq.n_cells, xq.n_actions, store_intra=True)
+        bytes_per_row = (
+            sum(
+                getattr(xq_buf, name).nbytes
+                for name in (
+                    "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
+                    "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "surprise_w",
+                    "traj_id", "has_opp_pi", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
+                )
+            )
+            / 4096.0
+        )
+        self.assertLess(bytes_per_row, 1536.0)
+
+        # Packed round-trip and legacy dense load round-trip preserve exact bits including -0.0
+        buf1 = RootReplayBuffer(64, 4, cols, store_intra=True)
+        toks = np.zeros((rows, 4), dtype=np.uint8)
+        buf1.add_batch(
+            toks,
+            dense_masks,
+            dense_pi,
+            np.zeros((rows,), dtype=np.float32),
+            toks,
+            intra_tokens=toks,
+            intra_masks=dense_masks,
+            intra_pis=dense_pi,
+            intra_ws=np.ones((rows,), dtype=np.float32),
+        )
+        sd_packed = buf1.state_dict()
+        self.assertEqual(sd_packed["masks"]["__enc__"], "packbits_zlib_v1")
+        self.assertEqual(sd_packed["pi_tgt"]["__enc__"], "csr_zlib_v1")
+
+        buf2 = RootReplayBuffer(64, 4, cols, store_intra=True)
+        buf2.load_state_dict(sd_packed)
+        np.testing.assert_array_equal(buf2.masks[:rows], dense_masks)
+        np.testing.assert_array_equal(buf2.pi_tgt[:rows].view(np.uint32), dense_pi.view(np.uint32))
+
+        sd_dense = {**sd_packed, "masks": dense_masks.copy(), "pi_tgt": dense_pi.copy()}
+        buf3 = RootReplayBuffer(64, 4, cols, store_intra=True)
+        buf3.load_state_dict(sd_dense)
+        np.testing.assert_array_equal(buf3.masks[:rows], dense_masks)
+        np.testing.assert_array_equal(buf3.pi_tgt[:rows].view(np.uint32), dense_pi.view(np.uint32))
+
+    def test_unbounded_root_replay_buffer_grows_past_300k_tracking_power_law_window(self) -> None:
+        buf = RootReplayBuffer(
+            0,
+            2,
+            8,
+            window_enabled=True,
+            window_r0=0.40,
+            window_c=0.0,
+            window_beta=0.72,
+            window_min=8192,
+        )
+        self.assertTrue(buf.unbounded)
+        self.assertEqual(buf.maxlen, 65536)
+
+        k = 20_000
+        tok = np.zeros((k, 2), dtype=np.uint8)
+        msk = np.ones((k, 8), dtype=bool)
+        pi = np.full((k, 8), 0.125, dtype=np.float32)
+        fld = np.zeros((k, 2), dtype=np.uint8)
+        for batch_idx in range(20):  # 400,000 cumulative rows -> W(400k) > 65,536
+            v = np.full((k,), float(batch_idx), dtype=np.float32)
+            buf.add_batch(tok, msk, pi, v, fld, traj_id=batch_idx + 1)
+
+        self.assertGreater(buf.maxlen, 65536)
+        self.assertGreaterEqual(buf.size, buf.active_window_size())
+        # Advance cumulative rows to 3,000,000 where W(N) > 300,000 and verify buffer grows beyond 300k
+        buf.total_rows_added = 3_000_000
+        buf.add_batch(tok[:1000], msk[:1000], pi[:1000], np.full((1000,), 99.0, dtype=np.float32), fld[:1000])
+        self.assertGreater(buf.maxlen, 300_000)
+        self.assertGreaterEqual(buf.size, buf.active_window_size())
+        restored = RootReplayBuffer(
+            0,
+            2,
+            8,
+            window_enabled=True,
+            window_r0=0.40,
+            window_c=0.0,
+            window_beta=0.72,
+            window_min=8192,
+        )
+        restored.load_state_dict(buf.state_dict())
+        self.assertGreater(restored.maxlen, 300_000)
+        self.assertEqual(restored.size, buf.size)
+        self.assertEqual(restored.total_rows_added, buf.total_rows_added)
+
+    def test_compute_continual_evals_full_and_actor_config_mixed_shard_ingest(self) -> None:
+        base = PBBVWConfig(
+            arch="transformer", d_model=32, n_heads=4, depth=2, n_parallel_sp=2, n_evals_full=32, compile_eval=False,
+        )
+        apply_continual_selfplay_preset(base, "xiangqi")
+        self.assertEqual(base.root_buf_cap, 0)
+        self.assertFalse(base.auto_scale_evals_full)
+        self.assertEqual(compute_continual_evals_full(base, 0), 32)
+        self.assertEqual(compute_continual_evals_full(base, 26_000_000), 32)
+
+        opt_in = PBBVWConfig(
+            arch="transformer", d_model=32, n_heads=4, depth=2, n_parallel_sp=2, n_evals_full=32, compile_eval=False,
+        )
+        apply_continual_selfplay_preset(opt_in, "xiangqi", auto_scale_evals_full=True)
+        self.assertTrue(opt_in.auto_scale_evals_full)
+        self.assertEqual(compute_continual_evals_full(opt_in, 0), 32)
+        self.assertEqual(compute_continual_evals_full(opt_in, 26_000_000), 32)
+        self.assertEqual(compute_continual_evals_full(opt_in, 30_000_000), 49)
+        self.assertEqual(compute_continual_evals_full(opt_in, 140_000_000), 65)
+        aggressive = PBBVWConfig(**{**opt_in.__dict__, "evals_scale_r0_rows": 500_000, "evals_scale_gamma": 0.28})
+        self.assertEqual(compute_continual_evals_full(aggressive, 24_700_000), 65)
+        self.assertEqual(compute_continual_evals_full(aggressive, 27_000_000), 97)
+        self.assertEqual(compute_continual_evals_full(aggressive, 100_000_000), 129)
+        self.assertEqual(compute_continual_evals_full(aggressive, 500_000_000), 193)
+        self.assertEqual(compute_continual_evals_full(PBBVWConfig(**{**opt_in.__dict__, "n_evals_full": 512}), 26_000_000), 512)
+
+        g = GAMES["othello4"]
+        dev = torch.device("cpu")
+        cfg0 = apply_continual_selfplay_preset(
+            _mini_continual_cfg(n_parallel_sp=2, n_evals_full=4, replay_window_min=8),
+            "othello4",
+        )
+        cfg1 = PBBVWConfig(**{**cfg0.__dict__, "n_evals_full": 8})
+        model, _, _ = _build_gumbel_model_and_eval(g, cfg0, dev)
+        model.eval()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            actor_sf = root / "actor.safetensors"
+            save_actor_weights(actor_sf, model, g.name, "mini", cfg1)
+            self.assertEqual(read_actor_config(actor_sf)["n_evals_full"], 8)
+            legacy_pt = root / "legacy.pt"
+            torch.save(model.state_dict(), legacy_pt)
+            self.assertIsNone(read_actor_config(legacy_pt))
+
+            spool = root / "spool"
+            actor_spool = root / "actor_sp"
+            publish_actor_model(spool, model=model, round_idx=0, cum_evals=0, game_name=g.name, arm_name="mini", cfg=cfg0, tau_play=0.25)
+            w0 = SelfPlayActorWorker(g, cfg0, spool_dir=actor_spool, device=dev, evals_per_shard=48, seed=3)
+            publish_actor_model(actor_spool, model=model, round_idx=0, cum_evals=0, game_name=g.name, arm_name="mini", cfg=cfg0, tau_play=0.25)
+            w0.maybe_reload_model()
+            s0 = w0.run_one_shard()
+            self.assertIsNotNone(s0)
+
+            publish_actor_model(spool, model=model, round_idx=1, cum_evals=48, game_name=g.name, arm_name="mini", cfg=cfg1, tau_play=0.25)
+            w1 = SelfPlayActorWorker(g, cfg1, spool_dir=actor_spool, device=dev, evals_per_shard=64, seed=5)
+            publish_actor_model(actor_spool, model=model, round_idx=1, cum_evals=48, game_name=g.name, arm_name="mini", cfg=cfg1, tau_play=0.25)
+            w1.maybe_reload_model()
+            s1 = w1.run_one_shard()
+            self.assertIsNotNone(s1)
+
+            incoming = spool / "incoming"
+            incoming.mkdir(parents=True, exist_ok=True)
+            (incoming / s0.name).write_bytes(s0.read_bytes())
+            (incoming / s1.name).write_bytes(s1.read_bytes())
+            buf = RootReplayBuffer(0, g.n_cells, g.n_actions, store_intra=cfg1.intra_tree_policy)
+            with self.assertRaisesRegex(ValueError, "root_buf_cap"):
+                buf.configure_capacity(8)
+            ing = ingest_shards_for_round(
+                spool,
+                buf=buf,
+                game_name=g.name,
+                cfg=cfg1,
+                current_round=2,
+                target_evals=200,
+                max_model_lag_rounds=4,
+                traj_counter_start=0,
+                game=g,
+                device=dev,
+            )
+            self.assertEqual(ing["shards_consumed"], 2)
+            self.assertTrue(all(v["outcome"] == "ingested" for v in ing["shard_verdicts"]))
+
+    def test_packed_bool_and_sparse_policy_matrix_edge_cases(self) -> None:
+        from minimax_flow.pb_bvw import _PackedBoolMatrix, _SparsePolicyMatrix
+
+        bm = _PackedBoolMatrix(4, 17)
+        bm[[2, 0], 0] = [True, False]
+        self.assertTrue(bool(bm[2, 0]))
+        self.assertFalse(bool(bm[0, 0]))
+        dup_b = np.zeros((2, 17), dtype=np.bool_)
+        dup_b[0, :5] = True
+        bm[[1, 1]] = dup_b
+        self.assertEqual(int(np.count_nonzero(bm[1])), 0)
+
+        sp = _SparsePolicyMatrix(4, 96)
+        sp[[2, 0], 0] = [0.75, 0.25]
+        self.assertEqual(float(sp[2, 0]), 0.75)
+        self.assertEqual(float(sp[0, 0]), 0.25)
+
+        ov_row = np.zeros((2, 96), dtype=np.float32)
+        ov_row[0, :55] = 1.0
+        sp[[1, 1]] = ov_row
+        self.assertEqual(int(np.count_nonzero(sp[1])), 0)
+        self.assertNotIn(1, sp.overflow)
+
+        single_ov = np.zeros((96,), dtype=np.float32)
+        single_ov[:55] = 1.0
+        sp[3] = single_ov
+        sp_restored = _SparsePolicyMatrix(4, 96)
+        sp_restored.load_packed_dict(sp.to_packed_dict(4), 4)
+        self.assertIn(3, sp_restored.overflow)
+        ov_c, ov_v = sp_restored.overflow[3]
+        self.assertIsNone(ov_c.base)
+        self.assertIsNone(ov_v.base)
+        self.assertTrue(np.array_equal(sp_restored[3], single_ov))
 
 
 if __name__ == "__main__":
