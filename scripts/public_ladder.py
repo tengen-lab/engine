@@ -582,6 +582,16 @@ class PendingUploadQueue:
             sent += added
 
 
+def offer_evals(offer: dict, fallback: list[int]) -> list[int]:
+    """Search budgets the Hub fixed for this generation when it entered the ladder; `--evals` only for Hubs that predate it."""
+    raw = offer.get("evals")
+    if raw is None:
+        return list(fallback)
+    if not isinstance(raw, list) or not raw or not all(type(e) is int and e >= 1 for e in raw):
+        raise ValueError(f"Invalid evals {raw!r} for {offer.get('run_id')} r{offer.get('milestone')}")
+    return list(dict.fromkeys(raw))
+
+
 def sync_distributed_checkpoints(
     cache_dir: Path,
     offers: list[dict],
@@ -632,7 +642,7 @@ def sync_distributed_checkpoints(
             continue
         entry = {k: offer[k] for k in ("run_id", "title", "arm", "seed", "milestone", "sha256")} | {
             "file": rel_file,
-            "evals": list(evals),
+            "evals": offer_evals(offer, evals),
             "entered_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         try:
@@ -921,7 +931,7 @@ def run_distributed(
                             max_openings=len(openings),
                             available_engines=available_engines,
                             allow_networks=allow_net,
-                            evals=evals if allow_net else None,
+                            evals=sorted({e for c in active_ckpts.values() for e in c["evals"]}) if allow_net else None,
                             players=defs or None,
                         )
                     except HubHTTPError as error:

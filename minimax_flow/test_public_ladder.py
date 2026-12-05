@@ -49,11 +49,13 @@ from scripts.public_ladder import (
     load_engines,
     next_opening,
     next_scheduled_pair,
+    offer_evals,
     play_leased_group,
     play_pair,
     read_records,
     retired,
     run_distributed,
+    sync_distributed_checkpoints,
     tally,
     unique,
 )
@@ -231,6 +233,25 @@ class PublicLadderTests(unittest.TestCase):
             hub.upload(tmp_path, records, players, {})
         hub.upload(tmp_path, records, players, {})
         assert sent == [list(range(40)), None, list(range(40, 50))]
+
+    def test_a_generation_plays_the_search_budgets_the_hub_fixed_for_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            blob = b"weights"
+            src = root / "w.pt.zst"
+            src.write_bytes(blob)
+            sha = hashlib.sha256(blob).hexdigest()
+            base = {"run_id": "run_a", "title": "t", "arm": "XQ_b6c512", "seed": 1, "sha256": sha, "download": src.as_uri()}
+            offers = [{**base, "milestone": 2080, "evals": [64, 800]}, {**base, "milestone": 2112, "evals": [129, 1025, 129]}, {**base, "milestone": 7}]
+            active: dict = {}
+            sync_distributed_checkpoints(root / "cache", offers, [32], lambda entry: None, active, set())
+            self.assertEqual({k: v["evals"] for k, v in active.items()},
+                             {"run_a:r2080": [64, 800], "run_a:r2112": [129, 1025], "run_a:r7": [32]})
+            self.assertEqual([p["id"] for p in checkpoint_players([active["run_a:r2112"]])],
+                             ["run_a:r2112@e129", "run_a:r2112@e1025"])
+        for bad in ([], [0], ["129"], 129):
+            with self.assertRaises(ValueError):
+                offer_evals({"run_id": "run_a", "milestone": 1, "evals": bad}, [64])
 
     def test_each_search_budget_of_a_checkpoint_is_a_player(self):
         entry = dict(run_id="run_x", title="X", arm="XQ_b6c512", milestone=752, evals=[64, 800])

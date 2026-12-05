@@ -167,6 +167,14 @@ def _selfplay_task(root: Path, run: dict, model: Path, lease_id: str, **kw) -> d
 
 
 class HubContinualConfigTests(unittest.TestCase):
+    def test_run_ladder_applies_the_runs_eval_budget_to_evaluation_and_verification(self):
+        self.assertEqual(hub.run_ladder({}), ladder_mod.load_ladder())
+        ladder = hub.run_ladder({"eval_mcts_evals": 129, "n_evals_full": 32})
+        self.assertEqual({spec["our_evals"] for spec in ladder["games"].values()}, {129})
+        self.assertEqual(ladder_mod.load_ladder()["games"]["xiangqi"]["our_evals"], 64)
+        with self.assertRaises(ValueError):
+            hub.run_ladder({"eval_mcts_evals": 0})
+
     def test_learner_and_actor_use_the_continual_script_setup(self) -> None:
         for game, arm, scale, _specs in SCALE_RUNS:
             with self.subTest(game=game), tempfile.TemporaryDirectory() as td, ExitStack() as st:
