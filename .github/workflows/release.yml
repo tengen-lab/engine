@@ -19,8 +19,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check numeric version
-        run: '[[ "$GITHUB_REF_NAME" =~ ^v[1-9][0-9]*$ ]]'
+      - name: Check release tag
+        run: python3 release/version.py --tag "$GITHUB_REF_NAME"
       - name: Run the workspace tests in a fresh Linux container
         run: bash release/test.sh
       - name: Build distribution artifacts

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export COPYFILE_DISABLE=1
-version=${1:?usage: build.sh numeric-release output-directory}
-[[ $version =~ ^[1-9][0-9]*$ ]]
+raw_version=${1:?usage: build.sh release-version output-directory}
+repo=$(git rev-parse --show-toplevel)
+parsed=$(python3 "$repo/release/version.py" --allow-v "$raw_version")
+read -r version _release _is_semver _tag <<< "$parsed"
 mkdir -p "${2:?output directory required}"
 out=$(cd "$2" && pwd)
-repo=$(git rev-parse --show-toplevel)
 commit=$(git -C "$repo" rev-parse HEAD)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -34,6 +35,7 @@ build=(docker run --rm -i --platform linux/amd64 -e COPYFILE_DISABLE=1 -e PYTHON
   cargo build --locked --release -p tengen-worker --target "$target"
   bin="$CARGO_TARGET_DIR/$target/release/tengen"
   python release/check_client_abi.py "$bin"
+  "$bin" --version
   "$bin" release-info
   cp "$bin" "/out/tengen-$target"
   maturin build --locked --release --manifest-path rust_core/Cargo.toml --interpreter python --features pyo3/extension-module,pyo3/abi3-py311 --compatibility manylinux2014 --out /tmp/wheels

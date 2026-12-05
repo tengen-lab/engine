@@ -1,4 +1,5 @@
 use crate::install_download as dl;
+use crate::release_version::{self, SEMVER_RELEASE_BASE};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::StreamExt;
@@ -26,6 +27,12 @@ pub fn built() -> u64 {
     env!("TENGEN_BUILT_RELEASE")
         .parse()
         .expect("embedded release")
+}
+pub fn built_version() -> &'static str {
+    env!("TENGEN_BUILT_VERSION")
+}
+pub fn built_tag() -> String {
+    format!("v{}", built_version())
 }
 pub fn root() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("TENGEN_HOME") {
@@ -57,12 +64,24 @@ struct Asset {
 struct Release {
     schema: u32,
     release: u64,
+    #[serde(default)]
+    version: Option<String>,
     client_version: u32,
     engine_commit: String,
     target: String,
     client: Asset,
     engine: Asset,
     cpython: Asset,
+}
+impl Release {
+    fn version_label(&self) -> String {
+        self.version
+            .clone()
+            .unwrap_or_else(|| self.release.to_string())
+    }
+    fn download_tag(&self) -> String {
+        format!("v{}", self.version_label())
+    }
 }
 fn verified(envelope: &[u8], key: &str) -> Result<Release> {
     let env: Envelope = serde_json::from_slice(envelope)?;
@@ -82,8 +101,26 @@ fn verified(envelope: &[u8], key: &str) -> Result<Release> {
         r.engine_commit.len() == 40 && r.engine_commit.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid engine commit"
     );
+    let expected_engine = match r.version.as_deref() {
+        Some(ver) => {
+            let parsed = release_version::parse_version(ver)
+                .map_err(|e| anyhow!("Invalid release version: {e}"))?;
+            ensure!(
+                parsed.is_semver && parsed.release == r.release,
+                "Release version does not match release number"
+            );
+            format!("engine-{ver}.tar.zst")
+        }
+        None => {
+            ensure!(
+                r.release < SEMVER_RELEASE_BASE,
+                "SemVer release manifest missing version field"
+            );
+            format!("engine-{}.tar.zst", r.release)
+        }
+    };
     ensure!(
-        r.client.filename == BINARY && r.engine.filename == format!("engine-{}.tar.zst", r.release),
+        r.client.filename == BINARY && r.engine.filename == expected_engine,
         "Unexpected release filename"
     );
     let cp = &dl::CATALOG.cpython;
@@ -129,8 +166,9 @@ async fn release_manifest(
             Ok(r) if r.release >= minimum => return Ok(r),
             Ok(r) => {
                 last = anyhow!(
-                    "Available signed release v{}; need v{minimum} or later",
-                    r.release
+                    "Available signed release {}; need {} or later",
+                    r.download_tag(),
+                    release_version::format_tag(minimum),
                 );
                 eprintln!("{}: {last}", source.host_str().unwrap_or("source"));
             }
@@ -169,17 +207,20 @@ async fn fetch_manifest(client: &Client, url: &str, key: &str) -> Result<Release
 
 pub async fn verify_install() -> Result<()> {
     ensure!(built() > 0, "Expected a distribution build");
+    let expected_tag = built_tag();
     let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
     let release = release_manifest(
         &client,
         &dl::release_sources()?,
-        &format!("download/v{}/latest.json", built()),
+        &format!("download/{expected_tag}/latest.json"),
         built(),
         KEY,
     )
     .await?;
     ensure!(
-        release.release == built() && release.client_version == crate::config::client_version(),
+        release.release == built()
+            && release.download_tag() == expected_tag
+            && release.client_version == crate::config::client_version(),
         "Bootstrap identity differs from the signed manifest"
     );
     let mut file = File::open(std::env::current_exe()?)?;
@@ -190,21 +231,21 @@ pub async fn verify_install() -> Result<()> {
             && hex::encode(digest.finalize()) == release.client.sha256,
         "Bootstrap binary differs from signed size or SHA-256"
     );
-    eprintln!("Verified signed release {}", release.release);
+    eprintln!("Verified signed release {}", release.download_tag());
     Ok(())
 }
 
 async fn download(
     client: &Client,
     sources: &[Url],
-    version: u64,
+    tag: &str,
     asset: &Asset,
     path: &Path,
 ) -> Result<()> {
     dl::release_file(
         client,
         sources,
-        version,
+        tag,
         &asset.filename,
         asset.size_bytes,
         &asset.sha256,
@@ -365,10 +406,11 @@ async fn setup_python(dir: &Path, root: &Path, flavor: &str, device: &str) -> Re
     let archive = sub.join(&py.filename);
     if !matches_file(&archive, py.size, &py.sha256)? {
         let staged = dir.join(&py.filename);
+        let tag = built_tag();
         dl::release_file(
             &dl::client()?,
             &dl::release_sources()?,
-            built(),
+            &tag,
             &py.filename,
             py.size,
             &py.sha256,
@@ -490,7 +532,7 @@ fn prune_releases(root: &Path) -> Result<()> {
             .to_str()
             .and_then(|n| n.strip_prefix('v'))
             .and_then(|n| n.split_once('-'))
-            .is_some_and(|(version, _)| version.parse::<u64>().is_ok());
+            .is_some_and(|(version, _)| release_version::parse_version(version).is_ok());
         if !candidate
             || !entry.file_type()?.is_dir()
             || current.as_ref() == Some(&path)
@@ -566,8 +608,9 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
         0
     });
     disk_check(available(&root)?, assets, flavor)?;
+    let download_tag = release.download_tag();
     let temp = tempfile::Builder::new()
-        .prefix(&format!("v{}-", release.release))
+        .prefix(&format!("{download_tag}-"))
         .tempdir_in(root.join("releases"))?;
     let slot = temp.path();
     if let Some(flavor) = flavor {
@@ -586,7 +629,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
         download(
             &client,
             &sources,
-            release.release,
+            &download_tag,
             &release.client,
             &slot.join("tengen"),
         )
@@ -607,7 +650,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
         download(
             &client,
             &sources,
-            release.release,
+            &download_tag,
             &release.engine,
             &archive,
         )
@@ -632,7 +675,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
     switch(&root, slot, "current")?;
     let _ = temp.keep();
     prune_releases(&root)?;
-    eprintln!("Activated release {}", release.release);
+    eprintln!("Activated release {download_tag}");
     Ok(release.release != built())
 }
 pub async fn prepare_runtime(slot: &Path, device: &str) -> Result<()> {
@@ -872,6 +915,33 @@ mod tests {
         let wrong = serde_json::to_vec(&data).unwrap();
         let escape = json!({"manifest":STANDARD.encode(&wrong),"signature":STANDARD.encode(key.sign(&wrong).as_ref())});
         assert!(verified(&serde_json::to_vec(&escape).unwrap(), &public).is_err());
+
+        // SemVer manifest binds version, monotonic release number, and engine filename.
+        let mut semver = json!({"schema":1,"target":"x86_64-unknown-linux-gnu","release":1_000_017_000u64,"version":"0.17.0","client_version":11,"engine_commit":"b".repeat(40),
+             "client":{"filename":BINARY,"size_bytes":42,"sha256":"a".repeat(64)},
+             "engine":{"filename":"engine-0.17.0.tar.zst","size_bytes":15,"sha256":"b".repeat(64)},
+             "cpython":{"filename":cp.filename,"size_bytes":cp.size,"sha256":cp.sha256}});
+        let sign_json = |v: &serde_json::Value| {
+            let b = serde_json::to_vec(v).unwrap();
+            serde_json::to_vec(&json!({"manifest":STANDARD.encode(&b),"signature":STANDARD.encode(key.sign(&b).as_ref())})).unwrap()
+        };
+        let parsed = verified(&sign_json(&semver), &public).unwrap();
+        assert_eq!(parsed.release, 1_000_017_000);
+        assert_eq!(parsed.download_tag(), "v0.17.0");
+
+        // Mismatched version vs release number must be rejected.
+        semver["release"] = json!(17);
+        assert!(verified(&sign_json(&semver), &public).is_err());
+
+        // Legacy numeric string inside `version` must be rejected.
+        semver["version"] = json!("17");
+        assert!(verified(&sign_json(&semver), &public).is_err());
+
+        // SemVer release number without `version` field must be rejected.
+        semver.as_object_mut().unwrap().remove("version");
+        semver["release"] = json!(1_000_017_000u64);
+        semver["engine"]["filename"] = json!("engine-1000017000.tar.zst");
+        assert!(verified(&sign_json(&semver), &public).is_err());
     }
 
     #[tokio::test]
@@ -885,7 +955,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let sources = ["primary/", "backup/"].map(|s| Url::parse(&format!("{base}/{s}")).unwrap());
         let server = std::thread::spawn(move || {
-            for (site, version) in [("primary", 2), ("backup", 3), ("primary", 2), ("backup", 3)] {
+            for (site, release, version) in [
+                ("primary", 16u64, None),
+                ("backup", 1_000_017_000u64, Some("0.17.0")),
+                ("primary", 16u64, None),
+                ("backup", 1_000_017_000u64, Some("0.17.0")),
+            ] {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut req = [0; 1024];
                 let n = conn.read(&mut req).unwrap();
@@ -893,11 +968,19 @@ mod tests {
                     String::from_utf8_lossy(&req[..n]).starts_with(&format!("GET /{site}/latest "))
                 );
                 let cp = &dl::CATALOG.cpython;
-                let data = serde_json::to_vec(&json!({"schema":1,"target":"x86_64-unknown-linux-gnu",
-                    "release":version,"client_version":5,"engine_commit":"a".repeat(40),
+                let engine_name = match version {
+                    Some(v) => format!("engine-{v}.tar.zst"),
+                    None => format!("engine-{release}.tar.zst"),
+                };
+                let mut payload = json!({"schema":1,"target":"x86_64-unknown-linux-gnu",
+                    "release":release,"client_version":5,"engine_commit":"a".repeat(40),
                     "client":{"filename":BINARY,"size_bytes":10,"sha256":"b".repeat(64)},
-                    "engine":{"filename":format!("engine-{version}.tar.zst"),"size_bytes":11,"sha256":"c".repeat(64)},
-                    "cpython":{"filename":cp.filename,"size_bytes":cp.size,"sha256":cp.sha256}})).unwrap();
+                    "engine":{"filename":engine_name,"size_bytes":11,"sha256":"c".repeat(64)},
+                    "cpython":{"filename":cp.filename,"size_bytes":cp.size,"sha256":cp.sha256}});
+                if let Some(v) = version {
+                    payload["version"] = json!(v);
+                }
+                let data = serde_json::to_vec(&payload).unwrap();
                 let envelope = json!({"manifest":STANDARD.encode(&data), "signature":STANDARD.encode(key.sign(&data).as_ref())}).to_string();
                 write!(
                     conn,
@@ -909,20 +992,18 @@ mod tests {
             }
         });
         let c = Client::builder().no_proxy().build().unwrap();
-        assert_eq!(
-            release_manifest(&c, &sources, "latest", 3, &public)
-                .await
-                .unwrap()
-                .release,
-            3
-        );
-        let err = release_manifest(&c, &sources, "latest", 4, &public)
+        let upgraded = release_manifest(&c, &sources, "latest", 17, &public)
+            .await
+            .unwrap();
+        assert_eq!(upgraded.release, 1_000_017_000);
+        assert_eq!(upgraded.download_tag(), "v0.17.0");
+        let err = release_manifest(&c, &sources, "latest", 1_000_017_001, &public)
             .await
             .err()
             .unwrap();
         assert!(err
             .to_string()
-            .contains("Available signed release v3; need v4"));
+            .contains("Available signed release v0.17.0; need v0.17.1"));
         server.join().unwrap();
     }
 
@@ -932,26 +1013,27 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let releases = root.join("releases");
         for name in [
-            "v1-previous",
-            "v2-active",
+            "v16-previous",
+            "v0.17.0-active",
             "v1-running",
-            "v3-incomplete",
+            "v0.17.1-incomplete",
             "v1-unused",
+            "v0.16.0-unused",
         ] {
             fs::create_dir_all(releases.join(name)).unwrap();
-            if name != "v3-incomplete" {
+            if name != "v0.17.1-incomplete" {
                 File::create(releases.join(name).join("in-use")).unwrap();
             }
         }
-        symlink(releases.join("v2-active"), root.join("current")).unwrap();
-        symlink(releases.join("v1-previous"), root.join("previous")).unwrap();
+        symlink(releases.join("v0.17.0-active"), root.join("current")).unwrap();
+        symlink(releases.join("v16-previous"), root.join("previous")).unwrap();
         let held = File::open(releases.join("v1-running/in-use")).unwrap();
         held.lock_shared().unwrap();
         prune_releases(&root).unwrap();
-        for name in ["v1-previous", "v2-active", "v1-running"] {
+        for name in ["v16-previous", "v0.17.0-active", "v1-running"] {
             assert!(releases.join(name).exists());
         }
-        for name in ["v1-unused", "v3-incomplete"] {
+        for name in ["v1-unused", "v0.16.0-unused", "v0.17.1-incomplete"] {
             assert!(!releases.join(name).exists());
         }
     }

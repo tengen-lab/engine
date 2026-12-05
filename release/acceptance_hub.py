@@ -71,14 +71,14 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         parts = self.path.strip("/").split("/")
-        if len(parts) != 3 or parts[1] not in ("download", "v1", "v2"):
+        if len(parts) != 3 or parts[1] not in ("download", "v1", "v0.2.0"):
             return self.send_error(404)
         version = (
             (root / "latest").read_text().strip()
             if parts[:2] == ["latest", "download"]
             else parts[1][1:]
         )
-        if version not in ("1", "2") or not parts[2] or parts[2] in (".", ".."):
+        if version not in ("1", "0.2.0") or not parts[2] or parts[2] in (".", ".."):
             return self.send_error(404)
         path = root / version / parts[2]
         if not path.is_file():
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if (root / "refuse-once").exists():
                 (root / "refuse-once").unlink()
-                (root / "latest").write_text("2")
+                (root / "latest").write_text("0.2.0")
                 return self.payload({"error": "client_outdated"}, 426)
             if not reports:
                 task = dict(

@@ -1,0 +1,113 @@
+"""Unit tests for SemVer and legacy numeric release versioning and assembly."""
+
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from release.assemble import assemble
+from release.version import SEMVER_RELEASE_BASE, main as version_cli, parse_version
+
+
+class ReleaseVersionTest(unittest.TestCase):
+    def test_parses_legacy_and_semver_monotonically(self):
+        v16 = parse_version("16")
+        self.assertEqual((v16.version, v16.release, v16.is_semver, v16.tag), ("16", 16, False, "v16"))
+        self.assertEqual(v16.engine_filename, "engine-16.tar.zst")
+
+        v001 = parse_version("0.0.1")
+        self.assertEqual(v001.release, SEMVER_RELEASE_BASE + 1)
+        self.assertTrue(v001.is_semver)
+        self.assertGreater(v001.release, v16.release)
+
+        v017 = parse_version("v0.17.0", allow_v_prefix=True)
+        self.assertEqual(
+            (v017.version, v017.release, v017.is_semver, v017.tag),
+            ("0.17.0", 1_000_017_000, True, "v0.17.0"),
+        )
+        self.assertEqual(v017.engine_filename, "engine-0.17.0.tar.zst")
+
+        self.assertLess(v017.release, parse_version("0.17.1").release)
+        self.assertLess(parse_version("0.17.1").release, parse_version("1.0.0").release)
+
+    def test_rejects_invalid_versions_and_tags(self):
+        for bad in (
+            "",
+            "0",
+            "01",
+            "v16",
+            "v0.17.0",
+            "0.0.0",
+            "0.1",
+            "0.01.0",
+            "1.2.3.4",
+            "1.2.3-rc1",
+            "1.1000.0",
+            "1.0.1000",
+            "1000000.0.0",
+            "1000000000",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_version(bad)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(version_cli(["--tag", "v0.17.0"]), 0)
+            self.assertEqual(version_cli(["--tag", "v16"]), 0)
+            self.assertEqual(version_cli(["--tag", "0.17.0"]), 1)
+            self.assertEqual(version_cli(["--tag", "v0.0.0"]), 1)
+
+    def test_assemble_emits_compat_numeric_and_semver_manifests(self):
+        repo_release = Path(__file__).resolve().parent
+        cpython = json.loads((repo_release / "locks/downloads.json").read_bytes())["cpython"]
+        commit = "a" * 40
+
+        for raw_ver, expected_release, expect_semver in (
+            ("16", 16, False),
+            ("0.17.0", 1_000_017_000, True),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td)
+                (out / "tengen-x86_64-unknown-linux-gnu").write_bytes(b"client-bin")
+                (out / f"engine-{raw_ver}.tar.zst").write_bytes(b"engine-tar")
+                py_path = out / cpython["filename"]
+                real_bytes = b"cpython-stub"
+                py_path.write_bytes(real_bytes)
+                stub_sha = hashlib.sha256(real_bytes).hexdigest()
+
+                orig_read_bytes = Path.read_bytes
+
+                def patched_read_bytes(p: Path) -> bytes:
+                    if p.name == "downloads.json" and p.parent.name == "locks":
+                        return json.dumps(
+                            {
+                                "cpython": {
+                                    "filename": cpython["filename"],
+                                    "size": len(real_bytes),
+                                    "sha256": stub_sha,
+                                }
+                            }
+                        ).encode()
+                    return orig_read_bytes(p)
+
+                with mock.patch.object(Path, "read_bytes", patched_read_bytes):
+                    assemble(out, raw_ver, commit)
+
+                manifest = json.loads((out / "manifest.json").read_bytes())
+                self.assertEqual(manifest["release"], expected_release)
+                self.assertEqual(manifest["engine"]["filename"], f"engine-{raw_ver}.tar.zst")
+                if expect_semver:
+                    self.assertEqual(manifest.get("version"), raw_ver)
+                else:
+                    self.assertNotIn("version", manifest)
+                install_sh = (out / "install.sh").read_text()
+                self.assertIn(f"version={raw_ver}\n", install_sh)
+                self.assertIn(f"release={expected_release}\n", install_sh)
+                self.assertNotIn("@VERSION@", install_sh)
+                self.assertNotIn("@RELEASE@", install_sh)
+
+
+if __name__ == "__main__":
+    unittest.main()

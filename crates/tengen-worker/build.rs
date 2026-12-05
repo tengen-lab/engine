@@ -1,7 +1,11 @@
 use std::{env, fs, path::PathBuf};
 
+#[path = "src/release_version.rs"]
+mod release_version;
+
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=src/release_version.rs");
     for name in [
         "TENGEN_BUILD_RELEASE",
         "TENGEN_BUILD_KEY_FILE",
@@ -10,11 +14,26 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
-    let release: u64 = env::var("TENGEN_BUILD_RELEASE")
-        .unwrap_or_else(|_| "0".into())
-        .parse()
-        .unwrap();
+    let raw = env::var("TENGEN_BUILD_RELEASE").unwrap_or_else(|_| "0".into());
+    let (release, version, cli_version) = if raw == "0" {
+        (
+            0u64,
+            "0".to_owned(),
+            env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0-dev".into()),
+        )
+    } else {
+        let parsed = release_version::parse_version(&raw)
+            .unwrap_or_else(|e| panic!("invalid TENGEN_BUILD_RELEASE={raw:?}: {e}"));
+        let cli_version = if parsed.is_semver {
+            parsed.version.clone()
+        } else {
+            format!("v{}", parsed.version)
+        };
+        (parsed.release, parsed.version, cli_version)
+    };
     println!("cargo:rustc-env=TENGEN_BUILT_RELEASE={release}");
+    println!("cargo:rustc-env=TENGEN_BUILT_VERSION={version}");
+    println!("cargo:rustc-env=TENGEN_BUILT_CLI_VERSION={cli_version}");
     if release > 0 {
         let key =
             env::var("TENGEN_BUILD_KEY_FILE").unwrap_or_else(|_| "../../release/public-key".into());

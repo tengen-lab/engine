@@ -11,6 +11,11 @@ import time
 import uuid
 
 from sign import sign
+from version import parse_version
+
+FIRST_VERSION = "1"
+SECOND_VERSION = "0.2.0"
+SECOND_RELEASE = str(parse_version(SECOND_VERSION).release)
 
 HERE = Path(__file__).resolve().parent
 UBUNTU = "ubuntu:22.04@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9"
@@ -136,8 +141,8 @@ def container_test(root, official, os_name, image, driver):
         inside(install)
         running = 'readlink "$HOME/.local/share/tengen/current"'
         old = inside(running)
-        (root / "latest").write_text("2")
-        signed = root / "2/latest.json"
+        (root / "latest").write_text(SECOND_VERSION)
+        signed = root / SECOND_VERSION / "latest.json"
         original = signed.read_bytes()
         damaged = json.loads(original)
         damaged["signature"] = base64.b64encode(bytes(64)).decode()
@@ -150,9 +155,9 @@ def container_test(root, official, os_name, image, driver):
             signed.write_bytes(original)
         asset = (
             root
-            / "2"
+            / SECOND_VERSION
             / (
-                "engine-2.tar.zst"
+                f"engine-{SECOND_VERSION}.tar.zst"
                 if driver == "pytorch"
                 else "tengen-x86_64-unknown-linux-gnu"
             )
@@ -176,18 +181,20 @@ def container_test(root, official, os_name, image, driver):
             "Insufficient disk space" in err
             and inside("readlink /scarce/home/current") == old
         )
-        inside('mkdir "$HOME/.local/share/tengen/releases/v2-interrupted"')
+        inside(f'mkdir "$HOME/.local/share/tengen/releases/v{SECOND_VERSION}-interrupted"')
         if driver == "pytorch":
             inside('cache=$(find "$HOME/.local/share/tengen/cache/cpython" -name "*.tar.gz"); '
                    'test -f "$cache"; printf x | dd of="$cache" bs=1 count=1 conv=notrunc status=none')
-        (root / "latest").write_text("1")
+        (root / "latest").write_text(FIRST_VERSION)
         (root / "refuse-once").touch()
         inside(once)
         assert (
-            inside(running) != old and inside(cli + " release-info").split()[0] == "2"
+            inside(running) != old
+            and inside(cli + " release-info").split()[0] == SECOND_RELEASE
+            and inside(cli + " --version") == f"tengen {SECOND_VERSION}"
         )
         assert inside('readlink -f "$HOME/.local/share/tengen/previous"') == old
-        inside('test ! -e "$HOME/.local/share/tengen/releases/v2-interrupted"')
+        inside(f'test ! -e "$HOME/.local/share/tengen/releases/v{SECOND_VERSION}-interrupted"')
         if driver == "pytorch":
             inside('root="$HOME/.local/share/tengen"; "$root/previous/venv/bin/python" -c "import torch"; '
                    'cache=$(find "$root/cache/cpython" -name "*.tar.gz"); '
@@ -231,10 +238,10 @@ def main():
         root = Path(td)
         public = root / "test.pub"
         public.write_bytes(key)
-        for version in (1, 2):
-            out = root / str(version)
+        for version in (FIRST_VERSION, SECOND_VERSION):
+            out = root / version
             subprocess.run(
-                ["bash", str(HERE / "build.sh"), str(version), str(out)],
+                ["bash", str(HERE / "build.sh"), version, str(out)],
                 env={**os.environ, "TENGEN_BUILD_KEY_FILE": str(public)},
                 check=True,
             )

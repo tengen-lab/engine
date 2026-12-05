@@ -44,9 +44,9 @@ CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链�
 
 ## 维护者发布
 
-分发版本为单调递增的正整数，标签为 `v<版本>`。训练协议版本由 `hub_client_version` 单独定义。仓库名集中在 `release/repository`，发布公钥在 `release/public-key`。签名覆盖 manifest.json 的原始字节，包括发布版本、协议版本、引擎提交、平台、客户端、引擎及 CPython 附件的名称、大小和 SHA-256。latest.json 包含清单与签名，两者均为标准 Base64。
+分发版本采用语义化版本 `vMAJOR.MINOR.PATCH`（例如 `v0.17.0`、`v1.0.0`），并向后兼容历史正整数标签（`v1`–`v16`）。清单中的 `release` 字段保持单调递增正整数：历史版本为其数值本身，语义化版本映射为 `1_000_000_000 + MAJOR * 1_000_000 + MINOR * 1_000 + PATCH` 并附带 `version` 字段，用于降级保护与 426 升级比较。训练协议版本由 `hub_client_version` 单独定义。仓库名集中在 `release/repository`，发布公钥在 `release/public-key`。签名覆盖 manifest.json 的原始字节，包括发布版本、协议版本、引擎提交、平台、客户端、引擎及 CPython 附件的名称、大小和 SHA-256。latest.json 包含清单与签名，两者均为标准 Base64。
 
-向 `tengen-lab/engine` 推送形如 `v2` 的正整数版本标签时触发 Build and verify release。GitHub Actions 在 Linux 容器执行工作区测试，在 manylinux2014 构建 GNU 客户端和 abi3 引擎包。构建用 objdump 检查动态库及 glibc 符号版本上限 2.17。TLS 使用 rustls。Ubuntu 22.04、Debian 12、Rocky 9 各用普通用户完成登录、随机走子、426 更新、损坏回退和缺少驱动提示检查。Ubuntu 另跑一次真实 PyTorch 学习和外部编译器检查。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。引擎包在正式构建和两次验收构建间核对同一 SHA-256，正式客户端也要在三种系统执行版本自检。
+向 `tengen-lab/engine` 推送形如 `v0.17.0`（或兼容过渡期正整数 `v16`）的版本标签时触发 Build and verify release。GitHub Actions 在 Linux 容器执行工作区测试，在 manylinux2014 构建 GNU 客户端和 abi3 引擎包。构建用 objdump 检查动态库及 glibc 符号版本上限 2.17。TLS 使用 rustls。Ubuntu 22.04、Debian 12、Rocky 9 各用普通用户完成登录、随机走子、从 `v1` 到 `v0.2.0` 的 426 跨格式更新、损坏回退和缺少驱动提示检查。Ubuntu 另跑一次真实 PyTorch 学习和外部编译器检查。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。引擎包在正式构建和两次验收构建间核对同一 SHA-256，正式客户端也要在三种系统执行版本自检。
 
 通过后，工作流创建草稿并附上 install.sh、tengen-x86_64-unknown-linux-gnu、engine-<版本>.tar.zst、锁定的 CPython .tar.gz、manifest.json 和 SHA256SUMS。维护者先下载草稿并核对本地检出的标签提交。下例中的已审目录必须保存全部六个文件。签发需要 gh、Python 3.11 或更高版本及支持 Ed25519 的 OpenSSL。
 

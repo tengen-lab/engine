@@ -12,6 +12,7 @@ mod managed;
 mod native;
 mod native_check;
 mod p2p;
+mod release_version;
 mod resume_uploader;
 mod telemetry;
 mod worker;
@@ -29,7 +30,7 @@ use crate::worker::JoinOptions;
 #[derive(Parser)]
 #[command(
     name = "tengen",
-    version,
+    version = env!("TENGEN_BUILT_CLI_VERSION"),
     about = "Tengen Distributed Board-Game Training Client (Actor / Evaluator / Learner)"
 )]
 struct Cli {

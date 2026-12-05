@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Feed the Base64 PEM on stdin after independently reviewing the draft files.
 set -euo pipefail
-version=${1:?usage: publish.sh numeric-release reviewed-directory}
-[[ $version =~ ^[1-9][0-9]*$ ]]
-[[ $version != 1 ]] || { echo "v1 is reserved as an unpublished draft" >&2; exit 1; }
+raw_version=${1:?usage: publish.sh release-version reviewed-directory}
 dir=$(cd "${2:?reviewed release directory}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
+parsed=$(python3 -I "$here/version.py" --allow-v "$raw_version")
+read -r version release is_semver tag <<< "$parsed"
+[[ $tag != v1 ]] || { echo "v1 is reserved as an unpublished draft" >&2; exit 1; }
 repo=$(cat "$here/repository")
-tag="v$version"
 [[ $(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft) == true ]]
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -16,7 +16,7 @@ gh release download "$tag" --repo "$repo" --dir "$tmp/draft" --pattern '*'
 commit=$(git -C "$here" rev-parse "$tag^{commit}")
 python3 -I "$here/sign.py" "$dir/manifest.json" > "$tmp/latest.json"
 git -C "$here" show "$tag:release/locks/downloads.json" > "$tmp/catalog.json"
-python3 -I - "$dir" "$tmp" "$version" "$commit" <<'PY'
+python3 -I - "$dir" "$tmp" "$version" "$release" "$is_semver" "$commit" <<'PY'
 import hashlib
 import json
 import sys
@@ -24,9 +24,16 @@ from pathlib import Path
 
 reviewed, tmp = map(Path, sys.argv[1:3])
 draft = tmp / "draft"
-version = int(sys.argv[3])
+version = sys.argv[3]
+release = int(sys.argv[4])
+is_semver = sys.argv[5] == "1"
+commit = sys.argv[6]
 manifest = json.loads((reviewed / "manifest.json").read_bytes())
-assert manifest["release"] == version and manifest["engine_commit"] == sys.argv[4], "unexpected source"
+assert manifest["release"] == release and manifest["engine_commit"] == commit, "unexpected source"
+if is_semver:
+    assert manifest.get("version") == version, "unexpected semver version"
+else:
+    assert "version" not in manifest, "unexpected version field on numeric release"
 assets = ["install.sh", "tengen-x86_64-unknown-linux-gnu", f"engine-{version}.tar.zst"]
 assert [manifest[k]["filename"] for k in ("client", "engine")] == assets[1:]
 cpython = manifest["cpython"]["filename"]

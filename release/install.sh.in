@@ -13,7 +13,8 @@ root=${TENGEN_HOME:-"$HOME/.local/share/tengen"}
 bindir=${TENGEN_BIN_DIR:-"$HOME/.local/bin"}
 bases=${TENGEN_RELEASE_BASE:-'@RELEASE_BASES@'}
 size=@BYTES@
-version=@RELEASE@
+version=@VERSION@
+release=@RELEASE@
 name=tengen-x86_64-unknown-linux-gnu
 mkdir -p "$root/bootstrap" "$bindir"
 root=$(cd "$root" && pwd)
@@ -40,7 +41,7 @@ SOURCES
 slot="$root/bootstrap/v$version"
 mkdir -p "$slot"
 mv -f "$tmp/tengen" "$slot/tengen"
-echo "$version" > "$slot/release"
+echo "$release" > "$slot/release"
 if [ ! -e "$root/current" ]; then ln -s "$slot" "$root/current" || [ -e "$root/current" ]; fi
 if [ -e "$bindir/tengen" ] && [ "$(readlink "$bindir/tengen" || true)" != "$root/current/tengen" ]; then
   echo "Existing $bindir/tengen has a different owner. Choose TENGEN_BIN_DIR." >&2; exit 1

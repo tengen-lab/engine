@@ -78,7 +78,7 @@ pub fn client() -> Result<Client> {
 pub async fn release_file(
     c: &Client,
     sources: &[Url],
-    version: u64,
+    tag: &str,
     name: &str,
     size: u64,
     sha: &str,
@@ -86,7 +86,7 @@ pub async fn release_file(
 ) -> Result<()> {
     let mut last = anyhow!("No release source");
     for site in sources {
-        let url = site.join(&format!("download/v{version}/{name}"))?;
+        let url = site.join(&format!("download/{tag}/{name}"))?;
         eprintln!(
             "Downloading {name} ({size} bytes) from {}",
             site.host_str().unwrap_or("")
@@ -402,7 +402,7 @@ mod tests {
                 let mut req = [0; 1024];
                 let len = stream.read(&mut req).unwrap();
                 assert!(String::from_utf8_lossy(&req[..len])
-                    .starts_with(&format!("GET /{prefix}/download/v2/object ")));
+                    .starts_with(&format!("GET /{prefix}/download/v0.2.0/object ")));
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\n"
@@ -417,7 +417,7 @@ mod tests {
         release_file(
             &c,
             &urls,
-            2,
+            "v0.2.0",
             "object",
             3,
             &hex::encode(Sha256::digest(b"yes")),
