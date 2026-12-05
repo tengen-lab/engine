@@ -832,6 +832,53 @@ class PublicLadderTests(unittest.TestCase):
                 assert (root / "pending_upload.jsonl").read_text() == ""
                 assert calls[-1][1]["ignore_conflicts"] is True
 
+    def test_distributed_runner_registers_and_leases_the_budgets_the_hub_fixed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "node-test"}))
+            hub = Hub(cfg)
+            blob = b"weights"
+            src = root / "w.pt.zst"
+            src.write_bytes(blob)
+            offer = {"run_id": "run_a", "title": "A", "arm": "XQ_b6c512", "seed": 1, "milestone": 2112,
+                     "sha256": hashlib.sha256(blob).hexdigest(), "download": src.as_uri(), "evals": [129, 1025]}
+            stop = threading.Event()
+            leases: list[dict] = []
+
+            def fake_call(path, body=None):
+                if path.startswith("checkpoints/"):
+                    return {"checkpoints": [offer], "archived": []}
+                if path == "lease":
+                    leases.append(body)
+                    stop.set()
+                    return {"game": "xiangqi", "leases": [], "checkpoints": [offer], "archived": []}
+                raise AssertionError(f"unexpected path {path}")
+
+            active: dict = {}
+            with mock.patch.object(hub, "call", fake_call):
+                run_distributed(
+                    hub,
+                    root / "cache",
+                    specs={},
+                    engine_players=[],
+                    openings=[[]],
+                    conditions={"cpu": "test", "gpu": None, "threads": 1, "hash_mb": 64, "openings": 1},
+                    evals=[64, 800],
+                    cpu_workers=0,
+                    gpu_workers=1,
+                    max_games=4,
+                    open_player=lambda name: None,
+                    check_checkpoint=lambda _: None,
+                    active_ckpts=active,
+                    stop_event=stop,
+                    idle_poll_seconds=0,
+                    exit_on_watchdog=False,
+                )
+            assert leases and leases[0]["allow_networks"] is True
+            assert leases[0]["evals"] == [129, 1025]
+            assert {p["id"] for p in leases[0]["players"]} == {"run_a:r2112@e129", "run_a:r2112@e1025"}
+
     def test_distributed_runner_leases_plays_renews_and_uploads_statelessly(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

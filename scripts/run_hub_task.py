@@ -781,6 +781,8 @@ def run_ladder(overrides: dict[str, Any]) -> dict[str, Any]:
         if evals < 1:
             raise ValueError(f"eval_mcts_evals must be positive, got {evals}")
         for spec in ladder["games"].values():
+            # A milestone evaluated just before the budget changed may be verified just after: accept either budget.
+            spec["our_evals_allowed"] = sorted({int(spec["our_evals"]), evals})
             spec["our_evals"] = evals
     return ladder
 

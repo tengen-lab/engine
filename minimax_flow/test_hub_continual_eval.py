@@ -171,6 +171,7 @@ class HubContinualConfigTests(unittest.TestCase):
         self.assertEqual(hub.run_ladder({}), ladder_mod.load_ladder())
         ladder = hub.run_ladder({"eval_mcts_evals": 129, "n_evals_full": 32})
         self.assertEqual({spec["our_evals"] for spec in ladder["games"].values()}, {129})
+        self.assertEqual(ladder["games"]["xiangqi"]["our_evals_allowed"], [64, 129])
         self.assertEqual(ladder_mod.load_ladder()["games"]["xiangqi"]["our_evals"], 64)
         with self.assertRaises(ValueError):
             hub.run_ladder({"eval_mcts_evals": 0})
@@ -657,6 +658,33 @@ class HubExternalEvalTests(unittest.TestCase):
         _, positions = sample_positions(report, spec, 64, 17)
         _, external_only = sample_positions({**report, "games": report["games"][:2]}, spec, 64, 17)
         self.assertEqual(positions, external_only)
+
+    def test_verification_accepts_a_report_played_before_the_eval_budget_changed(self):
+        name, arm = "xiangqi", "XQ_b3c320"
+        ladder = ladder_mod.load_ladder()
+        ladder["games"][name].update(pairs=1, our_evals=4)
+        with (
+            mock.patch.dict(xq_scale.XQ_SPECS, {arm: _tiny_spec(xq_scale.XQ_SPECS[arm])}),
+            mock.patch.object(hub, "load_ladder", side_effect=lambda: json.loads(json.dumps(ladder))),
+        ):
+            weights = self._checkpoint(name, arm, 10, "opp.pt")
+            task = self._eval_task(name, arm, self._checkpoint(name, arm, 3, "ms.pt"))
+            task["opponents"] = [dict(milestone=7, sha256=compute_file_sha256(weights), checkpoint_path=str(weights), pairs=1)]
+            hub.execute(task)
+            path = Path(task["output_report_path"])
+            report = json.loads(path.read_text())
+            self.assertEqual(report["internal_rows"][0]["our_evals"], 4)
+            # The run now evaluates at 3 per move; the report played at the old 4 still verifies.
+            later = {**task, "kind": "verify_eval", "report_path": str(path), "config_overrides": {"eval_mcts_evals": 3}}
+            self.assertEqual(hub.execute(later)["outcome"], "accepted")
+            # A budget the run never used is a violation.
+            report["internal_rows"][0]["our_evals"] = report["internal_rows"][0]["opponent_evals"] = 5
+            path.write_text(json.dumps(report))
+            self.assertEqual(hub.execute(later)["outcome"], "rejected")
+            # Evaluating under the new budget plays at it.
+            hub.execute({**task, "config_overrides": {"eval_mcts_evals": 3}})
+            self.assertEqual(json.loads(path.read_text())["internal_rows"][0]["our_evals"], 3)
+            self.assertEqual(hub.execute(later)["outcome"], "accepted")
 
     def test_internal_xiangqi_variable_pairs_without_external_engine(self):
         name, arm = "xiangqi", "XQ_b3c320"

@@ -85,6 +85,20 @@ def tier_setup(name, tier):
     return (*opening_setup(name, rule), rule, opponent)
 
 
+def reported_budget(report, spec):
+    """The per-move budget a report was played at, when the run allows it (`our_evals_allowed`); otherwise the run's own."""
+    if not isinstance(report, dict):
+        return spec["our_evals"]
+    allowed = spec.get("our_evals_allowed", [spec["our_evals"]])
+    rows = [*(report.get(spec["rows_key"]) or []), *(report.get("internal_rows") or [])]
+    claimed = {row.get("our_evals") for row in rows if isinstance(row, dict)}
+    if len(claimed) == 1:
+        (budget,) = claimed
+        if type(budget) is int and budget in allowed:
+            return budget
+    return spec["our_evals"]
+
+
 def verify_report(
     path: Path, name, run_id, milestone, ladder, model, device, *,
     opponents=(), load_opponent=None, timings=None,
@@ -104,6 +118,8 @@ def verify_report(
             wall_sec=perf_counter() - started,
         )
     try:
+        spec = ladder["games"][name]
+        ladder = {**ladder, "games": {**ladder["games"], name: {**spec, "our_evals": reported_budget(report, spec)}}}
         game, tiers, groups = _verify(report, name, run_id, milestone, ladder, opponents)
     except (ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError) as exc:
         if timings is not None:
