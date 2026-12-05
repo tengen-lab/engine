@@ -79,51 +79,22 @@ def load_pack_manifest(path: Path) -> dict:
     return data
 
 
-def select_pack_artifact(
-    manifest: dict,
-    engine_id: str,
-    *,
-    target_platform: str | None = None,
-    has_system_node: bool | None = None,
-) -> EnginePackArtifact | None:
-    """Pick the best matching artifact for `engine_id` on `target_platform`.
+def _validate_sha256(digest: str) -> str:
+    low = digest.lower()
+    if len(low) != 64 or any(c not in "0123456789abcdef" for c in low):
+        raise ValueError(f"Invalid sha256 digest in engine pack manifest: {digest!r}")
+    return low
 
-    Prefers a lightweight `any` pack that uses system `node` when `node` is installed;
-    otherwise requires an exact platform pack (or a self-contained `any` pack that does
-    not need system `node`). Returns `None` if no runnable pack exists for this host.
-    """
-    plat = target_platform or host_platform()
-    if has_system_node is None:
-        has_system_node = shutil.which("node") is not None
 
-    matches = [p for p in manifest.get("packs", []) if p.get("engine_id") == engine_id]
-    if not matches:
-        return None
-
-    exact = next((p for p in matches if p.get("platform") == plat), None)
-    generic = next((p for p in matches if p.get("platform") == "any"), None)
-    generic_needs_node = bool(generic and generic.get("requires_system_node"))
-
-    chosen = None
-    if generic is not None and generic_needs_node and has_system_node:
-        chosen = generic
-    elif exact is not None:
-        chosen = exact
-    elif generic is not None and (not generic_needs_node or has_system_node):
-        chosen = generic
-
-    if chosen is None:
-        return None
-
+def _artifact_from_entry(chosen: dict) -> EnginePackArtifact:
     size_bytes = int(chosen["size_bytes"])
     if size_bytes <= 0:
-        raise ValueError(f"Invalid size_bytes for {engine_id}: {size_bytes}")
-
+        raise ValueError(f"Invalid size_bytes for {chosen.get('engine_id')}: {size_bytes}")
     return EnginePackArtifact(
         engine_id=_validate_token("engine_id", str(chosen["engine_id"])),
         platform=_validate_token("platform", str(chosen["platform"])),
         filename=_validate_token("filename", str(chosen["filename"])),
-        sha256=str(chosen["sha256"]).lower(),
+        sha256=_validate_sha256(str(chosen["sha256"])),
         size_bytes=size_bytes,
         required_files=tuple(str(x) for x in chosen.get("required_files", ())),
         executables=tuple(str(x) for x in chosen.get("executables", ())),
@@ -131,6 +102,57 @@ def select_pack_artifact(
         source=str(chosen.get("source", "")),
         requires_system_node=bool(chosen.get("requires_system_node", False)),
     )
+
+
+def candidate_pack_artifacts(
+    manifest: dict,
+    engine_id: str,
+    *,
+    target_platform: str | None = None,
+    has_system_node: bool | None = None,
+) -> list[EnginePackArtifact]:
+    """Return runnable artifacts for `engine_id` ordered by preference."""
+    plat = target_platform or host_platform()
+    if has_system_node is None:
+        has_system_node = shutil.which("node") is not None
+
+    matches = [p for p in manifest.get("packs", []) if p.get("engine_id") == engine_id]
+    if not matches:
+        return []
+
+    exact = next((p for p in matches if p.get("platform") == plat), None)
+    generic = next((p for p in matches if p.get("platform") == "any"), None)
+    generic_needs_node = bool(generic and generic.get("requires_system_node"))
+
+    ordered: list[dict] = []
+    if generic is not None and generic_needs_node and has_system_node:
+        ordered.append(generic)
+        if exact is not None:
+            ordered.append(exact)
+    else:
+        if exact is not None:
+            ordered.append(exact)
+        if generic is not None and (not generic_needs_node or has_system_node):
+            ordered.append(generic)
+
+    return [_artifact_from_entry(entry) for entry in ordered]
+
+
+def select_pack_artifact(
+    manifest: dict,
+    engine_id: str,
+    *,
+    target_platform: str | None = None,
+    has_system_node: bool | None = None,
+) -> EnginePackArtifact | None:
+    """Pick the best matching artifact for `engine_id` on `target_platform`."""
+    candidates = candidate_pack_artifacts(
+        manifest,
+        engine_id,
+        target_platform=target_platform,
+        has_system_node=has_system_node,
+    )
+    return candidates[0] if candidates else None
 
 
 def _is_safe_relpath(raw: str) -> bool:
@@ -288,9 +310,10 @@ def ensure_engine_pack(
     _validate_token("engine_id", artifact.engine_id)
     _validate_token("platform", artifact.platform)
     _validate_token("filename", artifact.filename)
+    sha256 = _validate_sha256(artifact.sha256)
     root = (cache_dir or default_engines_cache_dir()).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    install_dir = root / f"{artifact.engine_id}-{artifact.platform}-{artifact.sha256[:12]}"
+    install_dir = root / f"{artifact.engine_id}-{artifact.platform}-{sha256[:12]}"
     if _verify_installed_dir(install_dir, artifact):
         return install_dir
     if not allow_download:
@@ -376,26 +399,34 @@ def resolve_engine_homes(
         if manifest is None:
             skipped.append(eid)
             continue
-        artifact = select_pack_artifact(
+        candidates = candidate_pack_artifacts(
             manifest,
             eid,
             target_platform=target_platform,
             has_system_node=has_system_node,
         )
-        if artifact is None or not artifact.sha256:
+        if not candidates:
             skipped.append(eid)
             continue
-        try:
-            homes[eid] = ensure_engine_pack(
-                artifact,
-                mirrors=resolved_mirrors,
-                cache_dir=cache_dir,
-                timeout=timeout,
-                allow_download=allow_download,
-            )
-        except FileNotFoundError:
-            if not allow_download:
-                skipped.append(eid)
+        # 若已有任一可运行候选项命中本地缓存（例如已缓存带 node 的包），直接复用，避免离线跳过或多余下载。
+        cached_hit: Path | None = None
+        for cand in candidates:
+            try:
+                cached_hit = ensure_engine_pack(cand, mirrors=[], cache_dir=cache_dir, allow_download=False)
+                break
+            except FileNotFoundError:
                 continue
-            raise
+        if cached_hit is not None:
+            homes[eid] = cached_hit
+            continue
+        if not allow_download:
+            skipped.append(eid)
+            continue
+        homes[eid] = ensure_engine_pack(
+            candidates[0],
+            mirrors=resolved_mirrors,
+            cache_dir=cache_dir,
+            timeout=timeout,
+            allow_download=True,
+        )
     return homes, skipped

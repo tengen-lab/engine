@@ -156,11 +156,12 @@ def load_engines(
     root: Path | None = None,
     *,
     homes: dict[str, Path] | None = None,
+    allow_system_node: bool | None = None,
 ) -> tuple[dict[str, EngineSpec], list[dict]]:
     """Read the engine list. Each search limit of an engine is a separate player."""
     if homes is None and root is None:
         raise ValueError("Either root or homes must be provided")
-    allow_system_node = homes is not None
+    use_system_node = (homes is not None) if allow_system_node is None else allow_system_node
     specs, players = {}, []
     for engine in json.loads(path.read_text())["engines"]:
         if homes is not None:
@@ -170,7 +171,7 @@ def load_engines(
         else:
             assert root is not None
             home = root.resolve() / engine["dir"]
-        node_bin = _resolve_node_bin(home, allow_system_node=allow_system_node)
+        node_bin = _resolve_node_bin(home, allow_system_node=use_system_node)
         command = [
             part.replace("{dir}", str(home)).replace("{python}", sys.executable).replace("{node}", node_bin)
             for part in engine["command"]
@@ -401,7 +402,11 @@ def main() -> None:
     )
     if args.root is not None:
         homes, skipped_engines = resolve_engine_homes(args.engines, root=args.root, engine_ids=engine_filter)
-        specs, engine_players = load_engines(args.engines, homes=homes) if engine_filter is not None else load_engines(args.engines, args.root)
+        specs, engine_players = (
+            load_engines(args.engines, homes=homes, allow_system_node=False)
+            if engine_filter is not None
+            else load_engines(args.engines, args.root, allow_system_node=False)
+        )
     else:
         homes, skipped_engines = resolve_engine_homes(
             args.engines,

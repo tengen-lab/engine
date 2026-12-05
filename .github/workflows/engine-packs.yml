@@ -29,7 +29,7 @@ jobs:
         env:
           BUILD_ROOT: ${{ runner.temp }}/engines
           SRC_ROOT: ${{ runner.temp }}/src
-          NODE_VER: v22.16.0
+          NODE_VER: v22.11.0
           FAIRY_SHA: 433d4115a31ebcf0d9c0e4238b12915b70a0b7c1
           ELEEYE_SHA: 61c2f8b45c1acf8ec99326746ca0f8ab9bc8305f
           HCE_SHA: 088b062a4e049583e055c3c13d05124b07a6ef13
@@ -47,14 +47,14 @@ jobs:
             git -C "$dst" checkout --detach FETCH_HEAD
           }
 
-          # 1. Pikafish 2026-09-06 (official release 7z: sse41-popcnt runs on all modern x86_64 CPUs)
+          # 1. Pikafish 2026-09-06 (official release 7z is flat at archive root; universal runs on all x86_64 CPUs)
           mkdir -p "$BUILD_ROOT/pikafish-20260906"
           curl -fsSL "https://github.com/official-pikafish/Pikafish/releases/download/Pikafish-2026-09-06/Pikafish.2026-09-06.7z" -o "$SRC_ROOT/pikafish.7z"
           7z x "$SRC_ROOT/pikafish.7z" -o"$SRC_ROOT/pikafish" >/dev/null
-          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/Linux/pikafish-sse41-popcnt" "$BUILD_ROOT/pikafish-20260906/pikafish"
-          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/pikafish.nnue" "$BUILD_ROOT/pikafish-20260906/pikafish.nnue"
-          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/Copying.txt" "$BUILD_ROOT/pikafish-20260906/Copying.txt"
-          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/NNUE-License.md" "$BUILD_ROOT/pikafish-20260906/NNUE-License.md"
+          cp "$SRC_ROOT/pikafish/Pikafish-Linux-x86-64-universal" "$BUILD_ROOT/pikafish-20260906/pikafish"
+          cp "$SRC_ROOT/pikafish/pikafish.nnue" "$BUILD_ROOT/pikafish-20260906/pikafish.nnue"
+          cp "$SRC_ROOT/pikafish/Copying.txt" "$BUILD_ROOT/pikafish-20260906/Copying.txt"
+          cp "$SRC_ROOT/pikafish/NNUE-License.md" "$BUILD_ROOT/pikafish-20260906/NNUE-License.md"
           chmod +x "$BUILD_ROOT/pikafish-20260906/pikafish"
 
           # 2. Fairy-Stockfish 14.0.1 XQ + official Xiangqi NNUE
@@ -110,6 +110,7 @@ jobs:
             --dist-dir "${{ runner.temp }}/dist" \
             --manifest "${{ runner.temp }}/dist/xiangqi_engine_packs.json" \
             --platform linux-x86_64
+          diff -u data/xiangqi_engine_packs.json "${{ runner.temp }}/dist/xiangqi_engine_packs.json" || true
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
