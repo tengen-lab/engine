@@ -1,0 +1,157 @@
+name: Publish to release site
+
+# Copies a published GitHub release to the release bucket behind https://tengen.atoma.one
+# after release/verify_published.py has checked it against the tagged source: the signature
+# on latest.json, the signed manifest re-assembled byte for byte, install.sh as generated
+# and SHA256SUMS. Version paths are immutable: a file already on the site must match.
+# Switching the site's current version (clients then upgrade) only happens in a manual run
+# with "promote". Pull requests that touch this path verify the latest release, no upload.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag, e.g. v0.17.0
+        required: true
+        type: string
+      promote:
+        description: Make this the site's current version (nodes start upgrading)
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "release/verify_published.py"
+      - ".github/workflows/site.yml"
+
+concurrency:
+  group: release-site-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # Pull requests: download and verify the latest published release, nothing is uploaded.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: tool
+      - id: tag
+        name: Choose the release
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          tag=$EVENT_TAG
+          if [[ -z $tag ]]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          [[ $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]]
+          read -r version _release _semver _tag < <(python3 tool/release/version.py --tag "$tag")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ steps.tag.outputs.tag }}
+          path: src
+      - name: Download and verify the published files
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
+          python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
+          cat files.txt
+
+  publish:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release-site
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SITE: https://tengen.atoma.one
+      BUCKET: tengen-releases
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_DEFAULT_REGION: auto
+      # R2 rejects the CRC checksums newer AWS CLI versions send by default.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: tool
+      - id: tag
+        name: Choose the release
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          tag=$EVENT_TAG
+          if [[ -z $tag ]]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          [[ $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]]
+          read -r version _release _semver _tag < <(python3 tool/release/version.py --tag "$tag")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ steps.tag.outputs.tag }}
+          path: src
+      - name: Download and verify the published files
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
+          python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
+          cat files.txt
+      - name: Upload to the version path and read back from the site
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          site_sha() { curl -fsSL --retry 3 "$SITE/releases/download/v$VERSION/$1" | sha256sum | cut -d' ' -f1; }
+          while read -r f; do
+            want=$(sha256sum "dist/$f" | cut -d' ' -f1)
+            code=$(curl -s -o /dev/null -w '%{http_code}' -I "$SITE/releases/download/v$VERSION/$f")
+            if [[ $code == 200 ]]; then
+              [[ $(site_sha "$f") == "$want" ]] || { echo "v$VERSION/$f is already on the site with different content" >&2; exit 1; }
+              echo "present  $f"
+              continue
+            fi
+            [[ $code == 404 ]] || { echo "unexpected HTTP $code for $f" >&2; exit 1; }
+            aws s3 cp "dist/$f" "s3://$BUCKET/v$VERSION/$f" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+            echo "uploaded $f"
+          done < files.txt
+          while read -r f; do
+            [[ $(site_sha "$f") == $(sha256sum "dist/$f" | cut -d' ' -f1) ]] || { echo "site serves a different $f" >&2; exit 1; }
+          done < files.txt
+          echo "all files of v$VERSION are served by $SITE"
+      - name: Make it the site's current version
+        if: github.event_name == 'workflow_dispatch' && inputs.promote
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$VERSION" | aws s3 cp - "s3://$BUCKET/latest" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          want=$(sha256sum dist/latest.json | cut -d' ' -f1)
+          for i in $(seq 1 20); do
+            got=$(curl -fsSL "$SITE/releases/latest/download/latest.json" | sha256sum | cut -d' ' -f1)
+            echo "[$i] site latest.json $got (want $want)"
+            [[ $got == "$want" ]] && { echo "site now serves v$VERSION as current"; exit 0; }
+            sleep 10
+          done
+          echo "the site still serves another current version after 200 s (60 s cache expected)" >&2
+          exit 1

@@ -63,7 +63,7 @@ gh release download "v$VERSION" --repo "$(cat release/repository)" --dir "$REVIE
 read_release_key | bash release/publish.sh "$VERSION" "$REVIEWED"
 ```
 
-其中 read_release_key 代表维护者读取发布密钥的命令。脚本重新下载并逐文件比对草稿，核对清单提交、文件大小、指纹和公钥。随后上传签好的 latest.json、更新 SHA256SUMS、移除草稿清单，再公开含六个附件的版本。中断后可用同一批已审文件重跑，脚本核对已上传的签名和附件后补齐缺失的校验和。维护者将同一套已签附件同步到天元发布站的版本路径和 latest 路径，站点根路径的 install.sh 提供引导脚本。私钥的内容只经过本机管道和内存。独立签名可以使用 `python3 release/sign.py manifest.json`，从标准输入读取相同格式的密钥。
+其中 read_release_key 代表维护者读取发布密钥的命令。脚本重新下载并逐文件比对草稿，核对清单提交、文件大小、指纹和公钥。随后上传签好的 latest.json、更新 SHA256SUMS、移除草稿清单，再公开含六个附件的版本。中断后可用同一批已审文件重跑，脚本核对已上传的签名和附件后补齐缺失的校验和。版本公开后，工作流 Publish to release site（`site.yml`）把它同步到天元发布站：先用 `release/verify_published.py` 对照标签源码核对（latest.json 的签名、用标签里的 assemble.py 重新生成的清单与签名清单逐字节一致、install.sh 与标签源码生成的一致、SHA256SUMS 完整），再上传到 R2 桶 `tengen-releases` 的版本路径，并从站点逐个下载核对。版本路径不可改写，站上已有同名文件时必须内容相同。切换站点当前版本（节点随后开始升级）要手动运行该工作流并勾选 promote。R2 凭据只放在 GitHub 环境 `release-site`，只有 main 分支和 v 标签能用，令牌只能读写这一个桶。站点根路径的 install.sh 提供引导脚本。私钥的内容只经过本机管道和内存。独立签名可以使用 `python3 release/sign.py manifest.json`，从标准输入读取相同格式的密钥。
 
 在有 Docker 的 Linux 机器上也可以复跑完整验收。输出目录使用绝对路径。
 
