@@ -1,25 +1,33 @@
-"""Play ladder games with a Hub checkpoint. Games running in parallel share one GPU batch."""
+"""Play ladder games with Hub checkpoints using wave-level GPU batching, CUDA graphs, and sparse eval caching."""
 from __future__ import annotations
 
-import queue
+import logging
 import subprocess
 import threading
-from collections import Counter, OrderedDict
+import time
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
+from weakref import ref
 
 import numpy as np
 import torch
 
 from minimax_flow.actor_weights import load_actor_weights
-from minimax_flow.pb_bvw import GumbelSearchAgent, _build_gumbel_model_and_eval
+from minimax_flow.model import BoardTransformer
+from minimax_flow.pb_bvw import GumbelSearchAgent, _build_gumbel_model_and_eval, select_amp_dtype
 from minimax_flow.xiangqi import XiangqiGame
 
 _SHUFFLE_BLOCK = 65536  # crates/tengen-worker/src/artifacts.rs
 _MAX_CACHED_MOVES = 100_000
+_MAX_CACHED_EVALS = 200_000
 _MOVE_TIMEOUT = 300.0
+_ILLEGAL_LOG_PI = -1e9
+_LOG = logging.getLogger(__name__)
 
 
 def read_hub_weights(path: Path) -> bytes:
@@ -33,83 +41,674 @@ def read_hub_weights(path: Path) -> bytes:
     return np.concatenate(out).tobytes()
 
 
-class NetworkServer:
-    """One checkpoint with a fixed search budget, answering move requests from any thread."""
+def load_checkpoint_model(path: Path, *, arm: str, seed: int, device: torch.device) -> torch.nn.Module:
+    """Build and load one Hub Xiangqi actor checkpoint onto `device` in eval mode."""
+    from scripts.run_hub_task import resolve_run_setup
 
-    def __init__(self, path: Path, *, arm: str, seed: int, evals: int, device: torch.device, max_batch: int = 16) -> None:
-        from scripts.run_hub_task import resolve_run_setup
+    run = {"game": "xiangqi", "arm": arm, "seed": seed, "samples_per_round": 65536, "reuse": 4}
+    setup = resolve_run_setup(run, {}, device)
+    setup.cfg.compile_eval = setup.cfg.compile_train = False
+    model = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)[0]
+    weights = load_actor_weights(read_hub_weights(path))
+    model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in weights.items()}, strict=True)
+    return model.to(device).requires_grad_(False).eval()
 
-        run = {"game": "xiangqi", "arm": arm, "seed": seed, "samples_per_round": 65536, "reuse": 4}
-        setup = resolve_run_setup(run, {}, device)
-        setup.cfg.compile_eval = setup.cfg.compile_train = False
-        model = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)[0]
-        weights = load_actor_weights(read_hub_weights(path))
-        model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in weights.items()}, strict=True)
-        self.game = XiangqiGame(max_moves=0)
-        self.agent = GumbelSearchAgent(
-            self.game, model.to(device).eval(), device, budget_evals=evals, max_considered_actions=16, use_proof_bounds=True,
+
+def validate_checkpoint(path: Path, *, arm: str, seed: int) -> None:
+    """Verify a downloaded checkpoint blob loads cleanly without touching the GPU."""
+    load_checkpoint_model(path, arm=arm, seed=seed, device=torch.device("cpu"))
+
+
+def _eval_model_lean(
+    model: torch.nn.Module,
+    tokens: torch.Tensor,
+    legal: torch.Tensor,
+    *,
+    tau: float,
+    n_iters: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Evaluate only `log_pi` and `v`, skipping training-only heads when supported."""
+    if isinstance(model, BoardTransformer) and model.is_v2_arch and model.cond_mode != "manual_8bucket":
+        h, _ = model.forward_v2_trunk(tokens, return_interface=False, n_iters=n_iters, use_outer_compile=False)
+        out = model.forward_train_heads(
+            h, legal, tau=tau, policy_only=False, need_field_logits=False, need_work=False, need_aux=False,
         )
-        self.max_batch = max_batch
-        self._requests: queue.Queue[tuple[bytes, Future] | None] = queue.Queue()
-        threading.Thread(target=self._serve, daemon=True).start()
+        return {"log_pi": out["log_pi"], "v": out["v"]}
+    kwargs: dict[str, object] = {"tau": tau}
+    if n_iters is not None:
+        kwargs["n_iters"] = int(n_iters)
+    out = model(tokens, legal, **kwargs)
+    return {"log_pi": out["log_pi"], "v": out["v"]}
 
-    def _serve(self) -> None:
-        while (request := self._requests.get()) is not None:
-            batch = [request]
-            try:
-                while len(batch) < self.max_batch and (request := self._requests.get(timeout=0.003)) is not None:
-                    batch.append(request)
-            except queue.Empty:
-                pass
-            try:
-                if len(self.agent._cache) > _MAX_CACHED_MOVES:
-                    self.agent._cache.clear()
-                actions = self.agent.select_actions_batch([state for state, _ in batch], max_batch=self.max_batch)
-            except Exception as error:
-                for _, future in batch:
-                    future.set_exception(error)
-                continue
-            for (_, future), action in zip(batch, actions):
-                future.set_result(int(action))
 
-    def select(self, state: bytes) -> int:
+class SparseEvalCache:
+    """Thread-safe LRU cache storing sparse legal-action `(log_pi, v)` by exact canonical board tokens.
+
+    Xiangqi NN inputs depend only on the canonical 90-cell board and side-to-move (no move history),
+    so caching NN outputs preserves full repetition/perpetual-check history inside each search tree
+    while eliminating redundant GPU evaluations on transpositions and shared openings.
+    """
+
+    def __init__(self, max_entries: int = _MAX_CACHED_EVALS) -> None:
+        self.max_entries = max(0, int(max_entries))
+        self._entries: OrderedDict[tuple[bytes, float, int | None], tuple[np.ndarray, np.ndarray, float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def lookup_batch(
+        self,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        *,
+        tau: float,
+        n_iters: int | None,
+        count_stats: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, list[int], list[tuple[bytes, float, int | None]]]:
+        n_rows, n_acts = legal_bool.shape
+        log_pi_out = np.full((n_rows, n_acts), _ILLEGAL_LOG_PI, dtype=np.float32)
+        v_out = np.empty(n_rows, dtype=np.float32)
+        miss_indices: list[int] = []
+        miss_keys: list[tuple[bytes, float, int | None]] = []
+        tau_f = float(tau)
+        n_it = None if n_iters is None else int(n_iters)
+        if self.max_entries <= 0:
+            for i in range(n_rows):
+                miss_indices.append(i)
+                miss_keys.append((tokens_u8[i].tobytes(), tau_f, n_it))
+            if count_stats:
+                with self._lock:
+                    self.misses += n_rows
+            return log_pi_out, v_out, miss_indices, miss_keys
+
+        with self._lock:
+            for i in range(n_rows):
+                key = (tokens_u8[i].tobytes(), tau_f, n_it)
+                cached = self._entries.get(key)
+                if cached is not None:
+                    idx, vals, v_val = cached
+                    legal_row = legal_bool[i]
+                    if len(idx) == int(legal_row.sum()) and (len(idx) == 0 or bool(legal_row[idx].all())):
+                        self._entries.move_to_end(key)
+                        if len(idx):
+                            log_pi_out[i, idx] = vals
+                        v_out[i] = v_val
+                        if count_stats:
+                            self.hits += 1
+                        continue
+                miss_indices.append(i)
+                miss_keys.append(key)
+                if count_stats:
+                    self.misses += 1
+        return log_pi_out, v_out, miss_indices, miss_keys
+
+    def store_batch(
+        self,
+        keys: list[tuple[bytes, float, int | None]],
+        legal_bool: np.ndarray,
+        log_pi_f32: np.ndarray,
+        v_f32: np.ndarray,
+    ) -> None:
+        if self.max_entries <= 0 or not keys:
+            return
+        packed: list[tuple[tuple[bytes, float, int | None], tuple[np.ndarray, np.ndarray, float]]] = []
+        for i, key in enumerate(keys):
+            idx = np.flatnonzero(legal_bool[i]).astype(np.uint16, copy=False)
+            vals = np.ascontiguousarray(log_pi_f32[i, idx], dtype=np.float32)
+            packed.append((key, (idx, vals, float(v_f32[i]))))
+        with self._lock:
+            for key, entry in packed:
+                self._entries[key] = entry
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.max_entries:
+                    self._entries.popitem(last=False)
+
+
+def _model_layout_signature(model: torch.nn.Module) -> tuple:
+    return (
+        type(model),
+        getattr(model, "arch", None),
+        tuple((p.shape, p.dtype) for p in model.parameters()),
+        tuple((b.shape, b.dtype) for b in model.buffers()),
+    )
+
+
+class _CudaGraphRunner:
+    """Fixed-bucket CUDA graph inference runner supporting SM >= 6.0 and checkpoint weight hot-swapping."""
+
+    buckets = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+
+    def __init__(self, device: torch.device, *, enabled: bool = True, min_capability: tuple[int, int] = (6, 0)) -> None:
+        self.device = device
+        self.enabled = (
+            enabled
+            and device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device) >= min_capability
+        )
+        self.amp_dtype, _ = select_amp_dtype(device)
+        self._graphs: dict[tuple[int, float, int | None], tuple] = {}
+        self._model: torch.nn.Module | None = None
+        self._loaded = None
+        self._stream: torch.cuda.Stream | None = None
+        self._host_tokens: torch.Tensor | None = None
+        self._host_legal: torch.Tensor | None = None
+
+    def _load(self, source: torch.nn.Module) -> None:
+        if self._loaded is not None and source is self._loaded():
+            return
+        if self._model is None:
+            self._model = deepcopy(source).requires_grad_(False).eval()
+            if hasattr(self._model, "_compiled_train_outer"):
+                self._model._compiled_train_outer = None
+        else:
+            dst = (*self._model.parameters(), *self._model.buffers())
+            src = (*source.parameters(), *source.buffers())
+            if len(dst) != len(src) or any(
+                (a.shape, a.dtype, a.device) != (b.shape, b.dtype, b.device) for a, b in zip(dst, src)
+            ):
+                raise ValueError("checkpoints do not share a network layout")
+            torch._foreach_copy_(dst, src)
+        self._loaded = ref(source)
+
+    def _ensure_host_staging(self, n_cells: int, n_acts: int) -> tuple[torch.Tensor, torch.Tensor]:
+        max_b = self.buckets[-1]
+        if self._host_tokens is None or self._host_tokens.shape != (max_b, n_cells):
+            self._host_tokens = torch.empty((max_b, n_cells), dtype=torch.int64, pin_memory=True)
+        if self._host_legal is None or self._host_legal.shape != (max_b, n_acts):
+            self._host_legal = torch.empty((max_b, n_acts), dtype=torch.bool, pin_memory=True)
+        return self._host_tokens, self._host_legal
+
+    def _stage_inputs(
+        self,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        static_tokens: torch.Tensor,
+        static_legal: torch.Tensor,
+    ) -> None:
+        rows, n_cells = tokens_u8.shape
+        n_acts = legal_bool.shape[1]
+        host_tokens, host_legal = self._ensure_host_staging(n_cells, n_acts)
+        host_tokens[:rows].copy_(torch.from_numpy(tokens_u8), non_blocking=False)
+        host_legal[:rows].copy_(torch.from_numpy(legal_bool), non_blocking=False)
+        static_tokens[:rows].copy_(host_tokens[:rows], non_blocking=True)
+        static_legal[:rows].copy_(host_legal[:rows], non_blocking=True)
+
+    def _capture(
+        self,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        bucket: int,
+        *,
+        tau: float,
+        n_iters: int | None,
+    ) -> tuple:
+        assert self._model is not None
+        first_tok = torch.as_tensor(tokens_u8[:1], dtype=torch.int64, device=self.device)
+        first_leg = torch.as_tensor(legal_bool[:1], dtype=torch.bool, device=self.device)
+        static_tokens = first_tok.expand(bucket, -1).clone()
+        static_legal = first_leg.expand(bucket, -1).clone()
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=self.device)
+        current = torch.cuda.current_stream(self.device)
+        self._stream.wait_stream(current)
+        amp = self.amp_dtype in (torch.float16, torch.bfloat16)
+        dtype = self.amp_dtype if amp else torch.float32
+        graph = torch.cuda.CUDAGraph()
+        with torch.amp.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
+            with torch.cuda.stream(self._stream):
+                for _ in range(3):
+                    _eval_model_lean(self._model, static_tokens, static_legal, tau=tau, n_iters=n_iters)
+            current.wait_stream(self._stream)
+            with torch.cuda.stream(self._stream), torch.cuda.graph(graph, stream=self._stream):
+                out = _eval_model_lean(self._model, static_tokens, static_legal, tau=tau, n_iters=n_iters)
+        return graph, static_tokens, static_legal, out["log_pi"], out["v"]
+
+    def _replay(
+        self,
+        source: torch.nn.Module,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        *,
+        tau: float,
+        n_iters: int | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self._load(source)
+        rows = len(tokens_u8)
+        bucket = next(b for b in self.buckets if b >= rows)
+        key = (bucket, float(tau), None if n_iters is None else int(n_iters))
+        if key not in self._graphs:
+            self._graphs[key] = self._capture(tokens_u8, legal_bool, bucket, tau=tau, n_iters=n_iters)
+        graph, static_tokens, static_legal, log_pi, value = self._graphs[key]
+        self._stage_inputs(tokens_u8, legal_bool, static_tokens, static_legal)
+        graph.replay()
+        return (
+            np.ascontiguousarray(log_pi[:rows].float().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(value[:rows].float().cpu().numpy(), dtype=np.float32),
+        )
+
+    def _eager(
+        self,
+        source: torch.nn.Module,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        *,
+        tau: float,
+        n_iters: int | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        tok_t = torch.from_numpy(tokens_u8.astype(np.int64, copy=False)).to(self.device)
+        msk_t = torch.from_numpy(np.ascontiguousarray(legal_bool, dtype=bool)).to(self.device)
+        amp = self.device.type == "cuda" and self.amp_dtype in (torch.float16, torch.bfloat16)
+        if amp:
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype):
+                out = _eval_model_lean(source, tok_t, msk_t, tau=tau, n_iters=n_iters)
+        else:
+            out = _eval_model_lean(source, tok_t, msk_t, tau=tau, n_iters=n_iters)
+        return (
+            np.ascontiguousarray(out["log_pi"].float().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(out["v"].float().cpu().numpy(), dtype=np.float32),
+        )
+
+    def clear(self) -> None:
+        self._graphs.clear()
+        self._model = None
+        self._loaded = None
+        self._stream = None
+        self._host_tokens = None
+        self._host_legal = None
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    @torch.no_grad()
+    def forward_numpy(
+        self,
+        source: torch.nn.Module,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        *,
+        tau: float,
+        n_iters: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self.enabled and isinstance(source, BoardTransformer) and source.arch == "u_dw_ray":
+            try:
+                limit = self.buckets[-1]
+                with torch.cuda.device(self.device):
+                    if len(tokens_u8) <= limit:
+                        return self._replay(source, tokens_u8, legal_bool, tau=tau, n_iters=n_iters)
+                    lp_parts, v_parts = [], []
+                    for start in range(0, len(tokens_u8), limit):
+                        lp_p, v_p = self._replay(
+                            source, tokens_u8[start : start + limit], legal_bool[start : start + limit],
+                            tau=tau, n_iters=n_iters,
+                        )
+                        lp_parts.append(lp_p)
+                        v_parts.append(v_p)
+                    return np.concatenate(lp_parts, axis=0), np.concatenate(v_parts, axis=0)
+            except Exception as exc:
+                _LOG.warning("Public ladder CUDA graphs disabled, falling back to eager: %r", exc)
+                self.enabled = False
+                self.clear()
+        return self._eager(source, tokens_u8, legal_bool, tau=tau, n_iters=n_iters)
+
+
+@dataclass
+class _WaveRequest:
+    ckpt_id: str
+    model: torch.nn.Module
+    cache: SparseEvalCache
+    tokens_u8: np.ndarray
+    legal_bool: np.ndarray
+    tau: float
+    n_iters: int | None
+    future: Future
+
+
+class GpuBatchExecutor:
+    """Single-thread GPU executor that dynamically merges search waves across games and budgets."""
+
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        max_batch: int = 128,
+        batch_wait_s: float = 0.001,
+        use_cuda_graphs: bool = True,
+    ) -> None:
+        self.device = device
+        self.max_batch = max(1, int(max_batch))
+        self.batch_wait_s = max(0.0, float(batch_wait_s))
+        self.use_cuda_graphs = bool(use_cuda_graphs)
+        self._runners: dict[tuple, _CudaGraphRunner] = {}
+        self._cond = threading.Condition()
+        self._queue: deque[_WaveRequest] = deque()
+        self._active_searches: Counter[str] = Counter()
+        self._closed = False
+        self.batches_executed = 0
+        self.gpu_rows_executed = 0
+        self.dedup_saved = 0
+        self._thread = threading.Thread(target=self._run, name="ladder-gpu-batcher", daemon=True)
+        self._thread.start()
+
+    @contextmanager
+    def active_search(self, ckpt_id: str) -> Iterator[None]:
+        with self._cond:
+            self._active_searches[ckpt_id] += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active_searches[ckpt_id] = max(0, self._active_searches[ckpt_id] - 1)
+                self._cond.notify_all()
+
+    def submit_wave(
+        self,
+        ckpt_id: str,
+        model: torch.nn.Module,
+        cache: SparseEvalCache,
+        tokens_u8: np.ndarray,
+        legal_bool: np.ndarray,
+        *,
+        tau: float,
+        n_iters: int | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         future: Future = Future()
-        self._requests.put((state, future))
+        req = _WaveRequest(
+            ckpt_id=ckpt_id,
+            model=model,
+            cache=cache,
+            tokens_u8=tokens_u8,
+            legal_bool=legal_bool,
+            tau=float(tau),
+            n_iters=None if n_iters is None else int(n_iters),
+            future=future,
+        )
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("GpuBatchExecutor is closed")
+            self._queue.append(req)
+            self._cond.notify_all()
         return future.result(timeout=_MOVE_TIMEOUT)
 
+    def _runner_for(self, model: torch.nn.Module) -> _CudaGraphRunner:
+        sig = _model_layout_signature(model)
+        runner = self._runners.get(sig)
+        if runner is None:
+            runner = _CudaGraphRunner(self.device, enabled=self.use_cuda_graphs)
+            self._runners[sig] = runner
+        return runner
+
+    def _pop_batch(self) -> list[_WaveRequest]:
+        with self._cond:
+            while not self._queue and not self._closed:
+                self._cond.wait()
+            if not self._queue:
+                return []
+            head = self._queue[0]
+            group = (head.ckpt_id, head.tau, head.n_iters)
+            deadline = time.monotonic() + self.batch_wait_s
+            while not self._closed:
+                matching = [r for r in self._queue if (r.ckpt_id, r.tau, r.n_iters) == group]
+                rows = sum(len(r.tokens_u8) for r in matching)
+                expected = max(1, self._active_searches[head.ckpt_id])
+                if rows >= self.max_batch or len(matching) >= expected:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
+
+            batch: list[_WaveRequest] = []
+            kept: deque[_WaveRequest] = deque()
+            total_rows = 0
+            while self._queue:
+                req = self._queue.popleft()
+                if (req.ckpt_id, req.tau, req.n_iters) == group and (not batch or total_rows + len(req.tokens_u8) <= self.max_batch):
+                    batch.append(req)
+                    total_rows += len(req.tokens_u8)
+                else:
+                    kept.append(req)
+            self._queue = kept
+            return batch
+
+    def _execute_batch(self, batch: list[_WaveRequest]) -> None:
+        first = batch[0]
+        tokens_all = np.concatenate([r.tokens_u8 for r in batch], axis=0)
+        legal_all = np.concatenate([r.legal_bool for r in batch], axis=0)
+        log_pi_all, v_all, miss_idx, miss_keys = first.cache.lookup_batch(
+            tokens_all, legal_all, tau=first.tau, n_iters=first.n_iters, count_stats=False,
+        )
+        if miss_idx:
+            # Deduplicate identical positions across concurrent games within the same wave.
+            uniq_pos: dict[tuple[bytes, float, int | None], int] = {}
+            uniq_rows: list[int] = []
+            uniq_keys: list[tuple[bytes, float, int | None]] = []
+            miss_to_uniq: list[int] = []
+            for row_i, key in zip(miss_idx, miss_keys):
+                slot = uniq_pos.get(key)
+                if slot is None:
+                    slot = len(uniq_rows)
+                    uniq_pos[key] = slot
+                    uniq_rows.append(row_i)
+                    uniq_keys.append(key)
+                miss_to_uniq.append(slot)
+            uniq_tok = np.ascontiguousarray(tokens_all[uniq_rows], dtype=np.uint8)
+            uniq_leg = np.ascontiguousarray(legal_all[uniq_rows], dtype=bool)
+            runner = self._runner_for(first.model)
+            uniq_lp, uniq_v = runner.forward_numpy(
+                first.model, uniq_tok, uniq_leg, tau=first.tau, n_iters=first.n_iters,
+            )
+            self.batches_executed += 1
+            self.gpu_rows_executed += len(uniq_rows)
+            self.dedup_saved += len(miss_idx) - len(uniq_rows)
+            first.cache.store_batch(uniq_keys, uniq_leg, uniq_lp, uniq_v)
+            for row_i, slot in zip(miss_idx, miss_to_uniq):
+                log_pi_all[row_i] = uniq_lp[slot]
+                v_all[row_i] = uniq_v[slot]
+
+        offset = 0
+        for req in batch:
+            n = len(req.tokens_u8)
+            req.future.set_result((log_pi_all[offset : offset + n].copy(), v_all[offset : offset + n].copy()))
+            offset += n
+
+    def _run(self) -> None:
+        while True:
+            batch = self._pop_batch()
+            if not batch:
+                break
+            try:
+                self._execute_batch(batch)
+            except Exception as error:
+                for req in batch:
+                    if not req.future.done():
+                        req.future.set_exception(error)
+
     def close(self) -> None:
-        self._requests.put(None)
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=10.0)
+        for runner in self._runners.values():
+            runner.clear()
+        self._runners.clear()
+
+
+class _WaveModelProxy:
+    """Model adapter passed to `GumbelSearchAgent` that routes each search wave through cache + `GpuBatchExecutor`."""
+
+    def __init__(self, ckpt_id: str, model: torch.nn.Module, cache: SparseEvalCache, executor: GpuBatchExecutor) -> None:
+        self._ckpt_id = ckpt_id
+        self._model = model
+        self._cache = cache
+        self._executor = executor
+
+    @property
+    def training(self) -> bool:
+        return False
+
+    def eval(self) -> _WaveModelProxy:
+        return self
+
+    def train(self, mode: bool = True) -> _WaveModelProxy:
+        return self
+
+    def __getattr__(self, name: str):
+        if name in ("adaptive_loop_root_iters", "adaptive_loop_leaf_iters"):
+            return getattr(self._model, name, None)
+        raise AttributeError(name)
+
+    def __call__(self, tokens: torch.Tensor, legal: torch.Tensor, **kwargs) -> dict[str, torch.Tensor]:
+        tau = float(kwargs.get("tau", 1.0))
+        n_iters = kwargs.get("n_iters")
+        tokens_u8 = np.ascontiguousarray(tokens.detach().cpu().numpy(), dtype=np.uint8)
+        legal_bool = np.ascontiguousarray(legal.detach().cpu().numpy(), dtype=bool)
+        log_pi, v, miss_idx, _ = self._cache.lookup_batch(tokens_u8, legal_bool, tau=tau, n_iters=n_iters)
+        if miss_idx:
+            miss_lp, miss_v = self._executor.submit_wave(
+                self._ckpt_id,
+                self._model,
+                self._cache,
+                np.ascontiguousarray(tokens_u8[miss_idx], dtype=np.uint8),
+                np.ascontiguousarray(legal_bool[miss_idx], dtype=bool),
+                tau=tau,
+                n_iters=n_iters,
+            )
+            log_pi[miss_idx] = miss_lp
+            v[miss_idx] = miss_v
+        return {"log_pi": torch.from_numpy(log_pi), "v": torch.from_numpy(v)}
+
+
+class NetworkServer:
+    """One checkpoint serving any search budget (`evals`) concurrently via wave-level batching."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        arm: str,
+        seed: int,
+        evals: int = 64,
+        device: torch.device,
+        max_batch: int = 128,
+        executor: GpuBatchExecutor | None = None,
+        cache_size: int = _MAX_CACHED_EVALS,
+        use_cuda_graphs: bool = True,
+        ckpt_id: str | None = None,
+        model: torch.nn.Module | None = None,
+    ) -> None:
+        self.game = XiangqiGame(max_moves=0)
+        self.default_evals = int(evals)
+        self.device = device
+        self.model = model if model is not None else load_checkpoint_model(path, arm=arm, seed=seed, device=device)
+        self.eval_cache = SparseEvalCache(max_entries=cache_size)
+        self._ckpt_id = ckpt_id or f"{path}:{id(self)}"
+        self._owns_executor = executor is None
+        self._executor = executor or GpuBatchExecutor(device, max_batch=max_batch, use_cuda_graphs=use_cuda_graphs)
+        self._move_caches: dict[int, OrderedDict[bytes, int]] = {}
+        self._move_lock = threading.Lock()
+        self._proxy = _WaveModelProxy(self._ckpt_id, self.model, self.eval_cache, self._executor)
+
+    def _get_cached_move(self, budget: int, state: bytes) -> int | None:
+        with self._move_lock:
+            cache = self._move_caches.get(budget)
+            if cache is None:
+                return None
+            action = cache.get(state)
+            if action is not None:
+                cache.move_to_end(state)
+            return action
+
+    def _put_cached_move(self, budget: int, state: bytes, action: int) -> None:
+        with self._move_lock:
+            cache = self._move_caches.setdefault(budget, OrderedDict())
+            cache[state] = action
+            cache.move_to_end(state)
+            while len(cache) > _MAX_CACHED_MOVES:
+                cache.popitem(last=False)
+
+    def select(self, state: bytes, *, evals: int | None = None) -> int:
+        budget = self.default_evals if evals is None else int(evals)
+        cached = self._get_cached_move(budget, state)
+        if cached is not None:
+            return cached
+        acts = self.game.legal_actions(state)
+        if len(acts) == 1:
+            action = int(acts[0])
+            self._put_cached_move(budget, state, action)
+            return action
+        agent = GumbelSearchAgent(
+            self.game,
+            self._proxy,
+            torch.device("cpu"),
+            budget_evals=budget,
+            max_considered_actions=16,
+            use_proof_bounds=True,
+        )
+        with self._executor.active_search(self._ckpt_id):
+            action = int(agent.select_actions_batch([state], max_batch=1, synchronize=False)[0])
+        self._put_cached_move(budget, state, action)
+        return action
+
+    def close(self) -> None:
+        if self._owns_executor:
+            self._executor.close()
 
 
 class NetworkPool:
-    """Loads checkpoints when a game needs them and keeps the most recently used ones on the GPU."""
+    """Loads checkpoints on demand, shares one loaded model across search budgets, and evicts only idle ones."""
 
-    def __init__(self, load: Callable[[str], NetworkServer], limit: int = 4) -> None:
-        self._load, self._limit, self._lock = load, limit, threading.Lock()
+    def __init__(
+        self,
+        load: Callable[[str], NetworkServer],
+        limit: int = 4,
+        *,
+        key_of: Callable[[str], str] | None = None,
+        evals_of: Callable[[str], int | None] | None = None,
+    ) -> None:
+        self._load = load
+        self._limit = limit
+        self._key_of = key_of or (lambda name: name)
+        self._evals_of = evals_of or (lambda _name: None)
+        self._lock = threading.Lock()
         self._servers: OrderedDict[str, NetworkServer] = OrderedDict()
         self._users: Counter[str] = Counter()
 
     @contextmanager
     def player(self, name: str) -> Iterator[NetworkPlayer]:
+        key = self._key_of(name)
+        evals = self._evals_of(name)
         with self._lock:
-            if name not in self._servers:
+            if key not in self._servers:
                 for old in [n for n in self._servers if not self._users[n]][: max(0, len(self._servers) - self._limit + 1)]:
                     self._servers.pop(old).close()
-                self._servers[name] = self._load(name)
-            self._servers.move_to_end(name)
-            self._users[name] += 1
+                self._servers[key] = self._load(key)
+            self._servers.move_to_end(key)
+            self._users[key] += 1
         try:
-            yield NetworkPlayer(self._servers[name])
+            yield NetworkPlayer(self._servers[key], evals=evals)
         finally:
             with self._lock:
-                self._users[name] -= 1
+                self._users[key] -= 1
+
+    def close(self) -> None:
+        with self._lock:
+            servers = list(self._servers.values())
+            self._servers.clear()
+        for server in servers:
+            server.close()
 
 
 class NetworkPlayer:
     """Same interface as `EnginePlayer`, backed by a shared `NetworkServer`."""
 
-    def __init__(self, server: NetworkServer) -> None:
+    def __init__(self, server: NetworkServer, *, evals: int | None = None) -> None:
         self.server = server
+        self.evals = evals
 
     def new_game(self) -> None:
         self.state, self.played = self.server.game.initial_state(), 0
@@ -119,4 +718,5 @@ class NetworkPlayer:
         for move in moves[self.played :]:
             self.state = game.step(self.state, game.uci_to_action(self.state, move))
         self.played = len(moves)
-        return game.action_to_uci(self.state, self.server.select(self.state))
+        action = self.server.select(self.state) if self.evals is None else self.server.select(self.state, evals=self.evals)
+        return game.action_to_uci(self.state, action)

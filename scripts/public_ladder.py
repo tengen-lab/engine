@@ -109,10 +109,15 @@ def retired(checkpoints: list[dict], archived=frozenset()) -> set[str]:
     return {p["id"] for run, entered in runs.items() for p in checkpoint_players(entered[0 if run in archived else ACTIVE_CHECKPOINTS:])}
 
 
-def choose(ids, played, pending, cap, blocked=frozenset(), resting=frozenset()) -> tuple[str, str] | None:
+def choose(
+    ids, played, pending, cap, blocked=frozenset(), resting=frozenset(), *, allowed: Callable[[tuple[str, str]], bool] | None = None,
+) -> tuple[str, str] | None:
     """Pick the pairing whose next games shrink the rating errors most. Everyone meets once first."""
     counts = {p: played.get(p, (0, 0))[1] + pending.get(p, 0) for p in combinations(ids, 2)}
-    open_pairs = [p for p, n in counts.items() if n < cap and p not in blocked and resting.isdisjoint(p)]
+    open_pairs = [
+        p for p, n in counts.items()
+        if n < cap and p not in blocked and resting.isdisjoint(p) and (allowed is None or allowed(p))
+    ]
     if not open_pairs:
         return None
     unmet = [p for p in open_pairs if counts[p] == 0]
@@ -152,6 +157,49 @@ def load_engines(path: Path, root: Path) -> tuple[dict[str, EngineSpec], list[di
                 "run_id": None, "milestone": None, "details": {k: engine[k] for k in ("author", "source", "license", "method")},
             })
     return specs, players
+
+
+def checkpoint_key(player_id: str) -> str:
+    """Strip the `@e<evals>` suffix so every search budget of a checkpoint shares one loaded model."""
+    return player_id.rsplit("@", 1)[0]
+
+
+def checkpoint_evals(player_id: str) -> int:
+    """Parse the search budget from `<run>:r<milestone>@e<evals>`."""
+    tag = player_id.rsplit("@", 1)[1]
+    if not tag.startswith("e") or not tag[1:].isdigit():
+        raise ValueError(f"Unexpected checkpoint player id {player_id!r}")
+    return int(tag[1:])
+
+
+def next_scheduled_pair(
+    ids: list[str],
+    played: dict[tuple[str, str], tuple[float, int]],
+    pending_counts: dict[tuple[str, str], int],
+    cap: int,
+    *,
+    blocked: set[tuple[str, str]] | frozenset[tuple[str, str]],
+    resting: set[str] | frozenset[str],
+    engine_ids: set[str] | frozenset[str] | dict[str, EngineSpec],
+    active_pairs: list[tuple[str, str]],
+    cpu_workers: int,
+    gpu_workers: int,
+) -> tuple[str, str] | None:
+    """Decouple GPU-batched network games from CPU-bound engine pairs without oversubscribing CPU cores."""
+    is_cpu_only = lambda p: p[0] in engine_ids and p[1] in engine_ids
+    is_network = lambda p: p[0] not in engine_ids or p[1] not in engine_ids
+    active_gpu = sum(1 for p in active_pairs if is_network(p))
+    active_gpu_vs_cpu = sum(1 for p in active_pairs if (p[0] in engine_ids) != (p[1] in engine_ids))
+    active_cpu_only = sum(1 for p in active_pairs if is_cpu_only(p))
+
+    if gpu_workers > 0 and active_gpu < gpu_workers:
+        pair = choose(ids, played, pending_counts, cap, blocked, resting, allowed=is_network)
+        if pair is not None:
+            return pair
+    cpu_budget = max(1, cpu_workers - active_gpu_vs_cpu // 2) if cpu_workers > 0 else 0
+    if active_cpu_only < cpu_budget:
+        return choose(ids, played, pending_counts, cap, blocked, resting, allowed=is_cpu_only)
+    return None
 
 
 def checkpoint_players(checkpoints: list[dict]) -> list[dict]:
@@ -279,6 +327,9 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="directory for games, checkpoints and upload progress")
     parser.add_argument("--worker-config", type=Path, help="worker.json of a node that may evaluate; enables Hub sync")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    parser.add_argument("--gpu-workers", type=int, default=8, help="concurrent games involving checkpoints to fill GPU batches")
+    parser.add_argument("--eval-cache", type=int, default=200_000, help="cached NN evaluations per checkpoint (0 disables)")
+    parser.add_argument("--no-cuda-graphs", action="store_true", help="disable CUDA graph capture for checkpoint inference")
     parser.add_argument("--evals", type=int, nargs="+", default=[64], help="evaluations per move for our checkpoints")
     parser.add_argument("--games", type=int, default=10**9, help="stop after this many new games")
     parser.add_argument("--show", action="store_true", help="print the current ratings and exit")
@@ -296,18 +347,42 @@ def main() -> None:
     _, openings = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
     conditions = {"cpu": cpu_name(), "gpu": None, "threads": 1, "hash_mb": 64, "openings": len(openings)}
 
-    def load_network(entry: dict, evals: int):
-        import torch
+    shared_executor = None
 
+    def ensure_executor():
+        nonlocal shared_executor
+        if shared_executor is None:
+            import torch
+
+            from minimax_flow.ladder_network import GpuBatchExecutor
+
+            device = torch.device("cuda")
+            conditions["gpu"] = torch.cuda.get_device_name(device)
+            shared_executor = GpuBatchExecutor(device, max_batch=128, use_cuda_graphs=not args.no_cuda_graphs)
+        return shared_executor
+
+    def load_checkpoint(key: str):
         from minimax_flow.ladder_network import NetworkServer
 
-        device = torch.device("cuda")
-        conditions["gpu"] = torch.cuda.get_device_name(device)
-        return NetworkServer(args.out / entry["file"], arm=entry["arm"], seed=entry["seed"], evals=evals, device=device)
+        entry = next(c for c in checkpoints if f"{c['run_id']}:r{c['milestone']}" == key)
+        executor = ensure_executor()
+        return NetworkServer(
+            args.out / entry["file"],
+            arm=entry["arm"],
+            seed=entry["seed"],
+            evals=entry["evals"][0],
+            device=executor.device,
+            max_batch=128,
+            executor=executor,
+            cache_size=args.eval_cache,
+            use_cuda_graphs=not args.no_cuda_graphs,
+            ckpt_id=key,
+        )
 
-    def load_player(name: str):
-        entry, player = next((c, p) for c in checkpoints for p in checkpoint_players([c]) if p["id"] == name)
-        return load_network(entry, int(player["search_limit"].split()[1]))
+    def check_checkpoint(entry: dict) -> None:
+        from minimax_flow.ladder_network import validate_checkpoint
+
+        validate_checkpoint(args.out / entry["file"], arm=entry["arm"], seed=entry["seed"])
 
     networks = None
 
@@ -318,66 +393,85 @@ def main() -> None:
         # Results do not wait for a checkpoint download, and a bad checkpoint does not hold back results.
         for step in (
             lambda: hub.upload(args.out, list(records), engine_players + checkpoint_players(checkpoints), conditions),
-            lambda: hub.admit_checkpoints(args.out, checkpoints, args.evals, lambda entry: load_network(entry, 1).close()),
+            lambda: hub.admit_checkpoints(args.out, checkpoints, args.evals, check_checkpoint),
         ):
             try:
                 step()
             except (OSError, ValueError) as error:
                 print(f"Hub sync failed, retrying in {SYNC_SECONDS}s: {error}", flush=True)
 
+    gpu_workers = max(0, int(args.gpu_workers)) if (checkpoints or hub) else 0
     if checkpoints or hub:
         from minimax_flow.ladder_network import NetworkPool
 
-        networks = NetworkPool(load_player)
+        networks = NetworkPool(load_checkpoint, key_of=checkpoint_key, evals_of=checkpoint_evals)
     pending: dict[tuple[str, str], set[int]] = {}
     failures: Counter[tuple[str, str]] = Counter()
     started, next_sync, failed_in_a_row = 0, 0.0, 0
-    with ThreadPoolExecutor(args.workers) as pool, ThreadPoolExecutor(1) as background, log.open("a") as sink:
-        jobs, syncing = {}, None
-        while True:
-            if hub and time.monotonic() >= next_sync and (syncing is None or syncing.done()):
-                syncing = background.submit(sync)
-                next_sync = time.monotonic() + SYNC_SECONDS
-            ids = sorted(p["id"] for p in engine_players + checkpoint_players(checkpoints))
-            while len(jobs) < args.workers and started < args.games:
-                played = tally(records)
-                blocked = {p for p, n in failures.items() if n >= MAX_FAILURES}
-                pair = choose(ids, played, {p: 2 * len(o) for p, o in pending.items()}, 2 * len(openings), blocked, retired(checkpoints, hub.archived if hub else ()))
-                if pair is None:
-                    break
-                opening_id = next_opening(records, pair, pending.setdefault(pair, set()), len(openings))
-                pending[pair].add(opening_id)
-                started += 2
-                jobs[pool.submit(play_pair, open_player, pair, opening_id, openings[opening_id])] = (pair, opening_id)
-            if not jobs:
-                if hub is None or started >= args.games:
-                    break
-                time.sleep(SYNC_SECONDS)
-                continue
-            for job in wait(jobs, timeout=SYNC_SECONDS, return_when=FIRST_COMPLETED).done:
-                pair, opening_id = jobs.pop(job)
-                pending[pair].discard(opening_id)
-                seen = {(r["red"], r["black"]) for r in records if r["opening"] == opening_id}
-                finished, error = job.result()
-                for record in finished:
-                    if (record["red"], record["black"]) in seen:
-                        continue
-                    records.append(record)
-                    sink.write(json.dumps(record, separators=(",", ":")) + "\n")
-                    print(f"{record['red']} - {record['black']} {record['red_score']:g} {record['end']} "
-                          f"{len(record['moves'])} plies {record['red_ms']:g}/{record['black_ms']:g} ms", flush=True)
-                sink.flush()
-                failures[pair] = failures[pair] + 1 if error else 0
-                failed_in_a_row = failed_in_a_row + 1 if error else 0
-                if error:
-                    print(f"{pair[0]} - {pair[1]} opening {opening_id} failed: {error!r}", flush=True)
-                if failed_in_a_row >= 3 * args.workers:
-                    print("Every recent game failed; exiting so that a supervisor can restart the runner", flush=True)
-                    os._exit(1)  # a stuck engine or GPU call would keep a normal exit waiting
-        if hub:
-            if syncing:
-                syncing.result()
-            hub.upload(args.out, records, engine_players + checkpoint_players(checkpoints), conditions)
+    max_pool_workers = max(1, args.workers + gpu_workers)
+    try:
+        with ThreadPoolExecutor(max_pool_workers) as pool, ThreadPoolExecutor(1) as background, log.open("a") as sink:
+            jobs, syncing = {}, None
+            while True:
+                if hub and time.monotonic() >= next_sync and (syncing is None or syncing.done()):
+                    syncing = background.submit(sync)
+                    next_sync = time.monotonic() + SYNC_SECONDS
+                ids = sorted(p["id"] for p in engine_players + checkpoint_players(checkpoints))
+                while started < args.games:
+                    played = tally(records)
+                    blocked = {p for p, n in failures.items() if n >= MAX_FAILURES}
+                    pair = next_scheduled_pair(
+                        ids,
+                        played,
+                        {p: 2 * len(o) for p, o in pending.items()},
+                        2 * len(openings),
+                        blocked=blocked,
+                        resting=retired(checkpoints, hub.archived if hub else ()),
+                        engine_ids=specs,
+                        active_pairs=[p for p, _ in jobs.values()],
+                        cpu_workers=args.workers,
+                        gpu_workers=gpu_workers,
+                    )
+                    if pair is None:
+                        break
+                    opening_id = next_opening(records, pair, pending.setdefault(pair, set()), len(openings))
+                    pending[pair].add(opening_id)
+                    started += 2
+                    jobs[pool.submit(play_pair, open_player, pair, opening_id, openings[opening_id])] = (pair, opening_id)
+                if not jobs:
+                    if hub is None or started >= args.games:
+                        break
+                    time.sleep(SYNC_SECONDS)
+                    continue
+                for job in wait(jobs, timeout=SYNC_SECONDS, return_when=FIRST_COMPLETED).done:
+                    pair, opening_id = jobs.pop(job)
+                    pending[pair].discard(opening_id)
+                    seen = {(r["red"], r["black"]) for r in records if r["opening"] == opening_id}
+                    finished, error = job.result()
+                    for record in finished:
+                        if (record["red"], record["black"]) in seen:
+                            continue
+                        records.append(record)
+                        sink.write(json.dumps(record, separators=(",", ":")) + "\n")
+                        print(f"{record['red']} - {record['black']} {record['red_score']:g} {record['end']} "
+                              f"{len(record['moves'])} plies {record['red_ms']:g}/{record['black_ms']:g} ms", flush=True)
+                    sink.flush()
+                    failures[pair] = failures[pair] + 1 if error else 0
+                    failed_in_a_row = failed_in_a_row + 1 if error else 0
+                    if error:
+                        print(f"{pair[0]} - {pair[1]} opening {opening_id} failed: {error!r}", flush=True)
+                    if failed_in_a_row >= 3 * max_pool_workers:
+                        print("Every recent game failed; exiting so that a supervisor can restart the runner", flush=True)
+                        os._exit(1)  # a stuck engine or GPU call would keep a normal exit waiting
+            if hub:
+                if syncing:
+                    syncing.result()
+                hub.upload(args.out, records, engine_players + checkpoint_players(checkpoints), conditions)
+    finally:
+        if networks is not None:
+            networks.close()
+        if shared_executor is not None:
+            shared_executor.close()
 
 
 if __name__ == "__main__":

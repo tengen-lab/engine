@@ -3,17 +3,45 @@ import json
 import math
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import torch
 
+from minimax_flow import ladder_network
+from minimax_flow.ladder_network import (
+    GpuBatchExecutor,
+    NetworkPool,
+    NetworkServer,
+    SparseEvalCache,
+    _CudaGraphRunner,
+    _eval_model_lean,
+)
+from minimax_flow.model import BoardTransformer
+from minimax_flow.pb_bvw import GumbelSearchAgent
 from minimax_flow.xiangqi import XiangqiGame
-from minimax_flow.ladder_network import NetworkPool
 from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, play_game, shift_ranks
 from scripts.public_ladder import (
-    ELO, Hub, checkpoint_players, choose, fit, load_engines, next_opening, play_pair, read_records, retired, tally, unique,
+    ELO,
+    Hub,
+    checkpoint_evals,
+    checkpoint_key,
+    checkpoint_players,
+    choose,
+    fit,
+    load_engines,
+    next_opening,
+    next_scheduled_pair,
+    play_pair,
+    read_records,
+    retired,
+    tally,
+    unique,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -213,6 +241,266 @@ class PublicLadderTests(unittest.TestCase):
             hub.admit_checkpoints(tmp_path, entered, [64], lambda entry: None)
         assert [c["milestone"] for c in entered] == [800, 864, 928]
         assert hub.archived == {"b"}
+
+    def test_sparse_eval_cache_roundtrip_lru_and_mask_guard(self):
+        cache = SparseEvalCache(max_entries=2)
+        toks = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.uint8)
+        masks = np.array(
+            [
+                [True, False, True, False],
+                [False, True, False, True],
+                [True, True, False, False],
+            ],
+            dtype=bool,
+        )
+        lps = np.array(
+            [
+                [-0.5, -1e9, -0.9, -1e9],
+                [-1e9, -0.2, -1e9, -1.7],
+                [-0.3, -1.4, -1e9, -1e9],
+            ],
+            dtype=np.float32,
+        )
+        vs = np.array([0.25, -0.5, 0.75], dtype=np.float32)
+
+        _, _, misses, keys = cache.lookup_batch(toks[:2], masks[:2], tau=1.0, n_iters=None)
+        assert misses == [0, 1]
+        cache.store_batch(keys, masks[:2], lps[:2], vs[:2])
+        assert len(cache) == 2
+
+        # Hit row 0 to refresh its LRU position, then insert row 2 which must evict row 1.
+        got_lp, got_v, misses, _ = cache.lookup_batch(toks[:1], masks[:1], tau=1.0, n_iters=None)
+        assert misses == []
+        assert np.array_equal(got_lp[0], lps[0])
+        assert float(got_v[0]) == 0.25
+
+        _, _, misses, keys2 = cache.lookup_batch(toks[2:], masks[2:], tau=1.0, n_iters=None)
+        cache.store_batch(keys2, masks[2:], lps[2:], vs[2:])
+        assert len(cache) == 2
+
+        _, _, misses_evicted, _ = cache.lookup_batch(toks[1:2], masks[1:2], tau=1.0, n_iters=None)
+        assert misses_evicted == [0]
+
+        # Mismatched legal mask for an identical token key must not reuse stale sparse logits.
+        wrong_mask = np.array([[True, True, False, False]], dtype=bool)
+        _, _, misses_mask, _ = cache.lookup_batch(toks[:1], wrong_mask, tau=1.0, n_iters=None)
+        assert misses_mask == [0]
+        assert cache.hits == 1 and cache.misses == 5
+
+    def test_gpu_batch_executor_merges_concurrent_waves_and_deduplicates(self):
+        class CountingModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.zeros(1))
+                self.calls = []
+
+            def forward(self, tokens, legal, tau=1.0, **kwargs):
+                self.calls.append(len(tokens))
+                scores = tokens[:, :4].float() * 0.1
+                masked = scores.masked_fill(~legal, -1e9)
+                log_pi = (masked - torch.logsumexp(masked, dim=-1, keepdim=True)).masked_fill(~legal, -1e9)
+                v = tokens[:, 0].float() * 0.01
+                return {"log_pi": log_pi, "v": v}
+
+        model = CountingModel().eval()
+        cache = SparseEvalCache(max_entries=1024)
+        executor = GpuBatchExecutor(torch.device("cpu"), max_batch=32, batch_wait_s=0.05, use_cuda_graphs=False)
+        try:
+            tok_a = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.uint8)
+            tok_b = np.array([[1, 2, 3, 4], [9, 1, 2, 3]], dtype=np.uint8)  # row 0 duplicates tok_a[0]
+            mask = np.array([[True, True, False, True], [True, False, True, True]], dtype=bool)
+            barrier = threading.Barrier(2)
+
+            def run_one(toks):
+                with executor.active_search("ckpt-1"):
+                    barrier.wait()
+                    return executor.submit_wave("ckpt-1", model, cache, toks, mask, tau=1.0, n_iters=None)
+
+            with ThreadPoolExecutor(2) as pool:
+                fa = pool.submit(run_one, tok_a)
+                fb = pool.submit(run_one, tok_b)
+                lp_a, v_a = fa.result()
+                lp_b, v_b = fb.result()
+
+            # Both waves merged into one batch and deduplicated 4 rows down to 3 unique positions.
+            assert model.calls == [3]
+            assert np.allclose(lp_a[0], lp_b[0]) and float(v_a[0]) == float(v_b[0])
+
+            # Repeated query hits cache completely without invoking the model again.
+            _, _, miss_idx, _ = cache.lookup_batch(tok_a, mask, tau=1.0, n_iters=None)
+            assert miss_idx == []
+        finally:
+            executor.close()
+
+    @staticmethod
+    def _tiny_xq_model(game: XiangqiGame, seed: int) -> BoardTransformer:
+        torch.manual_seed(seed)
+        return BoardTransformer(
+            game,
+            arch="u_dw_ray",
+            d_outer_override=64,
+            d_inner_override=64,
+            ffn_hidden_override=64,
+            n_outer_override=1,
+            n_heads_override=2,
+            n_registers=2,
+            value_bins=3,
+            pos_mode="edge_dist",
+            cond_mode="sc_ada",
+            cond_norm=False,
+            agg_mode="softmax",
+            geom_mode="rope_2d",
+            use_cls_pool=True,
+        ).eval()
+
+    def test_lean_eval_matches_full_board_transformer_forward(self):
+        game = XiangqiGame(max_moves=0)
+        model = self._tiny_xq_model(game, seed=7)
+        states = [game.initial_state(), game.step(game.initial_state(), game.uci_to_action(game.initial_state(), "h2e2"))]
+        toks = torch.from_numpy(np.stack([game.encode_tokens(s) for s in states], axis=0))
+        msks = torch.from_numpy(np.stack([game.legal_mask(s) for s in states], axis=0))
+        with torch.no_grad():
+            full = model(toks, msks, tau=1.0)
+            lean = _eval_model_lean(model, toks, msks, tau=1.0)
+        torch.testing.assert_close(lean["log_pi"], full["log_pi"], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(lean["v"], full["v"], atol=1e-6, rtol=1e-6)
+
+    def test_network_server_matches_baseline_gumbel_search_across_budgets(self):
+        game = XiangqiGame(max_moves=0)
+        model = self._tiny_xq_model(game, seed=11)
+        state0 = game.initial_state()
+        state1 = game.step(state0, game.uci_to_action(state0, "h2e2"))
+        baseline_8 = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=8, max_considered_actions=16, use_proof_bounds=True)
+        baseline_24 = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=24, max_considered_actions=16, use_proof_bounds=True)
+        expected = {
+            (8, state0): baseline_8.select_action(state0),
+            (24, state0): baseline_24.select_action(state0),
+            (24, state1): baseline_24.select_action(state1),
+        }
+
+        server = NetworkServer(
+            Path("unused"),
+            arm="XQ_b6c512",
+            seed=11,
+            evals=8,
+            device=torch.device("cpu"),
+            max_batch=32,
+            use_cuda_graphs=False,
+            model=model,
+        )
+        try:
+            with ThreadPoolExecutor(3) as pool:
+                f0 = pool.submit(server.select, state0, evals=8)
+                f1 = pool.submit(server.select, state0, evals=24)
+                f2 = pool.submit(server.select, state1, evals=24)
+                assert f0.result() == expected[(8, state0)]
+                assert f1.result() == expected[(24, state0)]
+                assert f2.result() == expected[(24, state1)]
+            # Concurrent calls either deduplicated in-wave or hit cache directly; a new budget on state0 must hit cache.
+            assert server.eval_cache.hits > 0 or server._executor.dedup_saved > 0
+            hits_before = server.eval_cache.hits
+            baseline_12 = GumbelSearchAgent(game, model, torch.device("cpu"), budget_evals=12, max_considered_actions=16, use_proof_bounds=True)
+            assert server.select(state0, evals=12) == baseline_12.select_action(state0)
+            assert server.eval_cache.hits > hits_before
+        finally:
+            server.close()
+
+    def test_cuda_graph_runner_supports_pascal_splits_waves_and_falls_back_on_oom(self):
+        model = torch.nn.Linear(4, 2).eval()
+        model.arch = "u_dw_ray"
+        toks = np.ones((300, 4), dtype=np.uint8)
+        masks = np.ones((300, 2), dtype=bool)
+        sizes = []
+
+        def fake_replay(self_runner, source, t, m, *, tau, n_iters):
+            sizes.append(len(t))
+            return np.zeros((len(t), m.shape[1]), dtype=np.float32), np.ones(len(t), dtype=np.float32)
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(6, 1)),
+            mock.patch.object(torch.cuda, "device", return_value=nullcontext()),
+            mock.patch.object(ladder_network, "BoardTransformer", torch.nn.Linear),
+            mock.patch.object(_CudaGraphRunner, "_replay", fake_replay),
+        ):
+            runner = _CudaGraphRunner(torch.device("cuda"), enabled=True)
+            assert runner.enabled is True
+            lp, v = runner.forward_numpy(model, toks, masks, tau=1.0)
+            assert sizes == [128, 128, 44]
+            assert lp.shape == (300, 2) and v.shape == (300,)
+
+        # OOM during capture must disable graphs cleanly and retry via eager.
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(6, 1)),
+            mock.patch.object(torch.cuda, "device", return_value=nullcontext()),
+            mock.patch.object(torch.cuda, "empty_cache") as empty_cache,
+            mock.patch.object(ladder_network, "BoardTransformer", torch.nn.Linear),
+            mock.patch.object(_CudaGraphRunner, "_replay", side_effect=torch.cuda.OutOfMemoryError("oom")),
+            mock.patch.object(
+                _CudaGraphRunner,
+                "_eager",
+                return_value=(np.zeros((2, 2), dtype=np.float32), np.zeros(2, dtype=np.float32)),
+            ) as eager,
+            self.assertLogs(ladder_network.__name__, level="WARNING"),
+        ):
+            runner = _CudaGraphRunner(torch.device("cuda"), enabled=True)
+            lp, v = runner.forward_numpy(model, toks[:2], masks[:2], tau=1.0)
+            assert runner.enabled is False
+            assert lp.shape == (2, 2) and v.shape == (2,)
+            eager.assert_called_once()
+            empty_cache.assert_called_once()
+
+    def test_network_pool_shares_one_checkpoint_across_eval_budgets(self):
+        loaded, closed = [], []
+
+        class FakeServer:
+            def __init__(self, key):
+                self.key = key
+                loaded.append(key)
+
+            def close(self):
+                closed.append(self.key)
+
+        pool = NetworkPool(FakeServer, limit=1, key_of=checkpoint_key, evals_of=checkpoint_evals)
+        with pool.player("run_a:r64@e64") as p64, pool.player("run_a:r64@e800") as p800:
+            assert p64.server is p800.server
+            assert (p64.evals, p800.evals) == (64, 800)
+            assert loaded == ["run_a:r64"]
+            with pool.player("run_a:r128@e64") as p128:
+                assert closed == []
+                assert p128.server.key == "run_a:r128"
+        # After both r64 budgets exit, loading a third checkpoint evicts idle r64 and r128.
+        with pool.player("run_a:r192@e64"):
+            assert set(closed) == {"run_a:r64", "run_a:r128"}
+        pool.close()
+
+    def test_next_scheduled_pair_decouples_gpu_and_cpu_workers(self):
+        ids = ["cpu_a", "cpu_b", "cpu_c", "net:r64@e64", "net:r64@e800"]
+        engines = {"cpu_a", "cpu_b", "cpu_c"}
+        # First schedule fills GPU slots even while CPU-only pairs exist.
+        active = []
+        for _ in range(3):
+            pair = next_scheduled_pair(
+                ids, {}, {p: 2 for p in active}, 100,
+                blocked=frozenset(), resting=frozenset(), engine_ids=engines,
+                active_pairs=active, cpu_workers=4, gpu_workers=3,
+            )
+            assert pair is not None and (pair[0] not in engines or pair[1] not in engines)
+            active.append(pair)
+        # Once gpu_workers=3 is saturated, CPU-only slots still run within cpu_budget.
+        cpu_pair = next_scheduled_pair(
+            ids, {}, {p: 2 for p in active}, 100,
+            blocked=frozenset(), resting=frozenset(), engine_ids=engines,
+            active_pairs=active, cpu_workers=4, gpu_workers=3,
+        )
+        assert cpu_pair is not None and cpu_pair[0] in engines and cpu_pair[1] in engines
+        # When gpu_workers=0, behaves as pure CPU-only scheduler.
+        assert next_scheduled_pair(
+            ["cpu_a", "cpu_b"], {}, {}, 100,
+            blocked=frozenset(), resting=frozenset(), engine_ids=engines,
+            active_pairs=[("cpu_a", "cpu_b")], cpu_workers=1, gpu_workers=0,
+        ) is None
 
 
 if __name__ == "__main__":
