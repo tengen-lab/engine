@@ -46,7 +46,13 @@ CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链�
 
 分发版本采用语义化版本 `vMAJOR.MINOR.PATCH`（例如 `v0.17.0`、`v1.0.0`），并向后兼容历史正整数标签（`v1`–`v16`）。清单中的 `release` 字段保持单调递增正整数：历史版本为其数值本身，语义化版本映射为 `1_000_000_000 + MAJOR * 1_000_000 + MINOR * 1_000 + PATCH` 并附带 `version` 字段，用于降级保护与 426 升级比较。训练协议版本由 `hub_client_version` 单独定义。仓库名集中在 `release/repository`，发布公钥在 `release/public-key`。签名覆盖 manifest.json 的原始字节，包括发布版本、协议版本、引擎提交、平台、客户端、引擎及 CPython 附件的名称、大小和 SHA-256。latest.json 包含清单与签名，两者均为标准 Base64。
 
-向 `tengen-lab/engine` 推送形如 `v0.17.0`（或兼容过渡期正整数 `v16`）的版本标签时触发 Build and verify release。GitHub Actions 在 Linux 容器执行工作区测试，在 manylinux2014 构建 GNU 客户端和 abi3 引擎包。构建用 objdump 检查动态库及 glibc 符号版本上限 2.17。TLS 使用 rustls。Ubuntu 22.04、Debian 12、Rocky 9 各用普通用户完成登录、随机走子、从 `v1` 到 `v0.2.0` 的 426 跨格式更新、损坏回退和缺少驱动提示检查。Ubuntu 另跑一次真实 PyTorch 学习和外部编译器检查。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。引擎包在正式构建和两次验收构建间核对同一 SHA-256，正式客户端也要在三种系统执行版本自检。
+发布前的检查分在三个工作流里，打标签时不重复已经通过的工作：
+
+- **Workspace tests**（`test.yml`）：每次推送到 main 都运行，见 [testing.md](testing.md)。
+- **Release candidate**（`candidate.yml`）：每次推送到 main 都用内存临时密钥构建两个测试版本并签名，再在四个并行任务里做下面的容器验收；同时按 `release/next_versions.py` 推测的下一个版本号（上一个正整数加一，或语义化版本的补丁、次版本、主版本加一）预先构建正式附件。改动发布相关文件的 PR 运行同样的验收，并用占位版本号走一遍打标签时的构建和核对。每晚定时任务按改动前的完整流程从零执行：全新容器测试、无缓存构建、两次测试构建与正式构建核对同一引擎指纹、四项容器验收。
+- **Build and verify release**（`release.yml`）：推送形如 `v0.17.0`（或兼容过渡期正整数 `v16`）的标签时触发。它等待该提交的前两个工作流通过（失败、取消或不存在都会中止）；如果该版本号已预先构建，用 `release/check_prebuilt.py` 核对校验和、引擎提交和版本号后直接采用，否则用构建缓存现场构建。随后核对正式引擎包与验收测试过的引擎包 SHA-256 相同，并在 Ubuntu 22.04、Debian 12、Rocky 9 上运行正式客户端的版本自检，最后附到草稿。
+
+`release/build.sh` 在 manylinux2014 构建 GNU 客户端和 abi3 引擎包。设置 `TENGEN_BUILD_CACHE` 时保留 Rust 工具链、依赖、编译目录、pip 缓存和固定下载；源码的修改时间每次重置为当前时间，所以本仓库的包总是重新编译，只有锁定的第三方依赖来自缓存。构建用 objdump 检查动态库及 glibc 符号版本上限 2.17。TLS 使用 rustls。Ubuntu 22.04、Debian 12、Rocky 9 各用普通用户完成登录、随机走子、从 `v1` 到 `v0.2.0` 的 426 跨格式更新、损坏回退和缺少驱动提示检查。Ubuntu 另跑一次真实 PyTorch 学习和外部编译器检查。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。
 
 通过后，工作流创建草稿并附上 install.sh、tengen-x86_64-unknown-linux-gnu、engine-<版本>.tar.zst、锁定的 CPython .tar.gz、manifest.json 和 SHA256SUMS。维护者先下载草稿并核对本地检出的标签提交。下例中的已审目录必须保存全部六个文件。签发需要 gh、Python 3.11 或更高版本及支持 Ed25519 的 OpenSSL。
 
@@ -66,6 +72,8 @@ bash release/test.sh
 bash release/build.sh "$VERSION" "$OUT"
 python3 release/acceptance.py "$OUT"
 ```
+
+`acceptance.py` 也可以分步运行：`--fixtures DIR --build-only` 只构建并签名两个测试版本，`--fixtures DIR --system ubuntu` 只跑一种系统，`"$OUT" --fixtures DIR --official-only` 只核对正式附件。
 
 本机已用临时签名验证错误签名、损坏文件和 426 更新。v2 的正式草稿、三种发行版容器验收及主站分发以 v2 标签工作流和维护者签发结果为准。
 
