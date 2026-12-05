@@ -4,7 +4,7 @@ use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tengen_protocol::{ArtifactKind, UploadGrant, UploadRequest};
+use tengen_protocol::{ArtifactKind, DeltaBaseHint, UploadGrant, UploadRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
@@ -55,13 +55,13 @@ pub async fn sha256_file(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-fn cache_blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
+pub(crate) fn cache_blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     let clean = sha256.trim().to_ascii_lowercase();
     let prefix = clean.get(0..2).unwrap_or("00");
     cache_dir.join("blobs").join(prefix).join(clean)
 }
 
-fn cache_lock_path(cache_dir: &Path, sha256: &str) -> PathBuf {
+pub(crate) fn cache_lock_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     let clean = sha256.trim().to_ascii_lowercase();
     let prefix = clean.get(0..2).unwrap_or("00");
     cache_dir.join("blobs").join(prefix).join(format!(".{clean}.lock"))
@@ -97,7 +97,7 @@ async fn try_serve_from_cache(
     Ok(None)
 }
 
-async fn acquire_download_lock(lock_path: PathBuf) -> Result<std::fs::File> {
+pub(crate) async fn acquire_download_lock(lock_path: PathBuf) -> Result<std::fs::File> {
     if let Some(parent) = lock_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -190,6 +190,23 @@ pub async fn ensure_downloaded_with_p2p(
     }
 
     let tmp_path = dest_path.with_added_extension("download.partial");
+    let url = resolve_hub_or_signed_url(hub_url, raw_url);
+    if let Some(mirror) = crate::p2p::blob_mirror() {
+        if let Some((got_sha, size)) = crate::p2p::fetch_from_blob_mirror(
+            &mirror,
+            &url,
+            digest,
+            size_limit,
+            &tmp_path,
+        )
+        .await
+        {
+            crate::telemetry::bytes("download_bytes", 0);
+            cache_wire(&tmp_path, &blob).await?;
+            tokio::fs::rename(&tmp_path, dest_path).await?;
+            return Ok((got_sha, size));
+        }
+    }
     if let Some(peer_node) = p2p {
         if let Some((got_sha, size)) = peer_node
             .try_fetch_blob(digest, size_limit, &tmp_path)
@@ -202,7 +219,6 @@ pub async fn ensure_downloaded_with_p2p(
         }
     }
 
-    let url = resolve_hub_or_signed_url(hub_url, raw_url);
     let result = {
         let _network_clock = crate::telemetry::timer("download");
         connection::retry(|| download_once(client, &url, &tmp_path, size_limit)).await
@@ -299,6 +315,82 @@ pub async fn upload_artifact(
     Ok(())
 }
 
+/// Upload an actor model, using a lossless anchor-relative delta when Hub offered an anchor
+/// that is present in local `cache_dir` and the delta saves >= 10% over the anchor size.
+/// Automatically falls back to full upload if the base is absent, mismatched, not smaller, or rejected.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_actor_model(
+    client: &Client,
+    hub_url: &str,
+    api_token: &str,
+    cache_dir: &Path,
+    node_id: &str,
+    lease_id: &str,
+    local_path: &Path,
+    delta_base: Option<&DeltaBaseHint>,
+) -> Result<()> {
+    if let Some(hint) = delta_base {
+        let base_blob = cache_blob_path(cache_dir, &hint.sha256);
+        if base_blob.is_file() {
+            match crate::artifacts::pack_model_delta(local_path, &base_blob).await {
+                Ok(Some(delta_wire)) => {
+                    let delta_size = tokio::fs::metadata(&delta_wire).await.map(|m| m.len()).unwrap_or(u64::MAX);
+                    if delta_size.saturating_mul(10) < hint.size_bytes.saturating_mul(9) {
+                        if let Ok(m) = local_path.metadata() {
+                            crate::telemetry::bytes("upload_raw_bytes", m.len());
+                        }
+                        match upload_wire_with_delta(
+                            client,
+                            hub_url,
+                            api_token,
+                            cache_dir,
+                            node_id,
+                            lease_id,
+                            ArtifactKind::ActorModel,
+                            &delta_wire,
+                            Some(&hint.sha256),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let _ = tokio::fs::remove_file(&delta_wire).await;
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Delta actor_model upload failed; falling back to full model upload");
+                            }
+                        }
+                    } else {
+                        tracing::info!(
+                            delta_bytes = delta_size,
+                            anchor_bytes = hint.size_bytes,
+                            "Delta actor_model did not save >=10%; uploading full anchor"
+                        );
+                    }
+                    let _ = tokio::fs::remove_file(&delta_wire).await;
+                }
+                Ok(None) => {
+                    tracing::info!("Actor model size changed relative to anchor; uploading full anchor");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to encode actor_model delta; uploading full anchor");
+                }
+            }
+        }
+    }
+    upload_artifact(
+        client,
+        hub_url,
+        api_token,
+        cache_dir,
+        node_id,
+        lease_id,
+        ArtifactKind::ActorModel,
+        local_path,
+    )
+    .await
+}
+
 pub async fn upload_wire(
     client: &Client,
     hub_url: &str,
@@ -308,6 +400,24 @@ pub async fn upload_wire(
     lease_id: &str,
     kind: ArtifactKind,
     local_path: &Path,
+) -> Result<String> {
+    upload_wire_with_delta(
+        client, hub_url, api_token, cache_dir, node_id, lease_id, kind, local_path, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_wire_with_delta(
+    client: &Client,
+    hub_url: &str,
+    api_token: &str,
+    cache_dir: &Path,
+    node_id: &str,
+    lease_id: &str,
+    kind: ArtifactKind,
+    local_path: &Path,
+    delta_base_sha256: Option<&str>,
 ) -> Result<String> {
     let (sha256, size_bytes) = sha256_file(local_path).await?;
     if kind == ArtifactKind::Shard {
@@ -331,6 +441,7 @@ pub async fn upload_wire(
         kind,
         size_bytes,
         sha256,
+        delta_base_sha256: delta_base_sha256.map(|s| s.to_ascii_lowercase()),
     };
     connection::retry(|| upload_once(client, hub_url, api_token, &grant_url, &req, local_path))
         .await?;

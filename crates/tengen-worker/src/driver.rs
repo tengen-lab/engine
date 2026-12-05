@@ -17,7 +17,7 @@ use crate::artifacts::{
     download_model, download_replay_chunk, download_resume, unpack, Corrupt, MODEL_LIMIT,
     SHARD_WIRE_LIMIT,
 };
-use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
+use crate::cache::{ensure_downloaded, upload_actor_model, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
 
@@ -26,8 +26,8 @@ const MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY: usize = 4;
 const MAX_REPLAY_CHUNK_DOWNLOAD_CONCURRENCY: usize = 4;
 const MAX_PREFETCH_SHARDS_PER_ROUND: usize = 12;
 const PREFETCH_POLL_INTERVAL_SECS: u64 = 8;
-const ACTOR_PREFETCH_INITIAL_DELAY_SECS: u64 = 15;
-const ACTOR_PREFETCH_POLL_INTERVAL_SECS: u64 = 20;
+const ACTOR_PREFETCH_MIN_ELAPSED_SECS: u64 = 15;
+const ACTOR_PREFETCH_FALLBACK_DELAY_SECS: u64 = 35;
 const PREFETCH_STALE_SECS: u64 = 600;
 
 pub(crate) fn complete_shard_raw_limit(
@@ -181,6 +181,28 @@ fn spawn_learn_prefetch(
                 break;
             };
             for model in &payload.verify_models {
+                if let Some(base) = &model.delta_base {
+                    if let (Some(bsha), Some(bsize)) = (base.sha256.as_deref(), base.size_bytes) {
+                        if bsha.len() == 64
+                            && bsha.bytes().all(|b| b.is_ascii_hexdigit())
+                            && bsize <= MODEL_LIMIT
+                            && seen_models.insert(bsha.to_ascii_lowercase())
+                        {
+                            let tmp_base = wire_dir.join(format!("model_base_{bsha}.zst"));
+                            let _ = ensure_downloaded(
+                                &client,
+                                &hub_url,
+                                &cache_dir,
+                                &base.url,
+                                Some(bsha),
+                                Some(bsize),
+                                &tmp_base,
+                            )
+                            .await;
+                            let _ = tokio::fs::remove_file(&tmp_base).await;
+                        }
+                    }
+                }
                 if model.sha256.len() == 64
                     && model.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                     && model.size_bytes <= MODEL_LIMIT
@@ -299,6 +321,9 @@ fn spawn_learn_prefetch(
     }))
 }
 
+/// One-shot actor model prefetch triggered near the midpoint (~55% evals or 35s) of a self-play
+/// batch so it warms local cache before the next lease while keeping Hub D1 reads to a single call.
+#[allow(clippy::too_many_arguments)]
 fn spawn_actor_prefetch(
     client: Client,
     hub_url: String,
@@ -306,70 +331,108 @@ fn spawn_actor_prefetch(
     node_id: String,
     lease_id: String,
     current_model_round: i64,
+    target_evals: i64,
+    mut progress_rx: watch::Receiver<ProgressSample>,
     cache_dir: PathBuf,
     work_dir: PathBuf,
 ) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
-        let mut seen_sha: Option<String> = None;
+        // Skip prefetch on short (<15s) shards where a new round is unlikely to be ready yet.
+        tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_MIN_ELAPSED_SECS)).await;
+        let trigger_evals = ((target_evals.max(0) as u64).saturating_mul(55) / 100).max(1);
+        let remaining_fallback = ACTOR_PREFETCH_FALLBACK_DELAY_SECS.saturating_sub(ACTOR_PREFETCH_MIN_ELAPSED_SECS);
+        let fallback_sleep = tokio::time::sleep(std::time::Duration::from_secs(remaining_fallback));
+        tokio::pin!(fallback_sleep);
+        loop {
+            if progress_rx.borrow().evals_done >= trigger_evals {
+                break;
+            }
+            tokio::select! {
+                _ = &mut fallback_sleep => break,
+                changed = progress_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+
         let url = format!(
             "{}/api/v1/tasks/{lease_id}/prefetch",
             hub_url.trim_end_matches('/')
         );
         let req_body = TaskPrefetchRequest { node_id };
+        let Ok(resp) = client
+            .post(&url)
+            .bearer_auth(&api_token)
+            .json(&req_body)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(payload) = resp.json::<TaskPrefetchResponse>().await else {
+            return;
+        };
+        let Some(m) = payload.actor_model else {
+            return;
+        };
+        let sha = m.sha256.to_ascii_lowercase();
+        if m.round <= current_model_round
+            || sha.len() != 64
+            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || m.size_bytes > MODEL_LIMIT
+        {
+            return;
+        }
         let wire_dir = work_dir.join("actor_prefetch");
         let _ = tokio::fs::create_dir_all(&wire_dir).await;
-
-        tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_INITIAL_DELAY_SECS)).await;
-        loop {
-            let Ok(resp) = client
-                .post(&url)
-                .bearer_auth(&api_token)
-                .json(&req_body)
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-                .await
-            else {
-                tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_POLL_INTERVAL_SECS)).await;
-                continue;
-            };
-            if !resp.status().is_success() {
-                break;
-            }
-            if let Ok(payload) = resp.json::<TaskPrefetchResponse>().await {
-                if let Some(m) = payload.actor_model {
-                    let sha = m.sha256.to_ascii_lowercase();
-                    if m.round > current_model_round
-                        && sha.len() == 64
-                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
-                        && m.size_bytes <= MODEL_LIMIT
-                        && seen_sha.as_deref() != Some(sha.as_str())
-                    {
-                        let tmp = wire_dir.join(format!("actor_r{}_{}.zst", m.round, &sha[..12]));
-                        if ensure_downloaded(
-                            &client,
-                            &hub_url,
-                            &cache_dir,
-                            &m.url,
-                            Some(&sha),
-                            Some(m.size_bytes),
-                            &tmp,
-                        )
-                        .await
-                        .is_ok()
-                        {
-                            seen_sha = Some(sha);
-                            tracing::info!(
-                                round = m.round,
-                                size_bytes = m.size_bytes,
-                                "Prefetched next actor model into cache during self-play"
-                            );
-                        }
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                    }
+        if let Some(base) = &m.delta_base {
+            if let (Some(bsha), Some(bsize)) = (base.sha256.as_deref(), base.size_bytes) {
+                if bsha.len() == 64
+                    && bsha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && bsize <= MODEL_LIMIT
+                {
+                    let tmp_base = wire_dir.join(format!("actor_base_{}.zst", &bsha[..12]));
+                    let _ = ensure_downloaded(
+                        &client,
+                        &hub_url,
+                        &cache_dir,
+                        &base.url,
+                        Some(bsha),
+                        Some(bsize),
+                        &tmp_base,
+                    )
+                    .await;
+                    let _ = tokio::fs::remove_file(&tmp_base).await;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_POLL_INTERVAL_SECS)).await;
         }
+        let tmp = wire_dir.join(format!("actor_r{}_{}.zst", m.round, &sha[..12]));
+        if ensure_downloaded(
+            &client,
+            &hub_url,
+            &cache_dir,
+            &m.url,
+            Some(&sha),
+            Some(m.size_bytes),
+            &tmp,
+        )
+        .await
+        .is_ok()
+        {
+            tracing::info!(
+                round = m.round,
+                size_bytes = m.size_bytes,
+                delta = m.delta_base.is_some(),
+                "Prefetched next actor model into cache during self-play"
+            );
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
     }))
 }
 
@@ -480,6 +543,7 @@ async fn download_verify_models_concurrent(
                 sha256: Some(model.sha256.clone()),
                 size_bytes: Some(model.size_bytes),
                 filename: model.filename.clone(),
+                delta_base: model.delta_base.clone().map(Box::new),
             };
             download_model(client, hub_url, cache_dir, &artifact, &path).await?;
             Ok::<_, anyhow::Error>(json!({
@@ -816,6 +880,8 @@ impl RuntimeDriver for NetworkDriver {
             self.node_id.clone(),
             lease.lease_id.clone(),
             *model_round,
+            *target_evals,
+            progress.subscribe(),
             cache_dir.to_path_buf(),
             work_dir.to_path_buf(),
         );
@@ -996,6 +1062,7 @@ impl RuntimeDriver for NetworkDriver {
             verify_models,
             resume_download,
             resume_replay_chunks,
+            delta_base,
             upload_resume, session_id,
             config_overrides, ..
         } = &lease.payload
@@ -1156,7 +1223,17 @@ impl RuntimeDriver for NetworkDriver {
             }
         }
 
-        upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
+        upload_actor_model(
+            client,
+            hub_url,
+            api_token,
+            cache_dir,
+            &self.node_id,
+            &lease.lease_id,
+            &actor_out,
+            delta_base.as_ref(),
+        )
+        .await?;
         if *upload_resume {
             let staged_path =
                 stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
@@ -1317,6 +1394,8 @@ impl RuntimeDriver for RustRolloutDriver {
             self.node_id.clone(),
             lease.lease_id.clone(),
             *model_round,
+            *target_evals,
+            progress.subscribe(),
             cache_dir.to_path_buf(),
             work_dir.to_path_buf(),
         );
@@ -1593,6 +1672,7 @@ impl RuntimeDriver for RustRolloutDriver {
             target_round,
             shards,
             resume_download,
+            delta_base,
             upload_resume, session_id,
             ..
         } = &lease.payload
@@ -1685,7 +1765,17 @@ impl RuntimeDriver for RustRolloutDriver {
         if *upload_resume { tokio::fs::write(&resume_out, &raw_bytes).await?; }
 
         drop(publish);
-        upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
+        upload_actor_model(
+            client,
+            hub_url,
+            api_token,
+            cache_dir,
+            &self.node_id,
+            &lease.lease_id,
+            &actor_out,
+            delta_base.as_ref(),
+        )
+        .await?;
         if *upload_resume {
             let staged_path =
                 stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
@@ -1914,6 +2004,7 @@ mod tests {
                 sha256: sha,
                 size_bytes: size,
                 filename: format!("model_{round}.zst"),
+                delta_base: None,
             });
         }
 

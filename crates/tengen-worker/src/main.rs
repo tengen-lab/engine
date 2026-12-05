@@ -122,6 +122,9 @@ enum Commands {
         /// Shared artifact cache directory (set the same path across multi-GPU workers on one host)
         #[arg(long, env = "TENGEN_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
+        /// Optional LAN pull-through blob cache proxy URL (e.g. http://192.168.1.10:41780)
+        #[arg(long, env = "TENGEN_BLOB_MIRROR")]
+        blob_mirror: Option<String>,
         /// Disable built-in LAN P2P artifact sharing
         #[arg(long, env = "TENGEN_NO_P2P", default_value_t = false)]
         no_p2p: bool,
@@ -140,6 +143,21 @@ enum Commands {
         /// Run one task if immediately available, else exit 0 right away
         #[arg(long)]
         once_if_available: bool,
+    },
+    /// Run a standalone LAN pull-through blob cache proxy (singleflight R2 fetch + SHA-256 verified)
+    CacheProxy {
+        /// Address to listen on (e.g. 0.0.0.0:41780)
+        #[arg(long, env = "TENGEN_CACHE_LISTEN", default_value = "0.0.0.0:41780")]
+        listen: String,
+        /// Directory for cached blobs
+        #[arg(long, env = "TENGEN_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+        /// Maximum disk usage in GiB before LRU eviction
+        #[arg(long, env = "TENGEN_CACHE_MAX_GB", default_value_t = 20)]
+        max_gb: u64,
+        /// Additional allowed upstream hosts beyond *.r2.cloudflarestorage.com (comma-separated or repeatable)
+        #[arg(long = "allow-host", env = "TENGEN_CACHE_ALLOW_HOSTS", value_delimiter = ',')]
+        allow_hosts: Vec<String>,
     },
     /// Print compiled pure-Rust board game plugins (GameSpec registry)
     Games,
@@ -275,6 +293,7 @@ async fn main() -> Result<()> {
             engine_dir,
             device,
             cache_dir,
+            blob_mirror,
             no_p2p,
             p2p_port,
             p2p_peers,
@@ -331,6 +350,7 @@ async fn main() -> Result<()> {
                 engine_dir: engine_dir.as_deref(),
                 device: &device,
                 cache_dir,
+                blob_mirror,
                 p2p: p2p::P2pOptions {
                     enabled: !no_p2p,
                     listen_port: p2p_port,
@@ -343,6 +363,26 @@ async fn main() -> Result<()> {
             })
             .await;
             managed::handle_required_update(result, &device, with_engine, installed).await
+        }
+        Commands::CacheProxy {
+            listen,
+            cache_dir,
+            max_gb,
+            allow_hosts,
+        } => {
+            let dir = cache_dir.unwrap_or_else(|| {
+                WorkerConfig::default_config_path()
+                    .parent()
+                    .map(|p| p.join("cache"))
+                    .unwrap_or_else(|| PathBuf::from("cache"))
+            });
+            p2p::run_cache_proxy(p2p::CacheProxyOptions {
+                listen,
+                cache_dir: dir,
+                max_bytes: max_gb.max(1).saturating_mul(1024 * 1024 * 1024),
+                allow_hosts,
+            })
+            .await
         }
         Commands::Games => {
             let games = registered_games();

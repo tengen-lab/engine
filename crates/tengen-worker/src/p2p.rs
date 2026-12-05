@@ -56,6 +56,7 @@ pub struct P2pNode {
 }
 
 static ACTIVE: OnceLock<RwLock<Option<Arc<P2pNode>>>> = OnceLock::new();
+static BLOB_MIRROR: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 
 pub fn set_active(node: Option<Arc<P2pNode>>) {
     let cell = ACTIVE.get_or_init(|| RwLock::new(None));
@@ -66,6 +67,22 @@ pub fn set_active(node: Option<Arc<P2pNode>>) {
 
 pub fn active() -> Option<Arc<P2pNode>> {
     ACTIVE
+        .get()
+        .and_then(|cell| cell.read().ok().and_then(|g| g.clone()))
+}
+
+pub fn set_blob_mirror(mirror: Option<String>) {
+    let cleaned = mirror
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+    let cell = BLOB_MIRROR.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = cell.write() {
+        *guard = cleaned;
+    }
+}
+
+pub fn blob_mirror() -> Option<String> {
+    BLOB_MIRROR
         .get()
         .and_then(|cell| cell.read().ok().and_then(|g| g.clone()))
 }
@@ -405,6 +422,357 @@ impl Drop for P2pNode {
     }
 }
 
+const MAX_PROXY_BODY_BYTES: usize = 8192;
+const MAX_PROXY_BLOB_BYTES: u64 = 4 << 30;
+const MIRROR_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const MIRROR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug)]
+pub struct CacheProxyOptions {
+    pub listen: String,
+    pub cache_dir: PathBuf,
+    pub max_bytes: u64,
+    pub allow_hosts: Vec<String>,
+}
+
+/// Try fetching a verified blob through a configured LAN pull-through mirror (`tengen cache-proxy`).
+/// The mirror performs cross-machine singleflight download from R2 and verifies SHA-256 before serving.
+/// On any mirror error or mismatch, returns `None` so the worker falls back to P2P / direct R2.
+pub async fn fetch_from_blob_mirror(
+    mirror_base: &str,
+    origin_url: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    tmp_path: &Path,
+) -> Option<(String, u64)> {
+    let sha = expected_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256(&sha) {
+        return None;
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .connect_timeout(MIRROR_CONNECT_TIMEOUT)
+        .build()
+        .ok()?;
+    let url = format!("{}/fetch/{sha}", mirror_base.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "url": origin_url,
+        "size_bytes": expected_size,
+    });
+    let resp = tokio::time::timeout(
+        MIRROR_RESPONSE_TIMEOUT,
+        client.post(&url).json(&body).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        tracing::debug!(mirror = %mirror_base, status = %resp.status(), "LAN blob mirror returned non-200; falling back");
+        return None;
+    }
+    match stream_verified_response(resp, tmp_path, &sha, expected_size, Duration::from_secs(30)).await {
+        Ok((got_sha, size)) => {
+            crate::telemetry::bytes("p2p_hit_bytes", size);
+            tracing::info!(mirror = %mirror_base, sha256 = %&sha[..12], size_bytes = size, "Fetched artifact from LAN blob mirror");
+            Some((got_sha, size))
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(tmp_path).await;
+            tracing::debug!(mirror = %mirror_base, error = %e, "LAN blob mirror transfer failed; falling back");
+            None
+        }
+    }
+}
+
+async fn stream_verified_response(
+    resp: reqwest::Response,
+    tmp_path: &Path,
+    expected_sha256: &str,
+    expected_size: u64,
+    stall_timeout: Duration,
+) -> anyhow::Result<(String, u64)> {
+    let mut stream = resp.bytes_stream();
+    let mut file = tokio::fs::File::create(tmp_path).await?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    while let Some(chunk) = tokio::time::timeout(stall_timeout, stream.next()).await? {
+        let bytes = chunk?;
+        total += bytes.len() as u64;
+        if total > expected_size {
+            anyhow::bail!("response exceeded declared size");
+        }
+        file.write_all(&bytes).await?;
+        hasher.update(&bytes);
+    }
+    file.flush().await?;
+    if total != expected_size {
+        anyhow::bail!("size mismatch: expected {expected_size}, got {total}");
+    }
+    let got_sha = hex::encode(hasher.finalize());
+    if !got_sha.eq_ignore_ascii_case(expected_sha256) {
+        anyhow::bail!("SHA-256 mismatch");
+    }
+    Ok((got_sha, total))
+}
+
+fn validate_proxy_origin_url(raw_url: &str, allow_hosts: &[String]) -> anyhow::Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw_url)?;
+    let scheme = parsed.scheme();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("missing host"))?
+        .to_ascii_lowercase();
+
+    let matches_entry = |entry: &str| -> (bool, bool) {
+        let e = entry.trim().to_ascii_lowercase();
+        let (allow_http, pattern) = if let Some(rest) = e.strip_prefix("http://") {
+            (true, rest.split('/').next().unwrap_or(""))
+        } else if let Some(rest) = e.strip_prefix("https://") {
+            (false, rest.split('/').next().unwrap_or(""))
+        } else {
+            (false, e.split('/').next().unwrap_or(""))
+        };
+        let pattern = pattern.split(':').next().unwrap_or("");
+        if pattern.is_empty() {
+            return (false, false);
+        }
+        let host_ok = if let Some(suffix) = pattern.strip_prefix("*.") {
+            host == suffix || host.ends_with(&format!(".{suffix}"))
+        } else {
+            host == pattern || host.ends_with(&format!(".{pattern}"))
+        };
+        (host_ok, allow_http)
+    };
+
+    let mut allowed = host.ends_with(".r2.cloudflarestorage.com");
+    let mut http_allowed = false;
+    for entry in allow_hosts {
+        let (ok, allow_http) = matches_entry(entry);
+        if ok {
+            allowed = true;
+            if allow_http {
+                http_allowed = true;
+            }
+        }
+    }
+    if !allowed {
+        anyhow::bail!("origin host '{host}' is not in cache-proxy allowlist");
+    }
+    if scheme != "https" && !(scheme == "http" && http_allowed) {
+        anyhow::bail!("origin scheme '{scheme}' not allowed for host '{host}'");
+    }
+    Ok(parsed)
+}
+
+/// Run a standalone LAN pull-through blob cache (`tengen cache-proxy`).
+/// Serves `GET/HEAD /blobs/<sha256>`, `POST /fetch/<sha256>` (singleflight R2 pull-through),
+/// and `GET /healthz`.
+pub async fn run_cache_proxy(opts: CacheProxyOptions) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(&opts.cache_dir).await?;
+    let listener = TcpListener::bind(&opts.listen).await?;
+    let local_addr = listener.local_addr()?;
+    tracing::info!(
+        listen = %local_addr,
+        cache_dir = %opts.cache_dir.display(),
+        max_gb = opts.max_bytes / (1024 * 1024 * 1024),
+        allow_hosts = ?opts.allow_hosts,
+        "Tengen LAN cache-proxy listening"
+    );
+    let handle = spawn_cache_proxy_on_listener(
+        listener,
+        opts.cache_dir,
+        opts.max_bytes,
+        opts.allow_hosts,
+    )?;
+    tokio::signal::ctrl_c().await?;
+    handle.abort();
+    Ok(())
+}
+
+fn spawn_cache_proxy_on_listener(
+    listener: TcpListener,
+    cache_dir: PathBuf,
+    max_bytes: u64,
+    allow_hosts: Vec<String>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let upstream = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .build()?;
+    let allow = Arc::new(allow_hosts);
+    let prune_dir = cache_dir.clone();
+    let pruner = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let dir = prune_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::cache::prune_cache(&dir, max_bytes)).await;
+        }
+    });
+    let server = tokio::spawn(async move {
+        let _pruner_guard = pruner;
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let cache = cache_dir.clone();
+            let client = upstream.clone();
+            let allow_c = allow.clone();
+            tokio::spawn(async move {
+                let _ = handle_cache_proxy_conn(stream, &cache, &client, &allow_c).await;
+            });
+        }
+    });
+    Ok(server)
+}
+
+async fn write_http_status(writer: &mut tokio::net::tcp::OwnedWriteHalf, status: &str, body: &str) -> anyhow::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    writer.write_all(resp.as_bytes()).await?;
+    let _ = writer.shutdown().await;
+    Ok(())
+}
+
+async fn handle_cache_proxy_conn(
+    stream: TcpStream,
+    cache_dir: &Path,
+    upstream: &Client,
+    allow_hosts: &[String],
+) -> anyhow::Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader.take((MAX_HTTP_REQ_BYTES + MAX_PROXY_BODY_BYTES) as u64));
+    let mut req_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut req_line)).await??;
+    if n == 0 {
+        return Ok(());
+    }
+    let mut content_length: usize = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method == "GET" && path == "/healthz" {
+        return write_http_status(&mut writer, "200 OK", "ok").await;
+    }
+
+    if method == "GET" || method == "HEAD" {
+        let Some(sha) = path.strip_prefix("/blobs/") else {
+            return write_http_status(&mut writer, "404 Not Found", "not found").await;
+        };
+        if !is_valid_sha256(sha) {
+            return write_http_status(&mut writer, "404 Not Found", "invalid sha256").await;
+        }
+        let fp = blob_path(cache_dir, sha);
+        let Ok(mut file) = tokio::fs::File::open(&fp).await else {
+            return write_http_status(&mut writer, "404 Not Found", "miss").await;
+        };
+        let len = file.metadata().await?.len();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        );
+        writer.write_all(header.as_bytes()).await?;
+        if method != "HEAD" {
+            let _ = tokio::io::copy(&mut file, &mut writer).await;
+        }
+        let _ = writer.shutdown().await;
+        return Ok(());
+    }
+
+    if method == "POST" {
+        let Some(sha) = path.strip_prefix("/fetch/") else {
+            return write_http_status(&mut writer, "404 Not Found", "not found").await;
+        };
+        if !is_valid_sha256(sha) {
+            return write_http_status(&mut writer, "400 Bad Request", "invalid sha256").await;
+        }
+        if content_length == 0 || content_length > MAX_PROXY_BODY_BYTES {
+            return write_http_status(&mut writer, "400 Bad Request", "invalid body length").await;
+        }
+        let mut body_buf = vec![0u8; content_length];
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut body_buf)).await??;
+        let parsed: serde_json::Value = match serde_json::from_slice(&body_buf) {
+            Ok(v) => v,
+            Err(_) => return write_http_status(&mut writer, "400 Bad Request", "invalid json").await,
+        };
+        let Some(origin_url) = parsed["url"].as_str() else {
+            return write_http_status(&mut writer, "400 Bad Request", "missing url").await;
+        };
+        let Some(size_bytes) = parsed["size_bytes"].as_u64().filter(|&n| n > 0 && n <= MAX_PROXY_BLOB_BYTES) else {
+            return write_http_status(&mut writer, "400 Bad Request", "invalid size_bytes").await;
+        };
+        if let Err(e) = validate_proxy_origin_url(origin_url, allow_hosts) {
+            return write_http_status(&mut writer, "403 Forbidden", &e.to_string()).await;
+        }
+
+        let sha_lc = sha.to_ascii_lowercase();
+        let fp = blob_path(cache_dir, &sha_lc);
+        if !fp.is_file() {
+            let _lock = crate::cache::acquire_download_lock(crate::cache::cache_lock_path(cache_dir, &sha_lc)).await?;
+            if !fp.is_file() {
+                if let Some(parent) = fp.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let tmp = fp.with_added_extension("proxy.partial");
+                let fetch_res = async {
+                    let resp = upstream.get(origin_url).send().await?;
+                    if !resp.status().is_success() {
+                        anyhow::bail!("upstream HTTP {}", resp.status());
+                    }
+                    stream_verified_response(resp, &tmp, &sha_lc, size_bytes, Duration::from_secs(60)).await
+                }
+                .await;
+                match fetch_res {
+                    Ok(_) => {
+                        if tokio::fs::rename(&tmp, &fp).await.is_err() {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return write_http_status(&mut writer, "502 Bad Gateway", &e.to_string()).await;
+                    }
+                }
+            }
+        }
+
+        let Ok(mut file) = tokio::fs::File::open(&fp).await else {
+            return write_http_status(&mut writer, "502 Bad Gateway", "cache read failed").await;
+        };
+        let len = file.metadata().await?.len();
+        if len != size_bytes {
+            let _ = tokio::fs::remove_file(&fp).await;
+            return write_http_status(&mut writer, "502 Bad Gateway", "cached size mismatch").await;
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        );
+        writer.write_all(header.as_bytes()).await?;
+        let _ = tokio::io::copy(&mut file, &mut writer).await;
+        let _ = writer.shutdown().await;
+        return Ok(());
+    }
+
+    write_http_status(&mut writer, "405 Method Not Allowed", "method not allowed").await
+}
+
 async fn download_from_peer(
     client: &Client,
     url: &str,
@@ -416,28 +784,7 @@ async fn download_from_peer(
     if !resp.status().is_success() {
         anyhow::bail!("peer returned HTTP {}", resp.status());
     }
-    let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(tmp_path).await?;
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    while let Some(chunk) = tokio::time::timeout(PEER_STALL_TIMEOUT, stream.next()).await? {
-        let bytes = chunk?;
-        total += bytes.len() as u64;
-        if total > expected_size {
-            anyhow::bail!("peer response exceeded declared size");
-        }
-        file.write_all(&bytes).await?;
-        hasher.update(&bytes);
-    }
-    file.flush().await?;
-    if total != expected_size {
-        anyhow::bail!("peer size mismatch: expected {expected_size}, got {total}");
-    }
-    let got_sha = hex::encode(hasher.finalize());
-    if !got_sha.eq_ignore_ascii_case(expected_sha256) {
-        anyhow::bail!("peer SHA-256 mismatch");
-    }
-    Ok((got_sha, total))
+    stream_verified_response(resp, tmp_path, expected_sha256, expected_size, PEER_STALL_TIMEOUT).await
 }
 
 async fn serve_http_blobs(listener: TcpListener, cache_dir: PathBuf) {
@@ -605,5 +952,83 @@ mod tests {
 
         fetcher.shutdown();
         peer.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cache_proxy_singleflight_fetches_origin_once_and_rejects_disallowed_hosts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payload = b"tengen-lan-cache-proxy-pull-through-blob".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+
+        // Mock slow R2 origin that counts hits.
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_hits_c = origin_hits.clone();
+        let payload_c = payload.clone();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                origin_hits_c.fetch_add(1, Ordering::SeqCst);
+                let body = payload_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let proxy_cache = tempfile::tempdir().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_handle = spawn_cache_proxy_on_listener(
+            proxy_listener,
+            proxy_cache.path().to_path_buf(),
+            1024 * 1024 * 64,
+            vec!["http://127.0.0.1".to_string()],
+        )
+        .unwrap();
+
+        let mirror_url = format!("http://127.0.0.1:{proxy_port}");
+        let origin_url = format!("http://127.0.0.1:{origin_port}/models/r1.pt.zst?X-Amz-Signature=abc");
+        let work = tempfile::tempdir().unwrap();
+        let out_a = work.path().join("a.zst");
+        let out_b = work.path().join("b.zst");
+
+        // Two LAN machines request the same blob concurrently -> origin is hit ONCE.
+        let (ra, rb) = tokio::join!(
+            fetch_from_blob_mirror(&mirror_url, &origin_url, &sha, payload.len() as u64, &out_a),
+            fetch_from_blob_mirror(&mirror_url, &origin_url, &sha, payload.len() as u64, &out_b),
+        );
+        assert_eq!(ra, Some((sha.clone(), payload.len() as u64)));
+        assert_eq!(rb, Some((sha.clone(), payload.len() as u64)));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&out_a).unwrap(), payload);
+        assert_eq!(std::fs::read(&out_b).unwrap(), payload);
+
+        // SSRF guard: non-allowlisted host (e.g. cloud metadata IP) must be rejected cleanly.
+        let out_c = work.path().join("ssrf.zst");
+        let blocked = fetch_from_blob_mirror(
+            &mirror_url,
+            "http://169.254.169.254/latest/meta-data/",
+            &"aa".repeat(32),
+            16,
+            &out_c,
+        )
+        .await;
+        assert!(blocked.is_none());
+
+        proxy_handle.abort();
+        origin_task.abort();
     }
 }

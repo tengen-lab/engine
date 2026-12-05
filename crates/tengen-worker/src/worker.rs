@@ -123,6 +123,7 @@ pub struct JoinOptions<'a> {
     pub engine_dir: Option<&'a Path>,
     pub device: &'a str,
     pub cache_dir: Option<std::path::PathBuf>,
+    pub blob_mirror: Option<String>,
     pub p2p: crate::p2p::P2pOptions,
     pub once: bool,
     pub once_if_available: bool,
@@ -195,6 +196,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     } else { None };
     let p2p_node = crate::p2p::P2pNode::start(cfg.cache_dir.clone(), opts.p2p).await;
     crate::p2p::set_active(p2p_node.clone());
+    crate::p2p::set_blob_mirror(opts.blob_mirror.clone());
     struct P2pGuard;
     impl Drop for P2pGuard {
         fn drop(&mut self) {
@@ -202,6 +204,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 n.shutdown();
             }
             crate::p2p::set_active(None);
+            crate::p2p::set_blob_mirror(None);
         }
     }
     let _p2p_guard = P2pGuard;
@@ -256,7 +259,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     if let Some(p2p) = &p2p_node {
         p2p.update_hub_peers(&reg.peers);
     }
-    let mut next_peer_refresh = Instant::now() + Duration::from_secs(300);
+    let mut next_peer_refresh = Instant::now() + Duration::from_secs(900);
 
     if reg.approval_status != "approved" {
         return Err(anyhow!(
@@ -384,7 +387,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 if let Some(p2p) = &p2p_node {
                     refresh_account_peers(&client, &cfg, &node_id, p2p).await;
                 }
-                next_peer_refresh = Instant::now() + Duration::from_secs(300);
+                next_peer_refresh = Instant::now() + Duration::from_secs(900);
             }
             let chained=supplied.is_some();
             let response = if let Some(r) = supplied.take() {

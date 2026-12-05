@@ -123,12 +123,21 @@ pub struct RunSummary {
     pub total_rows: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactDownload {
     pub url: String,
     pub sha256: Option<String>,
     pub size_bytes: Option<u64>,
     pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_base: Option<Box<ArtifactDownload>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeltaBaseHint {
+    pub round: i64,
+    pub sha256: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,6 +155,8 @@ pub struct VerifyModel {
     pub sha256: String,
     pub size_bytes: u64,
     pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_base: Option<ArtifactDownload>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -260,6 +271,8 @@ pub enum TaskPayload {
         resume_download: Option<ArtifactDownload>,
         #[serde(default)]
         resume_replay_chunks: Vec<ArtifactDownload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_base: Option<DeltaBaseHint>,
         upload_resume: bool,
         is_milestone: bool,
         session_id: Option<String>,
@@ -336,6 +349,8 @@ pub struct UploadRequest {
     pub kind: ArtifactKind,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_base_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,6 +376,8 @@ pub struct PrefetchActorModel {
     pub sha256: String,
     pub size_bytes: u64,
     pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_base: Option<ArtifactDownload>,
 }
 
 /// `POST /api/v1/tasks/{lease_id}/prefetch`, read-only poll for next-round pending shards or latest actor model.
@@ -495,6 +512,7 @@ mod tests {
             kind: ArtifactKind::ActorModel,
             size_bytes: 7,
             sha256: "ab".to_string(),
+            delta_base_sha256: None,
         };
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
