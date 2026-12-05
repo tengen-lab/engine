@@ -1,5 +1,13 @@
 name: Build and verify release
 
+# A tag reuses what already passed for its commit: the workspace tests (test.yml) and the
+# release candidate (candidate.yml), which ran the test-key builds and container acceptance
+# and, on main, built the official files for the likely next versions. If this tag's
+# version was prebuilt, the job verifies and promotes it; otherwise it builds with a warm
+# cache. Either way it checks that the official engine is byte-identical to the tested one
+# and that the official client runs on Ubuntu 22.04, Debian 12 and Rocky 9 before
+# attaching the unsigned files to a draft.
+
 on:
   push:
     tags: ["v[0-9]*"]
@@ -14,19 +22,59 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check release tag
-        run: python3 release/version.py --tag "$GITHUB_REF_NAME"
-      - name: Run the workspace tests in a fresh Linux container
-        run: bash release/test.sh
-      - name: Build distribution artifacts
-        run: bash release/build.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/distribution"
-      - name: Test installation and rollback as an unprivileged user
-        run: python3 release/acceptance.py "$RUNNER_TEMP/distribution"
+      - id: tag
+        name: Check release tag
+        run: |
+          read -r version _release _semver _tag < <(python3 release/version.py --tag "$GITHUB_REF_NAME")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: checks
+        name: Require passing tests and release candidate for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 release/wait_checks.py --workflow test.yml --workflow candidate.yml
+      - id: prebuilt
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: official-${{ steps.tag.outputs.version }}
+          path: ${{ runner.temp }}/prebuilt
+          run-id: ${{ steps.checks.outputs.candidate }}
+          github-token: ${{ github.token }}
+      - id: promote
+        if: steps.prebuilt.outcome == 'success'
+        name: Verify the prebuilt official files
+        run: |
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/prebuilt/official.tar"
+          python3 release/check_prebuilt.py "$RUNNER_TEMP/distribution" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+      - if: steps.promote.outcome != 'success'
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: release-build-${{ runner.os }}-
+      - if: steps.promote.outcome != 'success'
+        name: Build distribution artifacts
+        env:
+          TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
+        run: |
+          rm -rf "$RUNNER_TEMP/distribution"
+          bash release/build.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/distribution"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-manifests
+          path: ${{ runner.temp }}/candidate
+          run-id: ${{ steps.checks.outputs.candidate }}
+          github-token: ${{ github.token }}
+      - name: Check the official files against the tested candidate
+        run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-distribution
@@ -37,6 +85,7 @@ jobs:
   draft:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

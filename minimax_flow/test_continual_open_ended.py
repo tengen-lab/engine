@@ -52,6 +52,7 @@ from minimax_flow.pb_bvw import (  # noqa: E402
     continual_milestones_crossed,
     train_gumbel_az,
 )
+from minimax_flow.script_runner import run_script
 
 
 def _mini_continual_cfg(**overrides) -> PBBVWConfig:

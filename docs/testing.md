@@ -1,6 +1,12 @@
 # 公开测试
 
-从干净检出运行 `bash scripts/test.sh`。依赖安装命令见 [README](../README.md#从源码运行测试)。它会重新编译本次检出的 Rust 棋规，运行整个 Cargo 工作区，然后执行 `python -W error -m unittest discover -v`。普通推送到 main 和 PR 都运行同一套 CPU 测试。带 v 标签的发布还在全新容器中运行这套回归和安装验收。
+从干净检出运行 `bash scripts/test.sh`。依赖安装命令见 [README](../README.md#从源码运行测试)。它会重新编译本次检出的 Rust 棋规，运行整个 Cargo 工作区，然后用 `scripts/run_tests.py` 执行与 `python -W error -m unittest discover` 相同的测试。各测试方法互不依赖，脚本按记录的耗时从长到短分给多个工作进程，工作进程沿用 `-W error`，每个测试的输出只在失败时打印。`bash scripts/test.sh python` 只跑 Python，`-j` 指定进程数，`-k` 按名字片段筛选，`--shard K/N` 取按耗时均分的第 K 份。
+
+## CI 怎样跳过没变的测试
+
+推送到 main 和 PR 都运行 Workspace tests。`scripts/ci_units.py` 把每个测试模块和 Rust 工作区各算作一个单元，单元的指纹覆盖所有可能改变结果的文件：锁文件、数据和本工作流等非代码文件（`release/` 下的打包文件只计入发布测试和 Rust），Python 测试加载的原生扩展源码，以及该模块的 Python 依赖闭包（任意位置的 import，加上字符串里出现的仓库模块名和脚本文件名，逐层展开）。通过过的指纹记在 Actions 缓存的台账里，之后同一指纹直接跳过；其余单元按耗时分到若干并行任务。每晚定时运行和手动选择 full 的运行忽略台账、跑全部测试。推送到 main 的运行不互相取消，发布标签依赖它们的结果。
+
+测试里以 `python 脚本` 方式调用仓库脚本的地方使用 `minimax_flow/script_runner.run_script`。在 Linux 上，它从一个只导入了 torch 和 numpy 的干净解释器分叉出子进程执行脚本，按调用方的目录和环境运行，返回值与 `subprocess.run` 相同；遇到无法等价复现的情况（其他系统、需要标准输入或超时、会影响 torch 导入的环境变量不同）改用真实子进程。设置 `TENGEN_TEST_NO_ZYGOTE=1` 可全部改用真实子进程。
 
 ## 原有十项失败
 
@@ -30,6 +36,6 @@
 
 ## 如何解读测试输出
 
-正常退出时 unittest 打印测试数量和 `OK (skipped=6)`。六个跳过中有四个是子测试，所在方法的其余断言仍执行。设置 `TENGEN_RAPFI_BIN` 和可用的 CUDA 环境后，详细日志会显示对应对照的执行结果。
+正常退出时脚本打印测试数量和 `OK`，跳过数写在括号里。六个跳过中有四个是子测试，所在方法的其余断言仍执行。设置 `TENGEN_RAPFI_BIN` 和可用的 CUDA 环境后，详细日志会显示对应对照的执行结果。
 
 发行版固定的 PyTorch 2.6.0 在某些环境下会在解释器退出时报告一次临时目录的 ResourceWarning。在全新虚拟环境里只创建一个 AdamW 优化器也可复现。该输出发生在 unittest 报告之后，进程退出码为零。测试脚本保留 `-W error` 和原始输出。
