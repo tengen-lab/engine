@@ -1,5 +1,11 @@
 name: Build and verify release
 
+# A tag reuses what already passed for its commit: the workspace tests (test.yml) and the
+# release candidate's test-key builds and container acceptance (candidate.yml). It builds
+# the official files with a warm cache while those finish, then checks that the official
+# engine is byte-identical to the tested one and that the official client runs on
+# Ubuntu 22.04, Debian 12 and Rocky 9 before attaching the unsigned files to a draft.
+
 on:
   push:
     tags: ["v[0-9]*"]
@@ -14,38 +20,46 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Check release tag
         run: python3 release/version.py --tag "$GITHUB_REF_NAME"
-      - name: Run the workspace tests in a fresh Linux container
-        run: bash release/test.sh
+      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: release-build-${{ runner.os }}-
       - name: Build distribution artifacts
+        env:
+          TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
         run: bash release/build.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/distribution"
-      - name: Test installation and rollback as an unprivileged user
-        run: python3 release/acceptance.py "$RUNNER_TEMP/distribution"
+      - id: checks
+        name: Require passing tests and release candidate for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 release/wait_checks.py --workflow test.yml --workflow candidate.yml
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-manifests
+          path: ${{ runner.temp }}/candidate
+          run-id: ${{ steps.checks.outputs.candidate }}
+          github-token: ${{ github.token }}
+      - name: Check the official files against the tested candidate
+        run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-distribution
           path: ${{ runner.temp }}/distribution/
           retention-days: 7
           if-no-files-found: error
-
-  draft:
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: unsigned-distribution
-          path: distribution
       - name: Attach verified unsigned files to the draft
-        working-directory: distribution
+        working-directory: ${{ runner.temp }}/distribution
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

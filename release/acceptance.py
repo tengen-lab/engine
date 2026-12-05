@@ -223,40 +223,93 @@ def container_test(root, official, os_name, image, driver):
         )
 
 
-def main():
+SYSTEMS = {
+    "ubuntu": ("Ubuntu 22.04", UBUNTU, "rust-rollout"),
+    "debian": ("Debian 12", DEBIAN, "rust-rollout"),
+    "rocky": ("Rocky 9", ROCKY, "rust-rollout"),
+    "ubuntu-pytorch": ("Ubuntu 22.04 PyTorch", UBUNTU, "pytorch"),
+}
+OFFICIAL_CHECK_IMAGES = {"Ubuntu 22.04": UBUNTU, "Debian 12": DEBIAN, "Rocky 9": ROCKY}
+
+
+def build_fixtures(root):
+    """Build and sign the two test-key releases the container tests update between."""
     # The throwaway signing key exists only in this process. The workflow has no production key.
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("unsigned_release", type=Path)
-    official = parser.parse_args().unsigned_release.resolve()
-    candidate = json.loads((official / "manifest.json").read_bytes())
     secret = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
     der = subprocess.check_output(
         ["openssl", "pkey", "-pubout", "-outform", "DER"], input=secret
     )
     key = base64.b64encode(der[-32:])
+    root.mkdir(parents=True, exist_ok=True)
+    public = root / "test.pub"
+    public.write_bytes(key)
+    for version in (FIRST_VERSION, SECOND_VERSION):
+        out = root / version
+        subprocess.run(
+            ["bash", str(HERE / "build.sh"), version, str(out)],
+            env={**os.environ, "TENGEN_BUILD_KEY_FILE": str(public)},
+            check=True,
+        )
+        (out / "latest.json").write_text(
+            json.dumps(sign(out / "manifest.json", secret, key))
+        )
+    engines = {fixture_engine(root, v) for v in (FIRST_VERSION, SECOND_VERSION)}
+    assert len(engines) == 1, "engine package differs across builds"
+
+
+def fixture_engine(root, version):
+    return json.loads((root / version / "manifest.json").read_bytes())["engine"]["sha256"]
+
+
+def check_official(official, fixtures):
+    """The official build carries the tested engine and its client runs on every system."""
+    manifest = json.loads((official / "manifest.json").read_bytes())
+    tested = fixture_engine(fixtures, FIRST_VERSION)
+    assert manifest["engine"]["sha256"] == tested, (
+        "official engine package differs from the one the acceptance builds tested"
+    )
+    expected = f"{manifest['release']} {manifest['client_version']}"
+    for name, image in OFFICIAL_CHECK_IMAGES.items():
+        got = cmd(
+            "docker", "run", "--rm", "--platform", "linux/amd64", "-u", "65534",
+            "-v", f"{official}:/official:ro", image,
+            "/official/tengen-x86_64-unknown-linux-gnu", "release-info",
+        )
+        assert got == expected, (name, got, expected)
+        print(f"PASS {name} official client release-info {got}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Without --fixtures, the test releases are built into a temporary directory.",
+    )
+    parser.add_argument(
+        "unsigned_release", type=Path, nargs="?",
+        help="official build to check against the tested engine (default: the first test release)",
+    )
+    parser.add_argument("--fixtures", type=Path, help="signed test releases; built here when missing")
+    parser.add_argument("--build-only", action="store_true", help="only build the test releases")
+    parser.add_argument("--official-only", action="store_true",
+                        help="only compare the official engine with the fixtures and run its client on every system")
+    parser.add_argument("--system", action="append", choices=sorted(SYSTEMS),
+                        help="run only these container tests (default: all)")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        public = root / "test.pub"
-        public.write_bytes(key)
-        for version in (FIRST_VERSION, SECOND_VERSION):
-            out = root / version
-            subprocess.run(
-                ["bash", str(HERE / "build.sh"), version, str(out)],
-                env={**os.environ, "TENGEN_BUILD_KEY_FILE": str(public)},
-                check=True,
-            )
-            built = json.loads((out / "manifest.json").read_bytes())
-            assert built["engine"]["sha256"] == candidate["engine"]["sha256"], (
-                "engine package differs across clean builds"
-            )
-            (out / "latest.json").write_text(
-                json.dumps(sign(out / "manifest.json", secret, key))
-            )
-        for spec in (("Ubuntu 22.04", UBUNTU, "rust-rollout"),
-                     ("Debian 12", DEBIAN, "rust-rollout"),
-                     ("Rocky 9", ROCKY, "rust-rollout"),
-                     ("Ubuntu 22.04 PyTorch", UBUNTU, "pytorch")):
-            container_test(root, official, *spec)
+        root = (args.fixtures or Path(td)).resolve()
+        if not all((root / v / "latest.json").is_file() for v in (FIRST_VERSION, SECOND_VERSION)):
+            if args.official_only:
+                raise SystemExit(f"no signed test releases in {root}")
+            build_fixtures(root)
+        if args.build_only:
+            return
+        official = (args.unsigned_release or root / FIRST_VERSION).resolve()
+        if args.unsigned_release is not None:
+            check_official(official, root)
+        if args.official_only:
+            return
+        for name in args.system or SYSTEMS:
+            container_test(root, official, *SYSTEMS[name])
 
 
 if __name__ == "__main__":

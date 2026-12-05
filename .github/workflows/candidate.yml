@@ -1,0 +1,136 @@
+name: Release candidate
+
+# Everything a release needs that does not depend on its version runs on each push to
+# main: two test-key builds of the client and engine (with a warm build cache) and the
+# install, update and rollback acceptance on four systems in parallel. A tag then only
+# builds the official files and checks them against this run (release.yml).
+# The nightly schedule repeats the full pre-tag path from scratch without caches.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "release/**"
+      - "crates/**"
+      - "rust_core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "hub_client_version"
+      - ".github/workflows/candidate.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "41 18 * * *"
+
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: release-build-${{ runner.os }}-
+      - name: Build the two test-key releases
+        env:
+          TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
+        run: python3 release/acceptance.py --fixtures "$RUNNER_TEMP/fixtures" --build-only
+      - if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Pack the fixtures with their file modes
+        run: |
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/fixtures.tar" fixtures
+          mkdir -p "$RUNNER_TEMP/manifests"
+          for v in "$RUNNER_TEMP"/fixtures/*/; do
+            mkdir -p "$RUNNER_TEMP/manifests/$(basename "$v")"
+            cp "$v/manifest.json" "$v/latest.json" "$RUNNER_TEMP/manifests/$(basename "$v")/"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: acceptance-fixtures
+          path: ${{ runner.temp }}/fixtures.tar
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-manifests
+          path: ${{ runner.temp }}/manifests/
+          retention-days: 90
+          if-no-files-found: error
+
+  accept:
+    needs: fixtures
+    name: accept ${{ matrix.system }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu, debian, rocky, ubuntu-pytorch]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: acceptance-fixtures
+          path: ${{ runner.temp }}
+      - run: tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/fixtures.tar"
+      - env:
+          SYSTEM: ${{ matrix.system }}
+        run: python3 release/acceptance.py --fixtures "$RUNNER_TEMP/fixtures" --system "$SYSTEM"
+
+  release-dry-run:
+    # Exercise the tag-time path (official build and checks) without publishing anything.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    needs: fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: release-build-${{ runner.os }}-
+      - name: Build official files for a placeholder version
+        env:
+          TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
+        run: bash release/build.sh 0.0.1 "$RUNNER_TEMP/distribution"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-manifests
+          path: ${{ runner.temp }}/candidate
+      - run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
+
+  cold:
+    # The pre-change release path, uncached: fresh-container tests, clean builds, full acceptance.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: bash release/test.sh
+      - run: bash release/build.sh 0.0.1 "$RUNNER_TEMP/distribution"
+      - run: python3 release/acceptance.py "$RUNNER_TEMP/distribution"
