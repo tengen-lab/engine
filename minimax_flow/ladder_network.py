@@ -20,6 +20,7 @@ import torch
 from minimax_flow.actor_weights import load_actor_weights
 from minimax_flow.model import BoardTransformer
 from minimax_flow.pb_bvw import GumbelSearchAgent, _build_gumbel_model_and_eval, select_amp_dtype
+from minimax_flow.symmetry import BoardSymmetry, maybe_game_symmetry
 from minimax_flow.xiangqi import XiangqiGame
 
 _SHUFFLE_BLOCK = 65536  # crates/tengen-worker/src/artifacts.rs
@@ -27,6 +28,9 @@ _MAX_CACHED_MOVES = 100_000
 _MAX_CACHED_EVALS = 200_000
 _MOVE_TIMEOUT = 300.0
 _ILLEGAL_LOG_PI = -1e9
+_LOW_PREC_TRUNK_LINEARS = frozenset({
+    "qkv", "proj", "w13", "w2", "v_proj", "out_gate", "o_proj", "down_proj", "up_proj", "pw",
+})
 _LOG = logging.getLogger(__name__)
 
 
@@ -57,6 +61,99 @@ def load_checkpoint_model(path: Path, *, arm: str, seed: int, device: torch.devi
 def validate_checkpoint(path: Path, *, arm: str, seed: int) -> None:
     """Verify a downloaded checkpoint blob loads cleanly without touching the GPU."""
     load_checkpoint_model(path, arm=arm, seed=seed, device=torch.device("cpu"))
+
+
+def resolve_inference_dtype(device: torch.device, precision: str = "auto") -> torch.dtype | None:
+    """Resolve inference low-precision dtype (`None` means FP32).
+
+    `auto` selects BF16 on Ampere+ (SM >= 8.0), FP16 on Volta/Turing (SM == 7.x),
+    and FP32 on Pascal (SM < 7.0, where FP16 has 1/64 throughput) or CPU.
+    """
+    mode = str(precision).lower()
+    if mode == "auto":
+        return select_amp_dtype(device)[0]
+    if mode == "fp32":
+        return None
+    if mode == "fp16":
+        if device.type != "cuda":
+            raise ValueError("fp16 inference requires a CUDA device")
+        return torch.float16
+    if mode == "bf16":
+        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            raise ValueError("bf16 inference is not supported on this CUDA device")
+        return torch.bfloat16
+    raise ValueError(f"Unsupported inference precision {precision!r}; expected auto, fp32, fp16, or bf16")
+
+
+def canonicalize_symmetry_batch(
+    tokens_u8: np.ndarray,
+    legal_bool: np.ndarray,
+    symmetry: BoardSymmetry | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Map each position to its lexicographically smallest board symmetry canonical form."""
+    if (
+        symmetry is None
+        or symmetry.n_elems <= 1
+        or tokens_u8.shape[1] != symmetry.n_cells
+        or legal_bool.shape[1] != symmetry.n_actions
+    ):
+        return tokens_u8, legal_bool, None
+    n_rows = len(tokens_u8)
+    canon_tokens = np.empty_like(tokens_u8)
+    canon_legal = np.empty_like(legal_bool)
+    group_ids = np.zeros(n_rows, dtype=np.int64)
+    cell_gather = symmetry.cell_gather
+    act_gather = symmetry.act_gather
+    n_elems = symmetry.n_elems
+    for i in range(n_rows):
+        row_tok = tokens_u8[i]
+        best_g = 0
+        best_tok = row_tok
+        best_key = row_tok.tobytes()
+        for g in range(1, n_elems):
+            cand_tok = row_tok[cell_gather[g]]
+            cand_key = cand_tok.tobytes()
+            if cand_key < best_key:
+                best_g = g
+                best_tok = cand_tok
+                best_key = cand_key
+        group_ids[i] = best_g
+        canon_tokens[i] = best_tok
+        canon_legal[i] = legal_bool[i] if best_g == 0 else legal_bool[i, act_gather[best_g]]
+    return canon_tokens, canon_legal, group_ids
+
+
+def uncanonicalize_log_pi(
+    canon_log_pi: np.ndarray,
+    group_ids: np.ndarray | None,
+    symmetry: BoardSymmetry | None,
+) -> np.ndarray:
+    """Map canonical-orientation `log_pi` back to each input position's original orientation."""
+    if group_ids is None or symmetry is None or not np.any(group_ids):
+        return canon_log_pi
+    out = canon_log_pi.copy()
+    act_forward = symmetry.act_forward
+    for i, g in enumerate(group_ids):
+        if g:
+            out[i] = canon_log_pi[i, act_forward[g]]
+    return out
+
+
+def _precast_trunk_weights(model: torch.nn.Module, dtype: torch.dtype | None) -> int:
+    """Cast heavy trunk linear weights to `dtype` once so CUDA graph replays skip per-wave weight casts."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return 0
+    converted = 0
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if name.startswith("outer_blocks.") and leaf in _LOW_PREC_TRUNK_LINEARS:
+            module.weight.data = module.weight.data.to(dtype=dtype)
+            if module.bias is not None:
+                module.bias.data = module.bias.data.to(dtype=dtype)
+            converted += 1
+    return converted
 
 
 def _eval_model_lean(
@@ -178,21 +275,33 @@ def _model_layout_signature(model: torch.nn.Module) -> tuple:
 
 
 class _CudaGraphRunner:
-    """Fixed-bucket CUDA graph inference runner supporting SM >= 6.0 and checkpoint weight hot-swapping."""
+    """Fixed-bucket CUDA graph inference runner supporting SM >= 6.0, low-precision weight precasting, and hot-swapping."""
 
     buckets = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 
-    def __init__(self, device: torch.device, *, enabled: bool = True, min_capability: tuple[int, int] = (6, 0)) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        enabled: bool = True,
+        min_capability: tuple[int, int] = (6, 0),
+        precision: str = "auto",
+    ) -> None:
         self.device = device
+        self.precision = str(precision).lower()
         self.enabled = (
             enabled
             and device.type == "cuda"
             and torch.cuda.is_available()
             and torch.cuda.get_device_capability(device) >= min_capability
         )
-        self.amp_dtype, _ = select_amp_dtype(device)
+        self.amp_dtype = resolve_inference_dtype(device, self.precision)
+        if device.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(device) >= (8, 0):
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self._graphs: dict[tuple[int, float, int | None], tuple] = {}
         self._model: torch.nn.Module | None = None
+        self._src_layout: tuple | None = None
         self._loaded = None
         self._stream: torch.cuda.Stream | None = None
         self._host_tokens: torch.Tensor | None = None
@@ -201,18 +310,27 @@ class _CudaGraphRunner:
     def _load(self, source: torch.nn.Module) -> None:
         if self._loaded is not None and source is self._loaded():
             return
+        src = (*source.parameters(), *source.buffers())
+        layout = tuple((t.shape, t.dtype, t.device) for t in src)
         if self._model is None:
             self._model = deepcopy(source).requires_grad_(False).eval()
             if hasattr(self._model, "_compiled_train_outer"):
                 self._model._compiled_train_outer = None
+            _precast_trunk_weights(self._model, self.amp_dtype)
+            self._src_layout = layout
         else:
-            dst = (*self._model.parameters(), *self._model.buffers())
-            src = (*source.parameters(), *source.buffers())
-            if len(dst) != len(src) or any(
-                (a.shape, a.dtype, a.device) != (b.shape, b.dtype, b.device) for a, b in zip(dst, src)
-            ):
+            if layout != self._src_layout:
                 raise ValueError("checkpoints do not share a network layout")
-            torch._foreach_copy_(dst, src)
+            dst = (*self._model.parameters(), *self._model.buffers())
+            same_dst, same_src = [], []
+            for d, s in zip(dst, src):
+                if d.dtype == s.dtype:
+                    same_dst.append(d)
+                    same_src.append(s)
+                else:
+                    d.copy_(s)
+            if same_dst:
+                torch._foreach_copy_(same_dst, same_src)
         self._loaded = ref(source)
 
     def _ensure_host_staging(self, n_cells: int, n_acts: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -316,6 +434,7 @@ class _CudaGraphRunner:
     def clear(self) -> None:
         self._graphs.clear()
         self._model = None
+        self._src_layout = None
         self._loaded = None
         self._stream = None
         self._host_tokens = None
@@ -377,11 +496,14 @@ class GpuBatchExecutor:
         max_batch: int = 128,
         batch_wait_s: float = 0.001,
         use_cuda_graphs: bool = True,
+        precision: str = "auto",
     ) -> None:
         self.device = device
         self.max_batch = max(1, int(max_batch))
         self.batch_wait_s = max(0.0, float(batch_wait_s))
         self.use_cuda_graphs = bool(use_cuda_graphs)
+        self.precision = str(precision).lower()
+        resolve_inference_dtype(device, self.precision)
         self._runners: dict[tuple, _CudaGraphRunner] = {}
         self._cond = threading.Condition()
         self._queue: deque[_WaveRequest] = deque()
@@ -437,7 +559,7 @@ class GpuBatchExecutor:
         sig = _model_layout_signature(model)
         runner = self._runners.get(sig)
         if runner is None:
-            runner = _CudaGraphRunner(self.device, enabled=self.use_cuda_graphs)
+            runner = _CudaGraphRunner(self.device, enabled=self.use_cuda_graphs, precision=self.precision)
             self._runners[sig] = runner
         return runner
 
@@ -539,13 +661,22 @@ class GpuBatchExecutor:
 
 
 class _WaveModelProxy:
-    """Model adapter passed to `GumbelSearchAgent` that routes each search wave through cache + `GpuBatchExecutor`."""
+    """Model adapter passed to `GumbelSearchAgent` that routes each search wave through symmetry canonicalization, cache, and `GpuBatchExecutor`."""
 
-    def __init__(self, ckpt_id: str, model: torch.nn.Module, cache: SparseEvalCache, executor: GpuBatchExecutor) -> None:
+    def __init__(
+        self,
+        ckpt_id: str,
+        model: torch.nn.Module,
+        cache: SparseEvalCache,
+        executor: GpuBatchExecutor,
+        *,
+        symmetry: BoardSymmetry | None = None,
+    ) -> None:
         self._ckpt_id = ckpt_id
         self._model = model
         self._cache = cache
         self._executor = executor
+        self._symmetry = symmetry
 
     @property
     def training(self) -> bool:
@@ -567,19 +698,21 @@ class _WaveModelProxy:
         n_iters = kwargs.get("n_iters")
         tokens_u8 = np.ascontiguousarray(tokens.detach().cpu().numpy(), dtype=np.uint8)
         legal_bool = np.ascontiguousarray(legal.detach().cpu().numpy(), dtype=bool)
-        log_pi, v, miss_idx, _ = self._cache.lookup_batch(tokens_u8, legal_bool, tau=tau, n_iters=n_iters)
+        canon_tok, canon_leg, group_ids = canonicalize_symmetry_batch(tokens_u8, legal_bool, self._symmetry)
+        log_pi, v, miss_idx, _ = self._cache.lookup_batch(canon_tok, canon_leg, tau=tau, n_iters=n_iters)
         if miss_idx:
             miss_lp, miss_v = self._executor.submit_wave(
                 self._ckpt_id,
                 self._model,
                 self._cache,
-                np.ascontiguousarray(tokens_u8[miss_idx], dtype=np.uint8),
-                np.ascontiguousarray(legal_bool[miss_idx], dtype=bool),
+                np.ascontiguousarray(canon_tok[miss_idx], dtype=np.uint8),
+                np.ascontiguousarray(canon_leg[miss_idx], dtype=bool),
                 tau=tau,
                 n_iters=n_iters,
             )
             log_pi[miss_idx] = miss_lp
             v[miss_idx] = miss_v
+        log_pi = uncanonicalize_log_pi(log_pi, group_ids, self._symmetry)
         return {"log_pi": torch.from_numpy(log_pi), "v": torch.from_numpy(v)}
 
 
@@ -598,6 +731,8 @@ class NetworkServer:
         executor: GpuBatchExecutor | None = None,
         cache_size: int = _MAX_CACHED_EVALS,
         use_cuda_graphs: bool = True,
+        symmetry_cache: bool = True,
+        precision: str = "auto",
         ckpt_id: str | None = None,
         model: torch.nn.Module | None = None,
     ) -> None:
@@ -606,12 +741,15 @@ class NetworkServer:
         self.device = device
         self.model = model if model is not None else load_checkpoint_model(path, arm=arm, seed=seed, device=device)
         self.eval_cache = SparseEvalCache(max_entries=cache_size)
+        self.symmetry = maybe_game_symmetry(self.game) if symmetry_cache else None
         self._ckpt_id = ckpt_id or f"{path}:{id(self)}"
         self._owns_executor = executor is None
-        self._executor = executor or GpuBatchExecutor(device, max_batch=max_batch, use_cuda_graphs=use_cuda_graphs)
+        self._executor = executor or GpuBatchExecutor(
+            device, max_batch=max_batch, use_cuda_graphs=use_cuda_graphs, precision=precision,
+        )
         self._move_caches: dict[int, OrderedDict[bytes, int]] = {}
         self._move_lock = threading.Lock()
-        self._proxy = _WaveModelProxy(self._ckpt_id, self.model, self.eval_cache, self._executor)
+        self._proxy = _WaveModelProxy(self._ckpt_id, self.model, self.eval_cache, self._executor, symmetry=self.symmetry)
 
     def _get_cached_move(self, budget: int, state: bytes) -> int | None:
         with self._move_lock:

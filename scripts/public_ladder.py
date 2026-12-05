@@ -329,6 +329,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--gpu-workers", type=int, default=8, help="concurrent games involving checkpoints to fill GPU batches")
     parser.add_argument("--eval-cache", type=int, default=200_000, help="cached NN evaluations per checkpoint (0 disables)")
+    parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto", help="checkpoint inference precision")
+    parser.add_argument("--no-symmetry-cache", action="store_true", help="disable horizontal-mirror canonicalization in eval cache")
     parser.add_argument("--no-cuda-graphs", action="store_true", help="disable CUDA graph capture for checkpoint inference")
     parser.add_argument("--evals", type=int, nargs="+", default=[64], help="evaluations per move for our checkpoints")
     parser.add_argument("--games", type=int, default=10**9, help="stop after this many new games")
@@ -358,7 +360,9 @@ def main() -> None:
 
             device = torch.device("cuda")
             conditions["gpu"] = torch.cuda.get_device_name(device)
-            shared_executor = GpuBatchExecutor(device, max_batch=128, use_cuda_graphs=not args.no_cuda_graphs)
+            shared_executor = GpuBatchExecutor(
+                device, max_batch=128, use_cuda_graphs=not args.no_cuda_graphs, precision=args.precision,
+            )
         return shared_executor
 
     def load_checkpoint(key: str):
@@ -376,6 +380,8 @@ def main() -> None:
             executor=executor,
             cache_size=args.eval_cache,
             use_cuda_graphs=not args.no_cuda_graphs,
+            symmetry_cache=not args.no_symmetry_cache,
+            precision=args.precision,
             ckpt_id=key,
         )
 

@@ -21,9 +21,14 @@ from minimax_flow.ladder_network import (
     SparseEvalCache,
     _CudaGraphRunner,
     _eval_model_lean,
+    _precast_trunk_weights,
+    canonicalize_symmetry_batch,
+    resolve_inference_dtype,
+    uncanonicalize_log_pi,
 )
 from minimax_flow.model import BoardTransformer
 from minimax_flow.pb_bvw import GumbelSearchAgent
+from minimax_flow.symmetry import maybe_game_symmetry
 from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, play_game, shift_ranks
 from scripts.public_ladder import (
@@ -335,7 +340,7 @@ class PublicLadderTests(unittest.TestCase):
     @staticmethod
     def _tiny_xq_model(game: XiangqiGame, seed: int) -> BoardTransformer:
         torch.manual_seed(seed)
-        return BoardTransformer(
+        model = BoardTransformer(
             game,
             arch="u_dw_ray",
             d_outer_override=64,
@@ -352,6 +357,12 @@ class PublicLadderTests(unittest.TestCase):
             geom_mode="rope_2d",
             use_cls_pool=True,
         ).eval()
+        # Break zero-init ties across outer blocks and heads so logits are distinct (like a trained checkpoint).
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if p.ndim >= 2 and (float(p.abs().max()) == 0.0 or name.startswith(("move_q", "move_k", "v_head"))):
+                    p.normal_(0.0, 0.15)
+        return model
 
     def test_lean_eval_matches_full_board_transformer_forward(self):
         game = XiangqiGame(max_moves=0)
@@ -386,6 +397,7 @@ class PublicLadderTests(unittest.TestCase):
             device=torch.device("cpu"),
             max_batch=32,
             use_cuda_graphs=False,
+            symmetry_cache=False,
             model=model,
         )
         try:
@@ -501,6 +513,102 @@ class PublicLadderTests(unittest.TestCase):
             blocked=frozenset(), resting=frozenset(), engine_ids=engines,
             active_pairs=[("cpu_a", "cpu_b")], cpu_workers=1, gpu_workers=0,
         ) is None
+
+    def test_symmetry_canonical_cache_shares_mirror_positions_and_mirrors_moves(self):
+        game = XiangqiGame(max_moves=0)
+        sym = maybe_game_symmetry(game)
+        assert sym is not None and sym.group == "z2_h"
+        start = game.initial_state()
+        right_cannon = game.step(start, game.uci_to_action(start, "h2e2"))
+        left_cannon = game.step(start, game.uci_to_action(start, "b2e2"))
+        toks = np.stack([game.encode_tokens(right_cannon), game.encode_tokens(left_cannon)], axis=0).astype(np.uint8)
+        masks = np.stack([game.legal_mask(right_cannon), game.legal_mask(left_cannon)], axis=0)
+
+        canon_tok, canon_leg, gids = canonicalize_symmetry_batch(toks, masks, sym)
+        assert gids is not None and set(gids.tolist()) == {0, 1}
+        assert np.array_equal(canon_tok[0], canon_tok[1])
+        assert np.array_equal(canon_leg[0], canon_leg[1])
+
+        model = self._tiny_xq_model(game, seed=19)
+        server = NetworkServer(
+            Path("unused"),
+            arm="XQ_b6c512",
+            seed=19,
+            evals=12,
+            device=torch.device("cpu"),
+            max_batch=32,
+            use_cuda_graphs=False,
+            symmetry_cache=True,
+            model=model,
+        )
+        try:
+            act_right = server.select(right_cannon, evals=12)
+            rows_after_right = server._executor.gpu_rows_executed
+            act_left = server.select(left_cannon, evals=12)
+            # The mirrored position must reuse the canonical evaluations with zero new GPU rows
+            # and select the exact horizontally mirrored action.
+            assert server._executor.gpu_rows_executed == rows_after_right
+            assert act_left == int(sym.act_forward[1, act_right])
+
+            # Direct proxy check: mirrored inputs yield exact mirrored log_pi and identical value.
+            out = server._proxy(torch.from_numpy(toks.astype(np.int64)), torch.from_numpy(masks), tau=1.0)
+            lp = out["log_pi"].numpy()
+            v = out["v"].numpy()
+            assert np.allclose(v[0], v[1], atol=0.0)
+            assert np.array_equal(lp[1], lp[0][sym.act_forward[1]])
+            # Round-trip uncanonicalize on synthetic D4/Z2 identity sanity.
+            assert np.array_equal(uncanonicalize_log_pi(lp[:1], np.array([0]), sym), lp[:1])
+        finally:
+            server.close()
+
+    def test_precision_resolution_and_precast_trunk_weights_preserve_sensitive_layers(self):
+        with mock.patch.object(torch.cuda, "get_device_capability", return_value=(6, 1)):
+            assert resolve_inference_dtype(torch.device("cuda"), "auto") is None
+        with mock.patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)):
+            assert resolve_inference_dtype(torch.device("cuda"), "auto") is torch.float16
+        with (
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 6)),
+            mock.patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+        ):
+            assert resolve_inference_dtype(torch.device("cuda"), "auto") is torch.bfloat16
+            assert resolve_inference_dtype(torch.device("cuda"), "fp32") is None
+            assert resolve_inference_dtype(torch.device("cuda"), "fp16") is torch.float16
+            assert resolve_inference_dtype(torch.device("cuda"), "bf16") is torch.bfloat16
+        with self.assertRaises(ValueError):
+            resolve_inference_dtype(torch.device("cpu"), "fp16")
+        with self.assertRaises(ValueError):
+            resolve_inference_dtype(torch.device("cpu"), "fp8")
+
+        game = XiangqiGame(max_moves=0)
+        model_a = self._tiny_xq_model(game, seed=23)
+        model_b = self._tiny_xq_model(game, seed=29)
+        runner = _CudaGraphRunner(torch.device("cpu"), enabled=False, precision="bf16")
+        assert runner.amp_dtype is torch.bfloat16
+        runner._load(model_a)
+        assert runner._model is not None
+        assert _precast_trunk_weights(self._tiny_xq_model(game, seed=23), torch.bfloat16) > 0
+        # Heavy trunk linears are precast to bf16; norms, gates, embeddings, and heads stay fp32.
+        trunk_bf16 = [
+            n for n, p in runner._model.named_parameters()
+            if n.startswith("outer_blocks.") and p.dtype is torch.bfloat16
+        ]
+        assert len(trunk_bf16) > 0
+        assert runner._model.token_emb.weight.dtype is torch.float32
+        assert runner._model.v_head.weight.dtype is torch.float32
+        assert runner._model.move_q.weight.dtype is torch.float32
+        assert runner._model.move_k.weight.dtype is torch.float32
+        for n, p in runner._model.named_parameters():
+            if any(k in n for k in ("norm", "w_a", "w_gates", "v_head", "move_q", "move_k")):
+                assert p.dtype is torch.float32, f"sensitive param {n} unexpectedly cast to {p.dtype}"
+
+        # Hot-swapping a second fp32 checkpoint into the precast graph model updates weights cleanly.
+        target_name = trunk_bf16[0]
+        before = dict(runner._model.named_parameters())[target_name].detach().clone()
+        runner._load(model_b)
+        after = dict(runner._model.named_parameters())[target_name].detach()
+        assert after.dtype is torch.bfloat16
+        assert not torch.equal(before, after)
+        torch.testing.assert_close(after, dict(model_b.named_parameters())[target_name].to(torch.bfloat16))
 
 
 if __name__ == "__main__":
