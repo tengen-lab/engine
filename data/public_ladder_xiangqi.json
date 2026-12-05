@@ -115,7 +115,8 @@
    "limits": [
     "depth 2",
     "depth 4",
-    "depth 6"
+    "depth 6",
+    "depth 8"
    ],
    "method": "alpha-beta + 手写评估"
   },
@@ -133,7 +134,8 @@
    ],
    "limits": [
     "depth 2",
-    "depth 4"
+    "depth 4",
+    "depth 6"
    ],
    "method": "alpha-beta + 手写评估"
   }
