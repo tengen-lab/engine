@@ -934,5 +934,29 @@ class PublicLadderTests(unittest.TestCase):
             assert [r["opening"] for r in remaining] == [1]
 
 
+class LadderOpeningsTests(unittest.TestCase):
+    def test_openings_extend_the_evaluation_set_without_touching_training_positions(self):
+        from scripts.gen_xiangqi_balanced_openings import _canon_2ply_key, _canon_state_z2
+        from scripts.public_ladder import LADDER_OPENINGS
+        from minimax_flow.xiangqi_recipe import load_xq_eval_openings
+
+        data = Path(__file__).resolve().parents[1] / "data"
+        ladder = json.loads(LADDER_OPENINGS.read_text(encoding="utf-8"))["openings"]
+        held_out = json.loads((data / "xiangqi_balanced_eval_50.json").read_text(encoding="utf-8"))["openings"]
+        train = json.loads((data / "xiangqi_balanced_train.json").read_text(encoding="utf-8"))["openings"]
+        # Games already played on openings 0..49 keep their meaning, and the Hub's mask holds 124 openings.
+        self.assertEqual(len(ladder), 124)
+        self.assertEqual(ladder[: len(held_out)], held_out)
+        states, _ = load_xq_eval_openings(LADDER_OPENINGS)  # replays every line and rejects finished games
+        game = XiangqiGame()
+        keys = [_canon_state_z2(game, s) for s in states]
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertFalse(set(keys) & {_canon_state_z2(game, bytes.fromhex(r["state_hex"])) for r in train})
+        train_starts = {_canon_2ply_key(*r["moves"][:2]) for r in train}
+        starts = [_canon_2ply_key(*r["moves"][:2]) for r in ladder[len(held_out):]]
+        self.assertFalse(set(starts) & train_starts)
+        self.assertLessEqual(max(starts.count(s) for s in starts), 2)
+        self.assertTrue(all(abs(r["cp"]) <= 80 for r in ladder))
+
 if __name__ == "__main__":
     unittest.main()
