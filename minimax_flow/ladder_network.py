@@ -8,7 +8,7 @@ import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +28,7 @@ _MAX_CACHED_MOVES = 100_000
 _MAX_CACHED_EVALS = 200_000
 _MOVE_TIMEOUT = 300.0
 _ILLEGAL_LOG_PI = -1e9
+_MAX_AFFINITY_STREAK = 4
 _LOW_PREC_TRUNK_LINEARS = frozenset({
     "qkv", "proj", "w13", "w2", "v_proj", "out_gate", "o_proj", "down_proj", "up_proj", "pw",
 })
@@ -45,17 +46,30 @@ def read_hub_weights(path: Path) -> bytes:
     return np.concatenate(out).tobytes()
 
 
-def load_checkpoint_model(path: Path, *, arm: str, seed: int, device: torch.device) -> torch.nn.Module:
-    """Build and load one Hub Xiangqi actor checkpoint onto `device` in eval mode."""
+def load_checkpoint_model(
+    path: Path,
+    *,
+    arm: str,
+    seed: int,
+    device: torch.device,
+    upload_guard: Callable[[], object] | None = None,
+) -> torch.nn.Module:
+    """Build and load one Hub Xiangqi actor checkpoint on CPU, then upload to `device` under `upload_guard`."""
     from scripts.run_hub_task import resolve_run_setup
 
+    cpu = torch.device("cpu")
     run = {"game": "xiangqi", "arm": arm, "seed": seed, "samples_per_round": 65536, "reuse": 4}
-    setup = resolve_run_setup(run, {}, device)
+    setup = resolve_run_setup(run, {}, cpu)
     setup.cfg.compile_eval = setup.cfg.compile_train = False
-    model = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)[0]
+    model = _build_gumbel_model_and_eval(setup.game, setup.cfg, cpu)[0]
     weights = load_actor_weights(read_hub_weights(path))
     model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in weights.items()}, strict=True)
-    return model.to(device).requires_grad_(False).eval()
+    model.requires_grad_(False).eval()
+    if device.type == "cpu":
+        return model
+    guard = upload_guard() if upload_guard is not None else nullcontext()
+    with guard:
+        return model.to(device)
 
 
 def validate_checkpoint(path: Path, *, arm: str, seed: int) -> None:
@@ -64,7 +78,7 @@ def validate_checkpoint(path: Path, *, arm: str, seed: int) -> None:
 
 
 def resolve_inference_dtype(device: torch.device, precision: str = "auto") -> torch.dtype | None:
-    """Resolve inference low-precision dtype (`None` means FP32).
+    """Resolve inference low-precision dtype (`None` means strict FP32).
 
     `auto` selects BF16 on Ampere+ (SM >= 8.0), FP16 on Volta/Turing (SM == 7.x),
     and FP32 on Pascal (SM < 7.0, where FP16 has 1/64 throughput) or CPU.
@@ -79,10 +93,17 @@ def resolve_inference_dtype(device: torch.device, precision: str = "auto") -> to
             raise ValueError("fp16 inference requires a CUDA device")
         return torch.float16
     if mode == "bf16":
-        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
-            raise ValueError("bf16 inference is not supported on this CUDA device")
+        if device.type == "cuda" and torch.cuda.get_device_capability(device) < (8, 0):
+            raise ValueError("native bf16 inference requires CUDA SM >= 8.0")
         return torch.bfloat16
     raise ValueError(f"Unsupported inference precision {precision!r}; expected auto, fp32, fp16, or bf16")
+
+
+def default_nn_threads(device: torch.device) -> int:
+    """Use 2 overlapped CUDA streams on TensorCore GPUs (SM >= 7.0), and 1 on Pascal / CPU."""
+    if device.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(device) >= (7, 0):
+        return 2
+    return 1
 
 
 def canonicalize_symmetry_batch(
@@ -178,6 +199,64 @@ def _eval_model_lean(
     return {"log_pi": out["log_pi"], "v": out["v"]}
 
 
+@contextmanager
+def _scoped_tf32(device: torch.device, *, allow_tf32: bool) -> Iterator[None]:
+    """Scope TF32 matmul/cuDNN flags to inference without mutating process-wide strict FP32 behavior."""
+    if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(device) < (8, 0):
+        yield
+        return
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+    torch.backends.cudnn.allow_tf32 = allow_tf32
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+class _CaptureGate:
+    """Read-write gate allowing concurrent graph replays while serializing graph captures and GPU weight uploads."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writers_waiting = 0
+        self._writer_active = False
+
+    @contextmanager
+    def shared(self) -> Iterator[None]:
+        with self._cond:
+            while self._writer_active or self._writers_waiting > 0:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._cond:
+            self._writers_waiting += 1
+            try:
+                while self._writer_active or self._readers > 0:
+                    self._cond.wait()
+                self._writer_active = True
+            finally:
+                self._writers_waiting -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer_active = False
+                self._cond.notify_all()
+
+
 class SparseEvalCache:
     """Thread-safe LRU cache storing sparse legal-action `(log_pi, v)` by exact canonical board tokens.
 
@@ -269,13 +348,17 @@ def _model_layout_signature(model: torch.nn.Module) -> tuple:
     return (
         type(model),
         getattr(model, "arch", None),
+        getattr(model, "agg_mode", None),
+        getattr(model, "geom_mode", None),
+        getattr(model, "cond_mode", None),
+        getattr(model, "value_bins", None),
         tuple((p.shape, p.dtype) for p in model.parameters()),
         tuple((b.shape, b.dtype) for b in model.buffers()),
     )
 
 
 class _CudaGraphRunner:
-    """Fixed-bucket CUDA graph inference runner supporting SM >= 6.0, low-precision weight precasting, and hot-swapping."""
+    """Fixed-bucket CUDA graph runner supporting SM >= 6.0, shared graph memory pool, and low-precision precasting."""
 
     buckets = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 
@@ -286,6 +369,7 @@ class _CudaGraphRunner:
         enabled: bool = True,
         min_capability: tuple[int, int] = (6, 0),
         precision: str = "auto",
+        gate: _CaptureGate | None = None,
     ) -> None:
         self.device = device
         self.precision = str(precision).lower()
@@ -296,16 +380,21 @@ class _CudaGraphRunner:
             and torch.cuda.get_device_capability(device) >= min_capability
         )
         self.amp_dtype = resolve_inference_dtype(device, self.precision)
-        if device.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(device) >= (8, 0):
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
+        self._allow_tf32 = self.amp_dtype is not None
+        self._gate = gate or _CaptureGate()
         self._graphs: dict[tuple[int, float, int | None], tuple] = {}
+        self._graph_pool = None
         self._model: torch.nn.Module | None = None
         self._src_layout: tuple | None = None
         self._loaded = None
         self._stream: torch.cuda.Stream | None = None
         self._host_tokens: torch.Tensor | None = None
         self._host_legal: torch.Tensor | None = None
+
+    def _ensure_stream(self) -> torch.cuda.Stream:
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=self.device)
+        return self._stream
 
     def _load(self, source: torch.nn.Module) -> None:
         if self._loaded is not None and source is self._loaded():
@@ -358,6 +447,7 @@ class _CudaGraphRunner:
 
     def _capture(
         self,
+        source: torch.nn.Module,
         tokens_u8: np.ndarray,
         legal_bool: np.ndarray,
         bucket: int,
@@ -365,26 +455,38 @@ class _CudaGraphRunner:
         tau: float,
         n_iters: int | None,
     ) -> tuple:
-        assert self._model is not None
-        first_tok = torch.as_tensor(tokens_u8[:1], dtype=torch.int64, device=self.device)
-        first_leg = torch.as_tensor(legal_bool[:1], dtype=torch.bool, device=self.device)
-        static_tokens = first_tok.expand(bucket, -1).clone()
-        static_legal = first_leg.expand(bucket, -1).clone()
-        if self._stream is None:
-            self._stream = torch.cuda.Stream(device=self.device)
-        current = torch.cuda.current_stream(self.device)
-        self._stream.wait_stream(current)
+        stream = self._ensure_stream()
         amp = self.amp_dtype in (torch.float16, torch.bfloat16)
-        dtype = self.amp_dtype if amp else torch.float32
-        graph = torch.cuda.CUDAGraph()
-        with torch.amp.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
-            with torch.cuda.stream(self._stream):
-                for _ in range(3):
-                    _eval_model_lean(self._model, static_tokens, static_legal, tau=tau, n_iters=n_iters)
-            current.wait_stream(self._stream)
-            with torch.cuda.stream(self._stream), torch.cuda.graph(graph, stream=self._stream):
-                out = _eval_model_lean(self._model, static_tokens, static_legal, tau=tau, n_iters=n_iters)
-        return graph, static_tokens, static_legal, out["log_pi"], out["v"]
+        amp_ctx = (
+            torch.amp.autocast("cuda", enabled=True, dtype=self.amp_dtype, cache_enabled=False)
+            if amp
+            else nullcontext()
+        )
+        with self._gate.exclusive(), _scoped_tf32(self.device, allow_tf32=self._allow_tf32):
+            self._load(source)
+            assert self._model is not None
+            if self._graph_pool is None:
+                self._graph_pool = torch.cuda.graph_pool_handle()
+            first_tok = torch.as_tensor(tokens_u8[:1], dtype=torch.int64, device=self.device)
+            first_leg = torch.as_tensor(legal_bool[:1], dtype=torch.bool, device=self.device)
+            static_tokens = first_tok.expand(bucket, -1).clone()
+            static_legal = first_leg.expand(bucket, -1).clone()
+            current = torch.cuda.current_stream(self.device)
+            stream.wait_stream(current)
+            graph = torch.cuda.CUDAGraph()
+            with amp_ctx:
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        _eval_model_lean(self._model, static_tokens, static_legal, tau=tau, n_iters=n_iters)
+                stream.synchronize()
+                with torch.cuda.stream(stream), torch.cuda.graph(
+                    graph,
+                    pool=self._graph_pool,
+                    stream=stream,
+                    capture_error_mode="thread_local",
+                ):
+                    out = _eval_model_lean(self._model, static_tokens, static_legal, tau=tau, n_iters=n_iters)
+            return graph, static_tokens, static_legal, out["log_pi"], out["v"]
 
     def _replay(
         self,
@@ -395,18 +497,22 @@ class _CudaGraphRunner:
         tau: float,
         n_iters: int | None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        self._load(source)
         rows = len(tokens_u8)
         bucket = next(b for b in self.buckets if b >= rows)
         key = (bucket, float(tau), None if n_iters is None else int(n_iters))
         if key not in self._graphs:
-            self._graphs[key] = self._capture(tokens_u8, legal_bool, bucket, tau=tau, n_iters=n_iters)
+            self._graphs[key] = self._capture(source, tokens_u8, legal_bool, bucket, tau=tau, n_iters=n_iters)
         graph, static_tokens, static_legal, log_pi, value = self._graphs[key]
-        self._stage_inputs(tokens_u8, legal_bool, static_tokens, static_legal)
-        graph.replay()
+        stream = self._ensure_stream()
+        with self._gate.shared(), torch.cuda.stream(stream):
+            self._load(source)
+            self._stage_inputs(tokens_u8, legal_bool, static_tokens, static_legal)
+            graph.replay()
+            lp_cpu = log_pi[:rows].float().cpu()
+            v_cpu = value[:rows].float().cpu()
         return (
-            np.ascontiguousarray(log_pi[:rows].float().cpu().numpy(), dtype=np.float32),
-            np.ascontiguousarray(value[:rows].float().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(lp_cpu.numpy(), dtype=np.float32),
+            np.ascontiguousarray(v_cpu.numpy(), dtype=np.float32),
         )
 
     def _eager(
@@ -421,18 +527,20 @@ class _CudaGraphRunner:
         tok_t = torch.from_numpy(tokens_u8.astype(np.int64, copy=False)).to(self.device)
         msk_t = torch.from_numpy(np.ascontiguousarray(legal_bool, dtype=bool)).to(self.device)
         amp = self.device.type == "cuda" and self.amp_dtype in (torch.float16, torch.bfloat16)
-        if amp:
-            with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype):
-                out = _eval_model_lean(source, tok_t, msk_t, tau=tau, n_iters=n_iters)
-        else:
+        amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype) if amp else nullcontext()
+        stream_ctx = torch.cuda.stream(self._ensure_stream()) if self.device.type == "cuda" else nullcontext()
+        with self._gate.shared(), _scoped_tf32(self.device, allow_tf32=self._allow_tf32), stream_ctx, amp_ctx:
             out = _eval_model_lean(source, tok_t, msk_t, tau=tau, n_iters=n_iters)
+            lp_cpu = out["log_pi"].float().cpu()
+            v_cpu = out["v"].float().cpu()
         return (
-            np.ascontiguousarray(out["log_pi"].float().cpu().numpy(), dtype=np.float32),
-            np.ascontiguousarray(out["v"].float().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(lp_cpu.numpy(), dtype=np.float32),
+            np.ascontiguousarray(v_cpu.numpy(), dtype=np.float32),
         )
 
     def clear(self) -> None:
         self._graphs.clear()
+        self._graph_pool = None
         self._model = None
         self._src_layout = None
         self._loaded = None
@@ -461,8 +569,11 @@ class _CudaGraphRunner:
                     lp_parts, v_parts = [], []
                     for start in range(0, len(tokens_u8), limit):
                         lp_p, v_p = self._replay(
-                            source, tokens_u8[start : start + limit], legal_bool[start : start + limit],
-                            tau=tau, n_iters=n_iters,
+                            source,
+                            tokens_u8[start : start + limit],
+                            legal_bool[start : start + limit],
+                            tau=tau,
+                            n_iters=n_iters,
                         )
                         lp_parts.append(lp_p)
                         v_parts.append(v_p)
@@ -487,7 +598,12 @@ class _WaveRequest:
 
 
 class GpuBatchExecutor:
-    """Single-thread GPU executor that dynamically merges search waves across games and budgets."""
+    """Multi-stream GPU executor dynamically merging search waves across games and budgets.
+
+    With `num_workers >= 2` (default 2 on TensorCore GPUs, 1 on Pascal/CPU), each worker owns its own
+    CUDA stream, pinned host staging buffers, and CUDA graph pool so CPU cache lookup, deduplication,
+    and host copies overlap with GPU execution on the other stream.
+    """
 
     def __init__(
         self,
@@ -497,6 +613,7 @@ class GpuBatchExecutor:
         batch_wait_s: float = 0.001,
         use_cuda_graphs: bool = True,
         precision: str = "auto",
+        num_workers: int | None = None,
     ) -> None:
         self.device = device
         self.max_batch = max(1, int(max_batch))
@@ -504,16 +621,28 @@ class GpuBatchExecutor:
         self.use_cuda_graphs = bool(use_cuda_graphs)
         self.precision = str(precision).lower()
         resolve_inference_dtype(device, self.precision)
-        self._runners: dict[tuple, _CudaGraphRunner] = {}
+        self.num_workers = max(1, int(default_nn_threads(device) if num_workers is None else num_workers))
+        self._gate = _CaptureGate()
         self._cond = threading.Condition()
         self._queue: deque[_WaveRequest] = deque()
         self._active_searches: Counter[str] = Counter()
         self._closed = False
+        self._stats_lock = threading.Lock()
         self.batches_executed = 0
         self.gpu_rows_executed = 0
         self.dedup_saved = 0
-        self._thread = threading.Thread(target=self._run, name="ladder-gpu-batcher", daemon=True)
-        self._thread.start()
+        self._threads = [
+            threading.Thread(target=self._run, args=(idx,), name=f"ladder-gpu-batcher-{idx}", daemon=True)
+            for idx in range(self.num_workers)
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    @contextmanager
+    def gpu_upload_guard(self) -> Iterator[None]:
+        """Serialize model `.to(device)` uploads against active CUDA graph captures."""
+        with self._gate.exclusive():
+            yield
 
     @contextmanager
     def active_search(self, ckpt_id: str) -> Iterator[None]:
@@ -536,7 +665,10 @@ class GpuBatchExecutor:
         *,
         tau: float,
         n_iters: int | None,
+        timeout: float = _MOVE_TIMEOUT,
     ) -> tuple[np.ndarray, np.ndarray]:
+        if timeout <= 0:
+            raise TimeoutError("Move search deadline exceeded")
         future: Future = Future()
         req = _WaveRequest(
             ckpt_id=ckpt_id,
@@ -553,29 +685,34 @@ class GpuBatchExecutor:
                 raise RuntimeError("GpuBatchExecutor is closed")
             self._queue.append(req)
             self._cond.notify_all()
-        return future.result(timeout=_MOVE_TIMEOUT)
+        return future.result(timeout=timeout)
 
-    def _runner_for(self, model: torch.nn.Module) -> _CudaGraphRunner:
-        sig = _model_layout_signature(model)
-        runner = self._runners.get(sig)
-        if runner is None:
-            runner = _CudaGraphRunner(self.device, enabled=self.use_cuda_graphs, precision=self.precision)
-            self._runners[sig] = runner
-        return runner
+    def _pick_group_seed(self, preferred_ckpt_id: str | None, affinity_streak: int) -> _WaveRequest:
+        if preferred_ckpt_id is not None and affinity_streak < _MAX_AFFINITY_STREAK:
+            for req in self._queue:
+                if req.ckpt_id == preferred_ckpt_id:
+                    return req
+        return self._queue[0]
 
-    def _pop_batch(self) -> list[_WaveRequest]:
+    def _pop_batch(self, preferred_ckpt_id: str | None, affinity_streak: int) -> list[_WaveRequest]:
         with self._cond:
             while not self._queue and not self._closed:
                 self._cond.wait()
             if not self._queue:
                 return []
-            head = self._queue[0]
-            group = (head.ckpt_id, head.tau, head.n_iters)
+            seed = self._pick_group_seed(preferred_ckpt_id, affinity_streak)
+            group = (seed.ckpt_id, seed.tau, seed.n_iters)
             deadline = time.monotonic() + self.batch_wait_s
             while not self._closed:
                 matching = [r for r in self._queue if (r.ckpt_id, r.tau, r.n_iters) == group]
+                if not matching:
+                    if not self._queue:
+                        return []
+                    seed = self._pick_group_seed(preferred_ckpt_id, affinity_streak)
+                    group = (seed.ckpt_id, seed.tau, seed.n_iters)
+                    matching = [r for r in self._queue if (r.ckpt_id, r.tau, r.n_iters) == group]
                 rows = sum(len(r.tokens_u8) for r in matching)
-                expected = max(1, self._active_searches[head.ckpt_id])
+                expected = max(1, self._active_searches[group[0]])
                 if rows >= self.max_batch or len(matching) >= expected:
                     break
                 remaining = deadline - time.monotonic()
@@ -596,7 +733,7 @@ class GpuBatchExecutor:
             self._queue = kept
             return batch
 
-    def _execute_batch(self, batch: list[_WaveRequest]) -> None:
+    def _execute_batch(self, batch: list[_WaveRequest], runners: dict[tuple, _CudaGraphRunner]) -> None:
         first = batch[0]
         tokens_all = np.concatenate([r.tokens_u8 for r in batch], axis=0)
         legal_all = np.concatenate([r.legal_bool for r in batch], axis=0)
@@ -619,13 +756,20 @@ class GpuBatchExecutor:
                 miss_to_uniq.append(slot)
             uniq_tok = np.ascontiguousarray(tokens_all[uniq_rows], dtype=np.uint8)
             uniq_leg = np.ascontiguousarray(legal_all[uniq_rows], dtype=bool)
-            runner = self._runner_for(first.model)
+            sig = _model_layout_signature(first.model)
+            runner = runners.get(sig)
+            if runner is None:
+                runner = _CudaGraphRunner(
+                    self.device, enabled=self.use_cuda_graphs, precision=self.precision, gate=self._gate,
+                )
+                runners[sig] = runner
             uniq_lp, uniq_v = runner.forward_numpy(
                 first.model, uniq_tok, uniq_leg, tau=first.tau, n_iters=first.n_iters,
             )
-            self.batches_executed += 1
-            self.gpu_rows_executed += len(uniq_rows)
-            self.dedup_saved += len(miss_idx) - len(uniq_rows)
+            with self._stats_lock:
+                self.batches_executed += 1
+                self.gpu_rows_executed += len(uniq_rows)
+                self.dedup_saved += len(miss_idx) - len(uniq_rows)
             first.cache.store_batch(uniq_keys, uniq_leg, uniq_lp, uniq_v)
             for row_i, slot in zip(miss_idx, miss_to_uniq):
                 log_pi_all[row_i] = uniq_lp[slot]
@@ -634,34 +778,51 @@ class GpuBatchExecutor:
         offset = 0
         for req in batch:
             n = len(req.tokens_u8)
-            req.future.set_result((log_pi_all[offset : offset + n].copy(), v_all[offset : offset + n].copy()))
+            if not req.future.done():
+                req.future.set_result((log_pi_all[offset : offset + n].copy(), v_all[offset : offset + n].copy()))
             offset += n
 
-    def _run(self) -> None:
-        while True:
-            batch = self._pop_batch()
-            if not batch:
-                break
-            try:
-                self._execute_batch(batch)
-            except Exception as error:
-                for req in batch:
-                    if not req.future.done():
-                        req.future.set_exception(error)
+    def _run(self, _worker_idx: int) -> None:
+        runners: dict[tuple, _CudaGraphRunner] = {}
+        last_ckpt: str | None = None
+        affinity_streak = 0
+        try:
+            while True:
+                batch = self._pop_batch(last_ckpt, affinity_streak)
+                if not batch:
+                    break
+                ckpt_id = batch[0].ckpt_id
+                affinity_streak = affinity_streak + 1 if ckpt_id == last_ckpt else 1
+                last_ckpt = ckpt_id
+                try:
+                    self._execute_batch(batch, runners)
+                except Exception as error:
+                    self._fail_batch(batch, error)
+                finally:
+                    # Release strong references to evicted checkpoints/caches immediately before blocking again.
+                    batch = None
+        finally:
+            for runner in runners.values():
+                runner.clear()
+            runners.clear()
+
+    @staticmethod
+    def _fail_batch(batch: list[_WaveRequest], error: Exception) -> None:
+        for req in batch:
+            if not req.future.done():
+                req.future.set_exception(error)
 
     def close(self) -> None:
         with self._cond:
             self._closed = True
             self._cond.notify_all()
-        if self._thread.is_alive():
-            self._thread.join(timeout=10.0)
-        for runner in self._runners.values():
-            runner.clear()
-        self._runners.clear()
+        for thread in self._threads:
+            if thread.is_alive():
+                thread.join(timeout=10.0)
 
 
 class _WaveModelProxy:
-    """Model adapter passed to `GumbelSearchAgent` that routes each search wave through symmetry canonicalization, cache, and `GpuBatchExecutor`."""
+    """Model adapter passed to `GumbelSearchAgent` routing each search wave through cache and `GpuBatchExecutor`."""
 
     def __init__(
         self,
@@ -671,12 +832,14 @@ class _WaveModelProxy:
         executor: GpuBatchExecutor,
         *,
         symmetry: BoardSymmetry | None = None,
+        deadline: float | None = None,
     ) -> None:
         self._ckpt_id = ckpt_id
         self._model = model
         self._cache = cache
         self._executor = executor
         self._symmetry = symmetry
+        self._deadline = deadline
 
     @property
     def training(self) -> bool:
@@ -701,6 +864,7 @@ class _WaveModelProxy:
         canon_tok, canon_leg, group_ids = canonicalize_symmetry_batch(tokens_u8, legal_bool, self._symmetry)
         log_pi, v, miss_idx, _ = self._cache.lookup_batch(canon_tok, canon_leg, tau=tau, n_iters=n_iters)
         if miss_idx:
+            timeout = _MOVE_TIMEOUT if self._deadline is None else (self._deadline - time.monotonic())
             miss_lp, miss_v = self._executor.submit_wave(
                 self._ckpt_id,
                 self._model,
@@ -709,6 +873,7 @@ class _WaveModelProxy:
                 np.ascontiguousarray(canon_leg[miss_idx], dtype=bool),
                 tau=tau,
                 n_iters=n_iters,
+                timeout=timeout,
             )
             log_pi[miss_idx] = miss_lp
             v[miss_idx] = miss_v
@@ -731,22 +896,38 @@ class NetworkServer:
         executor: GpuBatchExecutor | None = None,
         cache_size: int = _MAX_CACHED_EVALS,
         use_cuda_graphs: bool = True,
-        symmetry_cache: bool = True,
+        symmetry_cache: bool = False,
         precision: str = "auto",
+        num_workers: int | None = None,
         ckpt_id: str | None = None,
         model: torch.nn.Module | None = None,
     ) -> None:
         self.game = XiangqiGame(max_moves=0)
         self.default_evals = int(evals)
         self.device = device
-        self.model = model if model is not None else load_checkpoint_model(path, arm=arm, seed=seed, device=device)
+        self._owns_executor = executor is None
+        self._executor = executor or GpuBatchExecutor(
+            device,
+            max_batch=max_batch,
+            use_cuda_graphs=use_cuda_graphs,
+            precision=precision,
+            num_workers=num_workers,
+        )
+        try:
+            self.model = (
+                model
+                if model is not None
+                else load_checkpoint_model(
+                    path, arm=arm, seed=seed, device=device, upload_guard=self._executor.gpu_upload_guard,
+                )
+            )
+        except BaseException:
+            if self._owns_executor:
+                self._executor.close()
+            raise
         self.eval_cache = SparseEvalCache(max_entries=cache_size)
         self.symmetry = maybe_game_symmetry(self.game) if symmetry_cache else None
         self._ckpt_id = ckpt_id or f"{path}:{id(self)}"
-        self._owns_executor = executor is None
-        self._executor = executor or GpuBatchExecutor(
-            device, max_batch=max_batch, use_cuda_graphs=use_cuda_graphs, precision=precision,
-        )
         self._move_caches: dict[int, OrderedDict[bytes, int]] = {}
         self._move_lock = threading.Lock()
         self._proxy = _WaveModelProxy(self._ckpt_id, self.model, self.eval_cache, self._executor, symmetry=self.symmetry)
@@ -779,9 +960,17 @@ class NetworkServer:
             action = int(acts[0])
             self._put_cached_move(budget, state, action)
             return action
+        proxy = _WaveModelProxy(
+            self._ckpt_id,
+            self.model,
+            self.eval_cache,
+            self._executor,
+            symmetry=self.symmetry,
+            deadline=time.monotonic() + _MOVE_TIMEOUT,
+        )
         agent = GumbelSearchAgent(
             self.game,
-            self._proxy,
+            proxy,
             torch.device("cpu"),
             budget_evals=budget,
             max_considered_actions=16,

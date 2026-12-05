@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import json
 import math
@@ -5,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -19,10 +21,12 @@ from minimax_flow.ladder_network import (
     NetworkPool,
     NetworkServer,
     SparseEvalCache,
+    _CaptureGate,
     _CudaGraphRunner,
     _eval_model_lean,
     _precast_trunk_weights,
     canonicalize_symmetry_batch,
+    default_nn_threads,
     resolve_inference_dtype,
     uncanonicalize_log_pi,
 )
@@ -397,9 +401,9 @@ class PublicLadderTests(unittest.TestCase):
             device=torch.device("cpu"),
             max_batch=32,
             use_cuda_graphs=False,
-            symmetry_cache=False,
             model=model,
         )
+        assert server.symmetry is None  # default keeps strict equivalence without mirror canonicalization
         try:
             with ThreadPoolExecutor(3) as pool:
                 f0 = pool.submit(server.select, state0, evals=8)
@@ -488,31 +492,131 @@ class PublicLadderTests(unittest.TestCase):
         pool.close()
 
     def test_next_scheduled_pair_decouples_gpu_and_cpu_workers(self):
-        ids = ["cpu_a", "cpu_b", "cpu_c", "net:r64@e64", "net:r64@e800"]
-        engines = {"cpu_a", "cpu_b", "cpu_c"}
-        # First schedule fills GPU slots even while CPU-only pairs exist.
-        active = []
-        for _ in range(3):
-            pair = next_scheduled_pair(
-                ids, {}, {p: 2 for p in active}, 100,
-                blocked=frozenset(), resting=frozenset(), engine_ids=engines,
-                active_pairs=active, cpu_workers=4, gpu_workers=3,
-            )
-            assert pair is not None and (pair[0] not in engines or pair[1] not in engines)
-            active.append(pair)
-        # Once gpu_workers=3 is saturated, CPU-only slots still run within cpu_budget.
-        cpu_pair = next_scheduled_pair(
-            ids, {}, {p: 2 for p in active}, 100,
+        ids = ["cpu_a", "cpu_b", "net:r64@e64", "net:r64@e800"]
+        engines = {"cpu_a", "cpu_b"}
+        # Unmet pairs (including unmet CPU-only pair) run before rematches when both pools have capacity.
+        played = {
+            ("cpu_a", "net:r64@e64"): (1.0, 2),
+            ("cpu_a", "net:r64@e800"): (1.0, 2),
+            ("cpu_b", "net:r64@e64"): (1.0, 2),
+            ("cpu_b", "net:r64@e800"): (1.0, 2),
+            ("net:r64@e64", "net:r64@e800"): (1.0, 2),
+        }
+        pair = next_scheduled_pair(
+            ids, played, {}, 100,
             blocked=frozenset(), resting=frozenset(), engine_ids=engines,
-            active_pairs=active, cpu_workers=4, gpu_workers=3,
+            active_pairs=[], cpu_workers=2, gpu_workers=4,
         )
-        assert cpu_pair is not None and cpu_pair[0] in engines and cpu_pair[1] in engines
+        assert pair == ("cpu_a", "cpu_b")
+        # With cpu_workers=0, only pure-network pairs are eligible (never launch an external CPU engine).
+        pair_no_cpu = next_scheduled_pair(
+            ids, {}, {}, 100,
+            blocked=frozenset(), resting=frozenset(), engine_ids=engines,
+            active_pairs=[], cpu_workers=0, gpu_workers=2,
+        )
+        assert pair_no_cpu == ("net:r64@e64", "net:r64@e800")
+        # Once cpu_budget is saturated, additional network pairs still schedule up to gpu_workers.
+        net_pair = next_scheduled_pair(
+            ids, {}, {("cpu_a", "cpu_b"): 2}, 100,
+            blocked=frozenset(), resting=frozenset(), engine_ids=engines,
+            active_pairs=[("cpu_a", "cpu_b")], cpu_workers=1, gpu_workers=3,
+        )
+        assert net_pair is not None and (net_pair[0] not in engines or net_pair[1] not in engines)
         # When gpu_workers=0, behaves as pure CPU-only scheduler.
         assert next_scheduled_pair(
             ["cpu_a", "cpu_b"], {}, {}, 100,
             blocked=frozenset(), resting=frozenset(), engine_ids=engines,
             active_pairs=[("cpu_a", "cpu_b")], cpu_workers=1, gpu_workers=0,
         ) is None
+
+    def test_double_buffered_executor_runs_two_workers_and_releases_evicted_refs(self):
+        class DummyModel(torch.nn.Module):
+            def __init__(self, bias: float):
+                super().__init__()
+                self.b = torch.nn.Parameter(torch.tensor([bias], dtype=torch.float32))
+
+            def forward(self, tokens, legal, tau=1.0, **kwargs):
+                scores = tokens[:, :4].float() * 0.1 + self.b
+                masked = scores.masked_fill(~legal, -1e9)
+                log_pi = (masked - torch.logsumexp(masked, dim=-1, keepdim=True)).masked_fill(~legal, -1e9)
+                return {"log_pi": log_pi, "v": torch.full((len(tokens),), float(self.b.item()), dtype=torch.float32)}
+
+        executor = GpuBatchExecutor(
+            torch.device("cpu"), max_batch=16, batch_wait_s=0.002, use_cuda_graphs=False, num_workers=2,
+        )
+        try:
+            assert executor.num_workers == 2
+            model_a = DummyModel(0.25).eval()
+            cache_a = SparseEvalCache(max_entries=64)
+            model_ref = weakref.ref(model_a)
+            cache_ref = weakref.ref(cache_a)
+            toks = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.uint8)
+            mask = np.array([[True, True, False, True], [True, False, True, True]], dtype=bool)
+            lp, v = executor.submit_wave("ckpt-a", model_a, cache_a, toks, mask, tau=1.0, n_iters=None)
+            assert lp.shape == (2, 4) and np.allclose(v, 0.25)
+            # Evict model_a and cache_a; idle worker threads must not retain strong references.
+            del model_a, cache_a
+            deadline = threading.Event()
+            for _ in range(20):
+                gc.collect()
+                if model_ref() is None and cache_ref() is None:
+                    break
+                deadline.wait(0.01)
+            assert model_ref() is None and cache_ref() is None
+        finally:
+            executor.close()
+
+    def test_capture_gate_allows_concurrent_readers_and_serializes_exclusive(self):
+        gate = _CaptureGate()
+        both_in = threading.Barrier(2)
+        exclusive_entered = threading.Event()
+        reader_can_exit = threading.Event()
+
+        def reader():
+            with gate.shared():
+                both_in.wait(timeout=2.0)
+                reader_can_exit.wait(timeout=2.0)
+
+        def writer():
+            with gate.exclusive():
+                exclusive_entered.set()
+
+        t1 = threading.Thread(target=reader)
+        t2 = threading.Thread(target=reader)
+        t1.start()
+        t2.start()
+        # Start writer after readers are in; writer must wait until readers finish.
+        t3 = threading.Thread(target=writer)
+        t3.start()
+        threading.Event().wait(0.03)
+        assert not exclusive_entered.is_set()
+        reader_can_exit.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        t3.join(timeout=2.0)
+        assert exclusive_entered.is_set()
+
+    def test_default_nn_threads_and_strict_fp32_tf32_policy(self):
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(6, 1)),
+        ):
+            assert default_nn_threads(torch.device("cuda")) == 1
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)),
+        ):
+            assert default_nn_threads(torch.device("cuda")) == 2
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 6)),
+            mock.patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+        ):
+            assert default_nn_threads(torch.device("cuda")) == 2
+            runner_fp32 = _CudaGraphRunner(torch.device("cuda"), enabled=False, precision="fp32")
+            runner_auto = _CudaGraphRunner(torch.device("cuda"), enabled=False, precision="auto")
+            assert runner_fp32._allow_tf32 is False
+            assert runner_auto._allow_tf32 is True
 
     def test_symmetry_canonical_cache_shares_mirror_positions_and_mirrors_moves(self):
         game = XiangqiGame(max_moves=0)
@@ -574,6 +678,9 @@ class PublicLadderTests(unittest.TestCase):
             assert resolve_inference_dtype(torch.device("cuda"), "fp32") is None
             assert resolve_inference_dtype(torch.device("cuda"), "fp16") is torch.float16
             assert resolve_inference_dtype(torch.device("cuda"), "bf16") is torch.bfloat16
+        with mock.patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)):
+            with self.assertRaises(ValueError):
+                resolve_inference_dtype(torch.device("cuda"), "bf16")
         with self.assertRaises(ValueError):
             resolve_inference_dtype(torch.device("cpu"), "fp16")
         with self.assertRaises(ValueError):

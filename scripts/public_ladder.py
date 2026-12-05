@@ -185,21 +185,29 @@ def next_scheduled_pair(
     cpu_workers: int,
     gpu_workers: int,
 ) -> tuple[str, str] | None:
-    """Decouple GPU-batched network games from CPU-bound engine pairs without oversubscribing CPU cores."""
+    """Schedule the most informative pairing that fits current GPU and CPU concurrency limits.
+
+    Filters eligible pairings up front so unmet pairs still run first, while honoring `cpu_workers == 0`
+    (never launching external CPU engine processes) and leaving CPU headroom when mixed GPU-vs-CPU games run.
+    """
     is_cpu_only = lambda p: p[0] in engine_ids and p[1] in engine_ids
+    is_mixed = lambda p: (p[0] in engine_ids) != (p[1] in engine_ids)
     is_network = lambda p: p[0] not in engine_ids or p[1] not in engine_ids
     active_gpu = sum(1 for p in active_pairs if is_network(p))
-    active_gpu_vs_cpu = sum(1 for p in active_pairs if (p[0] in engine_ids) != (p[1] in engine_ids))
+    active_mixed = sum(1 for p in active_pairs if is_mixed(p))
     active_cpu_only = sum(1 for p in active_pairs if is_cpu_only(p))
+    cpu_budget = max(1, cpu_workers - active_mixed // 2) if cpu_workers > 0 else 0
 
-    if gpu_workers > 0 and active_gpu < gpu_workers:
-        pair = choose(ids, played, pending_counts, cap, blocked, resting, allowed=is_network)
-        if pair is not None:
-            return pair
-    cpu_budget = max(1, cpu_workers - active_gpu_vs_cpu // 2) if cpu_workers > 0 else 0
-    if active_cpu_only < cpu_budget:
-        return choose(ids, played, pending_counts, cap, blocked, resting, allowed=is_cpu_only)
-    return None
+    def can_schedule(pair: tuple[str, str]) -> bool:
+        if is_cpu_only(pair):
+            return active_cpu_only < cpu_budget
+        if active_gpu >= gpu_workers:
+            return False
+        if is_mixed(pair) and cpu_workers <= 0:
+            return False
+        return True
+
+    return choose(ids, played, pending_counts, cap, blocked, resting, allowed=can_schedule)
 
 
 def checkpoint_players(checkpoints: list[dict]) -> list[dict]:
@@ -328,9 +336,10 @@ def main() -> None:
     parser.add_argument("--worker-config", type=Path, help="worker.json of a node that may evaluate; enables Hub sync")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--gpu-workers", type=int, default=8, help="concurrent games involving checkpoints to fill GPU batches")
+    parser.add_argument("--nn-threads", type=int, default=None, help="CUDA inference worker streams (default: 2 on SM>=7.0, 1 on Pascal)")
     parser.add_argument("--eval-cache", type=int, default=200_000, help="cached NN evaluations per checkpoint (0 disables)")
     parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto", help="checkpoint inference precision")
-    parser.add_argument("--no-symmetry-cache", action="store_true", help="disable horizontal-mirror canonicalization in eval cache")
+    parser.add_argument("--symmetry-cache", action="store_true", help="canonicalize horizontal-mirror positions before NN evaluation (opt-in)")
     parser.add_argument("--no-cuda-graphs", action="store_true", help="disable CUDA graph capture for checkpoint inference")
     parser.add_argument("--evals", type=int, nargs="+", default=[64], help="evaluations per move for our checkpoints")
     parser.add_argument("--games", type=int, default=10**9, help="stop after this many new games")
@@ -347,7 +356,15 @@ def main() -> None:
 
     hub = Hub(args.worker_config) if args.worker_config else None
     _, openings = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
-    conditions = {"cpu": cpu_name(), "gpu": None, "threads": 1, "hash_mb": 64, "openings": len(openings)}
+    conditions = {
+        "cpu": cpu_name(),
+        "gpu": None,
+        "threads": 1,
+        "hash_mb": 64,
+        "openings": len(openings),
+        "precision": args.precision,
+        "symmetry_cache": bool(args.symmetry_cache),
+    }
 
     shared_executor = None
 
@@ -361,7 +378,11 @@ def main() -> None:
             device = torch.device("cuda")
             conditions["gpu"] = torch.cuda.get_device_name(device)
             shared_executor = GpuBatchExecutor(
-                device, max_batch=128, use_cuda_graphs=not args.no_cuda_graphs, precision=args.precision,
+                device,
+                max_batch=128,
+                use_cuda_graphs=not args.no_cuda_graphs,
+                precision=args.precision,
+                num_workers=args.nn_threads,
             )
         return shared_executor
 
@@ -380,7 +401,7 @@ def main() -> None:
             executor=executor,
             cache_size=args.eval_cache,
             use_cuda_graphs=not args.no_cuda_graphs,
-            symmetry_cache=not args.no_symmetry_cache,
+            symmetry_cache=bool(args.symmetry_cache),
             precision=args.precision,
             ckpt_id=key,
         )
@@ -407,13 +428,15 @@ def main() -> None:
                 print(f"Hub sync failed, retrying in {SYNC_SECONDS}s: {error}", flush=True)
 
     gpu_workers = max(0, int(args.gpu_workers)) if (checkpoints or hub) else 0
+    if args.workers <= 0 and gpu_workers <= 0:
+        parser.error("at least one of --workers or --gpu-workers must be positive")
     if checkpoints or hub:
         from minimax_flow.ladder_network import NetworkPool
 
         networks = NetworkPool(load_checkpoint, key_of=checkpoint_key, evals_of=checkpoint_evals)
     pending: dict[tuple[str, str], set[int]] = {}
     failures: Counter[tuple[str, str]] = Counter()
-    started, next_sync, failed_in_a_row = 0, 0.0, 0
+    started, next_sync, failed_in_a_row, net_failed_in_a_row = 0, 0.0, 0, 0
     max_pool_workers = max(1, args.workers + gpu_workers)
     try:
         with ThreadPoolExecutor(max_pool_workers) as pool, ThreadPoolExecutor(1) as background, log.open("a") as sink:
@@ -464,9 +487,12 @@ def main() -> None:
                     sink.flush()
                     failures[pair] = failures[pair] + 1 if error else 0
                     failed_in_a_row = failed_in_a_row + 1 if error else 0
+                    is_net_pair = pair[0] not in specs or pair[1] not in specs
+                    if is_net_pair:
+                        net_failed_in_a_row = net_failed_in_a_row + 1 if error else 0
                     if error:
                         print(f"{pair[0]} - {pair[1]} opening {opening_id} failed: {error!r}", flush=True)
-                    if failed_in_a_row >= 3 * max_pool_workers:
+                    if failed_in_a_row >= 3 * max_pool_workers or (gpu_workers > 0 and net_failed_in_a_row >= 3 * gpu_workers):
                         print("Every recent game failed; exiting so that a supervisor can restart the runner", flush=True)
                         os._exit(1)  # a stuck engine or GPU call would keep a normal exit waiting
             if hub:
