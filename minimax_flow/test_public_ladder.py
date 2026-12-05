@@ -38,6 +38,7 @@ from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, pl
 from scripts.public_ladder import (
     ELO,
     Hub,
+    HubHTTPError,
     PendingUploadQueue,
     checkpoint_evals,
     checkpoint_key,
@@ -870,9 +871,46 @@ class PublicLadderTests(unittest.TestCase):
             assert finished == 2
             assert len(uploaded) == 2
             assert {(g["first"], g["second"], g["opening"]) for g in uploaded} == {("a@n1", "b@n1", 0), ("b@n1", "a@n1", 0)}
-            # Stateless: no games.jsonl created, and pending_upload.jsonl is empty after confirmation.
+            # Stateless: no games.jsonl created, and per-node pending_upload queue is empty after confirmation.
             assert not (root / "cache" / "games.jsonl").exists()
-            assert (root / "cache" / "pending_upload.jsonl").read_text() == ""
+            assert (root / "cache" / "pending_upload_node-test.jsonl").read_text() == ""
+
+    def test_pending_upload_queue_quarantines_permanent_4xx_and_raises_403(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "n2"}))
+            hub = Hub(cfg)
+            q = PendingUploadQueue(root / "pending.jsonl", dead_letter_path=root / "dead.jsonl")
+            good = {
+                "red": "a@n1", "black": "b@n1", "opening": 0, "red_score": 1.0, "end": "resign",
+                "moves": ["h2e2"], "actions": [1], "red_ms": 1.0, "black_ms": 2.0, "at": "2026-12-05T00:00:00Z",
+            }
+            bad = {**good, "opening": 999}
+            q.append([good, bad])
+
+            accepted = []
+
+            def fake_call(path, body=None):
+                if any(g["opening"] == 999 for g in body["games"]):
+                    raise HubHTTPError(400, "invalid_game")
+                accepted.extend(body["games"])
+                return {"ok": True, "added": len(body["games"])}
+
+            with mock.patch.object(hub, "call", fake_call):
+                sent = q.flush(hub, [], {})
+            assert sent == 1
+            assert len(accepted) == 1 and accepted[0]["opening"] == 0
+            assert q.records == []
+            dead_lines = [json.loads(line) for line in (root / "dead.jsonl").read_text().splitlines() if line.strip()]
+            assert len(dead_lines) == 1 and dead_lines[0]["record"]["opening"] == 999
+
+            # Auth 403 must abort instead of quarantining.
+            q.append([good])
+            with mock.patch.object(hub, "call", side_effect=HubHTTPError(403, "evaluator_required")):
+                with self.assertRaises(HubHTTPError):
+                    q.flush(hub, [], {})
+            assert len(q.records) == 1
 
 
 if __name__ == "__main__":

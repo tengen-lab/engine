@@ -35,9 +35,30 @@ _LOW_PREC_TRUNK_LINEARS = frozenset({
 _LOG = logging.getLogger(__name__)
 
 
+def _decompress_zstd(path: Path) -> bytes:
+    """Decompress a `.zst` checkpoint using Python stdlib/zstandard when available, else the `zstd` CLI."""
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+
+        return stdlib_zstd.decompress(path.read_bytes())
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        with path.open("rb") as f:
+            return zstandard.ZstdDecompressor().stream_reader(f).read()
+    except ImportError:
+        pass
+    try:
+        return subprocess.run(["zstd", "-dqc", str(path)], capture_output=True, check=True).stdout
+    except FileNotFoundError as err:
+        raise RuntimeError("Cannot decompress .pt.zst checkpoint: install `zstd` CLI or Python `zstandard`") from err
+
+
 def read_hub_weights(path: Path) -> bytes:
     """Undo the Hub's zstd and byte-shuffle encoding of an actor network."""
-    raw = np.frombuffer(subprocess.run(["zstd", "-dqc", str(path)], capture_output=True, check=True).stdout, np.uint8)
+    raw = np.frombuffer(_decompress_zstd(path), np.uint8)
     out = []
     for start in range(0, len(raw), _SHUFFLE_BLOCK):
         block = raw[start : start + _SHUFFLE_BLOCK]

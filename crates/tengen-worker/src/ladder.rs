@@ -41,7 +41,11 @@ fn parse_evals(raw: &str) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-fn device_env_and_gpu(device: &str, requested_gpu_workers: usize) -> Result<(Option<String>, usize)> {
+fn device_env_and_gpu(
+    device: &str,
+    requested_gpu_workers: usize,
+    parent_cuda_visible: Option<&str>,
+) -> Result<(Option<String>, usize)> {
     let d = device.trim();
     if d.eq_ignore_ascii_case("cpu") {
         return Ok((Some(String::new()), 0));
@@ -54,9 +58,28 @@ fn device_env_and_gpu(device: &str, requested_gpu_workers: usize) -> Result<(Opt
             !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
             "Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>"
         );
+        let idx: usize = rest.parse()?;
+        // Respect parent CUDA_VISIBLE_DEVICES mapping if already set (e.g. "3,5" + cuda:1 -> "5").
+        if let Some(parent) = parent_cuda_visible {
+            let entries: Vec<&str> = parent
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !entries.is_empty() {
+                let mapped = entries.get(idx).ok_or_else(|| {
+                    anyhow!("--device {d} is out of range for CUDA_VISIBLE_DEVICES={parent:?}")
+                })?;
+                return Ok((Some((*mapped).to_string()), requested_gpu_workers));
+            }
+        }
         return Ok((Some(rest.to_string()), requested_gpu_workers));
     }
     bail!("Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>");
+}
+
+fn abs_path(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn build_python_args(
@@ -68,10 +91,10 @@ fn build_python_args(
 ) -> Vec<String> {
     let mut args = vec![
         "-u".to_string(),
-        script.display().to_string(),
+        abs_path(script).display().to_string(),
         "--distributed".to_string(),
         "--worker-config".to_string(),
-        cfg_path.display().to_string(),
+        abs_path(cfg_path).display().to_string(),
         "--gpu-workers".to_string(),
         gpu_workers.to_string(),
         "--precision".to_string(),
@@ -87,15 +110,15 @@ fn build_python_args(
     }
     if let Some(root) = opts.engines_root {
         args.push("--root".to_string());
-        args.push(root.display().to_string());
+        args.push(abs_path(root).display().to_string());
     }
     if let Some(cache) = opts.engines_cache {
         args.push("--engines-cache".to_string());
-        args.push(cache.display().to_string());
+        args.push(abs_path(cache).display().to_string());
     }
     if let Some(out) = opts.out {
         args.push("--out".to_string());
-        args.push(out.display().to_string());
+        args.push(abs_path(out).display().to_string());
     }
     if let Some(only) = opts.only_engines {
         args.push("--only-engines".to_string());
@@ -121,8 +144,10 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
         opts.game
     );
     let evals = parse_evals(opts.evals)?;
-    let (cuda_visible, gpu_workers) = device_env_and_gpu(opts.device, opts.gpu_workers)?;
-    let root = NetworkDriver::resolve_engine_dir(opts.engine_dir)?;
+    let parent_cuda = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let (cuda_visible, gpu_workers) =
+        device_env_and_gpu(opts.device, opts.gpu_workers, parent_cuda.as_deref())?;
+    let root = abs_path(&NetworkDriver::resolve_engine_dir(opts.engine_dir)?);
     let script = root.join("scripts/public_ladder.py");
     ensure!(
         script.is_file(),
@@ -130,18 +155,27 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
         script.display()
     );
 
-    let cfg = WorkerConfig::load_or_init(opts.config_path, None)?;
+    let cfg_abs = abs_path(opts.config_path);
+    let cfg = WorkerConfig::load_or_init(&cfg_abs, None)?;
     ensure!(
         !cfg.api_token.trim().is_empty(),
         "No worker API token in {}. Run `tengen login` first.",
-        opts.config_path.display()
+        cfg_abs.display()
     );
 
-    let py_args = build_python_args(&script, opts.config_path, &opts, &evals, gpu_workers);
+    let py_args = build_python_args(&script, &cfg_abs, &opts, &evals, gpu_workers);
     let mut cmd = Command::new(opts.python_bin);
     cmd.args(&py_args)
         .current_dir(&root)
-        .env("TORCHDYNAMO_DISABLE", "1");
+        .env("TORCHDYNAMO_DISABLE", "1")
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        // Put the Python runner in its own process group so interactive Ctrl-C does not
+        // immediately kill child UCI/UCCI engine processes before the runner can drain active games.
+        cmd.process_group(0);
+    }
 
     let existing_py = std::env::var("PYTHONPATH").unwrap_or_default();
     let new_py = if existing_py.is_empty() {
@@ -163,7 +197,10 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
     if !status.success() {
         return Err(anyhow!(
             "Ladder runner exited with status {}",
-            status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into())
         ));
     }
     Ok(())
@@ -177,23 +214,44 @@ async fn wait_with_signal_forwarding(
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigint = signal(SignalKind::interrupt())?;
         let mut sigterm = signal(SignalKind::terminate())?;
-        let forward = |sig: libc::c_int, pid: Option<u32>| {
+        let send_pid = |sig: libc::c_int, pid: Option<u32>| {
             if let Some(p) = pid {
-                // SAFETY: sending SIGINT/SIGTERM to our own live child process PID.
+                // SAFETY: sending SIGTERM/SIGKILL to our own live child process PID.
                 unsafe {
                     libc::kill(p as libc::pid_t, sig);
                 }
             }
         };
-        tokio::select! {
-            status = child.wait() => Ok(status?),
-            _ = sigint.recv() => {
-                forward(libc::SIGINT, child.id());
-                Ok(child.wait().await?)
+        let send_pgroup = |sig: libc::c_int, pid: Option<u32>| {
+            if let Some(p) = pid {
+                // SAFETY: child was spawned with process_group(0), so -pid targets its process group.
+                unsafe {
+                    libc::kill(-(p as libc::pid_t), sig);
+                }
             }
-            _ = sigterm.recv() => {
-                forward(libc::SIGTERM, child.id());
-                Ok(child.wait().await?)
+        };
+        let mut draining = false;
+        loop {
+            tokio::select! {
+                status = child.wait() => return Ok(status?),
+                _ = sigint.recv() => {
+                    if !draining {
+                        draining = true;
+                        // Forward SIGTERM only to the Python runner so active engine games drain cleanly.
+                        send_pid(libc::SIGTERM, child.id());
+                    } else {
+                        // Second signal force-kills the whole child process group.
+                        send_pgroup(libc::SIGKILL, child.id());
+                    }
+                }
+                _ = sigterm.recv() => {
+                    if !draining {
+                        draining = true;
+                        send_pid(libc::SIGTERM, child.id());
+                    } else {
+                        send_pgroup(libc::SIGKILL, child.id());
+                    }
+                }
             }
         }
     }
@@ -214,16 +272,28 @@ mod tests {
         assert!(parse_evals("0").is_err());
         assert!(parse_evals("abc").is_err());
 
-        assert_eq!(device_env_and_gpu("cpu", 8).unwrap(), (Some(String::new()), 0));
-        assert_eq!(device_env_and_gpu("auto", 8).unwrap(), (None, 8));
-        assert_eq!(device_env_and_gpu("cuda:2", 6).unwrap(), (Some("2".into()), 6));
-        assert!(device_env_and_gpu("cuda:foo", 4).is_err());
+        assert_eq!(
+            device_env_and_gpu("cpu", 8, None).unwrap(),
+            (Some(String::new()), 0)
+        );
+        assert_eq!(device_env_and_gpu("auto", 8, None).unwrap(), (None, 8));
+        assert_eq!(
+            device_env_and_gpu("cuda:2", 6, None).unwrap(),
+            (Some("2".into()), 6)
+        );
+        // Respects parent CUDA_VISIBLE_DEVICES relative mapping.
+        assert_eq!(
+            device_env_and_gpu("cuda:1", 6, Some("3,5")).unwrap(),
+            (Some("5".into()), 6)
+        );
+        assert!(device_env_and_gpu("cuda:2", 6, Some("3,5")).is_err());
+        assert!(device_env_and_gpu("cuda:foo", 4, None).is_err());
     }
 
     #[test]
-    fn test_build_python_args_distributed_flags() {
+    fn test_build_python_args_distributed_flags_and_absolute_paths() {
         let opts = LadderOptions {
-            config_path: Path::new("/tmp/worker.json"),
+            config_path: Path::new("rel/worker.json"),
             python_bin: "python3",
             engine_dir: None,
             game: "xiangqi",
@@ -232,16 +302,16 @@ mod tests {
             gpu_workers: 8,
             evals: "64,800",
             precision: "auto",
-            engines_root: None,
-            engines_cache: Some(Path::new("/tmp/engines")),
-            out: None,
+            engines_root: Some(Path::new("rel/engines")),
+            engines_cache: Some(Path::new("rel/cache")),
+            out: Some(Path::new("rel/out")),
             only_engines: Some("pikafish-20260906"),
             games: Some(10),
             no_cuda_graphs: true,
             symmetry_cache: false,
         };
         let args = build_python_args(
-            Path::new("/eng/scripts/public_ladder.py"),
+            Path::new("scripts/public_ladder.py"),
             opts.config_path,
             &opts,
             &[64, 800],
@@ -250,7 +320,14 @@ mod tests {
         assert!(args.contains(&"--distributed".to_string()));
         assert!(args.contains(&"--no-cuda-graphs".to_string()));
         assert!(!args.contains(&"--symmetry-cache".to_string()));
-        assert!(!args.contains(&"--root".to_string()));
+        for flag in ["--worker-config", "--root", "--engines-cache", "--out"] {
+            let idx = args.iter().position(|a| a == flag).unwrap();
+            assert!(
+                Path::new(&args[idx + 1]).is_absolute(),
+                "path for {flag} must be absolute, got {}",
+                args[idx + 1]
+            );
+        }
         let eval_idx = args.iter().position(|a| a == "--evals").unwrap();
         assert_eq!(&args[eval_idx + 1..eval_idx + 3], &["64", "800"]);
     }

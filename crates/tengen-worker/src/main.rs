@@ -243,8 +243,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(WorkerConfig::default_config_path);
 
+    // Ladder only reads worker.json and may run alongside `tengen join` or across multiple GPUs,
+    // so it does not acquire the exclusive worker config lock.
     let (cfg_path, _config_lock) = match &cli.command {
-        Commands::Login { .. } | Commands::Join { .. } | Commands::Import { .. } | Commands::Ladder { .. } => {
+        Commands::Login { .. } | Commands::Join { .. } | Commands::Import { .. } => {
             let (path, lock) = WorkerConfig::lock_for_worker(&cfg_path)?;
             (path, Some(lock))
         }
@@ -328,7 +330,14 @@ async fn main() -> Result<()> {
             let mut interpreter = python.to_owned();
             let mut _active = None;
             if installed {
-                managed::refresh(&device, true, false).await?;
+                // Keep a GPU host's installed CUDA runtime intact even when running `tengen ladder --device cpu`
+                // (CUDA PyTorch runs CPU-only fine with CUDA_VISIBLE_DEVICES="").
+                let refresh_device = if device.eq_ignore_ascii_case("cpu") {
+                    "auto"
+                } else {
+                    device.as_str()
+                };
+                managed::refresh(refresh_device, true, false).await?;
                 let (slot, guard) = managed::hold_active()?;
                 _active = guard;
                 resolved_engine = Some(slot.join("engine"));
@@ -338,7 +347,7 @@ async fn main() -> Result<()> {
                     .context("Non-UTF8 install path")?
                     .into();
             }
-            let result = ladder::command(ladder::LadderOptions {
+            ladder::command(ladder::LadderOptions {
                 config_path: &cfg_path,
                 python_bin: &interpreter,
                 engine_dir: resolved_engine.as_deref(),
@@ -356,8 +365,7 @@ async fn main() -> Result<()> {
                 no_cuda_graphs,
                 symmetry_cache,
             })
-            .await;
-            managed::handle_required_update(result, &device, true, installed).await
+            .await
         }
         Commands::Login {
             hub,
