@@ -48,6 +48,57 @@ RAPFI_AVAILABLE = RAPFI_BIN.is_file() and os.access(RAPFI_BIN, os.X_OK)
 RAPFI_REQUIRED = "Rapfi executable unavailable; set TENGEN_RAPFI_BIN to run engine comparisons"
 
 
+# Inputs of the milestone-ladder regressions. test_08 builds them step by step; its round-3 and
+# round-4 closure checks run as test_08b and test_08c, which rebuild the same inputs directly so
+# the three tests can run in parallel: the tiny GM15 spec, one-opening evaluation suites for the
+# three rules, the e128 weights (a fresh network with 0.01 added to its first parameter, as in
+# test_08), a copy differing in one tensor, and the suite ids for ladder budgets 2 and 6.
+_GM_LADDER_OPENINGS = [[110, 0, 111, 2, 112, 4, 113, 6], [50, 1, 65, 3, 80, 5, 95, 7]]
+
+
+def _gm_ladder_spec() -> dict:
+    return dict(ARM_SPECS["GM15_b3c320"], d_model=64, d_inner_override=32, n_heads=2, n_heads_override=2, ffn_hidden_override=64)
+
+
+def _write_gm_ladder_data(lad_data: Path) -> None:
+    for r_id, r_nm in ((RULE_FREESTYLE, "freestyle"), (RULE_STANDARD, "standard"), (RULE_RENJU, "renju")):
+        (lad_data / f"gomoku15_eval_{r_nm}_50.json").write_text(
+            json.dumps({"rule": r_id, "openings": [{"rule": r_id, "moves": _GM_LADDER_OPENINGS[0]}]}),
+            encoding="utf-8",
+        )
+
+
+def _gm_ladder_suite_id(lad_data: Path, ladder_m: int) -> str:
+    """The suite id scripts/run_gomoku15_multirule_scale.py derives from --data-dir and --ladder-eval-m."""
+    from minimax_flow.gomoku_multirule import RULE_NAMES
+    from minimax_flow.gomoku_recipe import load_rule_eval_moves
+    from minimax_flow.idea30_kit import compute_openings_digest
+
+    game = GAMES["gomoku15_multirule"]
+    states: list[bytes] = []
+    for rule_id in (RULE_FREESTYLE, RULE_STANDARD, RULE_RENJU):
+        path = lad_data / f"gomoku15_eval_{RULE_NAMES[rule_id]}_50.json"
+        for mvs in load_rule_eval_moves(path, expected_rule=rule_id)[:16]:
+            states.append(game.state_from_moves(rule_id, mvs) if mvs else game.initial_state(rule_id))
+    return f"m{ladder_m}_n{len(states)}_{compute_openings_digest(states)}"
+
+
+def _gm_ladder_closure_inputs(td_p: Path):
+    spec_s = _gm_ladder_spec()
+    lad_dir, lad_data = td_p / "gm_ladder_cli", td_p / "gm_ladder_data"
+    lad_dir.mkdir()
+    lad_data.mkdir()
+    _write_gm_ladder_data(lad_data)
+    m_lad = build_idea30_model(Gomoku15MultiRuleGame(), spec_s, pass_token_mode="legacy", value_bins=3)
+    with torch.no_grad():
+        for prm in m_lad.parameters():
+            prm.add_(0.01)
+            break
+    sd_128 = {k: v.detach().clone() for k, v in m_lad.state_dict().items()}
+    sd_diff = {k: (v + 0.05 if v.is_floating_point() and k == next(iter(sd_128)) else v) for k, v in sd_128.items()}
+    return spec_s, lad_dir, lad_data, sd_128, sd_diff, _gm_ladder_suite_id(lad_data, 2), _gm_ladder_suite_id(lad_data, 6)
+
+
 def _rc(r: int, c: int) -> int:
     return r * 15 + c
 
@@ -507,7 +558,6 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
 
     def test_07_codex_audit_regressions(self) -> None:
         import json
-        import subprocess
 
         game = GAMES["gomoku15_multirule"]
 
@@ -866,7 +916,6 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
 
 
     def test_08_round2_audit_regressions(self) -> None:
-        import subprocess
         import pgrm_core
         from minimax_flow.games import GAMES
         from minimax_flow.gomoku_multirule import RULE_FREESTYLE, RULE_RENJU, RULE_NAMES
@@ -1067,7 +1116,7 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             src_r2.mkdir()
             src_r1.mkdir()
             dst_up.mkdir()
-            spec_s = dict(ARM_SPECS["GM15_b3c320"], d_model=64, d_inner_override=32, n_heads=2, n_heads_override=2, ffn_hidden_override=64)
+            spec_s = _gm_ladder_spec()
             m_old = build_idea30_model(old_g, spec_s, pass_token_mode="legacy", value_bins=3)
             opt_old = torch.optim.AdamW(m_old.parameters(), lr=1e-4)
             swa_old = [p.detach().clone() for p in m_old.parameters()]
@@ -1271,12 +1320,8 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             lad_dir.mkdir()
             lad_data.mkdir()
             # Paired colors and real search exercise ladder bookkeeping with short, decisive games.
-            ladder_openings = [[110, 0, 111, 2, 112, 4, 113, 6], [50, 1, 65, 3, 80, 5, 95, 7]]
-            for r_id, r_nm in ((RULE_FREESTYLE, "freestyle"), (RULE_STANDARD, "standard"), (RULE_RENJU, "renju")):
-                (lad_data / f"gomoku15_eval_{r_nm}_50.json").write_text(
-                    json.dumps({"rule": r_id, "openings": [{"rule": r_id, "moves": ladder_openings[0]}]}),
-                    encoding="utf-8",
-                )
+            ladder_openings = _GM_LADDER_OPENINGS
+            _write_gm_ladder_data(lad_data)
             m_lad = build_idea30_model(game, spec_s, pass_token_mode="legacy", value_bins=3)
             for ms_val in (32, 64, 96):
                 torch.save(m_lad.state_dict(), lad_dir / f"gomoku15_multirule_GM15_b3c320_allrules_s17_e{ms_val}.pt")
@@ -1699,6 +1744,15 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             self.assertIn("e128", ev_p2a_2["ladder"]["ratings"])
             self.assertIn("e128_final_swa", ev_p2a_2["ladder"]["ratings"])
 
+            # test_08b and test_08c rebuild these inputs on their own; the suite ids they compute
+            # must be the ones the real evaluations above reported.
+            self.assertEqual(_gm_ladder_suite_id(lad_data, 2), ev_back["ladder"]["suite_id"])
+            self.assertEqual(_gm_ladder_suite_id(lad_data, 6), json.loads(out_b4_2.read_text(encoding="utf-8"))["ladder"]["suite_id"])
+
+    def test_08b_round3_closure_regressions(self) -> None:
+        """Codex round-3 closure regressions (R3-1..R3-6) of the milestone ladder, from the inputs test_08 ends with."""
+        with tempfile.TemporaryDirectory() as td:
+            spec_s, lad_dir, lad_data, sd_128, sd_diff, suite_a_id, suite_b_id = _gm_ladder_closure_inputs(Path(td))
             # Codex Round-3 closure regressions (R3-1..R3-6) in isolated subdir
             r3_dir = lad_dir / "r3_sub"
             r3_dir.mkdir(exist_ok=True)
@@ -1714,8 +1768,6 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             r3_meta.write_text(json.dumps(meta_r3_all), encoding="utf-8")
 
             # Seed legacy v2 ledger with archived Suite A (anchor e32) + Clopper-Pearson values + active Suite B (anchor e64)
-            suite_a_id = ev_back["ladder"]["suite_id"]
-            suite_b_id = json.loads(out_b4_2.read_text(encoding="utf-8"))["ladder"]["suite_id"]
             r3_lad.write_text(json.dumps({
                 "suite_id": suite_b_id,
                 "anchor_player": "e64",
@@ -1871,6 +1923,10 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             self.assertNotIn("e128", ev_r3_6["ladder"]["ratings"])
             self.assertNotIn("e96", ev_r3_6["ladder"]["ratings"])
 
+    def test_08c_round4_closure_regressions(self) -> None:
+        """Codex round-4 closure regressions (R4-1a, R4-1b, R4-2) of the milestone ladder, from the inputs test_08 ends with."""
+        with tempfile.TemporaryDirectory() as td:
+            spec_s, lad_dir, lad_data, sd_128, sd_diff, suite_a_id, suite_b_id = _gm_ladder_closure_inputs(Path(td))
             # Codex Round-4 closure regressions (R4-1a, R4-1b, R4-2)
             # R4-1a: Foreign seed s11 report in same dir must not override s17's archived anchor e32
             r4_dir = lad_dir / "r4_sub"
