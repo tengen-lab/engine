@@ -42,7 +42,8 @@ runs:
         path: |
           ~/.cargo/registry
           target
-        key: cargo-uv-${{ runner.os }}-${{ runner.arch }}-1.96.0-py3.12.13-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+        # The Rust test job keeps the whole debug and release target; extension-only builds keep their own.
+        key: cargo-uv-${{ inputs.rust == 'true' && 'test' || 'ext' }}-${{ runner.os }}-${{ runner.arch }}-1.96.0-py3.12.13-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
     - name: Build the native extension
       if: steps.ext.outputs.cache-hit != 'true'
       shell: bash
