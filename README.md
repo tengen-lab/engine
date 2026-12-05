@@ -76,4 +76,4 @@ esac
 bash scripts/test.sh
 ```
 
-脚本编译当前源码的棋规扩展，运行整个 Rust 工作区和 Python 的 unittest，Python 警告按错误处理。普通 CPU 环境可运行全部内置棋规和训练测试。设置 `TENGEN_RAPFI_BIN` 后会同时运行 Rapfi 对照，有 CUDA 时会运行 GPU 数值对照。推送到 main 和提交 PR 都会触发独立的 CPU 回归。[测试覆盖及历史失败原因](docs/testing.md)
+脚本编译当前源码的棋规扩展，运行整个 Rust 工作区和 Python 的 unittest，Python 警告按错误处理。Python 测试按 CPU 核数并行，`bash scripts/test.sh python -k 片段` 只跑名字含该片段的测试。普通 CPU 环境可运行全部内置棋规和训练测试。设置 `TENGEN_RAPFI_BIN` 后会同时运行 Rapfi 对照，有 CUDA 时会运行 GPU 数值对照。推送到 main 和提交 PR 都会触发独立的 CPU 回归。[测试覆盖及历史失败原因](docs/testing.md)
