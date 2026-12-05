@@ -46,6 +46,8 @@ from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, play_game
 from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 
 GAME = "xiangqi"
+# The held-out evaluation openings followed by 74 more (scripts/gen_xiangqi_ladder_openings.py); opening ids index this list.
+LADDER_OPENINGS = REPO / "data" / "xiangqi_ladder_openings_124.json"
 ROUNDS_APART = 64  # a run's next checkpoint enters this many training rounds later
 ACTIVE_CHECKPOINTS = 2  # per run; older ones keep their rating and play no new games
 SYNC_SECONDS = 60
@@ -1095,7 +1097,7 @@ def main() -> None:
         specs, engine_players = load_engines(args.engines, homes=homes)
 
     hub = Hub(args.worker_config) if args.worker_config else None
-    _, openings = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
+    _, openings = load_xq_eval_openings(LADDER_OPENINGS)
     conditions = {
         "cpu": cpu_name(),
         "gpu": None,
