@@ -38,17 +38,21 @@ from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, pl
 from scripts.public_ladder import (
     ELO,
     Hub,
+    PendingUploadQueue,
     checkpoint_evals,
     checkpoint_key,
     checkpoint_players,
     choose,
     fit,
+    group_leases,
     load_engines,
     next_opening,
     next_scheduled_pair,
+    play_leased_group,
     play_pair,
     read_records,
     retired,
+    run_distributed,
     tally,
     unique,
 )
@@ -767,6 +771,108 @@ class PublicLadderTests(unittest.TestCase):
             bundled.chmod(0o755)
             specs2, _ = load_engines(REPO / "data" / "public_ladder_xiangqi.json", homes={"wukong-1.0": home})
             assert specs2["wukong-1.0@d2"].command[0] == str(bundled.resolve())
+
+    def test_pending_upload_queue_flushes_and_clears_after_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "n1"}))
+            hub = Hub(cfg)
+            q = PendingUploadQueue(root / "pending_upload.jsonl")
+            rec = {
+                "red": "a@n10", "black": "b@n10", "opening": 0, "red_score": 1.0, "end": "resign",
+                "moves": ["h2e2"], "actions": [1], "red_ms": 1.0, "black_ms": 2.0, "at": "2026-12-05T00:00:00Z",
+            }
+            q.append([rec, rec])
+            assert len(q.records) == 1
+
+            calls = []
+
+            def fake_call(path, body=None):
+                calls.append((path, body))
+                if len(calls) == 1:
+                    raise ConnectionError("offline")
+                return {"ok": True, "added": 1}
+
+            with mock.patch.object(hub, "call", fake_call):
+                with self.assertRaises(ConnectionError):
+                    q.flush(hub, [], {})
+                assert len(q.records) == 1
+                # Reload from disk simulates crash recovery.
+                q2 = PendingUploadQueue(root / "pending_upload.jsonl")
+                assert len(q2.records) == 1
+                sent = q2.flush(hub, [], {})
+                assert sent == 1
+                assert q2.records == []
+                assert (root / "pending_upload.jsonl").read_text() == ""
+                assert calls[-1][1]["ignore_conflicts"] is True
+
+    def test_distributed_runner_leases_plays_renews_and_uploads_statelessly(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "node-test"}))
+            hub = Hub(cfg)
+            specs = {
+                "a@n1": spec(["h2e2"]),
+                "b@n1": spec([]),
+            }
+            engine_players = [
+                {"id": "a@n1", "engine": "a", "name": "A", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+                {"id": "b@n1", "engine": "b", "name": "B", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+            ]
+            leased_once = False
+            uploaded: list[dict] = []
+
+            def fake_call(path, body=None):
+                nonlocal leased_once
+                if path == "lease":
+                    if leased_once:
+                        return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
+                    leased_once = True
+                    assert body["node_id"] == "node-test"
+                    assert body["allow_networks"] is False
+                    return {
+                        "game": "xiangqi",
+                        "leases": [
+                            {"lease_id": "ll_1", "first": "a@n1", "second": "b@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                            {"lease_id": "ll_2", "first": "b@n1", "second": "a@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                        ],
+                        "checkpoints": [],
+                        "archived": [],
+                    }
+                if path == "results":
+                    assert body["ignore_conflicts"] is True
+                    uploaded.extend(body["games"])
+                    return {"ok": True, "added": len(body["games"])}
+                if path == "lease/renew":
+                    return {"ok": True, "renewed": len(body["lease_ids"])}
+                raise AssertionError(f"unexpected path {path}")
+
+            with mock.patch.object(hub, "call", fake_call):
+                finished = run_distributed(
+                    hub,
+                    root / "cache",
+                    specs=specs,
+                    engine_players=engine_players,
+                    openings=[[]],
+                    conditions={"cpu": "test", "gpu": None, "threads": 1, "hash_mb": 64, "openings": 1},
+                    evals=[64],
+                    cpu_workers=1,
+                    gpu_workers=0,
+                    max_games=2,
+                    open_player=lambda name: EnginePlayer(specs[name]),
+                    check_checkpoint=lambda _: None,
+                    active_ckpts={},
+                    idle_poll_seconds=0,
+                    exit_on_watchdog=False,
+                )
+            assert finished == 2
+            assert len(uploaded) == 2
+            assert {(g["first"], g["second"], g["opening"]) for g in uploaded} == {("a@n1", "b@n1", 0), ("b@n1", "a@n1", 0)}
+            # Stateless: no games.jsonl created, and pending_upload.jsonl is empty after confirmation.
+            assert not (root / "cache" / "games.jsonl").exists()
+            assert (root / "cache" / "pending_upload.jsonl").read_text() == ""
 
 
 if __name__ == "__main__":

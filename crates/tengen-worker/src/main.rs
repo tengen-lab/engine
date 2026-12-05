@@ -8,6 +8,7 @@ mod engines;
 mod executor;
 mod import;
 mod install_download;
+mod ladder;
 mod managed;
 mod native;
 mod native_check;
@@ -84,6 +85,51 @@ enum Commands {
         meta: Option<PathBuf>,
         #[arg(long)]
         engine_dir: Option<PathBuf>,
+    },
+    /// Run the distributed public engine ladder (Hub leases + verified cached engine packs)
+    Ladder {
+        /// Board game identifier (currently: xiangqi)
+        #[arg(long, default_value = "xiangqi")]
+        game: String,
+        /// Path to tengen/engine checkout (optional; uses managed runtime when installed)
+        #[arg(long)]
+        engine_dir: Option<PathBuf>,
+        /// Compute device for checkpoint inference (auto / cuda:<idx> / cpu)
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Concurrent CPU engine worker slots
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Concurrent checkpoint games to fill GPU batches (0 disables neural networks)
+        #[arg(long, default_value_t = 8)]
+        gpu_workers: usize,
+        /// Comma-separated search evaluation budgets for Tengen checkpoints (e.g. 64,800)
+        #[arg(long, default_value = "64,800")]
+        evals: String,
+        /// Checkpoint inference precision
+        #[arg(long, default_value = "auto", value_parser = ["auto", "fp32", "fp16", "bf16"])]
+        precision: String,
+        /// Optional legacy local engines directory (auto-fetches verified packs when omitted)
+        #[arg(long)]
+        engines_root: Option<PathBuf>,
+        /// Cache directory for downloaded engine packs
+        #[arg(long, env = "TENGEN_ENGINES_CACHE")]
+        engines_cache: Option<PathBuf>,
+        /// Cache directory for ladder checkpoints and pending uploads
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Comma-separated engine IDs to enable (default: all available on this host)
+        #[arg(long)]
+        only_engines: Option<String>,
+        /// Stop after finishing this many games
+        #[arg(long)]
+        games: Option<u64>,
+        /// Disable CUDA graph capture for checkpoint inference
+        #[arg(long, default_value_t = false)]
+        no_cuda_graphs: bool,
+        /// Enable horizontal-mirror canonicalization cache (opt-in)
+        #[arg(long, default_value_t = false)]
+        symmetry_cache: bool,
     },
     /// Register & authorize this machine with a Tengen Hub server
     Login {
@@ -198,7 +244,7 @@ async fn main() -> Result<()> {
     let cfg_path = cli.config.unwrap_or_else(WorkerConfig::default_config_path);
 
     let (cfg_path, _config_lock) = match &cli.command {
-        Commands::Login { .. } | Commands::Join { .. } | Commands::Import { .. } => {
+        Commands::Login { .. } | Commands::Join { .. } | Commands::Import { .. } | Commands::Ladder { .. } => {
             let (path, lock) = WorkerConfig::lock_for_worker(&cfg_path)?;
             (path, Some(lock))
         }
@@ -260,6 +306,58 @@ async fn main() -> Result<()> {
                 meta.as_deref(),
             )
             .await
+        }
+        Commands::Ladder {
+            game,
+            engine_dir,
+            device,
+            workers,
+            gpu_workers,
+            evals,
+            precision,
+            engines_root,
+            engines_cache,
+            out,
+            only_engines,
+            games,
+            no_cuda_graphs,
+            symmetry_cache,
+        } => {
+            let installed = managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
+            let mut resolved_engine = engine_dir;
+            let mut interpreter = python.to_owned();
+            let mut _active = None;
+            if installed {
+                managed::refresh(&device, true, false).await?;
+                let (slot, guard) = managed::hold_active()?;
+                _active = guard;
+                resolved_engine = Some(slot.join("engine"));
+                interpreter = slot
+                    .join("run-python")
+                    .to_str()
+                    .context("Non-UTF8 install path")?
+                    .into();
+            }
+            let result = ladder::command(ladder::LadderOptions {
+                config_path: &cfg_path,
+                python_bin: &interpreter,
+                engine_dir: resolved_engine.as_deref(),
+                game: &game,
+                device: &device,
+                workers,
+                gpu_workers,
+                evals: &evals,
+                precision: &precision,
+                engines_root: engines_root.as_deref(),
+                engines_cache: engines_cache.as_deref(),
+                out: out.as_deref(),
+                only_engines: only_engines.as_deref(),
+                games,
+                no_cuda_graphs,
+                symmetry_cache,
+            })
+            .await;
+            managed::handle_required_update(result, &device, true, installed).await
         }
         Commands::Login {
             hub,
