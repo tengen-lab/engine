@@ -188,9 +188,9 @@ def main():
     s = sub.add_parser("plan", help="write GitHub step outputs for the units that must run")
     s.add_argument("--ledger", default="")
     s.add_argument("--full", default="false")
-    s.add_argument("--worker-seconds", type=float, default=75.0, help="target test seconds per worker")
+    s.add_argument("--worker-seconds", type=float, default=60.0, help="target test seconds per worker")
     s.add_argument("--workers", type=int, default=4)
-    s.add_argument("--max-shards", type=int, default=8)
+    s.add_argument("--max-shards", type=int, default=6)
     s = sub.add_parser("record", help="add passing unit keys to a ledger")
     s.add_argument("--ledger", required=True)
     s.add_argument("--keys", required=True, help="JSON object of unit -> key that passed")
@@ -234,8 +234,8 @@ def main():
     default = sorted(durations.values())[len(durations) // 2] if durations else 2.0
     per_module = {m: sum(v for t, v in durations.items() if t.startswith(m + ".")) or default * 5 for m in py}
     total = sum(per_module.values())
-    longest = max((v for t, v in durations.items() if any(t.startswith(m + ".") for m in py)), default=default)
-    shards = max(1, min(args.max_shards, math.ceil(total / (args.workers * max(args.worker_seconds, longest)))))
+    # Enough shards that the longest test ends up nearly alone on its machine.
+    shards = max(1, min(args.max_shards, math.ceil(total / (args.workers * args.worker_seconds))))
     if not py:
         shards = 0
     out = {
