@@ -23,6 +23,7 @@ from minimax_flow.pb_bvw import GumbelSearchAgent, train_gumbel_az  # noqa: E402
 from minimax_flow.symmetry import maybe_game_symmetry  # noqa: E402
 from minimax_flow.xiangqi_external import PikafishUCIPlayer, play_paired_pikafish_openings  # noqa: E402
 from run_xiangqi_scale import XQ_SPECS, _default_pikafish_bin, build_xq_cfg  # noqa: E402
+from minimax_flow.script_runner import run_script
 
 
 class TestXiangqiPikafish(unittest.TestCase):
@@ -308,12 +309,12 @@ class TestXiangqiPikafish(unittest.TestCase):
             g.step(g.initial_state(), g.uci_to_action(g.initial_state(), "a0a9"))
 
         # P1-07: Lazy pgrm_core allows pure Python games without pgrm_core AND direct XiangqiGame import works
-        sub1 = subprocess.run(
+        sub1 = run_script(
             [sys.executable, "-c", "from minimax_flow.xiangqi import XiangqiGame; print(XiangqiGame().name)"],
             cwd=str(REPO), capture_output=True, text=True, check=True,
         )
         self.assertEqual(sub1.stdout.strip(), "xiangqi")
-        sub2 = subprocess.run(
+        sub2 = run_script(
             [sys.executable, "-c", "import sys; sys.modules['pgrm_core']=None; from minimax_flow.games import GAMES; print(GAMES['ttt'].name)"],
             cwd=str(REPO), capture_output=True, text=True, check=True,
         )
@@ -362,7 +363,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_xq_eval_openings(bad_ev)
 
-            r_ms = subprocess.run(
+            r_ms = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "1024000", "--skip-pikafish", "--device", "cpu"],
@@ -370,7 +371,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             )
             self.assertNotEqual(r_ms.returncode, 0)
 
-            r_swa = subprocess.run(
+            r_swa = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--pikafish-weights", "swa", "--device", "cpu"],
@@ -378,7 +379,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             )
             self.assertNotEqual(r_swa.returncode, 0)
 
-            r_pf = subprocess.run(
+            r_pf = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--pikafish-bin", str(td_p / "no_pf"), "--device", "cpu"],
@@ -489,7 +490,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             op_4003 = td_p / "op_4003.json"
             op_4003.write_text(json.dumps({"openings": [{"state_hex": st_4003.hex(), "moves": line[:4003]}]}), encoding="utf-8")
             out_h2h = td_p / "out_h2h.json"
-            r_h2h = subprocess.run(
+            r_h2h = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "2048000", "--eval-openings-file", str(op_4003),
@@ -505,7 +506,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             self.assertEqual((rec_ply4003["wins_a"], rec_ply4003["draws"], rec_ply4003["losses_a"]), (1, 0, 1))
 
             pf_bin = _default_pikafish_bin()
-            r_empty_b = subprocess.run(
+            r_empty_b = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "2048000", "--eval-openings-file", str(op_4003),
@@ -515,7 +516,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             )
             self.assertNotEqual(r_empty_b.returncode, 0)
 
-            r_too_many = subprocess.run(
+            r_too_many = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "2048000", "--eval-openings-file", str(op_4003),
@@ -531,7 +532,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             s_op = g.step(g.initial_state(), g.uci_to_action(g.initial_state(), "h2e2"))
             s_op = g.step(s_op, g.uci_to_action(s_op, "h9g7"))
             tr_ops.write_text(json.dumps({"openings": [{"state_hex": s_op.hex(), "moves": ["h2e2", "h9g7"], "plies": 2}]}), encoding="utf-8")
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "train", "--device", "cpu", "--seed", "17", "--arm", "XQ_b3c320",
                  "--save-dir", str(tr_dir), "--rounds", "1", "--lr-total-rounds", "1",
@@ -543,7 +544,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             e8_fp = tr_dir / "xiangqi_XQ_b3c320_r6b_bal_s17_e8.pt"
             self.assertTrue(e8_fp.exists())
             e8_bytes = e8_fp.read_bytes()
-            r_xq_retro = subprocess.run(
+            r_xq_retro = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "train", "--device", "cpu", "--seed", "17", "--arm", "XQ_b3c320",
                  "--save-dir", str(tr_dir), "--rounds", "1", "--lr-total-rounds", "1",
@@ -556,7 +557,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             self.assertEqual(e8_fp.read_bytes(), e8_bytes)
 
             e8_fp.unlink()
-            r_xq_missing = subprocess.run(
+            r_xq_missing = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "train", "--device", "cpu", "--seed", "17", "--arm", "XQ_b3c320",
                  "--save-dir", str(tr_dir), "--rounds", "1", "--lr-total-rounds", "1",
@@ -582,7 +583,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"1024000": {"swa_count": 0}, "2048000": {"swa_count": 0}, "4096000": {"swa_count": 0}},
             }), encoding="utf-8")
             out_4m = td_p / "out_4m.json"
-            r_4m = subprocess.run(
+            r_4m = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -605,7 +606,7 @@ class TestXiangqiPikafish(unittest.TestCase):
 
             torch.save(m_save.state_dict(), td_p / "xiangqi_XQ_b3c320_r6b_bal_s17.pt")
             out_0m = td_p / "out_0m.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -631,7 +632,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"1024000": {"swa_count": 0}, "2048000": {"swa_count": 0}, "4096000": {"swa_count": 0}},
             }), encoding="utf-8")
             out_0m_ov = td_p / "out_0m_ov.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -650,7 +651,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                     break
             torch.save(m_save.state_dict(), td_p / "xiangqi_XQ_b3c320_r6b_bal_s17.pt")
             out_0m_dist = td_p / "out_0m_dist.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -665,7 +666,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             # Codex Round-1 regressions:
             # 1) Unrecorded milestone e120.pt rejected by --milestone 120 and ignored by ladder discovery
             torch.save(m_save.state_dict(), td_p / "xiangqi_XQ_b3c320_r6b_bal_s17_e120.pt")
-            r_unrec = subprocess.run(
+            r_unrec = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "120", "--eval-openings-file", str(op_4003),
@@ -718,7 +719,7 @@ class TestXiangqiPikafish(unittest.TestCase):
 
             # P2-B: --pikafish-weights swa with swa_count=0 refuses BEFORE creating ladder_fp
             xq_lad_fp.unlink()
-            self.assertNotEqual(subprocess.run(
+            self.assertNotEqual(run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -729,7 +730,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             self.assertFalse(xq_lad_fp.exists())
 
             # P2-E: --milestone -1 rejected
-            self.assertNotEqual(subprocess.run(
+            self.assertNotEqual(run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "-1", "--eval-openings-file", str(op_4003),
@@ -739,7 +740,7 @@ class TestXiangqiPikafish(unittest.TestCase):
 
             # P1-C(1): Empty milestone_records={} and cum_nn_evals=0 both reject unrecorded e120
             xq_meta_fp.write_text(json.dumps({**xq_meta_4m, "milestone_records": {}}), encoding="utf-8")
-            self.assertNotEqual(subprocess.run(
+            self.assertNotEqual(run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "120", "--eval-openings-file", str(op_4003),
@@ -749,7 +750,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             xq_meta_nomr = {k: v for k, v in xq_meta_4m.items() if k != "milestone_records"}
             xq_meta_nomr["cum_nn_evals"] = 0
             xq_meta_fp.write_text(json.dumps(xq_meta_nomr), encoding="utf-8")
-            self.assertNotEqual(subprocess.run(
+            self.assertNotEqual(run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "120", "--eval-openings-file", str(op_4003),
@@ -759,7 +760,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             xq_meta_fp.write_text(json.dumps(xq_meta_4m), encoding="utf-8")
 
             # Build clean 4m ladder -> check P2-C, P1-B, P1-D, P1-A (suite A->B->A with e1024000.pt deleted), P1-C(2), P2-D, P2-A
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -776,7 +777,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             xq_lad_saved = xq_lad_fp.read_text(encoding="utf-8")
             xq_rep_blob = (td_p / "out_4m_clean.json").read_text(encoding="utf-8")
             xq_lad_fp.write_text(xq_rep_blob, encoding="utf-8")
-            self.assertNotEqual(subprocess.run(
+            self.assertNotEqual(run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -796,7 +797,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             e1m_bytes = e1m_fp.read_bytes()
             e1m_fp.unlink()
             out_b = td_p / "out_suite_b.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_b),
@@ -805,7 +806,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             )
             self.assertEqual(json.loads(out_b.read_text(encoding="utf-8"))["ladder"]["anchor_player"], "e2048000")
             out_a_back = td_p / "out_suite_a_back.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -818,7 +819,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             e1m_fp.write_bytes(e1m_bytes)
             xq_meta_fp.write_text(json.dumps({**xq_meta_4m, "milestone_records": {"1024000": {"swa_count": 0}, "4096000": {"swa_count": 0}}}), encoding="utf-8")
             out_no2m = td_p / "out_no2m.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -836,7 +837,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"1024000": {"swa_count": 0}, "2048000": {"swa_count": 0}, "4096000": {"swa_count": 0}, "8192000": {"swa_count": 0}},
             }), encoding="utf-8")
             torch.save(m_save.state_dict(), td_p / "xiangqi_XQ_b3c320_r6b_bal_s17_e8192000.pt")
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "2048000", "--eval-openings-file", str(op_4003),
@@ -845,7 +846,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             )
             e1m_fp.unlink()
             (td_p / "xiangqi_XQ_b3c320_r6b_bal_s17_e2048000.pt").unlink()
-            r_xq_disc = subprocess.run(
+            r_xq_disc = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "8192000", "--eval-openings-file", str(op_4003),
@@ -874,7 +875,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             }), encoding="utf-8")
             xq_lad_fp.unlink()
             out_xq_p2a = td_p / "out_xq_p2a.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -895,7 +896,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"4096000": {"swa_count": 3}},
             }), encoding="utf-8")
             out_xq_p2a2 = td_p / "out_xq_p2a2.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(td_p),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -942,7 +943,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             }), encoding="utf-8")
             (r3_xq / "xiangqi_XQ_b3c320_r6b_bal_s17_e1024000.pt").unlink()
             out_xq_r3_1 = r3_xq / "out_r3_1.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r3_xq),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -964,7 +965,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"1024000": {"swa_count": 0}, "2048000": {"swa_count": 0}, "4096000": {"swa_count": 3}},
             }), encoding="utf-8")
             out_xq_r3_5a = r3_xq / "out_r3_5a.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r3_xq),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -984,7 +985,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"4096000": {"swa_count": 3}},
             }), encoding="utf-8")
             out_xq_r3_5b = r3_xq / "out_r3_5b.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r3_xq),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -1001,7 +1002,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 **xq_meta_4m, "swa_count": 0, "cum_nn_evals": 4096000,
                 "milestone_records": {"2048000": {"swa_count": 0}, "4096000": {"swa_count": 0}},
             }), encoding="utf-8")
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r3_xq),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -1013,7 +1014,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 **xq_meta_4m, "swa_count": 0, "cum_nn_evals": 4096000,
                 "milestone_records": {"4096000": {"swa_count": 0}},
             }), encoding="utf-8")
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r3_xq),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -1039,7 +1040,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "milestone_records": {"1024000": {"swa_count": 0}, "2048000": {"swa_count": 0}},
             }), encoding="utf-8")
             out_xq_r3_6 = r3_xq / "out_r3_6.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r3_xq),
                  "--milestone", "0", "--eval-openings-file", str(op_4003),
@@ -1068,7 +1069,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "archived_matches": [{"match_id": "e2048000__vs__e1024000__m64", "player_a": "e2048000", "player_b": "e1024000", "budget": 64, "suite_id": suite_xa, "wins_a": 1, "draws": 0, "losses_a": 1}],
             }), encoding="utf-8")
             out_xq_1a = r4_xq / "out_r4_1a.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r4_xq),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -1088,7 +1089,7 @@ class TestXiangqiPikafish(unittest.TestCase):
                 "matches": [{"player_a": "e4096000", "player_b": "e2048000", "budget": 64, "suite_id": suite_xb, "wins_a": 1, "draws": 0, "losses_a": 1}],
                 "archived_matches": [{"match_id": "e4096000__vs__e2048000__m64", "player_a": "e4096000", "player_b": "e2048000", "budget": 64, "suite_id": suite_xa, "wins_a": 1, "draws": 0, "losses_a": 1}],
             }), encoding="utf-8")
-            r_xq_1b = subprocess.run(
+            r_xq_1b = run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r4_xb),
                  "--milestone", "4096000", "--eval-openings-file", str(op_4003),
@@ -1118,7 +1119,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             }), encoding="utf-8")
             r4_x2_m = r4_x2 / "xiangqi_XQ_b3c320_r6b_bal_s17_meta.json"
             r4_x2_m.write_text(json.dumps({**xq_meta_4m, "swa_count": 0, "cum_nn_evals": 8192000, "milestone_records": {"1024000": {"swa_count": 0}, "4096000": {"swa_count": 0}, "8192000": {"swa_count": 0}}}), encoding="utf-8")
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r4_x2),
                  "--milestone", "8192000", "--eval-openings-file", str(op_4003),
@@ -1129,7 +1130,7 @@ class TestXiangqiPikafish(unittest.TestCase):
             sha_s2m = compute_file_sha256(e2m_p)
             r4_x2_m.write_text(json.dumps({**xq_meta_4m, "swa_count": 0, "cum_nn_evals": 8192000, "milestone_records": {"1024000": {"swa_count": 0}, "2048000": {"swa_count": 0}, "4096000": {"swa_count": 0}, "8192000": {"swa_count": 0}}}), encoding="utf-8")
             out_xq_r2 = r4_x2 / "out_rereg.json"
-            subprocess.run(
+            run_script(
                 [sys.executable, str(REPO / "scripts" / "run_xiangqi_scale.py"),
                  "--mode", "eval", "--arm", "XQ_b3c320", "--save-dir", str(r4_x2),
                  "--milestone", "8192000", "--eval-openings-file", str(op_4003),

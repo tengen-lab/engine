@@ -52,6 +52,7 @@ from scripts.public_ladder import (
     tally,
     unique,
 )
+from minimax_flow.script_runner import run_script
 
 REPO = Path(__file__).resolve().parents[1]
 
