@@ -23,69 +23,93 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential git curl ca-certificates xz-utils unzip
+          sudo apt-get install -y --no-install-recommends build-essential git curl ca-certificates xz-utils p7zip-full
 
-      - name: Build third-party open-source Xiangqi engines
+      - name: Build pinned third-party open-source Xiangqi engines
         env:
           BUILD_ROOT: ${{ runner.temp }}/engines
           SRC_ROOT: ${{ runner.temp }}/src
+          NODE_VER: v22.16.0
+          FAIRY_SHA: 433d4115a31ebcf0d9c0e4238b12915b70a0b7c1
+          ELEEYE_SHA: 61c2f8b45c1acf8ec99326746ca0f8ab9bc8305f
+          HCE_SHA: 088b062a4e049583e055c3c13d05124b07a6ef13
+          WUKONG_SHA: 9ef8db735e78ec640a64d50240698087b44c5294
+          ELEPHANTFISH_SHA: c91a9ab86c435ea76f4f8bfb16ca9caf893b6ec0
         run: |
           set -euo pipefail
           mkdir -p "$BUILD_ROOT" "$SRC_ROOT"
 
-          # 1. Pikafish 2026-09-06 (official release binary + NNUE + licenses)
+          clone_pinned() {
+            local url="$1" sha="$2" dst="$3"
+            git init "$dst"
+            git -C "$dst" remote add origin "$url"
+            git -C "$dst" fetch --depth 1 origin "$sha"
+            git -C "$dst" checkout --detach FETCH_HEAD
+          }
+
+          # 1. Pikafish 2026-09-06 (official release 7z: sse41-popcnt runs on all modern x86_64 CPUs)
           mkdir -p "$BUILD_ROOT/pikafish-20260906"
-          curl -fsSL "https://github.com/official-pikafish/Pikafish/releases/download/Pikafish-2026-09-06/Pikafish-2026-09-06.tar" -o "$SRC_ROOT/pikafish.tar"
-          tar -xf "$SRC_ROOT/pikafish.tar" -C "$SRC_ROOT"
-          cp "$SRC_ROOT/Pikafish-2026-09-06/Linux/pikafish-avx2" "$BUILD_ROOT/pikafish-20260906/pikafish"
-          cp "$SRC_ROOT/Pikafish-2026-09-06/pikafish.nnue" "$BUILD_ROOT/pikafish-20260906/pikafish.nnue"
-          cp "$SRC_ROOT/Pikafish-2026-09-06/Copying.txt" "$BUILD_ROOT/pikafish-20260906/Copying.txt"
-          cp "$SRC_ROOT/Pikafish-2026-09-06/NNUE-License.md" "$BUILD_ROOT/pikafish-20260906/NNUE-License.md"
+          curl -fsSL "https://github.com/official-pikafish/Pikafish/releases/download/Pikafish-2026-09-06/Pikafish.2026-09-06.7z" -o "$SRC_ROOT/pikafish.7z"
+          7z x "$SRC_ROOT/pikafish.7z" -o"$SRC_ROOT/pikafish" >/dev/null
+          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/Linux/pikafish-sse41-popcnt" "$BUILD_ROOT/pikafish-20260906/pikafish"
+          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/pikafish.nnue" "$BUILD_ROOT/pikafish-20260906/pikafish.nnue"
+          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/Copying.txt" "$BUILD_ROOT/pikafish-20260906/Copying.txt"
+          cp "$SRC_ROOT/pikafish/Pikafish-2026-09-06/NNUE-License.md" "$BUILD_ROOT/pikafish-20260906/NNUE-License.md"
           chmod +x "$BUILD_ROOT/pikafish-20260906/pikafish"
 
-          # 2. Fairy-Stockfish 14.0.1 XQ + Xiangqi NNUE
+          # 2. Fairy-Stockfish 14.0.1 XQ + official Xiangqi NNUE
           mkdir -p "$BUILD_ROOT/fairy-stockfish-14.0.1"
-          git clone --depth 1 --branch fairy_sf_14_0_1_xq https://github.com/fairy-stockfish/Fairy-Stockfish.git "$SRC_ROOT/fairy"
+          clone_pinned "https://github.com/fairy-stockfish/Fairy-Stockfish.git" "$FAIRY_SHA" "$SRC_ROOT/fairy"
           make -C "$SRC_ROOT/fairy/src" -j"$(nproc)" build ARCH=x86-64-modern largeboards=yes all=no xiangqi=yes
           cp "$SRC_ROOT/fairy/src/stockfish" "$BUILD_ROOT/fairy-stockfish-14.0.1/fairy-stockfish"
-          curl -fsSL "https://github.com/fairy-stockfish/nnue-nets/releases/download/xiangqi-83f16c17fe26/xiangqi-83f16c17fe26.nnue" -o "$BUILD_ROOT/fairy-stockfish-14.0.1/xiangqi-83f16c17fe26.nnue"
+          curl -fsSL "https://github.com/fairy-stockfish/Fairy-Stockfish/releases/download/fairy_sf_14_0_1_xq/xiangqi-83f16c17fe26.nnue" -o "$BUILD_ROOT/fairy-stockfish-14.0.1/xiangqi-83f16c17fe26.nnue"
           chmod +x "$BUILD_ROOT/fairy-stockfish-14.0.1/fairy-stockfish"
 
-          # 3. ElephantEye 3.31
+          # 3. ElephantEye 3.31 (matches upstream eleeye/makefile.sh: only base/pipe.cpp, not Windows wsockbas.cpp)
           mkdir -p "$BUILD_ROOT/eleeye-3.31"
-          git clone --depth 1 https://github.com/xqbase/eleeye.git "$SRC_ROOT/eleeye"
-          g++ -O3 -DNDEBUG "$SRC_ROOT/eleeye/ELEEYE/"*.cpp "$SRC_ROOT/eleeye/BASE/"*.cpp -lpthread -o "$BUILD_ROOT/eleeye-3.31/eleeye"
+          clone_pinned "https://github.com/xqbase/eleeye.git" "$ELEEYE_SHA" "$SRC_ROOT/eleeye"
+          g++ -O3 -DNDEBUG "$SRC_ROOT/eleeye/eleeye/"*.cpp "$SRC_ROOT/eleeye/base/pipe.cpp" -lpthread -o "$BUILD_ROOT/eleeye-3.31/eleeye"
 
-          # 4. Pikafish-HCE
+          # 4. Pikafish-HCE (pinned commit; SOURCE_DATE_EPOCH stabilizes build metadata)
           mkdir -p "$BUILD_ROOT/pikafish-hce"
-          git clone --depth 1 https://github.com/skystarspython/Pikafish-HCE.git "$SRC_ROOT/pikafish-hce"
-          make -C "$SRC_ROOT/pikafish-hce/src" -j"$(nproc)" build ARCH=x86-64-modern
+          clone_pinned "https://github.com/skystarspython/Pikafish-HCE.git" "$HCE_SHA" "$SRC_ROOT/pikafish-hce"
+          SOURCE_DATE_EPOCH=0 make -C "$SRC_ROOT/pikafish-hce/src" -j"$(nproc)" build ARCH=x86-64-modern
           cp "$SRC_ROOT/pikafish-hce/src/pikafish" "$BUILD_ROOT/pikafish-hce/pikafish-hce"
 
-          # 5. Wukong Xiangqi 1.0 + Node.js runtime
+          # 5. Wukong Xiangqi 1.0 + pinned official Node.js LTS binary
           mkdir -p "$BUILD_ROOT/wukong-1.0"
-          git clone --depth 1 https://github.com/maksimKorzh/wukong-xiangqi.git "$SRC_ROOT/wukong"
+          clone_pinned "https://github.com/maksimKorzh/wukong-xiangqi.git" "$WUKONG_SHA" "$SRC_ROOT/wukong"
           cp "$SRC_ROOT/wukong/src/engine/wukong.js" "$BUILD_ROOT/wukong-1.0/wukong.js"
           cp "$SRC_ROOT/wukong/src/engine/uci.js" "$BUILD_ROOT/wukong-1.0/uci.js"
           cp "$SRC_ROOT/wukong/LICENSE" "$BUILD_ROOT/wukong-1.0/LICENSE"
-          cp "$(which node)" "$BUILD_ROOT/wukong-1.0/node"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" -o "$SRC_ROOT/node.tar.xz"
+          tar -xJf "$SRC_ROOT/node.tar.xz" -C "$SRC_ROOT" "node-${NODE_VER}-linux-x64/bin/node"
+          cp "$SRC_ROOT/node-${NODE_VER}-linux-x64/bin/node" "$BUILD_ROOT/wukong-1.0/node"
+          chmod +x "$BUILD_ROOT/wukong-1.0/node"
 
           # 6. Elephantfish (pure Python)
           mkdir -p "$BUILD_ROOT/elephantfish"
-          git clone --depth 1 https://github.com/bupticybee/elephantfish.git "$SRC_ROOT/elephantfish"
+          clone_pinned "https://github.com/bupticybee/elephantfish.git" "$ELEPHANTFISH_SHA" "$SRC_ROOT/elephantfish"
           cp "$SRC_ROOT/elephantfish/elephantfish.py" "$BUILD_ROOT/elephantfish/elephantfish.py"
           cp "$SRC_ROOT/elephantfish/LICENSE.md" "$BUILD_ROOT/elephantfish/LICENSE.md"
           cp scripts/elephantfish_uci.py "$BUILD_ROOT/elephantfish/elephantfish_uci.py"
 
       - name: Pack deterministic archives and verify
+        env:
+          PACK_SET: ${{ inputs.pack_set }}
         run: |
+          set -euo pipefail
+          [[ "$PACK_SET" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]
           python3 scripts/build_xiangqi_engine_packs.py pack \
             --src-root "${{ runner.temp }}/engines" \
             --out-dir "${{ runner.temp }}/dist" \
+            --manifest "${{ runner.temp }}/dist/xiangqi_engine_packs.json" \
             --platform linux-x86_64 \
-            --pack-set "${{ inputs.pack_set }}"
+            --pack-set "$PACK_SET"
           python3 scripts/build_xiangqi_engine_packs.py verify \
-            --dist-dir "${{ runner.temp }}/dist"
+            --dist-dir "${{ runner.temp }}/dist" \
+            --manifest "${{ runner.temp }}/dist/xiangqi_engine_packs.json" \
+            --platform linux-x86_64
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

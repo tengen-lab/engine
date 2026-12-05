@@ -1,11 +1,12 @@
 """Content-addressed download, verification, and caching for third-party ladder engine packs."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
+import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import tarfile
@@ -17,11 +18,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 DEFAULT_CACHE_ENV = "TENGEN_ENGINES_CACHE"
 DEFAULT_MIRRORS_ENV = "TENGEN_ENGINE_PACK_MIRRORS"
 MAX_EXTRACTED_BYTES = 512 * 1024 * 1024  # 512 MiB safety ceiling per pack
 MAX_ARCHIVE_MEMBERS = 4096
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,7 @@ class EnginePackArtifact:
     executables: tuple[str, ...] = ()
     license: str = ""
     source: str = ""
+    requires_system_node: bool = False
 
 
 def default_engines_cache_dir() -> Path:
@@ -58,6 +66,12 @@ def host_platform() -> str:
     return f"{system}-{arch_map.get(machine, machine)}"
 
 
+def _validate_token(label: str, value: str) -> str:
+    if not _SAFE_TOKEN_RE.fullmatch(value) or value in (".", "..") or ".." in value:
+        raise ValueError(f"Unsafe {label} in engine pack manifest: {value!r}")
+    return value
+
+
 def load_pack_manifest(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("packs"), list):
@@ -74,9 +88,9 @@ def select_pack_artifact(
 ) -> EnginePackArtifact | None:
     """Pick the best matching artifact for `engine_id` on `target_platform`.
 
-    Prefers an exact platform build, falling back to `any`. When a script engine ships both
-    a lightweight `any` pack (relying on system `node`) and a self-contained platform pack,
-    prefer `any` if system `node` is available so we avoid downloading a bundled runtime.
+    Prefers a lightweight `any` pack that uses system `node` when `node` is installed;
+    otherwise requires an exact platform pack (or a self-contained `any` pack that does
+    not need system `node`). Returns `None` if no runnable pack exists for this host.
     """
     plat = target_platform or host_platform()
     if has_system_node is None:
@@ -88,26 +102,34 @@ def select_pack_artifact(
 
     exact = next((p for p in matches if p.get("platform") == plat), None)
     generic = next((p for p in matches if p.get("platform") == "any"), None)
+    generic_needs_node = bool(generic and generic.get("requires_system_node"))
 
-    chosen = exact
-    if generic is not None and generic.get("prefers_system_node") and has_system_node:
+    chosen = None
+    if generic is not None and generic_needs_node and has_system_node:
         chosen = generic
-    elif chosen is None:
+    elif exact is not None:
+        chosen = exact
+    elif generic is not None and (not generic_needs_node or has_system_node):
         chosen = generic
 
     if chosen is None:
         return None
 
+    size_bytes = int(chosen["size_bytes"])
+    if size_bytes <= 0:
+        raise ValueError(f"Invalid size_bytes for {engine_id}: {size_bytes}")
+
     return EnginePackArtifact(
-        engine_id=str(chosen["engine_id"]),
-        platform=str(chosen["platform"]),
-        filename=str(chosen["filename"]),
+        engine_id=_validate_token("engine_id", str(chosen["engine_id"])),
+        platform=_validate_token("platform", str(chosen["platform"])),
+        filename=_validate_token("filename", str(chosen["filename"])),
         sha256=str(chosen["sha256"]).lower(),
-        size_bytes=int(chosen["size_bytes"]),
+        size_bytes=size_bytes,
         required_files=tuple(str(x) for x in chosen.get("required_files", ())),
         executables=tuple(str(x) for x in chosen.get("executables", ())),
         license=str(chosen.get("license", "")),
         source=str(chosen.get("source", "")),
+        requires_system_node=bool(chosen.get("requires_system_node", False)),
     )
 
 
@@ -150,7 +172,6 @@ def _safe_extract_targz(archive_path: Path, dest_dir: Path) -> None:
             members_seen += 1
             if members_seen > MAX_ARCHIVE_MEMBERS:
                 raise ValueError(f"Archive {archive_path.name} exceeds max member count ({MAX_ARCHIVE_MEMBERS})")
-            # Normalize leading "./" commonly emitted by tar tools, then strictly validate.
             raw_name = member.name
             while raw_name.startswith("./"):
                 raw_name = raw_name[2:]
@@ -174,18 +195,23 @@ def _safe_extract_targz(archive_path: Path, dest_dir: Path) -> None:
 
             if member.size < 0:
                 raise ValueError(f"Negative file size for {member.name!r}")
-            total_bytes += member.size
-            if total_bytes > MAX_EXTRACTED_BYTES:
-                raise ValueError(f"Archive {archive_path.name} exceeds extracted size limit ({MAX_EXTRACTED_BYTES} bytes)")
-
             target.parent.mkdir(parents=True, exist_ok=True)
             src = tar.extractfile(member)
             if src is None:
                 raise ValueError(f"Failed to read archive member {member.name!r}")
+            # Measure actual bytes copied rather than trusting tar header size alone.
             with src, target.open("wb") as out:
-                shutil.copyfileobj(src, out, length=DOWNLOAD_CHUNK_BYTES)
+                while True:
+                    chunk = src.read(DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_EXTRACTED_BYTES:
+                        raise ValueError(
+                            f"Archive {archive_path.name} exceeds extracted size limit ({MAX_EXTRACTED_BYTES} bytes)"
+                        )
+                    out.write(chunk)
             mode = stat.S_IMODE(member.mode)
-            # Keep user rw(x), group/other r(x) without setuid/setgid/world-write bits.
             safe_mode = (mode & 0o755) | 0o600
             os.chmod(target, safe_mode)
 
@@ -193,6 +219,8 @@ def _safe_extract_targz(archive_path: Path, dest_dir: Path) -> None:
 def _download_verified(urls: list[str], dest_file: Path, expected_sha256: str, expected_size: int, *, timeout: float) -> None:
     if not expected_sha256 or len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256):
         raise ValueError(f"Invalid expected sha256 digest: {expected_sha256!r}")
+    if expected_size <= 0:
+        raise ValueError(f"Invalid expected size: {expected_size}")
     errors: list[str] = []
     for url in urls:
         tmp = dest_file.with_name(f".{dest_file.name}.{os.getpid()}.part")
@@ -206,18 +234,18 @@ def _download_verified(urls: list[str], dest_file: Path, expected_sha256: str, e
                     if not chunk:
                         break
                     written += len(chunk)
-                    if expected_size > 0 and written > expected_size:
+                    if written > expected_size:
                         raise ValueError(f"size overflow ({written} > {expected_size})")
                     hasher.update(chunk)
                     out.write(chunk)
-            if expected_size > 0 and written != expected_size:
+            if written != expected_size:
                 raise ValueError(f"size mismatch ({written} != {expected_size})")
             digest = hasher.hexdigest()
             if digest != expected_sha256:
                 raise ValueError(f"sha256 mismatch ({digest} != {expected_sha256})")
             os.replace(tmp, dest_file)
             return
-        except (OSError, urllib.error.URLError, ValueError) as err:
+        except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as err:
             errors.append(f"{url}: {err}")
             try:
                 tmp.unlink(missing_ok=True)
@@ -230,11 +258,13 @@ def _download_verified(urls: list[str], dest_file: Path, expected_sha256: str, e
 def _pack_lock(lock_path: Path) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_mirrors(manifest: dict, mirrors: list[str] | None = None) -> list[str]:
@@ -255,6 +285,9 @@ def ensure_engine_pack(
     allow_download: bool = True,
 ) -> Path:
     """Return the verified local directory for `artifact`, downloading and unpacking if needed."""
+    _validate_token("engine_id", artifact.engine_id)
+    _validate_token("platform", artifact.platform)
+    _validate_token("filename", artifact.filename)
     root = (cache_dir or default_engines_cache_dir()).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     install_dir = root / f"{artifact.engine_id}-{artifact.platform}-{artifact.sha256[:12]}"
@@ -301,25 +334,6 @@ def ensure_engine_pack(
             shutil.rmtree(stage_root, ignore_errors=True)
 
 
-def _local_engine_ready(home: Path, engine_entry: dict) -> bool:
-    if not home.is_dir():
-        return False
-    for part in engine_entry.get("command", []):
-        if part == "{node}":
-            local_node = home / "node"
-            if not (local_node.is_file() and os.access(local_node, os.X_OK)) and shutil.which("node") is None:
-                return False
-        elif "{dir}" in part:
-            candidate = Path(part.replace("{dir}", str(home)))
-            if not candidate.is_file():
-                return False
-    for value in engine_entry.get("options", {}).values():
-        if isinstance(value, str) and "{dir}" in value:
-            if not Path(value.replace("{dir}", str(home))).is_file():
-                return False
-    return True
-
-
 def resolve_engine_homes(
     catalog_path: Path,
     *,
@@ -330,42 +344,58 @@ def resolve_engine_homes(
     mirrors: list[str] | None = None,
     allow_download: bool = True,
     target_platform: str | None = None,
+    has_system_node: bool | None = None,
     timeout: float = 300.0,
 ) -> tuple[dict[str, Path], list[str]]:
     """Resolve home directories for each engine in `catalog_path`.
 
-    Uses `root/<dir>` when provided and complete; otherwise fetches content-addressed packs from
-    `manifest_path` into `cache_dir`. Returns `(homes_by_engine_id, skipped_engine_ids)`.
+    When `root` is explicitly provided, uses `root/<dir>` directly without triggering any network
+    downloads (full backward compatibility). Otherwise fetches content-addressed packs from
+    `manifest_path` into `cache_dir`. Engines unavailable on the host (or uncached when
+    `allow_download=False`) are returned in `skipped_engine_ids`.
     """
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    if root is not None:
+        resolved_root = root.expanduser().resolve()
+        homes = {
+            str(e["id"]): resolved_root / e["dir"]
+            for e in catalog["engines"]
+            if engine_ids is None or str(e["id"]) in engine_ids
+        }
+        return homes, []
+
     manifest = load_pack_manifest(manifest_path) if manifest_path and manifest_path.is_file() else None
     resolved_mirrors = resolve_mirrors(manifest, mirrors) if manifest else []
 
-    homes: dict[str, Path] = {}
+    homes = {}
     skipped: list[str] = []
     for engine in catalog["engines"]:
         eid = str(engine["id"])
         if engine_ids is not None and eid not in engine_ids:
             continue
-        if root is not None:
-            local_home = root.expanduser().resolve() / engine["dir"]
-            if _local_engine_ready(local_home, engine):
-                homes[eid] = local_home
-                continue
-        if manifest is not None:
-            artifact = select_pack_artifact(manifest, eid, target_platform=target_platform)
-            if artifact is not None and artifact.sha256:
-                homes[eid] = ensure_engine_pack(
-                    artifact,
-                    mirrors=resolved_mirrors,
-                    cache_dir=cache_dir,
-                    timeout=timeout,
-                    allow_download=allow_download,
-                )
-                continue
-        if root is not None:
-            # Explicit --root without a matching pack falls back to the caller's path (legacy behavior).
-            homes[eid] = root.expanduser().resolve() / engine["dir"]
-        else:
+        if manifest is None:
             skipped.append(eid)
+            continue
+        artifact = select_pack_artifact(
+            manifest,
+            eid,
+            target_platform=target_platform,
+            has_system_node=has_system_node,
+        )
+        if artifact is None or not artifact.sha256:
+            skipped.append(eid)
+            continue
+        try:
+            homes[eid] = ensure_engine_pack(
+                artifact,
+                mirrors=resolved_mirrors,
+                cache_dir=cache_dir,
+                timeout=timeout,
+                allow_download=allow_download,
+            )
+        except FileNotFoundError:
+            if not allow_download:
+                skipped.append(eid)
+                continue
+            raise
     return homes, skipped

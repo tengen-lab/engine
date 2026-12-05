@@ -143,22 +143,22 @@ class EnginePacksTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _safe_extract_targz(tar_path, out)
 
-    def test_select_pack_prefers_system_node_for_wukong_when_available(self):
+    def test_select_pack_respects_requires_system_node(self):
         manifest = {
             "packs": [
                 {
                     "engine_id": "wukong-1.0",
                     "platform": "any",
-                    "filename": "wukong-1.0-any.tar.gz",
+                    "filename": "wukong-1.0-any-aaaaaaaaaaaa.tar.gz",
                     "sha256": "a" * 64,
                     "size_bytes": 100,
                     "required_files": ["wukong.js", "uci.js"],
-                    "prefers_system_node": True,
+                    "requires_system_node": True,
                 },
                 {
                     "engine_id": "wukong-1.0",
                     "platform": "linux-x86_64",
-                    "filename": "wukong-1.0-linux-x86_64.tar.gz",
+                    "filename": "wukong-1.0-linux-x86_64-bbbbbbbbbbbb.tar.gz",
                     "sha256": "b" * 64,
                     "size_bytes": 200,
                     "required_files": ["node", "wukong.js", "uci.js"],
@@ -168,11 +168,47 @@ class EnginePacksTests(unittest.TestCase):
         }
         with_sys = select_pack_artifact(manifest, "wukong-1.0", target_platform="linux-x86_64", has_system_node=True)
         without_sys = select_pack_artifact(manifest, "wukong-1.0", target_platform="linux-x86_64", has_system_node=False)
-        self.assertIsNotNone(with_sys)
-        self.assertIsNotNone(without_sys)
-        assert with_sys and without_sys
+        arm_no_node = select_pack_artifact(manifest, "wukong-1.0", target_platform="linux-arm64", has_system_node=False)
+        arm_with_node = select_pack_artifact(manifest, "wukong-1.0", target_platform="linux-arm64", has_system_node=True)
+        assert with_sys and without_sys and arm_with_node
         self.assertEqual(with_sys.platform, "any")
         self.assertEqual(without_sys.platform, "linux-x86_64")
+        self.assertIsNone(arm_no_node)
+        self.assertEqual(arm_with_node.platform, "any")
+
+    def test_explicit_root_never_downloads_and_no_download_skips_uncached(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            catalog_path = root / "catalog.json"
+            catalog_path.write_text(json.dumps({
+                "game": "xiangqi",
+                "engines": [{
+                    "id": "demo", "name": "Demo", "version": "1", "author": "A",
+                    "source": "https://example.com", "license": "MIT", "dir": "demo",
+                    "command": ["{dir}/demo"], "limits": ["nodes 10"], "method": "HCE",
+                }],
+            }))
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps({
+                "schema_version": 1, "game": "xiangqi", "pack_set": "xiangqi-v1",
+                "mirrors": ["http://127.0.0.1:1"],
+                "packs": [{
+                    "engine_id": "demo", "version": "1", "platform": "any",
+                    "filename": "demo-any-111111111111.tar.gz", "sha256": "1" * 64,
+                    "size_bytes": 100, "required_files": ["demo"], "executables": ["demo"],
+                }],
+            }))
+            # Explicit --root returns local path directly even if incomplete, never touching network.
+            homes, skipped = resolve_engine_homes(catalog_path, root=root / "local_engines", manifest_path=manifest_path)
+            self.assertEqual(skipped, [])
+            self.assertEqual(homes["demo"], (root / "local_engines" / "demo").resolve())
+
+            # allow_download=False skips uncached packs cleanly instead of raising.
+            homes2, skipped2 = resolve_engine_homes(
+                catalog_path, manifest_path=manifest_path, cache_dir=root / "empty_cache", allow_download=False
+            )
+            self.assertEqual(homes2, {})
+            self.assertEqual(skipped2, ["demo"])
 
     def test_resolve_engine_homes_and_load_engines_with_node_placeholder(self):
         with tempfile.TemporaryDirectory() as td:

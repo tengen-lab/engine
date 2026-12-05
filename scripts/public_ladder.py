@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shutil
 import sys
 import time
@@ -141,11 +142,13 @@ def limit_tag(limit: str) -> str:
     return f"{kind[0]}{amount}"
 
 
-def _resolve_node_bin(home: Path) -> str:
+def _resolve_node_bin(home: Path, *, allow_system_node: bool) -> str:
     local_node = home / "node"
     if local_node.is_file() and os.access(local_node, os.X_OK):
         return str(local_node)
-    return shutil.which("node") or str(local_node)
+    if allow_system_node:
+        return shutil.which("node") or str(local_node)
+    return str(local_node)
 
 
 def load_engines(
@@ -157,6 +160,7 @@ def load_engines(
     """Read the engine list. Each search limit of an engine is a separate player."""
     if homes is None and root is None:
         raise ValueError("Either root or homes must be provided")
+    allow_system_node = homes is not None
     specs, players = {}, []
     for engine in json.loads(path.read_text())["engines"]:
         if homes is not None:
@@ -166,7 +170,7 @@ def load_engines(
         else:
             assert root is not None
             home = root.resolve() / engine["dir"]
-        node_bin = _resolve_node_bin(home)
+        node_bin = _resolve_node_bin(home, allow_system_node=allow_system_node)
         command = [
             part.replace("{dir}", str(home)).replace("{python}", sys.executable).replace("{node}", node_bin)
             for part in engine["command"]
@@ -348,10 +352,12 @@ def show(ids, records) -> None:
 
 
 def cpu_name() -> str:
-    for line in Path("/proc/cpuinfo").read_text().splitlines():
-        if line.startswith("model name"):
-            return " ".join(line.split(":", 1)[1].replace("(R)", "").replace("(TM)", "").split("@")[0].replace("CPU", "").split())
-    return "unknown"
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text().splitlines():
+            if line.startswith("model name"):
+                return " ".join(line.split(":", 1)[1].replace("(R)", "").replace("(TM)", "").split("@")[0].replace("CPU", "").split())
+    return platform.processor() or platform.machine() or "unknown"
 
 
 def main() -> None:
@@ -377,29 +383,37 @@ def main() -> None:
     parser.add_argument("--show", action="store_true", help="print the current ratings and exit")
     args = parser.parse_args()
 
-    engine_filter = (
-        {s.strip() for s in args.only_engines.split(",") if s.strip()}
-        if args.only_engines
-        else None
-    )
-    homes, skipped_engines = resolve_engine_homes(
-        args.engines,
-        root=args.root,
-        manifest_path=args.engine_packs_manifest,
-        cache_dir=args.engines_cache or default_engines_cache_dir(),
-        engine_ids=engine_filter,
-        mirrors=args.engine_mirror or None,
-        allow_download=not args.no_download_engines,
-    )
-    if skipped_engines:
-        print(f"Skipping engines unavailable on this platform: {', '.join(skipped_engines)}", flush=True)
-    specs, engine_players = load_engines(args.engines, homes=homes)
     args.out.mkdir(parents=True, exist_ok=True)
     log, entries = args.out / "games.jsonl", args.out / "checkpoints.json"
     records = read_records(log)
     checkpoints = json.loads(entries.read_text()) if entries.exists() else []
     if args.show:
-        return show(sorted(p["id"] for p in engine_players + checkpoint_players(checkpoints)), records)
+        # --show 只读取本地记录，绝不触发引擎下载，并纳入历史记录中出现过的所有选手 ID。
+        _, all_engine_players = load_engines(args.engines, args.root or Path("."))
+        all_ids = {p["id"] for p in all_engine_players + checkpoint_players(checkpoints)}
+        all_ids.update(r[side] for r in records for side in ("red", "black"))
+        return show(sorted(all_ids), records)
+
+    engine_filter = (
+        {s.strip() for s in args.only_engines.split(",") if s.strip()}
+        if args.only_engines
+        else None
+    )
+    if args.root is not None:
+        homes, skipped_engines = resolve_engine_homes(args.engines, root=args.root, engine_ids=engine_filter)
+        specs, engine_players = load_engines(args.engines, homes=homes) if engine_filter is not None else load_engines(args.engines, args.root)
+    else:
+        homes, skipped_engines = resolve_engine_homes(
+            args.engines,
+            manifest_path=args.engine_packs_manifest,
+            cache_dir=args.engines_cache or default_engines_cache_dir(),
+            engine_ids=engine_filter,
+            mirrors=args.engine_mirror or None,
+            allow_download=not args.no_download_engines,
+        )
+        if skipped_engines:
+            print(f"Skipping engines unavailable on this platform: {', '.join(skipped_engines)}", flush=True)
+        specs, engine_players = load_engines(args.engines, homes=homes)
 
     hub = Hub(args.worker_config) if args.worker_config else None
     _, openings = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")

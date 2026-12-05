@@ -11,7 +11,7 @@
       "engine_id": "eleeye-3.31",
       "version": "3.31",
       "platform": "linux-x86_64",
-      "filename": "eleeye-3.31-linux-x86_64.tar.gz",
+      "filename": "eleeye-3.31-linux-x86_64-26da88af961a.tar.gz",
       "sha256": "26da88af961abc7e17c6f696ad5bc20cc9cec43ebb97fe935f1afeb2b1cee446",
       "size_bytes": 45699,
       "required_files": [
@@ -28,7 +28,7 @@
       "engine_id": "elephantfish",
       "version": "2025-01-27",
       "platform": "any",
-      "filename": "elephantfish-any.tar.gz",
+      "filename": "elephantfish-any-5555b7866941.tar.gz",
       "sha256": "5555b78669416c2c483d0dffded6d41c63ff024a6cc34b4637e36292738fad00",
       "size_bytes": 18621,
       "required_files": [
@@ -44,7 +44,7 @@
       "engine_id": "fairy-stockfish-14.0.1",
       "version": "14.0.1 XQ",
       "platform": "linux-x86_64",
-      "filename": "fairy-stockfish-14.0.1-linux-x86_64.tar.gz",
+      "filename": "fairy-stockfish-14.0.1-linux-x86_64-5e37cdb8bfa5.tar.gz",
       "sha256": "5e37cdb8bfa5d8e9fe949025953ab40a99acc4d78fd7d9a6b7f0cbe79aded00f",
       "size_bytes": 12260625,
       "required_files": [
@@ -62,7 +62,7 @@
       "engine_id": "pikafish-20260906",
       "version": "2026-09-06",
       "platform": "linux-x86_64",
-      "filename": "pikafish-20260906-linux-x86_64.tar.gz",
+      "filename": "pikafish-20260906-linux-x86_64-604a1137713e.tar.gz",
       "sha256": "604a1137713e5574d58395b6c8c7dfd1fa3895e60d9995ef2f971a1725522ba6",
       "size_bytes": 53203962,
       "required_files": [
@@ -80,7 +80,7 @@
       "engine_id": "pikafish-hce",
       "version": "2024-11-03",
       "platform": "linux-x86_64",
-      "filename": "pikafish-hce-linux-x86_64.tar.gz",
+      "filename": "pikafish-hce-linux-x86_64-b35c34925b8d.tar.gz",
       "sha256": "b35c34925b8d9d51c10e2a7e5d13f2ec6fc721a21dc8329dfa8987e24db99292",
       "size_bytes": 148948,
       "required_files": [
@@ -97,7 +97,7 @@
       "engine_id": "wukong-1.0",
       "version": "2021-03-27",
       "platform": "any",
-      "filename": "wukong-1.0-any.tar.gz",
+      "filename": "wukong-1.0-any-fdbeaeae4eb8.tar.gz",
       "sha256": "fdbeaeae4eb8db0356ba053075547912fced2b1e60831bc8c1fa19356dfe17a8",
       "size_bytes": 13883,
       "required_files": [
@@ -108,13 +108,13 @@
       "executables": [],
       "license": "MIT",
       "source": "https://github.com/maksimKorzh/wukong-xiangqi",
-      "prefers_system_node": true
+      "requires_system_node": true
     },
     {
       "engine_id": "wukong-1.0",
       "version": "2021-03-27",
       "platform": "linux-x86_64",
-      "filename": "wukong-1.0-linux-x86_64.tar.gz",
+      "filename": "wukong-1.0-linux-x86_64-c3f843f7952e.tar.gz",
       "sha256": "c3f843f7952e1dd856c6f8579d72b154e684424171d6fed89dbdaef27a3b89db",
       "size_bytes": 41210734,
       "required_files": [

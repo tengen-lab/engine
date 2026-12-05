@@ -1,16 +1,7 @@
 """Build deterministic, verified `.tar.gz` engine packs and update `data/xiangqi_engine_packs.json`.
 
-Usage:
-  python3 scripts/build_xiangqi_engine_packs.py pack \\
-    --src-root /path/to/engines \\
-    --out-dir /tmp/engine-packs \\
-    --catalog data/public_ladder_xiangqi.json \\
-    --manifest data/xiangqi_engine_packs.json \\
-    --platform linux-x86_64
-
-  python3 scripts/build_xiangqi_engine_packs.py verify \\
-    --dist-dir /tmp/engine-packs \\
-    --manifest data/xiangqi_engine_packs.json
+Archive filenames embed the first 12 hex chars of their SHA-256 so every published object is
+genuinely content-addressed and safe under 1-year immutable CDN caching.
 """
 from __future__ import annotations
 
@@ -27,10 +18,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_PACK_SET = "xiangqi-v1"
-DEFAULT_MIRRORS = [
-    f"https://tengen.atoma.one/releases/engines/{DEFAULT_PACK_SET}",
-    f"https://github.com/tengen-lab/engine/releases/download/engines-{DEFAULT_PACK_SET}",
-]
+
+
+def default_mirrors_for(pack_set: str) -> list[str]:
+    return [
+        f"https://tengen.atoma.one/releases/engines/{pack_set}",
+        f"https://github.com/tengen-lab/engine/releases/download/engines-{pack_set}",
+    ]
 
 
 @dataclass(frozen=True)
@@ -41,7 +35,7 @@ class PackRecipe:
     include_files: tuple[str, ...]
     required_files: tuple[str, ...]
     executables: tuple[str, ...] = ()
-    prefers_system_node: bool = False
+    requires_system_node: bool = False
     license_notice: str = ""
 
 
@@ -97,14 +91,14 @@ def recipes_for_platform(target_platform: str) -> list[PackRecipe]:
                 "Full license text: https://www.gnu.org/licenses/gpl-3.0.txt\n"
             ),
         ),
-        # Pure-JS Wukong pack for hosts that already have `node` installed (~20 KB).
+        # Pure-JS Wukong pack for hosts that already have `node` installed (~14 KB).
         PackRecipe(
             engine_id="wukong-1.0",
             platform="any",
             src_dir="wukong-1.0",
             include_files=("wukong.js", "uci.js", "LICENSE"),
             required_files=("wukong.js", "uci.js", "LICENSE"),
-            prefers_system_node=True,
+            requires_system_node=True,
         ),
         # Self-contained Wukong pack with bundled `node` for headless Linux hosts without system Node.js.
         PackRecipe(
@@ -184,9 +178,11 @@ def cmd_pack(args: argparse.Namespace) -> None:
         if recipe.license_notice and "LICENSE.txt" not in payload:
             payload["LICENSE.txt"] = (recipe.license_notice.encode("utf-8"), 0o644)
 
-        filename = f"{recipe.engine_id}-{recipe.platform}.tar.gz"
+        staging = args.out_dir / f".{recipe.engine_id}-{recipe.platform}.tmp.tar.gz"
+        digest, size_bytes = write_deterministic_targz(staging, payload)
+        filename = f"{recipe.engine_id}-{recipe.platform}-{digest[:12]}.tar.gz"
         out_path = args.out_dir / filename
-        digest, size_bytes = write_deterministic_targz(out_path, payload)
+        os.replace(staging, out_path)
         built_sums.append((digest, filename))
         meta = meta_by_id[recipe.engine_id]
         entry = {
@@ -201,17 +197,17 @@ def cmd_pack(args: argparse.Namespace) -> None:
             "license": meta["license"],
             "source": meta["source"],
         }
-        if recipe.prefers_system_node:
-            entry["prefers_system_node"] = True
+        if recipe.requires_system_node:
+            entry["requires_system_node"] = True
         existing_packs[(recipe.engine_id, recipe.platform)] = entry
-        print(f"packed {filename:48s}  {size_bytes / (1024 * 1024):6.2f} MiB  sha256={digest[:16]}...", flush=True)
+        print(f"packed {filename:60s}  {size_bytes / (1024 * 1024):6.2f} MiB", flush=True)
 
     packs_sorted = sorted(existing_packs.values(), key=lambda e: (e["engine_id"], e["platform"]))
     manifest = {
         "schema_version": 1,
         "game": catalog["game"],
         "pack_set": args.pack_set,
-        "mirrors": args.mirrors or DEFAULT_MIRRORS,
+        "mirrors": args.mirrors or default_mirrors_for(args.pack_set),
         "packs": packs_sorted,
     }
     manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
@@ -226,10 +222,19 @@ def cmd_pack(args: argparse.Namespace) -> None:
 
 def cmd_verify(args: argparse.Namespace) -> None:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    checked = 0
-    for entry in manifest["packs"]:
+    target_platforms = {args.platform, "any"} if args.platform else None
+    expected = [
+        entry
+        for entry in manifest["packs"]
+        if target_platforms is None or entry["platform"] in target_platforms
+    ]
+    if not expected:
+        raise SystemExit(f"No matching pack entries in {args.manifest}")
+    missing: list[str] = []
+    for entry in expected:
         fp = args.dist_dir / entry["filename"]
         if not fp.is_file():
+            missing.append(entry["filename"])
             continue
         actual_size = fp.stat().st_size
         actual_sha = sha256_file(fp)
@@ -238,10 +243,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
                 f"Mismatch for {entry['filename']}: size={actual_size} (want {entry['size_bytes']}), "
                 f"sha256={actual_sha} (want {entry['sha256']})"
             )
-        checked += 1
-    if checked == 0:
-        raise SystemExit(f"No archives found in {args.dist_dir}")
-    print(f"verified {checked} archives against {args.manifest}", flush=True)
+    if missing:
+        raise SystemExit(f"Missing required archives in {args.dist_dir}: {', '.join(missing)}")
+    print(f"verified all {len(expected)} expected archives against {args.manifest}", flush=True)
 
 
 def main() -> None:
@@ -257,9 +261,10 @@ def main() -> None:
     pk.add_argument("--pack-set", default=DEFAULT_PACK_SET)
     pk.add_argument("--mirror", dest="mirrors", action="append", default=[])
 
-    vf = sub.add_parser("verify", help="Verify archive files against manifest.json")
+    vf = sub.add_parser("verify", help="Verify all expected archive files against manifest.json")
     vf.add_argument("--dist-dir", type=Path, required=True)
     vf.add_argument("--manifest", type=Path, default=REPO / "data" / "xiangqi_engine_packs.json")
+    vf.add_argument("--platform", default=None, help="if set, verify all entries matching <platform> and 'any'")
 
     args = p.parse_args()
     if args.cmd == "pack":
