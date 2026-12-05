@@ -108,20 +108,24 @@ jobs:
           [[ $PLAN == success ]]
           [[ $RUST_NEEDED == true && $RUST == success || $RUST_NEEDED == false && $RUST == skipped ]]
           [[ $PY_NEEDED == true && $PY == success || $PY_NEEDED == false && $PY == skipped ]]
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - if: needs.plan.outputs.keys != '{}'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
           sparse-checkout: scripts/ci_units.py
           sparse-checkout-cone-mode: false
-      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - if: needs.plan.outputs.keys != '{}'
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}
           restore-keys: test-ledger-
-      - env:
+      - if: needs.plan.outputs.keys != '{}'
+        env:
           KEYS: ${{ needs.plan.outputs.keys }}
         run: python3 scripts/ci_units.py record --ledger .ci/ledger.json --keys "$KEYS"
-      - uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - if: needs.plan.outputs.keys != '{}'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}-${{ github.run_attempt }}

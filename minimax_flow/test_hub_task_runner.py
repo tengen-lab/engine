@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 import weakref
+from minimax_flow.script_runner import run_script
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:

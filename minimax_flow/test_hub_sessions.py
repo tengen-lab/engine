@@ -23,6 +23,7 @@ from minimax_flow.pb_bvw import (
     _measure_replay_sample,
 )
 from scripts import run_hub_task as hub
+from minimax_flow.script_runner import run_script
 
 
 class HubSessions(unittest.TestCase):

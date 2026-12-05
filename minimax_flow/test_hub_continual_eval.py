@@ -30,6 +30,7 @@ from minimax_flow.go9 import Go9Game
 from minimax_flow.idea30_kit import compute_file_sha256, paired_stats_full
 from minimax_flow.pb_bvw import CONTINUAL_DEFAULT_ROUNDS, _build_gumbel_model_and_eval
 from minimax_flow.xiangqi import XiangqiGame
+from minimax_flow.script_runner import run_script
 
 CPU = torch.device("cpu")
 SCALE_RUNS = (

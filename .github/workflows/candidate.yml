@@ -4,6 +4,8 @@ name: Release candidate
 # main: two test-key builds of the client and engine (with a warm build cache) and the
 # install, update and rollback acceptance on four systems in parallel. A tag then only
 # builds the official files and checks them against this run (release.yml).
+# On main it also builds the official files for the versions the next tag is likely to
+# use (release/next_versions.py), so a matching tag only verifies and promotes them.
 # The nightly schedule repeats the full pre-tag path from scratch without caches.
 
 on:
@@ -97,6 +99,50 @@ jobs:
           SYSTEM: ${{ matrix.system }}
         run: python3 release/acceptance.py --fixtures "$RUNNER_TEMP/fixtures" --system "$SYSTEM"
 
+  versions:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      next: ${{ steps.next.outputs.next }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: next
+        run: echo "next=$(python3 release/next_versions.py)" >> "$GITHUB_OUTPUT"
+
+  official:
+    needs: versions
+    name: official v${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        version: ${{ fromJSON(needs.versions.outputs.next) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: release-build-${{ runner.os }}-
+      - name: Build the official files ahead of the tag
+        env:
+          TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
+          VERSION: ${{ matrix.version }}
+        run: |
+          bash release/build.sh "$VERSION" "$RUNNER_TEMP/distribution"
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/official.tar" distribution
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: official-${{ matrix.version }}
+          path: ${{ runner.temp }}/official.tar
+          retention-days: 14
+          if-no-files-found: error
+
   release-dry-run:
     # Exercise the tag-time path (official build and checks) without publishing anything.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
@@ -121,6 +167,7 @@ jobs:
           name: candidate-manifests
           path: ${{ runner.temp }}/candidate
       - run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
+      - run: python3 release/check_prebuilt.py "$RUNNER_TEMP/distribution" --tag v0.0.1 --commit "$(git rev-parse HEAD)"
 
   cold:
     # The pre-change release path, uncached: fresh-container tests, clean builds, full acceptance.

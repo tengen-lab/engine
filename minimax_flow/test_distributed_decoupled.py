@@ -37,6 +37,7 @@ from minimax_flow.pb_bvw import (
     collect_gumbel_selfplay_batch,
     train_gumbel_az,
 )
+from minimax_flow.script_runner import run_script
 
 
 def _mini_cfg(*, store_intra: bool = True, n_parallel_sp: int = 4) -> PBBVWConfig:
@@ -459,7 +460,7 @@ class DistributedDecoupledTests(unittest.TestCase):
             "scripts/colab_actor_bridge.py",
         )
         for rel in scripts:
-            proc = subprocess.run([sys.executable, str(REPO / rel), "--help"], capture_output=True, text=True, timeout=30)
+            proc = run_script([sys.executable, str(REPO / rel), "--help"], capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, f"{rel} --help failed: {proc.stderr}")
 
     def test_07_rust_native_go9_actor_learner_roundtrip(self) -> None:
