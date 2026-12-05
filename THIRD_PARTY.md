@@ -8,6 +8,7 @@
 | 象棋开局 | 项目脚本生成和筛选合法开局，筛选时调用 [Pikafish](https://github.com/official-pikafish/Pikafish)。 | 开局文件保存着法和测量值。Pikafish 程序是 GPL-3.0，外置权重须查对应版本的[权重说明](https://github.com/official-pikafish/Networks)。 |
 | 五子棋开局 | 项目脚本使用 [Rapfi](https://github.com/dhbloo/rapfi) 的 opengen 生成着法并按规则、对称性筛选。 | 数据保存项目生成的开局。Rapfi 程序按其 GPL-3.0 授权。 |
 | 9 路围棋开局和外部评测 | 固定种子 2039 生成合法着法。档位表记录外置 [KataGo](https://github.com/lightvector/KataGo) 的权重文件名和指纹。 | KataGo 源码主要采用 MIT，例外与依赖见其 [LICENSE](https://github.com/lightvector/KataGo/blob/master/LICENSE)。权重按各自下载来源授权。 |
+| 公开象棋天梯引擎包 | `data/xiangqi_engine_packs.json` 登记 [Pikafish](https://github.com/official-pikafish/Pikafish)（GPL-3.0）、[Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish)（GPL-3.0）、[象眼 ElephantEye](https://github.com/xqbase/eleeye)（LGPL-2.1）、[Pikafish-HCE](https://github.com/skystarspython/Pikafish-HCE)（GPL-3.0）、[悟空 Wukong](https://github.com/maksimKorzh/wukong-xiangqi)（MIT，Linux 独立包附带 Node.js MIT 运行时）与 [elephantfish](https://github.com/bupticybee/elephantfish)（GPL-3.0）的独立归档与 SHA-256 指纹，运行器按需下载并隔离缓存至 `~/.cache/tengen/engines/`。 | 仓库仅保存构建脚本与校验清单，不提交外部引擎二进制；每个发行归档均随包保留原项目许可证声明，构建脚本见 `.github/workflows/engine-packs.yml`。 |
 
 上述评测引擎、网络权重和规则图像均由部署者单独取得。运行时由 [uv](https://github.com/astral-sh/uv)（MIT 或 Apache-2.0）安装 CPython（PSF）、[NumPy](https://numpy.org/doc/stable/license.html)（BSD-3-Clause 及随包许可）和 [PyTorch](https://github.com/pytorch/pytorch/blob/main/LICENSE)（BSD 风格及随包许可）。CUDA 轮子的 NVIDIA 组件按各组件所附条款使用。依赖安装保留其发行包的授权文件。Rust 依赖的精确版本和校验和在 Cargo.lock，其各自的许可由对应 crate 的包元数据和许可证文件给出。
 

@@ -752,6 +752,22 @@ class PublicLadderTests(unittest.TestCase):
         assert not torch.equal(before, after)
         torch.testing.assert_close(after, dict(model_b.named_parameters())[target_name].to(torch.bfloat16))
 
+    def test_load_engines_supports_explicit_homes_and_node_placeholder(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "wk"
+            home.mkdir()
+            (home / "uci.js").write_text("// uci\n")
+            with mock.patch("shutil.which", return_value="/usr/local/bin/node"):
+                specs, players = load_engines(REPO / "data" / "public_ladder_xiangqi.json", homes={"wukong-1.0": home})
+            assert len(players) == 3
+            assert specs["wukong-1.0@d2"].command == ["/usr/local/bin/node", str(home.resolve() / "uci.js")]
+
+            bundled = home / "node"
+            bundled.write_bytes(b"#!/bin/sh\n")
+            bundled.chmod(0o755)
+            specs2, _ = load_engines(REPO / "data" / "public_ladder_xiangqi.json", homes={"wukong-1.0": home})
+            assert specs2["wukong-1.0@d2"].command[0] == str(bundled.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

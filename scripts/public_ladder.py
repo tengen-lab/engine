@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sys
 import time
 import urllib.error
@@ -27,6 +28,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from minimax_flow.engine_packs import default_engines_cache_dir, resolve_engine_homes
 from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, play_game
 from minimax_flow.xiangqi_recipe import load_xq_eval_openings
@@ -139,12 +141,36 @@ def limit_tag(limit: str) -> str:
     return f"{kind[0]}{amount}"
 
 
-def load_engines(path: Path, root: Path) -> tuple[dict[str, EngineSpec], list[dict]]:
+def _resolve_node_bin(home: Path) -> str:
+    local_node = home / "node"
+    if local_node.is_file() and os.access(local_node, os.X_OK):
+        return str(local_node)
+    return shutil.which("node") or str(local_node)
+
+
+def load_engines(
+    path: Path,
+    root: Path | None = None,
+    *,
+    homes: dict[str, Path] | None = None,
+) -> tuple[dict[str, EngineSpec], list[dict]]:
     """Read the engine list. Each search limit of an engine is a separate player."""
+    if homes is None and root is None:
+        raise ValueError("Either root or homes must be provided")
     specs, players = {}, []
     for engine in json.loads(path.read_text())["engines"]:
-        home = root.resolve() / engine["dir"]
-        command = [part.replace("{dir}", str(home)).replace("{python}", sys.executable) for part in engine["command"]]
+        if homes is not None:
+            if engine["id"] not in homes:
+                continue
+            home = homes[engine["id"]].resolve()
+        else:
+            assert root is not None
+            home = root.resolve() / engine["dir"]
+        node_bin = _resolve_node_bin(home)
+        command = [
+            part.replace("{dir}", str(home)).replace("{python}", sys.executable).replace("{node}", node_bin)
+            for part in engine["command"]
+        ]
         options = {k: v.replace("{dir}", str(home)) for k, v in engine.get("options", {}).items()}
         for limit in engine["limits"]:
             name = f"{engine['id']}@{limit_tag(limit)}"
@@ -331,7 +357,12 @@ def cpu_name() -> str:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--engines", type=Path, default=REPO / "data" / "public_ladder_xiangqi.json")
-    parser.add_argument("--root", type=Path, required=True, help="directory that holds the engine builds")
+    parser.add_argument("--root", type=Path, default=None, help="optional local directory holding engine builds (auto-fetches packs when omitted)")
+    parser.add_argument("--engine-packs-manifest", type=Path, default=REPO / "data" / "xiangqi_engine_packs.json")
+    parser.add_argument("--engines-cache", type=Path, default=None, help="cache directory for downloaded engine packs (default: ~/.cache/tengen/engines)")
+    parser.add_argument("--engine-mirror", action="append", default=[], help="override mirror URL(s) for engine pack downloads")
+    parser.add_argument("--only-engines", type=str, default=None, help="comma-separated engine ids to load (default: all available)")
+    parser.add_argument("--no-download-engines", action="store_true", help="refuse downloading missing engine packs")
     parser.add_argument("--out", type=Path, required=True, help="directory for games, checkpoints and upload progress")
     parser.add_argument("--worker-config", type=Path, help="worker.json of a node that may evaluate; enables Hub sync")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
@@ -346,7 +377,23 @@ def main() -> None:
     parser.add_argument("--show", action="store_true", help="print the current ratings and exit")
     args = parser.parse_args()
 
-    specs, engine_players = load_engines(args.engines, args.root)
+    engine_filter = (
+        {s.strip() for s in args.only_engines.split(",") if s.strip()}
+        if args.only_engines
+        else None
+    )
+    homes, skipped_engines = resolve_engine_homes(
+        args.engines,
+        root=args.root,
+        manifest_path=args.engine_packs_manifest,
+        cache_dir=args.engines_cache or default_engines_cache_dir(),
+        engine_ids=engine_filter,
+        mirrors=args.engine_mirror or None,
+        allow_download=not args.no_download_engines,
+    )
+    if skipped_engines:
+        print(f"Skipping engines unavailable on this platform: {', '.join(skipped_engines)}", flush=True)
+    specs, engine_players = load_engines(args.engines, homes=homes)
     args.out.mkdir(parents=True, exist_ok=True)
     log, entries = args.out / "games.jsonl", args.out / "checkpoints.json"
     records = read_records(log)

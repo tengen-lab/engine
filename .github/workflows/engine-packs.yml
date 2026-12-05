@@ -1,0 +1,95 @@
+name: Build Xiangqi Engine Packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      pack_set:
+        description: "Engine pack release set name (e.g. xiangqi-v1)"
+        required: true
+        default: "xiangqi-v1"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential git curl ca-certificates xz-utils unzip
+
+      - name: Build third-party open-source Xiangqi engines
+        env:
+          BUILD_ROOT: ${{ runner.temp }}/engines
+          SRC_ROOT: ${{ runner.temp }}/src
+        run: |
+          set -euo pipefail
+          mkdir -p "$BUILD_ROOT" "$SRC_ROOT"
+
+          # 1. Pikafish 2026-09-06 (official release binary + NNUE + licenses)
+          mkdir -p "$BUILD_ROOT/pikafish-20260906"
+          curl -fsSL "https://github.com/official-pikafish/Pikafish/releases/download/Pikafish-2026-09-06/Pikafish-2026-09-06.tar" -o "$SRC_ROOT/pikafish.tar"
+          tar -xf "$SRC_ROOT/pikafish.tar" -C "$SRC_ROOT"
+          cp "$SRC_ROOT/Pikafish-2026-09-06/Linux/pikafish-avx2" "$BUILD_ROOT/pikafish-20260906/pikafish"
+          cp "$SRC_ROOT/Pikafish-2026-09-06/pikafish.nnue" "$BUILD_ROOT/pikafish-20260906/pikafish.nnue"
+          cp "$SRC_ROOT/Pikafish-2026-09-06/Copying.txt" "$BUILD_ROOT/pikafish-20260906/Copying.txt"
+          cp "$SRC_ROOT/Pikafish-2026-09-06/NNUE-License.md" "$BUILD_ROOT/pikafish-20260906/NNUE-License.md"
+          chmod +x "$BUILD_ROOT/pikafish-20260906/pikafish"
+
+          # 2. Fairy-Stockfish 14.0.1 XQ + Xiangqi NNUE
+          mkdir -p "$BUILD_ROOT/fairy-stockfish-14.0.1"
+          git clone --depth 1 --branch fairy_sf_14_0_1_xq https://github.com/fairy-stockfish/Fairy-Stockfish.git "$SRC_ROOT/fairy"
+          make -C "$SRC_ROOT/fairy/src" -j"$(nproc)" build ARCH=x86-64-modern largeboards=yes all=no xiangqi=yes
+          cp "$SRC_ROOT/fairy/src/stockfish" "$BUILD_ROOT/fairy-stockfish-14.0.1/fairy-stockfish"
+          curl -fsSL "https://github.com/fairy-stockfish/nnue-nets/releases/download/xiangqi-83f16c17fe26/xiangqi-83f16c17fe26.nnue" -o "$BUILD_ROOT/fairy-stockfish-14.0.1/xiangqi-83f16c17fe26.nnue"
+          chmod +x "$BUILD_ROOT/fairy-stockfish-14.0.1/fairy-stockfish"
+
+          # 3. ElephantEye 3.31
+          mkdir -p "$BUILD_ROOT/eleeye-3.31"
+          git clone --depth 1 https://github.com/xqbase/eleeye.git "$SRC_ROOT/eleeye"
+          g++ -O3 -DNDEBUG "$SRC_ROOT/eleeye/ELEEYE/"*.cpp "$SRC_ROOT/eleeye/BASE/"*.cpp -lpthread -o "$BUILD_ROOT/eleeye-3.31/eleeye"
+
+          # 4. Pikafish-HCE
+          mkdir -p "$BUILD_ROOT/pikafish-hce"
+          git clone --depth 1 https://github.com/skystarspython/Pikafish-HCE.git "$SRC_ROOT/pikafish-hce"
+          make -C "$SRC_ROOT/pikafish-hce/src" -j"$(nproc)" build ARCH=x86-64-modern
+          cp "$SRC_ROOT/pikafish-hce/src/pikafish" "$BUILD_ROOT/pikafish-hce/pikafish-hce"
+
+          # 5. Wukong Xiangqi 1.0 + Node.js runtime
+          mkdir -p "$BUILD_ROOT/wukong-1.0"
+          git clone --depth 1 https://github.com/maksimKorzh/wukong-xiangqi.git "$SRC_ROOT/wukong"
+          cp "$SRC_ROOT/wukong/src/engine/wukong.js" "$BUILD_ROOT/wukong-1.0/wukong.js"
+          cp "$SRC_ROOT/wukong/src/engine/uci.js" "$BUILD_ROOT/wukong-1.0/uci.js"
+          cp "$SRC_ROOT/wukong/LICENSE" "$BUILD_ROOT/wukong-1.0/LICENSE"
+          cp "$(which node)" "$BUILD_ROOT/wukong-1.0/node"
+
+          # 6. Elephantfish (pure Python)
+          mkdir -p "$BUILD_ROOT/elephantfish"
+          git clone --depth 1 https://github.com/bupticybee/elephantfish.git "$SRC_ROOT/elephantfish"
+          cp "$SRC_ROOT/elephantfish/elephantfish.py" "$BUILD_ROOT/elephantfish/elephantfish.py"
+          cp "$SRC_ROOT/elephantfish/LICENSE.md" "$BUILD_ROOT/elephantfish/LICENSE.md"
+          cp scripts/elephantfish_uci.py "$BUILD_ROOT/elephantfish/elephantfish_uci.py"
+
+      - name: Pack deterministic archives and verify
+        run: |
+          python3 scripts/build_xiangqi_engine_packs.py pack \
+            --src-root "${{ runner.temp }}/engines" \
+            --out-dir "${{ runner.temp }}/dist" \
+            --platform linux-x86_64 \
+            --pack-set "${{ inputs.pack_set }}"
+          python3 scripts/build_xiangqi_engine_packs.py verify \
+            --dist-dir "${{ runner.temp }}/dist"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: engine-packs-${{ inputs.pack_set }}-linux-x86_64
+          path: ${{ runner.temp }}/dist/
+          retention-days: 14
+          if-no-files-found: error

@@ -106,7 +106,7 @@
    "license": "MIT",
    "dir": "wukong-1.0",
    "command": [
-    "{dir}/node",
+    "{node}",
     "{dir}/uci.js"
    ],
    "options": {
