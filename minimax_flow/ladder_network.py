@@ -47,7 +47,7 @@ def _decompress_zstd(path: Path) -> bytes:
         import zstandard  # type: ignore[import-not-found]
 
         with path.open("rb") as f:
-            return zstandard.ZstdDecompressor().stream_reader(f).read()
+            return zstandard.ZstdDecompressor().stream_reader(f, read_across_frames=True).read()
     except ImportError:
         pass
     try:

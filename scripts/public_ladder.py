@@ -21,12 +21,18 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -270,12 +276,12 @@ class HubHTTPError(ConnectionError):
         self.status_code = status_code
 
     @property
-    def is_permanent_client_error(self) -> bool:
-        return 400 <= self.status_code < 500 and self.status_code not in (408, 429)
+    def is_record_validation_error(self) -> bool:
+        return self.status_code in (400, 409)
 
     @property
     def is_auth_error(self) -> bool:
-        return self.status_code in (401, 403)
+        return self.status_code in (401, 403, 426)
 
 
 class Hub:
@@ -416,28 +422,51 @@ def _safe_node_slug(node_id: str) -> str:
     return (slug or "node")[:64]
 
 
-def _read_jsonl_tolerant(path: Path) -> list[dict]:
+def _read_jsonl_tolerant(path: Path) -> tuple[list[dict], bool]:
     if not path.exists():
-        return []
+        return [], False
     out: list[dict] = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+    had_corrupt = False
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if raw and not raw.endswith("\n"):
+        had_corrupt = True
+    for lineno, line in enumerate(raw.splitlines(), 1):
         if not line.strip():
             continue
         try:
             out.append(json.loads(line))
         except json.JSONDecodeError:
+            had_corrupt = True
             print(f"Skipping malformed line {lineno} in {path}", flush=True)
-    return unique(out)
+    return unique(out), had_corrupt
+
+
+@contextmanager
+def _file_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 class PendingUploadQueue:
-    """Crash-safe queue of finished games awaiting Hub confirmation (emptied once confirmed)."""
+    """Cross-process safe queue of finished games awaiting Hub confirmation (emptied once confirmed)."""
 
     def __init__(self, path: Path, *, dead_letter_path: Path | None = None) -> None:
         self.path = path
+        self.lock_path = path.with_name(f".{path.name}.lock")
         self.dead_letter_path = dead_letter_path or path.with_name(f"dead_letter_{path.name}")
         self._lock = threading.Lock()
-        self.records: list[dict] = _read_jsonl_tolerant(path)
+        with self._lock, _file_lock(self.lock_path):
+            records, had_corrupt = _read_jsonl_tolerant(path)
+            self.records: list[dict] = records
+            if had_corrupt:
+                self._rewrite_locked()
 
     def _rewrite_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -460,8 +489,9 @@ class PendingUploadQueue:
     def append(self, items: list[dict]) -> None:
         if not items:
             return
-        with self._lock:
-            seen = {(r["red"], r["black"], r["opening"]) for r in self.records}
+        with self._lock, _file_lock(self.lock_path):
+            disk_records, had_corrupt = _read_jsonl_tolerant(self.path)
+            seen = {(r["red"], r["black"], r["opening"]) for r in disk_records}
             fresh = []
             for r in items:
                 key = (r["red"], r["black"], r["opening"])
@@ -469,47 +499,85 @@ class PendingUploadQueue:
                     continue
                 seen.add(key)
                 fresh.append(r)
-            if not fresh:
-                return
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as sink:
-                for rec in fresh:
-                    sink.write(json.dumps(rec, separators=(",", ":")) + "\n")
-                sink.flush()
-                os.fsync(sink.fileno())
-            self.records.extend(fresh)
+            self.records = disk_records + fresh
+            if had_corrupt:
+                self._rewrite_locked()
+            elif fresh:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as sink:
+                    for rec in fresh:
+                        sink.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                    sink.flush()
+                    os.fsync(sink.fileno())
 
     def _drop_records(self, batch: list[dict]) -> None:
-        with self._lock:
+        with self._lock, _file_lock(self.lock_path):
+            disk_records, _ = _read_jsonl_tolerant(self.path)
             confirmed = {(r["red"], r["black"], r["opening"]) for r in batch}
-            self.records = [r for r in self.records if (r["red"], r["black"], r["opening"]) not in confirmed]
+            self.records = [r for r in disk_records if (r["red"], r["black"], r["opening"]) not in confirmed]
             self._rewrite_locked()
 
-    def _upload_with_isolation(self, hub: Hub, batch: list[dict], players: list[dict], conditions: dict) -> int:
+    def _upload_with_isolation(
+        self, hub: Hub, batch: list[dict], players: list[dict], conditions: dict, *, allow_single_quarantine: bool = False
+    ) -> tuple[int, bool]:
+        """Returns `(sent_count, any_accepted)`. Only quarantines a record on 400/409 when isolated from good ones."""
         try:
             hub.upload_batch(batch, players, conditions, ignore_conflicts=True)
             self._drop_records(batch)
-            return len(batch)
+            return len(batch), True
         except HubHTTPError as err:
-            if err.is_auth_error or not err.is_permanent_client_error:
+            if err.is_auth_error or not err.is_record_validation_error:
                 raise
             if len(batch) == 1:
-                self._quarantine_record(batch[0], str(err))
-                self._drop_records(batch)
-                return 0
+                if allow_single_quarantine or err.status_code == 400:
+                    self._quarantine_record(batch[0], str(err))
+                    self._drop_records(batch)
+                    return 0, False
+                raise
             mid = len(batch) // 2
-            return self._upload_with_isolation(hub, batch[:mid], players, conditions) + self._upload_with_isolation(
-                hub, batch[mid:], players, conditions
-            )
+            left, right = batch[:mid], batch[mid:]
+            # Probe both halves: only quarantine bad records if at least one half succeeds (not a systemic error).
+            left_err = right_err = None
+            left_sent = right_sent = 0
+            left_ok = right_ok = False
+            try:
+                hub.upload_batch(left, players, conditions, ignore_conflicts=True)
+                self._drop_records(left)
+                left_sent, left_ok = len(left), True
+            except HubHTTPError as e:
+                if e.is_auth_error or not e.is_record_validation_error:
+                    raise
+                left_err = e
+            try:
+                hub.upload_batch(right, players, conditions, ignore_conflicts=True)
+                self._drop_records(right)
+                right_sent, right_ok = len(right), True
+            except HubHTTPError as e:
+                if e.is_auth_error or not e.is_record_validation_error:
+                    raise
+                right_err = e
+            if not left_ok and not right_ok:
+                # Both halves rejected: treat as systemic error and preserve the queue for retry.
+                raise left_err or right_err or err
+            total = left_sent + right_sent
+            if left_err is not None:
+                s, _ = self._upload_with_isolation(hub, left, players, conditions, allow_single_quarantine=True)
+                total += s
+            if right_err is not None:
+                s, _ = self._upload_with_isolation(hub, right, players, conditions, allow_single_quarantine=True)
+                total += s
+            return total, True
 
     def flush(self, hub: Hub, players: list[dict], conditions: dict) -> int:
         sent = 0
         while True:
-            with self._lock:
+            with self._lock, _file_lock(self.lock_path):
+                self.records, _ = _read_jsonl_tolerant(self.path)
                 if not self.records:
                     return sent
                 batch = list(self.records[:UPLOAD_GAMES])
-            sent += self._upload_with_isolation(hub, batch, players, conditions)
+            added, _ = self._upload_with_isolation(hub, batch, players, conditions)
+            sent += added
 
 
 def sync_distributed_checkpoints(
@@ -580,9 +648,17 @@ def sync_distributed_checkpoints(
         if key not in advertised_keys and key not in in_use_keys:
             active_map.pop(key, None)
 
+    now_ts = time.time()
     for path in ckpt_dir.glob("*.pt.zst"):
-        if path.name not in keep_files:
-            path.unlink(missing_ok=True)
+        if path.name in keep_files:
+            continue
+        # Grace window prevents pruning a checkpoint file actively used by a sibling GPU process.
+        try:
+            if now_ts - path.stat().st_mtime < 3600:
+                continue
+        except OSError:
+            continue
+        path.unlink(missing_ok=True)
     return newly_added
 
 
@@ -783,155 +859,174 @@ def run_distributed(
     # Flush any unconfirmed games left over from a prior crash before leasing new work.
     try_flush()
 
+    queued_cpu: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
     max_pool_workers = max(1, cpu_workers + gpu_workers)
-    with ThreadPoolExecutor(max_pool_workers) as pool:
-        try:
-            while True:
-                now = time.monotonic()
+    pool = ThreadPoolExecutor(max_pool_workers)
+    fast_abort = False
+    try:
+        while True:
+            now = time.monotonic()
 
-                if jobs and now >= next_renew:
-                    renew_active_leases()
-                    next_renew = time.monotonic() + renew_seconds
+            if jobs and now >= next_renew:
+                renew_active_leases()
+                next_renew = time.monotonic() + renew_seconds
 
-                if not stop.is_set() and gpu_workers > 0 and now >= next_ckpt_poll:
+            if not stop.is_set() and gpu_workers > 0 and now >= next_ckpt_poll:
+                try:
+                    reply = hub.call(f"checkpoints/{GAME}")
+                    hub.archived = set(reply.get("archived", []))
+                    sync_offers(reply.get("checkpoints", []))
+                except HubHTTPError as error:
+                    if error.is_auth_error:
+                        fast_abort = True
+                        raise
+                    print(f"Checkpoint poll failed: {error}", flush=True)
+                except (OSError, ValueError) as error:
+                    print(f"Checkpoint poll failed: {error}", flush=True)
+                next_ckpt_poll = time.monotonic() + max(SYNC_SECONDS, 300)
+
+            # Drain any locally queued CPU-only leased games up to current cpu_budget.
+            while queued_cpu and not stop.is_set():
+                _, active_cpu_only, cpu_budget = slot_counts()
+                if active_cpu_only >= cpu_budget:
+                    break
+                q_pair, q_opening, q_sides, q_lids = queued_cpu.popleft()
+                fut = pool.submit(play_leased_group, open_player, q_pair, q_opening, openings[q_opening], q_sides)
+                jobs[fut] = (q_pair, q_opening, q_lids)
+
+            if not stop.is_set() and started_games < max_games and time.monotonic() >= next_lease_after:
+                leased_any = False
+                attempted_lease = False
+                for allow_net in (True, False):
+                    if stop.is_set() or started_games >= max_games:
+                        break
+                    active_gpu, active_cpu_only, cpu_budget = slot_counts()
+                    remaining = max_games - started_games
+                    if allow_net:
+                        if gpu_workers <= 0 or not active_ckpts or active_gpu >= gpu_workers:
+                            continue
+                        want_count = min(4, gpu_workers - active_gpu, max(1, (remaining + 1) // 2))
+                    else:
+                        if cpu_budget <= active_cpu_only + len(queued_cpu) or not available_engines:
+                            continue
+                        want_count = min(4, cpu_budget - active_cpu_only - len(queued_cpu), max(1, (remaining + 1) // 2))
+
+                    attempted_lease = True
+                    defs = pending_player_defs()
                     try:
-                        reply = hub.call(f"checkpoints/{GAME}")
-                        hub.archived = set(reply.get("archived", []))
-                        sync_offers(reply.get("checkpoints", []))
+                        reply = hub.lease(
+                            count=want_count,
+                            max_openings=len(openings),
+                            available_engines=available_engines,
+                            allow_networks=allow_net,
+                            evals=evals if allow_net else None,
+                            players=defs or None,
+                        )
                     except HubHTTPError as error:
                         if error.is_auth_error:
+                            fast_abort = True
                             raise
-                        print(f"Checkpoint poll failed: {error}", flush=True)
+                        print(f"Hub lease failed, backing off: {error}", flush=True)
+                        next_lease_after = time.monotonic() + min(30.0, max(5.0, idle_poll_seconds))
+                        break
                     except (OSError, ValueError) as error:
-                        print(f"Checkpoint poll failed: {error}", flush=True)
-                    next_ckpt_poll = time.monotonic() + max(SYNC_SECONDS, 300)
-
-                if not stop.is_set() and started_games < max_games and time.monotonic() >= next_lease_after:
-                    leased_any = False
-                    attempted_lease = False
-                    for allow_net in (True, False):
-                        if stop.is_set() or started_games >= max_games:
-                            break
-                        active_gpu, active_cpu_only, cpu_budget = slot_counts()
+                        print(f"Hub lease failed, backing off: {error}", flush=True)
+                        next_lease_after = time.monotonic() + min(30.0, max(5.0, idle_poll_seconds))
+                        break
+                    mark_registered(defs)
+                    hub.archived = set(reply.get("archived", []))
+                    sync_offers(reply.get("checkpoints", []))
+                    ready_ids = ready_player_ids()
+                    groups = group_leases(reply.get("leases", []))
+                    for pair, opening_id, sides, lease_ids in groups:
                         remaining = max_games - started_games
-                        if allow_net:
-                            if gpu_workers <= 0 or not active_ckpts or active_gpu >= gpu_workers:
-                                continue
-                            want_count = min(4, gpu_workers - active_gpu, max(1, (remaining + 1) // 2))
+                        if remaining <= 0:
+                            break
+                        if opening_id < 0 or opening_id >= len(openings):
+                            print(f"Skipping out-of-range leased opening {opening_id}", flush=True)
+                            continue
+                        if pair[0] not in ready_ids or pair[1] not in ready_ids:
+                            print(f"Skipping leased pair {pair} (player unavailable locally)", flush=True)
+                            continue
+                        if len(sides) > remaining:
+                            sides = sides[:remaining]
+                            lease_ids = lease_ids[:remaining]
+                        leased_any = True
+                        started_games += len(sides)
+                        is_cpu_only = pair[0] in specs and pair[1] in specs
+                        _, cur_cpu, cur_budget = slot_counts()
+                        if is_cpu_only and cur_cpu >= cur_budget:
+                            queued_cpu.append((pair, opening_id, sides, lease_ids))
                         else:
-                            if cpu_budget <= active_cpu_only or not available_engines:
-                                continue
-                            want_count = min(4, cpu_budget - active_cpu_only, max(1, (remaining + 1) // 2))
-
-                        attempted_lease = True
-                        defs = pending_player_defs()
-                        try:
-                            reply = hub.lease(
-                                count=want_count,
-                                max_openings=len(openings),
-                                available_engines=available_engines,
-                                allow_networks=allow_net,
-                                evals=evals if allow_net else None,
-                                players=defs or None,
-                            )
-                        except HubHTTPError as error:
-                            if error.is_auth_error:
-                                raise
-                            print(f"Hub lease failed, backing off: {error}", flush=True)
-                            next_lease_after = time.monotonic() + min(30.0, max(5.0, idle_poll_seconds))
-                            break
-                        except (OSError, ValueError) as error:
-                            print(f"Hub lease failed, backing off: {error}", flush=True)
-                            next_lease_after = time.monotonic() + min(30.0, max(5.0, idle_poll_seconds))
-                            break
-                        mark_registered(defs)
-                        hub.archived = set(reply.get("archived", []))
-                        sync_offers(reply.get("checkpoints", []))
-                        ready_ids = ready_player_ids()
-                        groups = group_leases(reply.get("leases", []))
-                        for pair, opening_id, sides, lease_ids in groups:
-                            remaining = max_games - started_games
-                            if remaining <= 0:
-                                break
-                            if opening_id < 0 or opening_id >= len(openings):
-                                print(f"Skipping out-of-range leased opening {opening_id}", flush=True)
-                                continue
-                            if pair[0] not in ready_ids or pair[1] not in ready_ids:
-                                print(f"Skipping leased pair {pair} (player unavailable locally)", flush=True)
-                                continue
-                            if len(sides) > remaining:
-                                sides = sides[:remaining]
-                                lease_ids = lease_ids[:remaining]
-                            leased_any = True
-                            started_games += len(sides)
                             fut = pool.submit(play_leased_group, open_player, pair, opening_id, openings[opening_id], sides)
                             jobs[fut] = (pair, opening_id, lease_ids)
 
-                    if not leased_any and not jobs:
-                        if idle_poll_seconds <= 0:
-                            break
-                        backoff = idle_poll_seconds if attempted_lease else min(idle_poll_seconds, 15.0)
-                        next_lease_after = time.monotonic() + backoff
-
-                if not jobs:
-                    try_flush()
-                    if stop.is_set() or started_games >= max_games:
-                        break
+                if not leased_any and not jobs and not queued_cpu:
                     if idle_poll_seconds <= 0:
                         break
-                    wait_for = max(0.5, min(idle_poll_seconds, next_lease_after - time.monotonic()))
-                    stop.wait(wait_for)
-                    continue
+                    backoff = idle_poll_seconds if attempted_lease else min(idle_poll_seconds, 15.0)
+                    next_lease_after = time.monotonic() + backoff
 
-                done = wait(jobs, timeout=min(30.0, max(0.1, renew_seconds)), return_when=FIRST_COMPLETED).done
-                if not done:
-                    continue
+            if not jobs:
+                try_flush()
+                if stop.is_set() or started_games >= max_games:
+                    break
+                if idle_poll_seconds <= 0:
+                    break
+                wait_for = max(0.5, min(idle_poll_seconds, next_lease_after - time.monotonic()))
+                stop.wait(wait_for)
+                continue
 
-                batch_finished: list[dict] = []
-                for job in done:
-                    pair, opening_id, _lease_ids = jobs.pop(job)
-                    finished, error = job.result()
-                    for record in finished:
-                        batch_finished.append(record)
-                        finished_games += 1
-                        print(
-                            f"{record['red']} - {record['black']} {record['red_score']:g} {record['end']} "
-                            f"{len(record['moves'])} plies {record['red_ms']:g}/{record['black_ms']:g} ms",
-                            flush=True,
-                        )
-                    failed_in_a_row = failed_in_a_row + 1 if error else 0
-                    is_net_pair = pair[0] not in specs or pair[1] not in specs
-                    if is_net_pair:
-                        net_failed_in_a_row = net_failed_in_a_row + 1 if error else 0
-                    if error:
-                        print(f"{pair[0]} - {pair[1]} opening {opening_id} failed: {error!r}", flush=True)
-                    if failed_in_a_row >= 3 * max_pool_workers or (gpu_workers > 0 and net_failed_in_a_row >= 3 * gpu_workers):
-                        print("Every recent game failed; exiting so that a supervisor can restart the runner", flush=True)
-                        queue.append(batch_finished)
-                        try_flush()
-                        if exit_on_watchdog:
-                            os._exit(1)
-                        raise RuntimeError("watchdog triggered")
+            done = wait(jobs, timeout=min(30.0, max(0.1, renew_seconds)), return_when=FIRST_COMPLETED).done
+            if not done:
+                continue
 
-                if batch_finished:
+            batch_finished: list[dict] = []
+            for job in done:
+                pair, opening_id, _lease_ids = jobs.pop(job)
+                finished, error = job.result()
+                for record in finished:
+                    batch_finished.append(record)
+                    finished_games += 1
+                    print(
+                        f"{record['red']} - {record['black']} {record['red_score']:g} {record['end']} "
+                        f"{len(record['moves'])} plies {record['red_ms']:g}/{record['black_ms']:g} ms",
+                        flush=True,
+                    )
+                failed_in_a_row = failed_in_a_row + 1 if error else 0
+                is_net_pair = pair[0] not in specs or pair[1] not in specs
+                if is_net_pair:
+                    net_failed_in_a_row = net_failed_in_a_row + 1 if error else 0
+                if error:
+                    print(f"{pair[0]} - {pair[1]} opening {opening_id} failed: {error!r}", flush=True)
+                if failed_in_a_row >= 3 * max_pool_workers or (gpu_workers > 0 and net_failed_in_a_row >= 3 * gpu_workers):
+                    print("Every recent game failed; exiting so that a supervisor can restart the runner", flush=True)
                     queue.append(batch_finished)
                     try_flush()
-        finally:
-            # Persist any already-finished results from in-flight jobs before exiting on error/signal.
-            stranded: list[dict] = []
-            for job in list(jobs.keys()):
-                if job.done():
-                    try:
-                        finished, _ = job.result()
-                        stranded.extend(finished)
-                    except Exception:
-                        pass
-            if stranded:
-                queue.append(stranded)
-            try:
+                    if exit_on_watchdog:
+                        os._exit(1)
+                    fast_abort = True
+                    raise RuntimeError("watchdog triggered")
+
+            if batch_finished:
+                queue.append(batch_finished)
                 try_flush()
-            except Exception as flush_err:
-                print(f"Final pending upload flush failed: {flush_err}", flush=True)
+    finally:
+        stranded: list[dict] = []
+        for job in list(jobs.keys()):
+            if job.done():
+                try:
+                    finished, _ = job.result()
+                    stranded.extend(finished)
+                except Exception:
+                    pass
+        if stranded:
+            queue.append(stranded)
+        try:
+            try_flush()
+        except Exception as flush_err:
+            print(f"Final pending upload flush failed: {flush_err}", flush=True)
+        pool.shutdown(wait=not fast_abort, cancel_futures=fast_abort)
 
     return finished_games
 

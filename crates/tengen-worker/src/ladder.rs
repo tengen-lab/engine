@@ -59,19 +59,18 @@ fn device_env_and_gpu(
             "Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>"
         );
         let idx: usize = rest.parse()?;
-        // Respect parent CUDA_VISIBLE_DEVICES mapping if already set (e.g. "3,5" + cuda:1 -> "5").
+        // Respect parent CUDA_VISIBLE_DEVICES mapping if already set (e.g. "3,5" + cuda:1 -> "5",
+        // and explicit empty "" means GPUs are hidden so cuda:<idx> must fail instead of exposing GPU 0).
         if let Some(parent) = parent_cuda_visible {
             let entries: Vec<&str> = parent
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            if !entries.is_empty() {
-                let mapped = entries.get(idx).ok_or_else(|| {
-                    anyhow!("--device {d} is out of range for CUDA_VISIBLE_DEVICES={parent:?}")
-                })?;
-                return Ok((Some((*mapped).to_string()), requested_gpu_workers));
-            }
+            let mapped = entries.get(idx).ok_or_else(|| {
+                anyhow!("--device {d} is out of range for CUDA_VISIBLE_DEVICES={parent:?}")
+            })?;
+            return Ok((Some((*mapped).to_string()), requested_gpu_workers));
         }
         return Ok((Some(rest.to_string()), requested_gpu_workers));
     }
@@ -189,11 +188,24 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
         cmd.env("CUDA_VISIBLE_DEVICES", cuda_dev);
     }
 
+    #[cfg(unix)]
+    let (mut sigint, mut sigterm, mut sighup) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+        )
+    };
+
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to start ladder runner using {}", opts.python_bin))?;
 
-    let status = wait_with_signal_forwarding(&mut child).await?;
+    #[cfg(unix)]
+    let status = wait_with_signal_forwarding(&mut child, &mut sigint, &mut sigterm, &mut sighup).await?;
+    #[cfg(not(unix))]
+    let status = child.wait().await?;
     if !status.success() {
         return Err(anyhow!(
             "Ladder runner exited with status {}",
@@ -206,58 +218,45 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn wait_with_signal_forwarding(
     child: &mut tokio::process::Child,
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+    sighup: &mut tokio::signal::unix::Signal,
 ) -> Result<std::process::ExitStatus> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let send_pid = |sig: libc::c_int, pid: Option<u32>| {
-            if let Some(p) = pid {
-                // SAFETY: sending SIGTERM/SIGKILL to our own live child process PID.
-                unsafe {
-                    libc::kill(p as libc::pid_t, sig);
-                }
-            }
-        };
-        let send_pgroup = |sig: libc::c_int, pid: Option<u32>| {
-            if let Some(p) = pid {
-                // SAFETY: child was spawned with process_group(0), so -pid targets its process group.
-                unsafe {
-                    libc::kill(-(p as libc::pid_t), sig);
-                }
-            }
-        };
-        let mut draining = false;
-        loop {
-            tokio::select! {
-                status = child.wait() => return Ok(status?),
-                _ = sigint.recv() => {
-                    if !draining {
-                        draining = true;
-                        // Forward SIGTERM only to the Python runner so active engine games drain cleanly.
-                        send_pid(libc::SIGTERM, child.id());
-                    } else {
-                        // Second signal force-kills the whole child process group.
-                        send_pgroup(libc::SIGKILL, child.id());
-                    }
-                }
-                _ = sigterm.recv() => {
-                    if !draining {
-                        draining = true;
-                        send_pid(libc::SIGTERM, child.id());
-                    } else {
-                        send_pgroup(libc::SIGKILL, child.id());
-                    }
-                }
+    let send_pid = |sig: libc::c_int, pid: Option<u32>| {
+        if let Some(p) = pid {
+            // SAFETY: sending SIGTERM to our own live child process PID.
+            unsafe {
+                libc::kill(p as libc::pid_t, sig);
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(child.wait().await?)
+    };
+    let send_pgroup = |sig: libc::c_int, pid: Option<u32>| {
+        if let Some(p) = pid {
+            // SAFETY: child was spawned with process_group(0), so -pid targets its process group.
+            unsafe {
+                libc::kill(-(p as libc::pid_t), sig);
+            }
+        }
+    };
+    let mut draining = false;
+    loop {
+        let on_signal = |draining: &mut bool, pid: Option<u32>| {
+            if !*draining {
+                *draining = true;
+                send_pid(libc::SIGTERM, pid);
+            } else {
+                send_pgroup(libc::SIGKILL, pid);
+            }
+        };
+        tokio::select! {
+            status = child.wait() => return Ok(status?),
+            _ = sigint.recv() => on_signal(&mut draining, child.id()),
+            _ = sigterm.recv() => on_signal(&mut draining, child.id()),
+            _ = sighup.recv() => on_signal(&mut draining, child.id()),
+        }
     }
 }
 
@@ -287,6 +286,7 @@ mod tests {
             (Some("5".into()), 6)
         );
         assert!(device_env_and_gpu("cuda:2", 6, Some("3,5")).is_err());
+        assert!(device_env_and_gpu("cuda:0", 6, Some("")).is_err());
         assert!(device_env_and_gpu("cuda:foo", 4, None).is_err());
     }
 

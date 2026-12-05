@@ -905,12 +905,32 @@ class PublicLadderTests(unittest.TestCase):
             dead_lines = [json.loads(line) for line in (root / "dead.jsonl").read_text().splitlines() if line.strip()]
             assert len(dead_lines) == 1 and dead_lines[0]["record"]["opening"] == 999
 
-            # Auth 403 must abort instead of quarantining.
+            # Auth 403 and 426 must abort instead of quarantining; systemic 404 preserves the queue.
             q.append([good])
-            with mock.patch.object(hub, "call", side_effect=HubHTTPError(403, "evaluator_required")):
-                with self.assertRaises(HubHTTPError):
-                    q.flush(hub, [], {})
-            assert len(q.records) == 1
+            for code in (403, 426, 404):
+                with mock.patch.object(hub, "call", side_effect=HubHTTPError(code, f"http_{code}")):
+                    with self.assertRaises(HubHTTPError):
+                        q.flush(hub, [], {})
+                assert len(q.records) == 1
+
+            # Torn trailing line is healed on load so subsequent appends are not concatenated onto garbage.
+            torn_path = root / "torn.jsonl"
+            torn_path.write_text(json.dumps(good) + "\n{\"red\":\"cut", encoding="utf-8")
+            q_torn = PendingUploadQueue(torn_path)
+            assert len(q_torn.records) == 1
+            other = {**good, "opening": 1}
+            q_torn.append([other])
+            assert len(PendingUploadQueue(torn_path).records) == 2
+
+            # Two concurrent instances sharing the same pending file do not clobber each other's records.
+            shared = root / "shared.jsonl"
+            qa = PendingUploadQueue(shared)
+            qb = PendingUploadQueue(shared)
+            qa.append([good])
+            qb.append([other])
+            qa._drop_records([good])
+            remaining = PendingUploadQueue(shared).records
+            assert [r["opening"] for r in remaining] == [1]
 
 
 if __name__ == "__main__":
