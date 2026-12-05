@@ -765,7 +765,9 @@ class PublicLadderTests(unittest.TestCase):
             (home / "uci.js").write_text("// uci\n")
             with mock.patch("shutil.which", return_value="/usr/local/bin/node"):
                 specs, players = load_engines(REPO / "data" / "public_ladder_xiangqi.json", homes={"wukong-1.0": home})
-            assert len(players) == 3
+            roster = json.loads((REPO / "data" / "public_ladder_xiangqi.json").read_text())
+            wukong = next(e for e in roster["engines"] if e["id"] == "wukong-1.0")
+            assert [p["id"] for p in players] == [f"wukong-1.0@d{limit.split()[1]}" for limit in wukong["limits"]]
             assert specs["wukong-1.0@d2"].command == ["/usr/local/bin/node", str(home.resolve() / "uci.js")]
 
             bundled = home / "node"
