@@ -677,9 +677,22 @@ impl AnyDriver {
                 if d.executor.sessions().await.iter().any(|s| s.run_id == run_id) {
                     let (progress, _) = watch::channel(ProgressSample::default());
                     let task = json!({"kind":"discard_learning_session", "run":{"id": run_id}, "device":"cpu"});
-                    if let Err(e) = d.invoke_python_runner(task, &progress).await {
-                        tracing::warn!(run_id=%run_id, error=%e,"Cannot confirm session removal; stopping executor");
-                        d.executor.stop().await;
+                    match d.invoke_python_runner(task, &progress).await {
+                        Ok(res) => {
+                            if res.get("restart_recommended").and_then(|v| v.as_bool()) == Some(true)
+                                && d.executor.sessions().await.is_empty()
+                            {
+                                tracing::info!(
+                                    run_id = %run_id,
+                                    "Stopping idle Python executor to fully reclaim CUDA graph memory after session release"
+                                );
+                                d.executor.stop().await;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(run_id=%run_id, error=%e,"Cannot confirm session removal; stopping executor");
+                            d.executor.stop().await;
+                        }
                     }
                 }
             }

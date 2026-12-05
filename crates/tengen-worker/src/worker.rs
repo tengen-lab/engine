@@ -365,6 +365,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let mut supplied: Option<TaskLeaseResponse> = None;
     let mut last_wait = None;
     let mut previous_end: Option<Instant> = None;
+    let mut shutdown_sessions_to_release: Vec<tengen_protocol::LiveSession> = Vec::new();
     let loop_result: Result<()> = async {
         loop {
             if *shutdown_rx.borrow() {
@@ -501,21 +502,20 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             let result = if already_excluded {
                 Ok(TaskEnd::UnsupportedNetwork("Run previously excluded by this client".into()))
             } else {
-                crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
-                    &client,
-                    &cfg,
-                    &node_id,
-                    &driver,
-                    &lease,
-                    shutdown_rx.clone(),
-                    force_abort_rx.clone(),
-                    if one || (opts.managed && crate::managed::due() && !driver.has_pending_uploads()) {
-                        None
-                    } else {
-                        Some(&request)
-                    },
-                    None,
-                )).await
+                    let skip_next = one
+                        || matches!(lease.payload, tengen_protocol::TaskPayload::LearnRound { release_session: true, .. })
+                        || (opts.managed && crate::managed::due() && !driver.has_pending_uploads());
+                    crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
+                        &client,
+                        &cfg,
+                        &node_id,
+                        &driver,
+                        &lease,
+                        shutdown_rx.clone(),
+                        force_abort_rx.clone(),
+                        if skip_next { None } else { Some(&request) },
+                        None,
+                    )).await
             };
             previous_end=Some(Instant::now());
             if let Some(h)=sampler { h.abort(); }
@@ -543,13 +543,16 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     driver.commit_staged_resume(&lease.lease_id).await;
                     if let tengen_protocol::TaskPayload::LearnRound {
                         run,
+                        target_round,
+                        upload_resume,
                         release_session: true,
                         ..
                     } = &lease.payload
                     {
                         tracing::info!(
                             run_id = %run.id,
-                            "Handing over learning session: flushing resume upload and releasing local VRAM"
+                            target_round = *target_round,
+                            "Handing over learning session: flushing resume upload before releasing local VRAM"
                         );
                         let flush_deadline = tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT);
                         tokio::pin!(flush_deadline);
@@ -566,7 +569,15 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                                 driver.abort_pending_uploads().await;
                             }
                         }
-                        driver.discard_learning_session(run).await;
+                        if !*upload_resume || driver.is_session_saved(&run.id, run.epoch, *target_round) {
+                            driver.discard_learning_session(run).await;
+                        } else {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                target_round = *target_round,
+                                "Handover resume upload has not committed yet; keeping resident learning session alive to avoid rollback"
+                            );
+                        }
                     }
                     supplied=next;
                 },
@@ -597,6 +608,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 }
                 TaskEnd::Failed(e) => {
                     driver.discard_staged_resume(&lease.lease_id).await;
+                    if *shutdown_rx.borrow() {
+                        shutdown_sessions_to_release = driver.live_sessions().await;
+                    }
                     if *force_abort_rx.borrow() {
                         return Err(e);
                     }
@@ -645,10 +659,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         &mut force_abort_rx,
     )
     .await;
-    let remaining_sessions = driver.live_sessions().await;
+    let mut remaining_sessions = driver.live_sessions().await;
+    for prev in shutdown_sessions_to_release {
+        if !remaining_sessions.iter().any(|s| s.run_id == prev.run_id) {
+            remaining_sessions.push(prev);
+        }
+    }
     if !remaining_sessions.is_empty() {
-        let run_ids: Vec<String> = remaining_sessions.into_iter().map(|s| s.run_id).collect();
-        release_hub_sessions(&client, &cfg, &node_id, &run_ids).await;
+        release_hub_sessions(&client, &cfg, &node_id, &remaining_sessions).await;
     }
     signal_task.abort();
     loop_result
@@ -749,12 +767,14 @@ async fn release_hub_sessions(
     client: &Client,
     cfg: &WorkerConfig,
     node_id: &str,
-    run_ids: &[String],
+    sessions: &[tengen_protocol::LiveSession],
 ) {
     let url = format!("{}/api/v1/sessions/release", cfg.hub_url.trim_end_matches('/'));
+    let run_ids: Vec<String> = sessions.iter().map(|s| s.run_id.clone()).collect();
     let req = ReleaseSessionsRequest {
         node_id: node_id.to_owned(),
-        run_ids: run_ids.to_vec(),
+        run_ids: run_ids.clone(),
+        sessions: sessions.to_vec(),
     };
     match client
         .post(&url)

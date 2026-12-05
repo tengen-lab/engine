@@ -327,6 +327,8 @@ pub struct ReleaseSessionsRequest {
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<LiveSession>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -660,10 +662,20 @@ mod tests {
         let rel_req = ReleaseSessionsRequest {
             node_id: "node_1".to_string(),
             run_ids: vec!["r1".to_string()],
+            sessions: vec![LiveSession {
+                run_id: "r1".to_string(),
+                session_id: "sess-1".to_string(),
+                round: 10,
+                epoch: 0,
+            }],
         };
         assert_eq!(
             serde_json::to_value(&rel_req).unwrap(),
-            json!({"node_id": "node_1", "run_ids": ["r1"]})
+            json!({
+                "node_id": "node_1",
+                "run_ids": ["r1"],
+                "sessions": [{"run_id": "r1", "session_id": "sess-1", "round": 10, "epoch": 0}]
+            })
         );
     }
 }

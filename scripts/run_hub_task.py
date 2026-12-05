@@ -939,13 +939,17 @@ def execute(task):
             session = active.sessions.pop(task["run"]["id"], None)
         else:
             session = None
+        restart_recommended = False
         if session:
             session["rounds"].close()
             del session
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        return {}
+                # CUDAGraph / Dynamo pools may keep multi-GiB CUDA memory reserved after closing the last session.
+                if active is not None and not active.sessions and torch.cuda.memory_reserved() > 2 * 1024**3:
+                    restart_recommended = True
+        return {"restart_recommended": restart_recommended}
     if kind == "shard_limits":
         from minimax_flow.shard_records import limits, DTYPES
 
@@ -1036,36 +1040,40 @@ def main():
             state.load_sec = 0.0
             start = perf_counter()
             try:
-                # Free disposable GPU models before retrying work that cannot mutate a live learner.
-                device = _resolve_device(task.get("device", "auto"))
-                recipe = (task["kind"], task["run"]["game"], task["run"]["arm"])
-                if device.type == "cuda":
-                    free, _ = torch.cuda.mem_get_info(device)
-                    available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-                    required = state.peak_working_bytes.get(recipe)
-                    if (required is None and task["kind"] == "learn_round") or (
-                        required is not None and available < required
-                    ):
-                        state.release_models()
-                    before = torch.cuda.memory_allocated(device)
-                    torch.cuda.reset_peak_memory_stats(device)
-                retry = False
-                try:
+                if task["kind"] == "discard_learning_session":
                     result = execute(task)
-                except torch.OutOfMemoryError:
-                    if task["kind"] == "learn_round":
+                    response = dict(event="result", data=result)
+                else:
+                    # Free disposable GPU models before retrying work that cannot mutate a live learner.
+                    device = _resolve_device(task.get("device", "auto"))
+                    recipe = (task["kind"], task["run"]["game"], task["run"]["arm"])
+                    if device.type == "cuda":
+                        free, _ = torch.cuda.mem_get_info(device)
+                        available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                        required = state.peak_working_bytes.get(recipe)
+                        if (required is None and task["kind"] == "learn_round") or (
+                            required is not None and available < required
+                        ):
+                            state.release_models()
+                        before = torch.cuda.memory_allocated(device)
+                        torch.cuda.reset_peak_memory_stats(device)
+                    retry = False
+                    try:
+                        result = execute(task)
+                    except torch.OutOfMemoryError:
+                        if task["kind"] == "learn_round":
+                            state.release_models()
+                            raise
+                        retry = True
+                    if retry:
+                        # The failed search's traceback can retain its model and tensors.
                         state.release_models()
-                        raise
-                    retry = True
-                if retry:
-                    # The failed search's traceback can retain its model and tensors.
-                    state.release_models()
-                    result = execute(task)
-                if device.type == "cuda":
-                    state.peak_working_bytes[recipe] = max(
-                        state.peak_working_bytes.get(recipe, 0), torch.cuda.max_memory_allocated(device) - before
-                    )
-                response = dict(event="result", data=result)
+                        result = execute(task)
+                    if device.type == "cuda":
+                        state.peak_working_bytes[recipe] = max(
+                            state.peak_working_bytes.get(recipe, 0), torch.cuda.max_memory_allocated(device) - before
+                        )
+                    response = dict(event="result", data=result)
             except Exception as exc:
                 if isinstance(exc, DeviceCheckFailed) and task.get("diagnostics_dir"):
                     try:
