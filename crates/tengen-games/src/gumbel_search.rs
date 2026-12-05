@@ -1651,6 +1651,48 @@ mod tests {
         assert!((pis.iter().sum::<f64>() - 1.0).abs() < 1e-6);
     }
 
+    /// Budgets of the form 64k+1 split evenly over 16 candidates and 4 halvings; 129 and 1025 are the
+    /// evaluation and public-ladder budgets, so pin their exact root visit counts.
+    #[test]
+    fn test_gumbel_grid_budgets_split_root_visits_evenly() {
+        for (budget, expected) in [
+            (129usize, [(2u32, 8usize), (6, 4), (14, 2), (30, 2)]),
+            (1025, [(16, 8), (48, 4), (112, 2), (240, 2)]),
+        ] {
+            let mut forest = RustGumbelForest::new(
+                GameKind::Gomoku15,
+                vec![GameState::Gomoku15(Gomoku15State::initial())],
+                &vec![0.0f32; 225],
+                &[0.0f32],
+                225,
+                7.0,
+                budget,
+                16,
+                50.0,
+                1.0,
+                true,
+                false,
+                false,
+                7,
+            );
+            while let Some((n, _, _)) = forest.next_pending_batch() {
+                forest.apply_evals(&vec![0.0f32; n * 225], &vec![0.0f32; n]);
+            }
+            let mut visits: Vec<u32> = forest.trees[0].nodes[0].visits.iter().map(|&v| v as u32).filter(|&v| v > 0).collect();
+            visits.sort_unstable();
+            let mut got: Vec<(u32, usize)> = Vec::new();
+            for v in visits {
+                match got.last_mut() {
+                    Some((value, count)) if *value == v => *count += 1,
+                    _ => got.push((v, 1)),
+                }
+            }
+            assert_eq!(got, expected.to_vec(), "budget {budget}");
+            let (_, _, _, evals) = forest.finish();
+            assert_eq!(evals, budget);
+        }
+    }
+
     #[test]
     fn test_pb_gumbel_gomoku15_proves_win_and_stops_early() {
         let mut s = Gomoku15State::initial();

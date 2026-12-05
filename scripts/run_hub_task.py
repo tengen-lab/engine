@@ -773,6 +773,20 @@ def _load_opponent_model(setup, opponent, device):
     return eval_model.eval()
 
 
+def run_ladder(overrides: dict[str, Any]) -> dict[str, Any]:
+    """The evaluation ladder with this run's `eval_mcts_evals` as our per-move budget, so evaluation and verification agree."""
+    ladder = load_ladder()
+    if "eval_mcts_evals" in overrides:
+        evals = int(overrides["eval_mcts_evals"])
+        if evals < 1:
+            raise ValueError(f"eval_mcts_evals must be positive, got {evals}")
+        for spec in ladder["games"].values():
+            # A milestone evaluated just before the budget changed may be verified just after: accept either budget.
+            spec["our_evals_allowed"] = sorted({int(spec["our_evals"]), evals})
+            spec["our_evals"] = evals
+    return ladder
+
+
 def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
@@ -786,7 +800,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     opponents = task.get("opponents", [])
     opponent_samples = []
 
-    ladder = load_ladder()
+    ladder = run_ladder(overrides)
     if setup.game.name in ladder["games"]:
         spec = ladder["games"][setup.game.name]
         engine = resolve_engine(setup.game.name, ladder) if plays_external(spec, opponents) else None
@@ -996,7 +1010,7 @@ def execute(task):
             setup.game.name,
             task["run"]["id"],
             task["milestone"],
-            load_ladder(),
+            run_ladder(task["config_overrides"]),
             model,
             device, opponents=opponents,
             load_opponent=lambda opp: _load_opponent_model(setup, opp, device),
