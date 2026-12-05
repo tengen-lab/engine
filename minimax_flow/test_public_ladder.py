@@ -554,6 +554,27 @@ class PublicLadderTests(unittest.TestCase):
             mask = np.array([[True, True, False, True], [True, False, True, True]], dtype=bool)
             lp, v = executor.submit_wave("ckpt-a", model_a, cache_a, toks, mask, tau=1.0, n_iters=None)
             assert lp.shape == (2, 4) and np.allclose(v, 0.25)
+            # Submit 20 waves across concurrent callers to trigger queue contention between both NN workers;
+            # neither worker may exit prematurely when the other drains the queue.
+            with ThreadPoolExecutor(4) as pool:
+                futs = [
+                    pool.submit(
+                        executor.submit_wave,
+                        "ckpt-a",
+                        model_a,
+                        cache_a,
+                        np.array([[i % 15, (i + 1) % 15, 3, 4]], dtype=np.uint8),
+                        mask[:1],
+                        tau=1.0,
+                        n_iters=None,
+                    )
+                    for i in range(20)
+                ]
+                for fut in futs:
+                    lp_i, v_i = fut.result()
+                    assert lp_i.shape == (1, 4) and np.allclose(v_i, 0.25)
+            assert all(t.is_alive() for t in executor._threads)
+
             # Evict model_a and cache_a; idle worker threads must not retain strong references.
             del model_a, cache_a
             deadline = threading.Event()
@@ -617,6 +638,20 @@ class PublicLadderTests(unittest.TestCase):
             runner_auto = _CudaGraphRunner(torch.device("cuda"), enabled=False, precision="auto")
             assert runner_fp32._allow_tf32 is False
             assert runner_auto._allow_tf32 is True
+
+            # Concurrent _scoped_tf32 calls must keep strict FP32 active and restore cleanly on exit.
+            prev_mm = torch.backends.cuda.matmul.allow_tf32
+            prev_cd = torch.backends.cudnn.allow_tf32
+            with ladder_network._scoped_tf32(torch.device("cuda"), allow_tf32=False):
+                assert torch.backends.cuda.matmul.allow_tf32 is False
+                assert torch.backends.cudnn.allow_tf32 is False
+                with ladder_network._scoped_tf32(torch.device("cuda"), allow_tf32=True):
+                    assert torch.backends.cuda.matmul.allow_tf32 is False
+                    assert torch.backends.cudnn.allow_tf32 is False
+                assert torch.backends.cuda.matmul.allow_tf32 is False
+                assert torch.backends.cudnn.allow_tf32 is False
+            assert torch.backends.cuda.matmul.allow_tf32 is prev_mm
+            assert torch.backends.cudnn.allow_tf32 is prev_cd
 
     def test_symmetry_canonical_cache_shares_mirror_positions_and_mirrors_moves(self):
         game = XiangqiGame(max_moves=0)

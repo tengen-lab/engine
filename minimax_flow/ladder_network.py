@@ -199,21 +199,39 @@ def _eval_model_lean(
     return {"log_pi": out["log_pi"], "v": out["v"]}
 
 
+_TF32_LOCK = threading.Lock()
+_TF32_REFS = {False: 0, True: 0}
+_TF32_SAVED: tuple[bool, bool] | None = None
+
+
 @contextmanager
 def _scoped_tf32(device: torch.device, *, allow_tf32: bool) -> Iterator[None]:
-    """Scope TF32 matmul/cuDNN flags to inference without mutating process-wide strict FP32 behavior."""
+    """Thread-safe refcounted TF32 scope; strict FP32 (`allow_tf32=False`) always takes precedence."""
+    global _TF32_SAVED
     if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(device) < (8, 0):
         yield
         return
-    prev_mm = torch.backends.cuda.matmul.allow_tf32
-    prev_cudnn = torch.backends.cudnn.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = allow_tf32
-    torch.backends.cudnn.allow_tf32 = allow_tf32
+    flag = bool(allow_tf32)
+    with _TF32_LOCK:
+        if _TF32_REFS[False] == 0 and _TF32_REFS[True] == 0:
+            _TF32_SAVED = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+        _TF32_REFS[flag] += 1
+        effective = _TF32_REFS[False] == 0 and _TF32_REFS[True] > 0
+        torch.backends.cuda.matmul.allow_tf32 = effective
+        torch.backends.cudnn.allow_tf32 = effective
     try:
         yield
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev_mm
-        torch.backends.cudnn.allow_tf32 = prev_cudnn
+        with _TF32_LOCK:
+            _TF32_REFS[flag] -= 1
+            if _TF32_REFS[False] == 0 and _TF32_REFS[True] == 0:
+                if _TF32_SAVED is not None:
+                    torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = _TF32_SAVED
+                    _TF32_SAVED = None
+            else:
+                effective = _TF32_REFS[False] == 0 and _TF32_REFS[True] > 0
+                torch.backends.cuda.matmul.allow_tf32 = effective
+                torch.backends.cudnn.allow_tf32 = effective
 
 
 class _CaptureGate:
@@ -524,31 +542,35 @@ class _CudaGraphRunner:
         tau: float,
         n_iters: int | None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        tok_t = torch.from_numpy(tokens_u8.astype(np.int64, copy=False)).to(self.device)
-        msk_t = torch.from_numpy(np.ascontiguousarray(legal_bool, dtype=bool)).to(self.device)
+        tok_cpu = torch.from_numpy(tokens_u8.astype(np.int64, copy=False))
+        msk_cpu = torch.from_numpy(np.ascontiguousarray(legal_bool, dtype=bool))
         amp = self.device.type == "cuda" and self.amp_dtype in (torch.float16, torch.bfloat16)
         amp_ctx = torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype) if amp else nullcontext()
-        stream_ctx = torch.cuda.stream(self._ensure_stream()) if self.device.type == "cuda" else nullcontext()
-        with self._gate.shared(), _scoped_tf32(self.device, allow_tf32=self._allow_tf32), stream_ctx, amp_ctx:
-            out = _eval_model_lean(source, tok_t, msk_t, tau=tau, n_iters=n_iters)
-            lp_cpu = out["log_pi"].float().cpu()
-            v_cpu = out["v"].float().cpu()
+        with self._gate.shared(), _scoped_tf32(self.device, allow_tf32=self._allow_tf32):
+            stream_ctx = torch.cuda.stream(self._ensure_stream()) if self.device.type == "cuda" else nullcontext()
+            with stream_ctx, amp_ctx:
+                tok_t = tok_cpu.to(self.device)
+                msk_t = msk_cpu.to(self.device)
+                out = _eval_model_lean(source, tok_t, msk_t, tau=tau, n_iters=n_iters)
+                lp_cpu = out["log_pi"].float().cpu()
+                v_cpu = out["v"].float().cpu()
         return (
             np.ascontiguousarray(lp_cpu.numpy(), dtype=np.float32),
             np.ascontiguousarray(v_cpu.numpy(), dtype=np.float32),
         )
 
     def clear(self) -> None:
-        self._graphs.clear()
-        self._graph_pool = None
-        self._model = None
-        self._src_layout = None
-        self._loaded = None
-        self._stream = None
-        self._host_tokens = None
-        self._host_legal = None
-        if self.device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        with self._gate.exclusive():
+            self._graphs.clear()
+            self._graph_pool = None
+            self._model = None
+            self._src_layout = None
+            self._loaded = None
+            self._stream = None
+            self._host_tokens = None
+            self._host_legal = None
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     @torch.no_grad()
     def forward_numpy(
@@ -696,42 +718,49 @@ class GpuBatchExecutor:
 
     def _pop_batch(self, preferred_ckpt_id: str | None, affinity_streak: int) -> list[_WaveRequest]:
         with self._cond:
-            while not self._queue and not self._closed:
-                self._cond.wait()
-            if not self._queue:
-                return []
-            seed = self._pick_group_seed(preferred_ckpt_id, affinity_streak)
-            group = (seed.ckpt_id, seed.tau, seed.n_iters)
-            deadline = time.monotonic() + self.batch_wait_s
-            while not self._closed:
-                matching = [r for r in self._queue if (r.ckpt_id, r.tau, r.n_iters) == group]
-                if not matching:
-                    if not self._queue:
-                        return []
-                    seed = self._pick_group_seed(preferred_ckpt_id, affinity_streak)
-                    group = (seed.ckpt_id, seed.tau, seed.n_iters)
+            while True:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if not self._queue:
+                    return []
+                seed = self._pick_group_seed(preferred_ckpt_id, affinity_streak)
+                group = (seed.ckpt_id, seed.tau, seed.n_iters)
+                deadline = time.monotonic() + self.batch_wait_s
+                while not self._closed:
                     matching = [r for r in self._queue if (r.ckpt_id, r.tau, r.n_iters) == group]
-                rows = sum(len(r.tokens_u8) for r in matching)
-                expected = max(1, self._active_searches[group[0]])
-                if rows >= self.max_batch or len(matching) >= expected:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._cond.wait(timeout=remaining)
+                    if not matching:
+                        if not self._queue:
+                            break  # Another worker drained the queue; loop back and wait unless closed.
+                        seed = self._pick_group_seed(preferred_ckpt_id, affinity_streak)
+                        group = (seed.ckpt_id, seed.tau, seed.n_iters)
+                        matching = [r for r in self._queue if (r.ckpt_id, r.tau, r.n_iters) == group]
+                    rows = sum(len(r.tokens_u8) for r in matching)
+                    expected = max(1, self._active_searches[group[0]])
+                    if rows >= self.max_batch or len(matching) >= expected:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=remaining)
 
-            batch: list[_WaveRequest] = []
-            kept: deque[_WaveRequest] = deque()
-            total_rows = 0
-            while self._queue:
-                req = self._queue.popleft()
-                if (req.ckpt_id, req.tau, req.n_iters) == group and (not batch or total_rows + len(req.tokens_u8) <= self.max_batch):
-                    batch.append(req)
-                    total_rows += len(req.tokens_u8)
-                else:
-                    kept.append(req)
-            self._queue = kept
-            return batch
+                if not self._queue:
+                    if self._closed:
+                        return []
+                    continue
+
+                batch: list[_WaveRequest] = []
+                kept: deque[_WaveRequest] = deque()
+                total_rows = 0
+                while self._queue:
+                    req = self._queue.popleft()
+                    if (req.ckpt_id, req.tau, req.n_iters) == group and (not batch or total_rows + len(req.tokens_u8) <= self.max_batch):
+                        batch.append(req)
+                        total_rows += len(req.tokens_u8)
+                    else:
+                        kept.append(req)
+                self._queue = kept
+                if batch:
+                    return batch
 
     def _execute_batch(self, batch: list[_WaveRequest], runners: dict[tuple, _CudaGraphRunner]) -> None:
         first = batch[0]
