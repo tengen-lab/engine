@@ -1072,8 +1072,11 @@ class PublicLadderTests(unittest.TestCase):
                 def __exit__(self, exc_type, exc, tb):
                     return self.inner.__exit__(exc_type, exc, tb)
 
-                def best_move(self, game, state, moves):
-                    res = self.inner.best_move(game, state, moves)
+                def __getattr__(self, name):
+                    return getattr(self.inner, name)
+
+                def best_move(self, moves):
+                    res = self.inner.best_move(moves)
                     stop.set()
                     return res
 
