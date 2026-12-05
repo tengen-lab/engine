@@ -2,9 +2,9 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use std::path::Path;
 use tengen_protocol::{
-    AccountPeersResponse, TaskCompleteRequest, TaskCompleteResponse, TaskFailRequest,
-    TaskHeartbeatRequest, TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse,
-    WorkerRole,
+    AccountPeersResponse, ReleaseSessionsRequest, TaskCompleteRequest, TaskCompleteResponse,
+    TaskFailRequest, TaskHeartbeatRequest, TaskHeartbeatResponse, TaskLease, TaskLeaseRequest,
+    TaskLeaseResponse, WorkerRole,
 };
 use tokio::sync::watch;
 
@@ -29,25 +29,46 @@ pub(crate) fn spawn_shutdown_signals() -> (
     let handle = tokio::spawn(async move {
         #[cfg(unix)]
         {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-                Ok(mut sigint) => {
-                    if sigint.recv().await.is_none() {
+            let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+            let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+            match (sigint, sigterm) {
+                (Ok(mut sigint), Ok(mut sigterm)) => {
+                    let first_signal = tokio::select! {
+                        r = sigint.recv() => r.map(|_| "SIGINT"),
+                        r = sigterm.recv() => r.map(|_| "SIGTERM"),
+                    };
+                    let Some(sig) = first_signal else {
                         return;
+                    };
+                    if sig == "SIGINT" {
+                        tracing::info!("Received Ctrl+C, shutting down cleanly...");
+                    } else {
+                        tracing::info!(signal = sig, "Received SIGTERM, shutting down cleanly...");
                     }
-                    tracing::info!("Received Ctrl+C, shutting down cleanly...");
                     let _ = shutdown_tx.send(true);
-                    if sigint.recv().await.is_some() {
-                        tracing::warn!(
-                            "Received second Ctrl+C, aborting pending background uploads"
-                        );
+                    let second_signal = tokio::select! {
+                        r = sigint.recv() => r.map(|_| "SIGINT"),
+                        r = sigterm.recv() => r.map(|_| "SIGTERM"),
+                    };
+                    if let Some(sig2) = second_signal {
+                        if sig2 == "SIGINT" {
+                            tracing::warn!(
+                                "Received second Ctrl+C, aborting pending background uploads"
+                            );
+                        } else {
+                            tracing::warn!(
+                                signal = sig2,
+                                "Received second shutdown signal, aborting pending background uploads"
+                            );
+                        }
                         let _ = force_abort_tx.send(true);
                     }
                     return;
                 }
-                Err(e) => {
+                (Err(e), _) | (_, Err(e)) => {
                     tracing::warn!(
                         error = %e,
-                        "Failed to install Unix SIGINT stream; falling back to ctrl_c"
+                        "Failed to install Unix signal streams; falling back to ctrl_c"
                     );
                 }
             }
@@ -429,6 +450,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     _=wait_true(&mut shutdown_rx)=>break,
                 }
             };
+            if !response.discard_sessions.is_empty() {
+                for run_id in &response.discard_sessions {
+                    tracing::info!(run_id = %run_id, "Releasing superseded resident learning session");
+                    driver.discard_learning_session_by_id(run_id).await;
+                }
+            }
             let Some(lease) = response.lease else {
                 let reason = response.reason.as_deref().unwrap_or("waiting_for_work");
                 if last_wait.as_deref() != Some(reason) {
@@ -436,6 +463,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                         "enough_workers" => "算力已够，等待中",
                         "no_active_runs" => "目前没有运行中的训练线",
                         "too_many_active_leases" => "账号正在执行的任务已达上限，等待中",
+                        "handover_pending" => "正在向更优节点交接学习会话，等待中",
                         _ => "目前没有适合这台机器的任务，等待中",
                     };
                     tracing::info!(reason, "{message}");
@@ -513,6 +541,33 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             match result.unwrap_or_else(TaskEnd::Failed) {
                 TaskEnd::Completed(next) => {
                     driver.commit_staged_resume(&lease.lease_id).await;
+                    if let tengen_protocol::TaskPayload::LearnRound {
+                        run,
+                        release_session: true,
+                        ..
+                    } = &lease.payload
+                    {
+                        tracing::info!(
+                            run_id = %run.id,
+                            "Handing over learning session: flushing resume upload and releasing local VRAM"
+                        );
+                        let flush_deadline = tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT);
+                        tokio::pin!(flush_deadline);
+                        tokio::select! {
+                            _ = driver.flush_pending_uploads() => {},
+                            _ = &mut flush_deadline => {
+                                tracing::warn!(
+                                    run_id = %run.id,
+                                    timeout_secs = SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
+                                    "Timed out flushing handover resume upload"
+                                );
+                            }
+                            _ = wait_true(&mut force_abort_rx) => {
+                                driver.abort_pending_uploads().await;
+                            }
+                        }
+                        driver.discard_learning_session(run).await;
+                    }
                     supplied=next;
                 },
                 TaskEnd::Cancelled(reason) => {
@@ -590,6 +645,11 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         &mut force_abort_rx,
     )
     .await;
+    let remaining_sessions = driver.live_sessions().await;
+    if !remaining_sessions.is_empty() {
+        let run_ids: Vec<String> = remaining_sessions.into_iter().map(|s| s.run_id).collect();
+        release_hub_sessions(&client, &cfg, &node_id, &run_ids).await;
+    }
     signal_task.abort();
     loop_result
 }
@@ -676,6 +736,46 @@ pub(crate) async fn run_leased_task(
     }
 }
 
+fn heartbeat_wait(interval_sec: u64, remaining: Duration) -> Duration {
+    let clamped = if interval_sec == 0 {
+        tengen_protocol::HEARTBEAT_SECS
+    } else {
+        interval_sec.clamp(10, tengen_protocol::HEARTBEAT_SECS)
+    };
+    Duration::from_secs(clamped).min(remaining / 2)
+}
+
+async fn release_hub_sessions(
+    client: &Client,
+    cfg: &WorkerConfig,
+    node_id: &str,
+    run_ids: &[String],
+) {
+    let url = format!("{}/api/v1/sessions/release", cfg.hub_url.trim_end_matches('/'));
+    let req = ReleaseSessionsRequest {
+        node_id: node_id.to_owned(),
+        run_ids: run_ids.to_vec(),
+    };
+    match client
+        .post(&url)
+        .bearer_auth(&cfg.api_token)
+        .timeout(Duration::from_secs(5))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            tracing::info!(run_ids = ?run_ids, "Released resident learning sessions on Hub before exit");
+        }
+        Ok(resp) => {
+            tracing::warn!(status = %resp.status(), run_ids = ?run_ids, "Hub declined graceful session release");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, run_ids = ?run_ids, "Failed to notify Hub of graceful session release");
+        }
+    }
+}
+
 async fn heartbeat(
     client: &Client,
     cfg: &WorkerConfig,
@@ -690,7 +790,7 @@ async fn heartbeat(
         if now >= deadline {
             return Ok("Lease expired".into());
         }
-        let wait = Duration::from_secs(tengen_protocol::HEARTBEAT_SECS).min((deadline - now) / 2);
+        let wait = heartbeat_wait(lease.heartbeat_interval_sec, deadline - now);
         sleep_until(now + wait).await;
         let request = || {
             let p = rx.borrow().clone();
@@ -748,4 +848,33 @@ pub(crate) async fn report_fail(
         Err(_) => tracing::warn!(%lease_id,"Lease expired while reporting task failure"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_wait_respects_hub_interval_and_deadline_half() {
+        assert_eq!(
+            heartbeat_wait(45, Duration::from_secs(180)),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            heartbeat_wait(120, Duration::from_secs(600)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            heartbeat_wait(120, Duration::from_secs(180)),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            heartbeat_wait(0, Duration::from_secs(600)),
+            Duration::from_secs(tengen_protocol::HEARTBEAT_SECS)
+        );
+        assert_eq!(
+            heartbeat_wait(3, Duration::from_secs(600)),
+            Duration::from_secs(10)
+        );
+    }
 }

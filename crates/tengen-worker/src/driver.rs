@@ -669,18 +669,21 @@ impl AnyDriver {
         }
     }
     pub async fn discard_learning_session(&self, run: &tengen_protocol::RunSummary) {
+        self.discard_learning_session_by_id(&run.id).await;
+    }
+    pub async fn discard_learning_session_by_id(&self, run_id: &str) {
         match self {
             Self::Network(d) => {
-                if d.executor.sessions().await.iter().any(|s| s.run_id == run.id) {
+                if d.executor.sessions().await.iter().any(|s| s.run_id == run_id) {
                     let (progress, _) = watch::channel(ProgressSample::default());
-                    let task = json!({"kind":"discard_learning_session", "run":run, "device":"cpu"});
+                    let task = json!({"kind":"discard_learning_session", "run":{"id": run_id}, "device":"cpu"});
                     if let Err(e) = d.invoke_python_runner(task, &progress).await {
-                        tracing::warn!(error=%e,"Cannot confirm session removal; stopping executor");
+                        tracing::warn!(run_id=%run_id, error=%e,"Cannot confirm session removal; stopping executor");
                         d.executor.stop().await;
                     }
                 }
             }
-            Self::RustRollout(d) => { d.sessions.lock().await.remove(&run.id); }
+            Self::RustRollout(d) => { d.sessions.lock().await.remove(run_id); }
         }
     }
 }

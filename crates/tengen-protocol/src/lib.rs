@@ -276,6 +276,8 @@ pub enum TaskPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delta_base: Option<DeltaBaseHint>,
         upload_resume: bool,
+        #[serde(default)]
+        release_session: bool,
         is_milestone: bool,
         session_id: Option<String>,
         config_overrides: Value,
@@ -316,6 +318,15 @@ pub struct TaskLeaseResponse {
     pub lease: Option<TaskLease>,
     pub retry_after_sec: u64,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discard_sessions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseSessionsRequest {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -595,5 +606,64 @@ mod tests {
             let updated: TaskPayload = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(serde_json::to_value(updated).unwrap(), payload);
         }
+    }
+
+    #[test]
+    fn test_handover_fields_default_and_roundtrip() {
+        let run = json!({
+            "epoch": 0, "id": "r1", "title": "Run", "game": "xiangqi", "arm": "XQ_b6c512",
+            "seed": 17, "status": "active", "current_round": 10, "target_rounds": 0,
+            "samples_per_round": 65536, "reuse": 4, "sample_credit": 0, "milestone_interval": 16,
+            "max_model_lag_rounds": 32, "total_evals": 0, "total_games": 0, "total_rows": 0
+        });
+        let legacy_learn = json!({
+            "kind": "learn_round",
+            "verify_models": [],
+            "run": run,
+            "from_round": 10,
+            "target_round": 11,
+            "shards": [],
+            "resume_download": null,
+            "upload_resume": true,
+            "is_milestone": false,
+            "session_id": "sess-1",
+            "config_overrides": {}
+        });
+        let parsed: TaskPayload = serde_json::from_value(legacy_learn.clone()).unwrap();
+        match parsed {
+            TaskPayload::LearnRound { release_session, .. } => assert!(!release_session),
+            _ => panic!("expected LearnRound"),
+        }
+        let mut with_release = legacy_learn;
+        with_release["release_session"] = json!(true);
+        let parsed_rel: TaskPayload = serde_json::from_value(with_release).unwrap();
+        match parsed_rel {
+            TaskPayload::LearnRound { release_session, .. } => assert!(release_session),
+            _ => panic!("expected LearnRound"),
+        }
+
+        let legacy_resp: TaskLeaseResponse = serde_json::from_value(json!({
+            "lease": null,
+            "retry_after_sec": 5,
+            "reason": "waiting_for_work"
+        })).unwrap();
+        assert!(legacy_resp.discard_sessions.is_empty());
+
+        let handover_resp: TaskLeaseResponse = serde_json::from_value(json!({
+            "lease": null,
+            "retry_after_sec": 2,
+            "reason": "handover_pending",
+            "discard_sessions": ["r1"]
+        })).unwrap();
+        assert_eq!(handover_resp.discard_sessions, vec!["r1".to_string()]);
+
+        let rel_req = ReleaseSessionsRequest {
+            node_id: "node_1".to_string(),
+            run_ids: vec!["r1".to_string()],
+        };
+        assert_eq!(
+            serde_json::to_value(&rel_req).unwrap(),
+            json!({"node_id": "node_1", "run_ids": ["r1"]})
+        );
     }
 }

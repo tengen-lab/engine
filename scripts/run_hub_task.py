@@ -941,6 +941,10 @@ def execute(task):
             session = None
         if session:
             session["rounds"].close()
+            del session
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return {}
     if kind == "shard_limits":
         from minimax_flow.shard_records import limits, DTYPES
