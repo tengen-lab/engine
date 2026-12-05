@@ -19,7 +19,7 @@ mod telemetry;
 mod worker;
 
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 use tengen_games::registered_games;
 use tengen_protocol::WorkerRole;
@@ -48,6 +48,16 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct NodeIdentityArgs {
+    /// Logical slot name for ephemeral/cloud hosts (derives a stable fingerprint & default node name across restarts)
+    #[arg(long, env = "TENGEN_SLOT", conflicts_with = "machine_fingerprint")]
+    slot: Option<String>,
+    /// Explicit machine fingerprint override for reusing an existing Hub node identity
+    #[arg(long, env = "TENGEN_MACHINE_FINGERPRINT", conflicts_with = "slot")]
+    machine_fingerprint: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -142,12 +152,16 @@ enum Commands {
         /// Custom display name for this compute node
         #[arg(long)]
         name: Option<String>,
+        #[command(flatten)]
+        identity: NodeIdentityArgs,
         /// Comma-separated roles this node intends to run (actor,evaluator,learner)
         #[arg(long, default_value = "actor,evaluator")]
         roles: String,
     },
     /// Pull and run distributed selfplay / evaluation / learning tasks from the Hub
     Join {
+        #[command(flatten)]
+        identity: NodeIdentityArgs,
         /// Optional subset of the roles granted by the Hub.
         #[arg(long)]
         roles: Option<String>,
@@ -371,6 +385,7 @@ async fn main() -> Result<()> {
             hub,
             token,
             name,
+            identity,
             roles,
         } => {
             let parsed_roles = parse_roles(&roles)?;
@@ -379,6 +394,8 @@ async fn main() -> Result<()> {
                 hub.as_deref(),
                 token.as_deref(),
                 name.as_deref(),
+                identity.slot.as_deref(),
+                identity.machine_fingerprint.as_deref(),
                 parsed_roles,
                 python,
                 cli.engines.available(),
@@ -393,6 +410,7 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Join {
+            identity,
             roles,
             run,
             games,
@@ -448,6 +466,8 @@ async fn main() -> Result<()> {
             let result = worker::cmd_join(JoinOptions {
                 managed: installed,
                 config_path: &cfg_path,
+                slot: identity.slot.as_deref(),
+                machine_fingerprint: identity.machine_fingerprint.as_deref(),
                 roles: parsed_roles,
                 run_id: run,
                 games: games_list,
@@ -509,6 +529,7 @@ async fn main() -> Result<()> {
                 cfg.node_id.as_deref().unwrap_or("<unregistered>")
             );
             println!("Node Name    : {}", cfg.node_name);
+            println!("Fingerprint  : {}", cfg.machine_fingerprint);
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()?;
@@ -527,5 +548,60 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_slot_and_machine_fingerprint_flags() {
+        let login = Cli::try_parse_from([
+            "tengen",
+            "login",
+            "--hub",
+            "https://hub.example",
+            "--token",
+            "tok",
+            "--slot",
+            "colab-a100",
+        ])
+        .unwrap();
+        match login.command {
+            Commands::Login { identity, .. } => {
+                assert_eq!(identity.slot.as_deref(), Some("colab-a100"));
+                assert_eq!(identity.machine_fingerprint, None);
+            }
+            _ => panic!("expected login"),
+        }
+
+        let join = Cli::try_parse_from([
+            "tengen",
+            "join",
+            "--machine-fingerprint",
+            "abc123",
+            "--roles",
+            "actor",
+        ])
+        .unwrap();
+        match join.command {
+            Commands::Join { identity, .. } => {
+                assert_eq!(identity.slot, None);
+                assert_eq!(identity.machine_fingerprint.as_deref(), Some("abc123"));
+            }
+            _ => panic!("expected join"),
+        }
+
+        // Passing both --slot and --machine-fingerprint is rejected by clap.
+        assert!(Cli::try_parse_from([
+            "tengen",
+            "join",
+            "--slot",
+            "colab-a100",
+            "--machine-fingerprint",
+            "abc123",
+        ])
+        .is_err());
     }
 }

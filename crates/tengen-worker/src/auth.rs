@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::path::Path;
 use tengen_protocol::{RegisterNodeRequest, RegisterNodeResponse, WorkerRole};
 
-use crate::config::{collect_capabilities, normalize_hub_url, WorkerConfig};
+use crate::config::{collect_capabilities, normalize_hub_url, NodeIdentityOverride, WorkerConfig};
 
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
@@ -49,20 +49,25 @@ pub async fn cmd_login(
     hub_url_arg: Option<&str>,
     token_arg: Option<&str>,
     node_name_arg: Option<&str>,
+    slot_arg: Option<&str>,
+    machine_fingerprint_arg: Option<&str>,
     roles: Vec<WorkerRole>,
     python_bin: &str,
     external_engines: Vec<String>,
 ) -> Result<()> {
+    let is_new_config = !config_path.exists();
     let mut cfg = WorkerConfig::load_or_init(config_path, hub_url_arg)?;
     if let Some(hub) = hub_url_arg {
         cfg.hub_url = normalize_hub_url(hub);
     }
-    if let Some(name) = node_name_arg {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            cfg.node_name = trimmed.to_string();
-        }
-    }
+    cfg.apply_identity_override(
+        NodeIdentityOverride {
+            slot: slot_arg,
+            machine_fingerprint: machine_fingerprint_arg,
+            node_name: node_name_arg,
+        },
+        is_new_config,
+    )?;
 
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -169,6 +174,7 @@ pub async fn cmd_login(
     println!("  Hub         : {}", cfg.hub_url);
     println!("  Node ID     : {}", reg.node_id);
     println!("  Node Name   : {}", cfg.node_name);
+    println!("  Fingerprint : {}", cfg.machine_fingerprint);
     println!("  Owner       : {}", reg.owner_name);
     println!("  Approval    : {}", reg.approval_status);
     println!("  Can Learn   : {}", reg.can_learn);

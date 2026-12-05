@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 use crate::auth::register_node;
 use crate::cache::{prune_cache, CACHE_MAX_BYTES};
-use crate::config::WorkerConfig;
+use crate::config::{NodeIdentityOverride, WorkerConfig};
 use crate::connection;
 use crate::driver::{AnyDriver, ProgressSample, RuntimeDriver};
 use crate::engines::EnginePaths;
@@ -135,6 +135,8 @@ async fn finish_pending_uploads(
 pub struct JoinOptions<'a> {
     pub managed: bool,
     pub config_path: &'a Path,
+    pub slot: Option<&'a str>,
+    pub machine_fingerprint: Option<&'a str>,
     pub roles: Vec<WorkerRole>,
     pub run_id: Option<String>,
     pub games: Vec<String>,
@@ -177,7 +179,16 @@ async fn refresh_account_peers(
 }
 
 pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
+    let is_new_config = !opts.config_path.exists();
     let mut cfg = WorkerConfig::load_or_init(opts.config_path, None)?;
+    cfg.apply_identity_override(
+        NodeIdentityOverride {
+            slot: opts.slot,
+            machine_fingerprint: opts.machine_fingerprint,
+            node_name: None,
+        },
+        is_new_config,
+    )?;
     if let Some(dir) = opts.cache_dir {
         cfg.cache_dir = dir;
     }

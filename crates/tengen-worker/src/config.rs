@@ -1,10 +1,42 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tengen_games::registered_games;
 use tengen_protocol::NodeCapabilities;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NodeIdentityOverride<'a> {
+    pub slot: Option<&'a str>,
+    pub machine_fingerprint: Option<&'a str>,
+    pub node_name: Option<&'a str>,
+}
+
+const MAX_IDENTITY_LEN: usize = 128;
+
+fn validate_identity_value(flag: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "{flag} must not be empty");
+    ensure!(
+        trimmed.len() <= MAX_IDENTITY_LEN,
+        "{flag} must be at most {MAX_IDENTITY_LEN} bytes"
+    );
+    ensure!(
+        !trimmed.chars().any(char::is_control),
+        "{flag} must not contain control characters"
+    );
+    Ok(trimmed.to_string())
+}
+
+/// Derive a deterministic, host-independent machine fingerprint for a named worker slot
+/// (e.g. ephemeral Colab/cloud instances that should keep reusing the same Hub node identity).
+pub fn compute_slot_fingerprint(slot: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tengen-slot-v1|");
+    hasher.update(slot.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerConfig {
@@ -78,6 +110,47 @@ impl WorkerConfig {
             cache_dir: base_dir.join("cache"),
             work_dir: base_dir.join("work"),
         })
+    }
+
+    pub fn apply_identity_override(
+        &mut self,
+        override_id: NodeIdentityOverride<'_>,
+        is_new_config: bool,
+    ) -> Result<()> {
+        let slot = override_id
+            .slot
+            .map(|s| validate_identity_value("--slot / TENGEN_SLOT", s))
+            .transpose()?;
+        let explicit_fp = override_id
+            .machine_fingerprint
+            .map(|fp| validate_identity_value("--machine-fingerprint / TENGEN_MACHINE_FINGERPRINT", fp))
+            .transpose()?;
+        ensure!(
+            !(slot.is_some() && explicit_fp.is_some()),
+            "--slot / TENGEN_SLOT and --machine-fingerprint / TENGEN_MACHINE_FINGERPRINT cannot be used together"
+        );
+
+        let target_fp = explicit_fp.or_else(|| slot.as_deref().map(compute_slot_fingerprint));
+        if let Some(new_fp) = target_fp {
+            let fp_changed = self.machine_fingerprint != new_fp;
+            if fp_changed {
+                self.machine_fingerprint = new_fp;
+                self.node_id = None;
+            }
+            if let Some(slot_name) = slot {
+                if override_id.node_name.is_none() && (is_new_config || fp_changed) {
+                    self.node_name = slot_name;
+                }
+            }
+        }
+
+        if let Some(name) = override_id.node_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                self.node_name = trimmed.to_string();
+            }
+        }
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -266,4 +339,155 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         eval_opponent_pairs: probe.eval_opponent_pairs,
         p2p_addrs: Vec::new(),
     }, gpu_uuid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> WorkerConfig {
+        WorkerConfig {
+            hub_url: "https://hub.example".into(),
+            api_token: "tok".into(),
+            node_id: Some("node_old123".into()),
+            node_name: "host-default".into(),
+            machine_fingerprint: "host-fp-0000".into(),
+            cache_dir: PathBuf::from("/tmp/cache"),
+            work_dir: PathBuf::from("/tmp/work"),
+        }
+    }
+
+    #[test]
+    fn slot_fingerprint_is_deterministic_and_distinct() {
+        let a1 = compute_slot_fingerprint("colab-a100");
+        let a2 = compute_slot_fingerprint("colab-a100");
+        let b = compute_slot_fingerprint("colab-l4-1");
+        assert_eq!(a1, a2);
+        assert_eq!(a1.len(), 64);
+        assert_ne!(a1, b);
+    }
+
+    #[test]
+    fn slot_sets_fingerprint_and_default_name_on_new_config() {
+        let mut cfg = sample_config();
+        cfg.node_id = None;
+        cfg.apply_identity_override(
+            NodeIdentityOverride {
+                slot: Some("  colab-a100  "),
+                machine_fingerprint: None,
+                node_name: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.machine_fingerprint, compute_slot_fingerprint("colab-a100"));
+        assert_eq!(cfg.node_name, "colab-a100");
+    }
+
+    #[test]
+    fn explicit_name_takes_precedence_over_slot_default_and_survives_same_slot_rejoin() {
+        let mut cfg = sample_config();
+        cfg.node_id = None;
+        cfg.apply_identity_override(
+            NodeIdentityOverride {
+                slot: Some("colab-a100"),
+                machine_fingerprint: None,
+                node_name: Some("A100 Main"),
+            },
+            true,
+        )
+        .unwrap();
+        cfg.node_id = Some("node_a100".into());
+        assert_eq!(cfg.node_name, "A100 Main");
+
+        // Re-running join with the same slot preserves custom node_name and node_id.
+        cfg.apply_identity_override(
+            NodeIdentityOverride {
+                slot: Some("colab-a100"),
+                machine_fingerprint: None,
+                node_name: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.node_name, "A100 Main");
+        assert_eq!(cfg.node_id.as_deref(), Some("node_a100"));
+
+        // Switching to another slot clears stale node_id and updates node_name to the new slot.
+        cfg.apply_identity_override(
+            NodeIdentityOverride {
+                slot: Some("colab-l4-1"),
+                machine_fingerprint: None,
+                node_name: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.machine_fingerprint, compute_slot_fingerprint("colab-l4-1"));
+        assert_eq!(cfg.node_name, "colab-l4-1");
+        assert_eq!(cfg.node_id, None);
+    }
+
+    #[test]
+    fn explicit_machine_fingerprint_preserves_name_and_resets_stale_node_id() {
+        let mut cfg = sample_config();
+        cfg.apply_identity_override(
+            NodeIdentityOverride {
+                slot: None,
+                machine_fingerprint: Some("legacy-fp-abc123"),
+                node_name: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.machine_fingerprint, "legacy-fp-abc123");
+        assert_eq!(cfg.node_name, "host-default");
+        assert_eq!(cfg.node_id, None);
+    }
+
+    #[test]
+    fn rejects_invalid_or_conflicting_identity_overrides() {
+        let mut cfg = sample_config();
+        assert!(cfg
+            .apply_identity_override(
+                NodeIdentityOverride {
+                    slot: Some("   "),
+                    machine_fingerprint: None,
+                    node_name: None,
+                },
+                true,
+            )
+            .is_err());
+        assert!(cfg
+            .apply_identity_override(
+                NodeIdentityOverride {
+                    slot: Some("bad\nslot"),
+                    machine_fingerprint: None,
+                    node_name: None,
+                },
+                true,
+            )
+            .is_err());
+        assert!(cfg
+            .apply_identity_override(
+                NodeIdentityOverride {
+                    slot: Some("colab-a100"),
+                    machine_fingerprint: Some("fp-123"),
+                    node_name: None,
+                },
+                true,
+            )
+            .is_err());
+        let too_long = "a".repeat(MAX_IDENTITY_LEN + 1);
+        assert!(cfg
+            .apply_identity_override(
+                NodeIdentityOverride {
+                    slot: None,
+                    machine_fingerprint: Some(&too_long),
+                    node_name: None,
+                },
+                true,
+            )
+            .is_err());
+    }
 }
