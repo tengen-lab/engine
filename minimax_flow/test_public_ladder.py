@@ -1003,6 +1003,128 @@ class PublicLadderTests(unittest.TestCase):
             remaining = PendingUploadQueue(shared).records
             assert [r["opening"] for r in remaining] == [1]
 
+    def test_distributed_idle_fill_sets_flag_caps_batch_and_releases_unplayed_leases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "node-idle"}))
+            hub = Hub(cfg)
+            specs = {
+                "a@n1": spec(["h2e2"]),
+                "b@n1": spec([]),
+                "c@n1": spec([]),
+            }
+            engine_players = [
+                {"id": "a@n1", "engine": "a", "name": "A", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+                {"id": "b@n1", "engine": "b", "name": "B", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+                {"id": "c@n1", "engine": "c", "name": "C", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+            ]
+
+            # 1. Empty leases with idle_fill=True sends idle_fill=True, custom TTL/count, and exits cleanly.
+            lease_calls: list[dict] = []
+
+            def empty_call(path, body=None):
+                if path == "lease":
+                    lease_calls.append(body)
+                    return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
+                raise AssertionError(f"unexpected path {path}")
+
+            with mock.patch.object(hub, "call", empty_call):
+                finished = run_distributed(
+                    hub,
+                    root / "cache1",
+                    specs=specs,
+                    engine_players=engine_players,
+                    openings=[[]],
+                    conditions={"cpu": "test", "gpu": None, "threads": 1, "hash_mb": 64, "openings": 1},
+                    evals=[129, 1025],
+                    cpu_workers=2,
+                    gpu_workers=0,
+                    max_games=4,
+                    open_player=lambda name: EnginePlayer(specs[name]),
+                    check_checkpoint=lambda _: None,
+                    active_ckpts={},
+                    idle_poll_seconds=0.0,
+                    exit_on_watchdog=False,
+                    max_lease_batch=1,
+                    lease_ttl_sec=600,
+                    idle_fill=True,
+                )
+            assert finished == 0
+            assert len(lease_calls) == 1
+            assert lease_calls[0]["count"] == 1
+            assert lease_calls[0]["lease_ttl_sec"] == 600
+            assert lease_calls[0]["idle_fill"] is True
+
+            # 2. On stop_event after first game, queued/truncated unplayed leases are released via lease/release.
+            stop = threading.Event()
+            released_ids: list[str] = []
+            uploaded: list[dict] = []
+
+            class StoppingPlayer:
+                def __init__(self, inner):
+                    self.inner = inner
+
+                def __enter__(self):
+                    self.inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self.inner.__exit__(exc_type, exc, tb)
+
+                def __getattr__(self, name):
+                    return getattr(self.inner, name)
+
+                def best_move(self, moves):
+                    res = self.inner.best_move(moves)
+                    stop.set()
+                    return res
+
+            def lease_then_stop_call(path, body=None):
+                if path == "lease":
+                    return {
+                        "game": "xiangqi",
+                        "leases": [
+                            {"lease_id": "ll_play1", "first": "a@n1", "second": "b@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                            {"lease_id": "ll_queue2", "first": "a@n1", "second": "c@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                        ],
+                        "checkpoints": [],
+                        "archived": [],
+                    }
+                if path == "results":
+                    uploaded.extend(body["games"])
+                    return {"ok": True, "added": len(body["games"])}
+                if path == "lease/release":
+                    released_ids.extend(body.get("lease_ids", []))
+                    return {"ok": True, "released": len(body.get("lease_ids", []))}
+                raise AssertionError(f"unexpected path {path}")
+
+            with mock.patch.object(hub, "call", lease_then_stop_call):
+                finished2 = run_distributed(
+                    hub,
+                    root / "cache2",
+                    specs=specs,
+                    engine_players=engine_players,
+                    openings=[[]],
+                    conditions={"cpu": "test", "gpu": None, "threads": 1, "hash_mb": 64, "openings": 1},
+                    evals=[129],
+                    cpu_workers=1,
+                    gpu_workers=0,
+                    max_games=4,
+                    open_player=lambda name: StoppingPlayer(EnginePlayer(specs[name])),
+                    check_checkpoint=lambda _: None,
+                    active_ckpts={},
+                    stop_event=stop,
+                    idle_poll_seconds=0.0,
+                    exit_on_watchdog=False,
+                    max_lease_batch=2,
+                    lease_ttl_sec=600,
+                    idle_fill=True,
+                )
+            assert finished2 == 1
+            assert len(uploaded) == 1
+            assert released_ids == ["ll_queue2"]
+
 
 class LadderOpeningsTests(unittest.TestCase):
     def test_openings_extend_the_evaluation_set_without_touching_training_positions(self):

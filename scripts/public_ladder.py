@@ -363,6 +363,7 @@ class Hub:
         evals: list[int] | None = None,
         players: list[dict] | None = None,
         lease_ttl_sec: int = 1800,
+        idle_fill: bool = False,
     ) -> dict:
         body: dict = {
             "game": GAME,
@@ -377,6 +378,8 @@ class Hub:
             body["evals"] = evals
         if players:
             body["players"] = players
+        if idle_fill:
+            body["idle_fill"] = True
         return self.call("lease", body)
 
     def renew_leases(self, lease_ids: list[str], lease_ttl_sec: int = 1800) -> dict:
@@ -384,6 +387,28 @@ class Hub:
             "lease/renew",
             {"node_id": self.node_id, "lease_ids": lease_ids, "lease_ttl_sec": lease_ttl_sec},
         )
+
+    def release_leases(self, lease_ids: list[str] | None = None) -> dict:
+        if lease_ids is None:
+            try:
+                return self.call("lease/release", {"node_id": self.node_id})
+            except HubHTTPError as error:
+                if error.status == 404:
+                    return {"ok": False, "released": 0}
+                raise
+        if not lease_ids:
+            return {"ok": True, "released": 0}
+        released = 0
+        for i in range(0, len(lease_ids), 64):
+            batch = list(lease_ids[i : i + 64])
+            try:
+                reply = self.call("lease/release", {"node_id": self.node_id, "lease_ids": batch})
+                released += int(reply.get("released", 0))
+            except HubHTTPError as error:
+                if error.status == 404:
+                    return {"ok": False, "released": released}
+                raise
+        return {"ok": True, "released": released}
 
     def upload_batch(
         self,
@@ -779,8 +804,15 @@ def run_distributed(
     idle_poll_seconds: float = IDLE_POLL_SECONDS,
     renew_seconds: float = RENEW_SECONDS,
     exit_on_watchdog: bool = True,
+    max_lease_batch: int = 4,
+    lease_ttl_sec: int = 1800,
+    idle_fill: bool = False,
 ) -> int:
     """Stateless distributed ladder loop driven by Hub leases and a per-node crash-safe pending queue."""
+    if not (1 <= max_lease_batch <= 16):
+        raise ValueError(f"max_lease_batch must be 1..16 (got {max_lease_batch})")
+    if not (60 <= lease_ttl_sec <= 14400):
+        raise ValueError(f"lease_ttl_sec must be 60..14400 (got {lease_ttl_sec})")
     stop = stop_event or threading.Event()
     cache_dir.mkdir(parents=True, exist_ok=True)
     node_slug = _safe_node_slug(hub.node_id)
@@ -798,6 +830,7 @@ def run_distributed(
     next_ckpt_poll = 0.0
     next_lease_after = 0.0
     jobs: dict = {}
+    held_lease_ids: set[str] = set()
 
     def all_known_players() -> list[dict]:
         return engine_players + checkpoint_players(list(active_ckpts.values()))
@@ -847,18 +880,35 @@ def run_distributed(
             print(f"Pending upload flush failed, will retry: {error}", flush=True)
 
     def renew_active_leases() -> None:
-        active_ids = [lid for (_, _, lids) in jobs.values() for lid in lids]
+        active_ids = sorted(held_lease_ids)
         if not active_ids:
             return
         for i in range(0, len(active_ids), 32):
             try:
-                hub.renew_leases(active_ids[i : i + 32])
+                hub.renew_leases(active_ids[i : i + 32], lease_ttl_sec=lease_ttl_sec)
             except HubHTTPError as error:
                 if error.is_auth_error:
                     raise
                 print(f"Lease renew failed: {error}", flush=True)
             except (OSError, ValueError) as error:
                 print(f"Lease renew failed: {error}", flush=True)
+
+    def try_release(ids: list[str]) -> None:
+        if not ids:
+            return
+        try:
+            hub.release_leases(ids)
+            held_lease_ids.difference_update(ids)
+        except (HubHTTPError, OSError, ValueError) as error:
+            print(f"Lease release failed: {error}", flush=True)
+
+    def release_completed_group(sides: list[tuple[str, str]], lease_ids: list[str], finished: list[dict]) -> None:
+        if not finished:
+            return
+        played = {(str(r["red"]), str(r["black"])) for r in finished}
+        for side, lid in zip(sides, lease_ids):
+            if side in played:
+                held_lease_ids.discard(lid)
 
     def slot_counts() -> tuple[int, int, int]:
         active_pairs = [meta[0] for meta in jobs.values()]
@@ -904,7 +954,7 @@ def run_distributed(
                     break
                 q_pair, q_opening, q_sides, q_lids = queued_cpu.popleft()
                 fut = pool.submit(play_leased_group, open_player, q_pair, q_opening, openings[q_opening], q_sides)
-                jobs[fut] = (q_pair, q_opening, q_lids)
+                jobs[fut] = (q_pair, q_opening, q_sides, q_lids)
 
             if not stop.is_set() and started_games < max_games and time.monotonic() >= next_lease_after:
                 leased_any = False
@@ -917,11 +967,11 @@ def run_distributed(
                     if allow_net:
                         if gpu_workers <= 0 or not active_ckpts or active_gpu >= gpu_workers:
                             continue
-                        want_count = min(4, gpu_workers - active_gpu, max(1, (remaining + 1) // 2))
+                        want_count = min(max_lease_batch, gpu_workers - active_gpu, max(1, (remaining + 1) // 2))
                     else:
                         if cpu_budget <= active_cpu_only + len(queued_cpu) or not available_engines:
                             continue
-                        want_count = min(4, cpu_budget - active_cpu_only - len(queued_cpu), max(1, (remaining + 1) // 2))
+                        want_count = min(max_lease_batch, cpu_budget - active_cpu_only - len(queued_cpu), max(1, (remaining + 1) // 2))
 
                     attempted_lease = True
                     defs = pending_player_defs()
@@ -933,6 +983,8 @@ def run_distributed(
                             allow_networks=allow_net,
                             evals=sorted({e for c in active_ckpts.values() for e in c["evals"]}) if allow_net else None,
                             players=defs or None,
+                            lease_ttl_sec=lease_ttl_sec,
+                            idle_fill=idle_fill,
                         )
                     except HubHTTPError as error:
                         if error.is_auth_error:
@@ -950,19 +1002,25 @@ def run_distributed(
                     sync_offers(reply.get("checkpoints", []))
                     ready_ids = ready_player_ids()
                     groups = group_leases(reply.get("leases", []))
+                    rejected_ids: list[str] = []
                     for pair, opening_id, sides, lease_ids in groups:
                         remaining = max_games - started_games
                         if remaining <= 0:
-                            break
+                            rejected_ids.extend(lease_ids)
+                            continue
                         if opening_id < 0 or opening_id >= len(openings):
                             print(f"Skipping out-of-range leased opening {opening_id}", flush=True)
+                            rejected_ids.extend(lease_ids)
                             continue
                         if pair[0] not in ready_ids or pair[1] not in ready_ids:
                             print(f"Skipping leased pair {pair} (player unavailable locally)", flush=True)
+                            rejected_ids.extend(lease_ids)
                             continue
                         if len(sides) > remaining:
+                            rejected_ids.extend(lease_ids[remaining:])
                             sides = sides[:remaining]
                             lease_ids = lease_ids[:remaining]
+                        held_lease_ids.update(lease_ids)
                         leased_any = True
                         started_games += len(sides)
                         is_cpu_only = pair[0] in specs and pair[1] in specs
@@ -971,7 +1029,9 @@ def run_distributed(
                             queued_cpu.append((pair, opening_id, sides, lease_ids))
                         else:
                             fut = pool.submit(play_leased_group, open_player, pair, opening_id, openings[opening_id], sides)
-                            jobs[fut] = (pair, opening_id, lease_ids)
+                            jobs[fut] = (pair, opening_id, sides, lease_ids)
+                    if rejected_ids:
+                        try_release(rejected_ids)
 
                 if not leased_any and not jobs and not queued_cpu:
                     if idle_poll_seconds <= 0:
@@ -995,8 +1055,9 @@ def run_distributed(
 
             batch_finished: list[dict] = []
             for job in done:
-                pair, opening_id, _lease_ids = jobs.pop(job)
+                pair, opening_id, sides, _lease_ids = jobs.pop(job)
                 finished, error = job.result()
+                release_completed_group(sides, _lease_ids, finished)
                 for record in finished:
                     batch_finished.append(record)
                     finished_games += 1
@@ -1024,11 +1085,14 @@ def run_distributed(
                 queue.append(batch_finished)
                 try_flush()
     finally:
+        pool.shutdown(wait=not fast_abort, cancel_futures=fast_abort)
         stranded: list[dict] = []
         for job in list(jobs.keys()):
+            _, _, sides, _lease_ids = jobs.pop(job)
             if job.done():
                 try:
                     finished, _ = job.result()
+                    release_completed_group(sides, _lease_ids, finished)
                     stranded.extend(finished)
                 except Exception:
                     pass
@@ -1038,7 +1102,7 @@ def run_distributed(
             try_flush()
         except Exception as flush_err:
             print(f"Final pending upload flush failed: {flush_err}", flush=True)
-        pool.shutdown(wait=not fast_abort, cancel_futures=fast_abort)
+        try_release(sorted(held_lease_ids))
 
     return finished_games
 
@@ -1064,6 +1128,9 @@ def main() -> None:
     parser.add_argument("--no-cuda-graphs", action="store_true", help="disable CUDA graph capture for checkpoint inference")
     parser.add_argument("--evals", type=int, nargs="+", default=[64], help="evaluations per move for our checkpoints")
     parser.add_argument("--games", type=int, default=10**9, help="stop after this many new games")
+    parser.add_argument("--max-lease-batch", type=int, default=4, help="max game pairs per distributed lease call (1..16)")
+    parser.add_argument("--lease-ttl-sec", type=int, default=1800, help="distributed ladder lease TTL in seconds (60..14400)")
+    parser.add_argument("--idle-fill", action="store_true", help="mark leases as opportunistic idle fill and exit immediately when empty")
     parser.add_argument("--show", action="store_true", help="print the current ratings and exit")
     args = parser.parse_args()
 
@@ -1232,6 +1299,10 @@ def main() -> None:
                 check_checkpoint=check_checkpoint,
                 active_ckpts=active_ckpts,
                 stop_event=stop_event,
+                idle_poll_seconds=0.0 if args.idle_fill else IDLE_POLL_SECONDS,
+                max_lease_batch=args.max_lease_batch,
+                lease_ttl_sec=args.lease_ttl_sec,
+                idle_fill=bool(args.idle_fill),
             )
         finally:
             if networks is not None:
