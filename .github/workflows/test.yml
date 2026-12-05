@@ -18,7 +18,9 @@ on:
     - cron: "23 18 * * *"
 
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}
+  # Pull requests keep only their newest run. Every pushed commit keeps its own run,
+  # because a release tag on that commit waits for it.
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -80,6 +82,8 @@ jobs:
       - env:
           SHARD: ${{ matrix.shard }}
           MODULES: ${{ needs.plan.outputs.modules }}
+          # The nightly run starts every test script in a real subprocess.
+          TENGEN_TEST_NO_ZYGOTE: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: bash scripts/test.sh python --shard "$SHARD" --modules "$MODULES" --record "$RUNNER_TEMP/durations.json"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -95,8 +99,11 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      FULL: ${{ github.event_name == 'schedule' || inputs.full == true }}
     steps:
-      - name: Require every planned unit to pass
+      - id: verdict
+        name: Check every planned unit
         env:
           PLAN: ${{ needs.plan.result }}
           RUST_NEEDED: ${{ needs.plan.outputs.rust }}
@@ -105,27 +112,36 @@ jobs:
           PY: ${{ needs.python.result }}
         run: |
           echo "plan=$PLAN rust=$RUST (needed $RUST_NEEDED) python=$PY (needed $PY_NEEDED)"
-          [[ $PLAN == success ]]
-          [[ $RUST_NEEDED == true && $RUST == success || $RUST_NEEDED == false && $RUST == skipped ]]
-          [[ $PY_NEEDED == true && $PY == success || $PY_NEEDED == false && $PY == skipped ]]
-      - if: needs.plan.outputs.keys != '{}'
+          ok=false
+          if [[ $PLAN == success ]] \
+            && [[ $RUST_NEEDED == true && $RUST == success || $RUST_NEEDED == false && $RUST == skipped ]] \
+            && [[ $PY_NEEDED == true && $PY == success || $PY_NEEDED == false && $PY == skipped ]]; then
+            ok=true
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+      - if: steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
           sparse-checkout: scripts/ci_units.py
           sparse-checkout-cone-mode: false
-      - if: needs.plan.outputs.keys != '{}'
+      - if: steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}'
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}
           restore-keys: test-ledger-
-      - if: needs.plan.outputs.keys != '{}'
+      - if: steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}'
         env:
           KEYS: ${{ needs.plan.outputs.keys }}
         run: python3 scripts/ci_units.py record --ledger .ci/ledger.json --keys "$KEYS"
-      - if: needs.plan.outputs.keys != '{}'
+      - name: Forget every passing key after a failed full run
+        if: steps.verdict.outputs.ok != 'true' && env.FULL == 'true'
+        run: mkdir -p .ci && echo '{}' > .ci/ledger.json
+      - if: (steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}') || (steps.verdict.outputs.ok != 'true' && env.FULL == 'true')
         uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: steps.verdict.outputs.ok != 'true'
+        run: exit 1

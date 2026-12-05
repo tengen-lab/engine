@@ -26,7 +26,9 @@ on:
     - cron: "41 18 * * *"
 
 concurrency:
-  group: candidate-${{ github.ref }}
+  # Pull requests keep only their newest run. Every pushed commit keeps its own run,
+  # because a release tag on that commit waits for it.
+  group: candidate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -100,7 +102,7 @@ jobs:
         run: python3 release/acceptance.py --fixtures "$RUNNER_TEMP/fixtures" --system "$SYSTEM"
 
   versions:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -110,7 +112,13 @@ jobs:
         with:
           persist-credentials: false
       - id: next
-        run: echo "next=$(python3 release/next_versions.py)" >> "$GITHUB_OUTPUT"
+        env:
+          # A pull request prebuilds only the first guess, enough to exercise the release dry run.
+          ONLY_FIRST: ${{ github.event_name == 'pull_request' }}
+        run: |
+          next=$(python3 release/next_versions.py)
+          if [[ $ONLY_FIRST == true ]]; then next=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])[:1]))' "$next"); fi
+          echo "next=$next" >> "$GITHUB_OUTPUT"
 
   official:
     needs: versions
@@ -144,30 +152,49 @@ jobs:
           if-no-files-found: error
 
   release-dry-run:
-    # Exercise the tag-time path (official build and checks) without publishing anything.
+    # The tag-time steps of release.yml without publishing: promote the prebuilt official
+    # files for the first guessed version, check them against the tested candidate, and
+    # query the checks of the pull request's base commit the way a tag would.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    needs: fixtures
+    needs: [versions, official, fixtures]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: ${{ runner.temp }}/build-cache
-          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
-          restore-keys: release-build-${{ runner.os }}-
-      - name: Build official files for a placeholder version
+      - id: v
         env:
-          TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
-        run: bash release/build.sh 0.0.1 "$RUNNER_TEMP/distribution"
+          NEXT: ${{ needs.versions.outputs.next }}
+        run: echo "version=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])[0])' "$NEXT")" >> "$GITHUB_OUTPUT"
+      - name: Query the base commit's checks like a tag would
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 release/wait_checks.py --sha "$BASE" --workflow test.yml --timeout 900
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: official-${{ steps.v.outputs.version }}
+          path: ${{ runner.temp }}/prebuilt
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the prebuilt official files
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/prebuilt/official.tar"
+          python3 release/check_prebuilt.py "$RUNNER_TEMP/distribution" --tag "v$VERSION" --commit "$(git rev-parse HEAD)"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: candidate-manifests
           path: ${{ runner.temp }}/candidate
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
       - run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
-      - run: python3 release/check_prebuilt.py "$RUNNER_TEMP/distribution" --tag v0.0.1 --commit "$(git rev-parse HEAD)"
 
   cold:
     # The pre-change release path, uncached: fresh-container tests, clean builds, full acceptance.
@@ -179,5 +206,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash release/test.sh
+        env:
+          TENGEN_TEST_NO_ZYGOTE: "1"
       - run: bash release/build.sh 0.0.1 "$RUNNER_TEMP/distribution"
       - run: python3 release/acceptance.py "$RUNNER_TEMP/distribution"
