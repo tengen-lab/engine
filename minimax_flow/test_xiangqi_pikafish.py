@@ -209,7 +209,6 @@ class TestXiangqiPikafish(unittest.TestCase):
 
 
     def test_05_codex_audit_regressions(self) -> None:
-        import subprocess
         import pgrm_core
         from minimax_flow.xiangqi import XiangqiGame
 
@@ -390,7 +389,6 @@ class TestXiangqiPikafish(unittest.TestCase):
 
     def test_06_round2_audit_regressions(self) -> None:
         import hashlib
-        import subprocess
         from minimax_flow.xiangqi import XiangqiGame
         from minimax_flow.xiangqi_external import play_paired_pikafish_openings
 
