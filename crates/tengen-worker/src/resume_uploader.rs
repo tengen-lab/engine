@@ -18,6 +18,8 @@ pub struct ResumeUploadJob {
     pub epoch: i64,
     pub target_round: i64,
     pub staged_path: PathBuf,
+    pub replay_chunks_dir: Option<PathBuf>,
+    pub replay_chunk_ids: Vec<String>,
     pub client: Client,
     pub hub_url: String,
     pub api_token: String,
@@ -37,6 +39,8 @@ struct UploaderState {
     queued_by_run: HashMap<String, ResumeUploadJob>,
     active: Option<ActiveJob>,
     saved_rounds: HashMap<String, (i64, i64)>,
+    /// Maps `(run_id, epoch, raw_chunk_id)` -> compressed `.zst` wire SHA-256 already committed on Hub.
+    committed_chunks: HashMap<(String, i64, String), String>,
     worker_running: bool,
     worker_handle: Option<tokio::task::JoinHandle<()>>,
     generation: u64,
@@ -72,6 +76,22 @@ impl ResumeUploader {
                 state: Mutex::new(UploaderState::default()),
                 busy_tx,
             }),
+        }
+    }
+
+    /// Seed chunk wire digests already committed on the Hub (e.g., downloaded on cold start).
+    pub fn register_committed_chunks(
+        &self,
+        run_id: &str,
+        epoch: i64,
+        pairs: Vec<(String, String)>,
+    ) {
+        let mut st = self.inner.state.lock().unwrap();
+        for (chunk_id, wire_sha256) in pairs {
+            st.committed_chunks.insert(
+                (run_id.to_string(), epoch, chunk_id),
+                wire_sha256.to_ascii_lowercase(),
+            );
         }
     }
 
@@ -346,11 +366,15 @@ async fn run_upload_worker(inner: Arc<UploaderInner>, generation: u64) {
             break;
         };
 
-        let committed = process_resume_job(&job).await;
-        if committed {
+        let committed = process_resume_job(&inner, &job).await;
+        let prune_targets: Vec<PathBuf> = if let Some(committed_pairs) = committed {
             let mut st = inner.state.lock().unwrap();
             if st.generation != generation {
                 break;
+            }
+            for (chunk_id, wire_sha) in committed_pairs {
+                st.committed_chunks
+                    .insert((job.run_id.clone(), job.epoch, chunk_id), wire_sha);
             }
             let key = (job.epoch, job.target_round);
             let newer_queued = st
@@ -365,27 +389,62 @@ async fn run_upload_worker(inner: Arc<UploaderInner>, generation: u64) {
                 if should_update {
                     st.saved_rounds.insert(job.run_id.clone(), key);
                 }
+                if let Some(dir) = &job.replay_chunks_dir {
+                    let keep_all: std::collections::HashSet<String> = job
+                        .replay_chunk_ids
+                        .iter()
+                        .cloned()
+                        .chain(
+                            st.staged
+                                .values()
+                                .filter(|s| s.run_id == job.run_id)
+                                .flat_map(|s| s.replay_chunk_ids.iter().cloned()),
+                        )
+                        .collect();
+                    // Only prune previously committed chunks for this run that are no longer referenced,
+                    // so a freshly written chunk for a newer round can never be deleted by an older save.
+                    let mut obsolete = Vec::new();
+                    for (r, _ep, cid) in st.committed_chunks.keys() {
+                        if r == &job.run_id && !keep_all.contains(cid) {
+                            obsolete.push(dir.join(format!("{cid}.rc")));
+                        }
+                    }
+                    obsolete
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
             }
+        } else {
+            Vec::new()
+        };
+        for path in prune_targets {
+            remove_file_quiet(&path).await;
         }
     }
 }
 
-async fn process_resume_job(job: &ResumeUploadJob) -> bool {
+async fn process_resume_job(
+    inner: &Arc<UploaderInner>,
+    job: &ResumeUploadJob,
+) -> Option<Vec<(String, String)>> {
     let wire_path = job.staged_path.with_added_extension("zst");
-    let result = execute_resume_upload(job).await;
+    let result = execute_resume_upload(inner, job).await;
     remove_file_quiet(&job.staged_path).await;
     remove_file_quiet(&wire_path).await;
 
     match result {
-        Ok(()) => {
+        Ok(pairs) => {
             tracing::info!(
                 lease_id = %job.lease_id,
                 run_id = %job.run_id,
                 epoch = job.epoch,
                 round = job.target_round,
+                chunks = pairs.len(),
                 "Committed deferred resume upload"
             );
-            true
+            Some(pairs)
         }
         Err(e) if connection::is_conflict(&e) => {
             tracing::info!(
@@ -396,7 +455,7 @@ async fn process_resume_job(job: &ResumeUploadJob) -> bool {
                 reason = %e,
                 "Discarded stale or superseded resume upload (HTTP 409)"
             );
-            false
+            None
         }
         Err(e) => {
             tracing::warn!(
@@ -407,12 +466,51 @@ async fn process_resume_job(job: &ResumeUploadJob) -> bool {
                 error = %e,
                 "Background resume upload failed"
             );
-            false
+            None
         }
     }
 }
 
-async fn execute_resume_upload(job: &ResumeUploadJob) -> Result<()> {
+async fn execute_resume_upload(
+    inner: &Arc<UploaderInner>,
+    job: &ResumeUploadJob,
+) -> Result<Vec<(String, String)>> {
+    let mut chunk_wire_shas = Vec::with_capacity(job.replay_chunk_ids.len());
+    let mut chunk_pairs = Vec::with_capacity(job.replay_chunk_ids.len());
+    for chunk_id in &job.replay_chunk_ids {
+        let existing = {
+            let st = inner.state.lock().unwrap();
+            st.committed_chunks
+                .get(&(job.run_id.clone(), job.epoch, chunk_id.clone()))
+                .cloned()
+        };
+        let wire_sha = if let Some(sha) = existing {
+            sha
+        } else {
+            let chunks_dir = job
+                .replay_chunks_dir
+                .as_ref()
+                .ok_or_else(|| anyhow!("Missing replay_chunks_dir for uncommitted chunk {chunk_id}"))?;
+            let raw_chunk = chunks_dir.join(format!("{chunk_id}.rc"));
+            let wire_chunk = crate::artifacts::pack(&raw_chunk, ArtifactKind::ReplayChunk).await?;
+            let upload_res = crate::cache::upload_wire(
+                &job.client,
+                &job.hub_url,
+                &job.api_token,
+                &job.cache_dir,
+                &job.node_id,
+                &job.lease_id,
+                ArtifactKind::ReplayChunk,
+                &wire_chunk,
+            )
+            .await;
+            remove_file_quiet(&wire_chunk).await;
+            upload_res?
+        };
+        chunk_wire_shas.push(wire_sha.clone());
+        chunk_pairs.push((chunk_id.clone(), wire_sha));
+    }
+
     let wire_path = crate::artifacts::pack(&job.staged_path, ArtifactKind::Resume).await?;
     // Release the uncompressed checkpoint early while uploading the compressed stream.
     remove_file_quiet(&job.staged_path).await;
@@ -433,8 +531,10 @@ async fn execute_resume_upload(job: &ResumeUploadJob) -> Result<()> {
         &job.api_token,
         &job.lease_id,
         &job.node_id,
+        chunk_wire_shas,
     )
-    .await
+    .await?;
+    Ok(chunk_pairs)
 }
 
 async fn commit_resume(
@@ -443,6 +543,7 @@ async fn commit_resume(
     api_token: &str,
     lease_id: &str,
     node_id: &str,
+    replay_chunks: Vec<String>,
 ) -> Result<()> {
     let url = format!(
         "{}/api/v1/tasks/{lease_id}/resume",
@@ -450,6 +551,7 @@ async fn commit_resume(
     );
     let body = ResumeCommitRequest {
         node_id: node_id.to_owned(),
+        replay_chunks,
     };
     connection::retry(|| async {
         let resp = connection::send_checked(
@@ -644,6 +746,8 @@ mod tests {
             epoch,
             target_round: round,
             staged_path: staged,
+            replay_chunks_dir: None,
+            replay_chunk_ids: Vec::new(),
             client: client.clone(),
             hub_url: hub_url.to_string(),
             api_token: "tok".to_string(),
@@ -975,6 +1079,80 @@ mod tests {
         assert!(!uploader.has_pending_for_missing_session(&[]));
 
         uploader.discard_staged("lease_staged").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn incremental_replay_chunks_upload_only_new_chunks_and_prune_evicted_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let cache_dir = dir.path().join("cache");
+        let chunks_dir = work_dir.join("replay_chunks").join("runInc");
+        std::fs::create_dir_all(&chunks_dir).unwrap();
+
+        let c1_id = "11".repeat(32);
+        let c2_id = "22".repeat(32);
+        let c3_id = "33".repeat(32);
+        std::fs::write(chunks_dir.join(format!("{c1_id}.rc")), b"chunk-1-rows-0-256k").unwrap();
+        std::fs::write(chunks_dir.join(format!("{c2_id}.rc")), b"chunk-2-rows-256k-512k").unwrap();
+
+        let state = Arc::new(MockHubState {
+            puts: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
+            active_uploads: AtomicUsize::new(0),
+            max_concurrent_uploads: AtomicUsize::new(0),
+            conflict_leases: Mutex::new(Vec::new()),
+            gate_lease: Mutex::new(None),
+            gate_reached: Notify::new(),
+            gate_release: Notify::new(),
+        });
+        let (hub_url, server) = spawn_mock_hub(Arc::clone(&state)).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let uploader = ResumeUploader::new();
+
+        // Save 1: uploads c1 + c2 + resume = 3 PUTs.
+        let mut j1 = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_inc_1", "runInc", 0, 16);
+        j1.replay_chunks_dir = Some(chunks_dir.clone());
+        j1.replay_chunk_ids = vec![c1_id.clone(), c2_id.clone()];
+        uploader.enqueue(j1).await;
+        uploader.flush().await;
+        assert_eq!(state.puts.lock().unwrap().len(), 3);
+        assert_eq!(
+            state.commits.lock().unwrap().as_slice(),
+            &[("lease_inc_1".to_string(), "node_1".to_string())]
+        );
+
+        // Save 2: reuses c2 (already committed on Hub!), uploads only c3 + resume = 2 additional PUTs (5 total),
+        // and prunes evicted local c1.rc.
+        std::fs::write(chunks_dir.join(format!("{c3_id}.rc")), b"chunk-3-rows-512k-768k").unwrap();
+        let mut j2 = make_job(&work_dir, &cache_dir, &hub_url, &client, "lease_inc_2", "runInc", 0, 32);
+        j2.replay_chunks_dir = Some(chunks_dir.clone());
+        j2.replay_chunk_ids = vec![c2_id.clone(), c3_id.clone()];
+        uploader.enqueue(j2).await;
+        uploader.flush().await;
+
+        assert_eq!(
+            state.puts.lock().unwrap().len(),
+            5,
+            "reused chunk c2 must NOT be re-uploaded on save 2"
+        );
+        assert_eq!(
+            state.commits.lock().unwrap().as_slice(),
+            &[
+                ("lease_inc_1".to_string(), "node_1".to_string()),
+                ("lease_inc_2".to_string(), "node_1".to_string()),
+            ]
+        );
+        // Wait briefly for the spawned local cleanup task to remove c1.rc.
+        for _ in 0..20 {
+            if !chunks_dir.join(format!("{c1_id}.rc")).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!chunks_dir.join(format!("{c1_id}.rc")).exists(), "evicted local chunk must be pruned");
+        assert!(chunks_dir.join(format!("{c2_id}.rc")).exists(), "active chunk c2 must stay");
+        assert!(chunks_dir.join(format!("{c3_id}.rc")).exists(), "active chunk c3 must stay");
         server.abort();
     }
 }

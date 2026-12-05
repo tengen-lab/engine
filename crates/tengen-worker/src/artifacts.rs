@@ -10,6 +10,7 @@ use crate::cache::ensure_downloaded;
 pub const MODEL_LIMIT: u64 = 2 << 30;
 pub const SHARD_WIRE_LIMIT: u64 = 256 << 20;
 pub const RESUME_LIMIT: u64 = 16 << 30;
+pub const REPLAY_CHUNK_LIMIT: u64 = 4 << 30;
 const BLOCK: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -75,7 +76,7 @@ fn transform<R: Read, W: Write>(
 
 fn compression_level(kind: ArtifactKind) -> i32 {
     match kind {
-        ArtifactKind::Resume => 3,
+        ArtifactKind::Resume | ArtifactKind::ReplayChunk => 3,
         ArtifactKind::ActorModel | ArtifactKind::Shard | ArtifactKind::Report => 12,
     }
 }
@@ -196,6 +197,32 @@ pub async fn download_resume(
     .await?;
     unpack(&wire, raw, ArtifactKind::Resume, RESUME_LIMIT).await?;
     Ok(Some(raw.to_owned()))
+}
+
+pub async fn download_replay_chunk(
+    client: &Client,
+    hub: &str,
+    cache: &Path,
+    source: &ArtifactDownload,
+    raw: &Path,
+) -> Result<(String, PathBuf)> {
+    let wire = raw.with_added_extension("zst");
+    let (sha, n) = ensure_downloaded(
+        client,
+        hub,
+        cache,
+        &source.url,
+        source.sha256.as_deref(),
+        source.size_bytes,
+        &wire,
+    )
+    .await?;
+    if Some(n) != source.size_bytes {
+        return Err(Corrupt("replay chunk size mismatch".into()).into());
+    }
+    unpack(&wire, raw, ArtifactKind::ReplayChunk, REPLAY_CHUNK_LIMIT).await?;
+    let _ = tokio::fs::remove_file(&wire).await;
+    Ok((sha, raw.to_owned()))
 }
 
 #[cfg(test)]

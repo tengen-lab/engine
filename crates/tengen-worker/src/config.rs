@@ -264,5 +264,6 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         external_engines,
         internal_eval: probe.internal_eval,
         eval_opponent_pairs: probe.eval_opponent_pairs,
+        p2p_addrs: Vec::new(),
     }, gpu_uuid)
 }

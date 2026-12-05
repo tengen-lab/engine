@@ -2,8 +2,9 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use std::path::Path;
 use tengen_protocol::{
-    TaskCompleteRequest, TaskCompleteResponse, TaskFailRequest, TaskHeartbeatRequest,
-    TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse, WorkerRole,
+    AccountPeersResponse, TaskCompleteRequest, TaskCompleteResponse, TaskFailRequest,
+    TaskHeartbeatRequest, TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse,
+    WorkerRole,
 };
 use tokio::sync::watch;
 
@@ -121,12 +122,43 @@ pub struct JoinOptions<'a> {
     pub engines: &'a EnginePaths,
     pub engine_dir: Option<&'a Path>,
     pub device: &'a str,
+    pub cache_dir: Option<std::path::PathBuf>,
+    pub p2p: crate::p2p::P2pOptions,
     pub once: bool,
     pub once_if_available: bool,
 }
 
+async fn refresh_account_peers(
+    client: &Client,
+    cfg: &WorkerConfig,
+    node_id: &str,
+    p2p: &crate::p2p::P2pNode,
+) {
+    let url = format!(
+        "{}/api/v1/nodes/peers?node_id={}",
+        cfg.hub_url.trim_end_matches('/'),
+        node_id
+    );
+    if let Ok(resp) = client
+        .get(&url)
+        .bearer_auth(&cfg.api_token)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(parsed) = resp.json::<AccountPeersResponse>().await {
+                p2p.update_hub_peers(&parsed.peers);
+            }
+        }
+    }
+}
+
 pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     let mut cfg = WorkerConfig::load_or_init(opts.config_path, None)?;
+    if let Some(dir) = opts.cache_dir {
+        cfg.cache_dir = dir;
+    }
     if cfg.api_token.trim().is_empty() {
         return Err(anyhow!(
             "No saved credentials in {}. Run `tengen login --hub <URL>` first.",
@@ -161,6 +193,19 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             Err(e) => return Err(e),
         }
     } else { None };
+    let p2p_node = crate::p2p::P2pNode::start(cfg.cache_dir.clone(), opts.p2p).await;
+    crate::p2p::set_active(p2p_node.clone());
+    struct P2pGuard;
+    impl Drop for P2pGuard {
+        fn drop(&mut self) {
+            if let Some(n) = crate::p2p::active() {
+                n.shutdown();
+            }
+            crate::p2p::set_active(None);
+        }
+    }
+    let _p2p_guard = P2pGuard;
+
     let describe = || {
         let (mut caps,mut uuid) = crate::config::collect_capabilities(opts.python_bin,external_engines.clone(),checkout.as_deref(),device);
         let python = checkout.is_some() && caps.python_available;
@@ -181,6 +226,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
         caps.internal_eval &= python && !rollout;
         caps.eval_opponent_pairs &= caps.internal_eval;
+        if let Some(p2p) = &p2p_node {
+            caps.p2p_addrs = p2p.advertise_addrs();
+        }
         (caps,uuid,python)
     };
     let (mut capabilities,mut gpu_uuid,python) = describe();
@@ -205,6 +253,10 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     )
     .await?;
     cfg.save(opts.config_path)?;
+    if let Some(p2p) = &p2p_node {
+        p2p.update_hub_peers(&reg.peers);
+    }
+    let mut next_peer_refresh = Instant::now() + Duration::from_secs(300);
 
     if reg.approval_status != "approved" {
         return Err(anyhow!(
@@ -320,10 +372,19 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 let (current, uuid, _) = describe();
                 gpu_uuid = uuid;
                 if capabilities != current {
-                    register_node(&client,&mut cfg,&requested,current.clone()).await?;
+                    let r = register_node(&client,&mut cfg,&requested,current.clone()).await?;
+                    if let Some(p2p) = &p2p_node {
+                        p2p.update_hub_peers(&r.peers);
+                    }
                     capabilities=current;
                 }
                 next_probe=Instant::now()+Duration::from_secs(600);
+            }
+            if Instant::now() >= next_peer_refresh {
+                if let Some(p2p) = &p2p_node {
+                    refresh_account_peers(&client, &cfg, &node_id, p2p).await;
+                }
+                next_peer_refresh = Instant::now() + Duration::from_secs(300);
             }
             let chained=supplied.is_some();
             let response = if let Some(r) = supplied.take() {

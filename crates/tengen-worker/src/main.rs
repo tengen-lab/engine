@@ -11,6 +11,7 @@ mod install_download;
 mod managed;
 mod native;
 mod native_check;
+mod p2p;
 mod resume_uploader;
 mod telemetry;
 mod worker;
@@ -118,6 +119,21 @@ enum Commands {
         /// Compute device passed to driver (cuda:0 / cpu / auto)
         #[arg(long, default_value = "auto")]
         device: String,
+        /// Shared artifact cache directory (set the same path across multi-GPU workers on one host)
+        #[arg(long, env = "TENGEN_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+        /// Disable built-in LAN P2P artifact sharing
+        #[arg(long, env = "TENGEN_NO_P2P", default_value_t = false)]
+        no_p2p: bool,
+        /// TCP port for serving cached artifacts to LAN peers (0 = auto)
+        #[arg(long, env = "TENGEN_P2P_PORT", default_value_t = 0)]
+        p2p_port: u16,
+        /// Comma-separated explicit LAN/Tailscale peers (host:port)
+        #[arg(long, env = "TENGEN_P2P_PEERS", default_value = "")]
+        p2p_peers: String,
+        /// Comma-separated host:port addresses to advertise to same-account peers on Hub
+        #[arg(long, env = "TENGEN_P2P_ADVERTISE", default_value = "")]
+        p2p_advertise: String,
         /// Run at most one leased task and exit 0 (waits if queue empty)
         #[arg(long)]
         once: bool,
@@ -258,6 +274,11 @@ async fn main() -> Result<()> {
             driver,
             engine_dir,
             device,
+            cache_dir,
+            no_p2p,
+            p2p_port,
+            p2p_peers,
+            p2p_advertise,
             once,
             once_if_available,
         } => {
@@ -291,6 +312,13 @@ async fn main() -> Result<()> {
                         .into();
                 }
             }
+            let parse_csv = |raw: &str| -> Vec<String> {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            };
             let result = worker::cmd_join(JoinOptions {
                 managed: installed,
                 config_path: &cfg_path,
@@ -302,6 +330,14 @@ async fn main() -> Result<()> {
                 engines: &cli.engines,
                 engine_dir: engine_dir.as_deref(),
                 device: &device,
+                cache_dir,
+                p2p: p2p::P2pOptions {
+                    enabled: !no_p2p,
+                    listen_port: p2p_port,
+                    advertise_addrs: parse_csv(&p2p_advertise),
+                    static_peers: parse_csv(&p2p_peers),
+                    udp_discovery_port: p2p::DEFAULT_UDP_DISCOVERY_PORT,
+                },
                 once,
                 once_if_available,
             })

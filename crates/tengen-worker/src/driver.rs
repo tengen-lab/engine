@@ -13,15 +13,21 @@ use crate::resume_uploader::{stage_resume_file, ResumeUploadJob, ResumeUploader}
 use tengen_games::{find_game_descriptor, GameKind, GameState};
 use tengen_protocol::{ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
 
-use crate::artifacts::{download_model, unpack, download_resume, Corrupt, MODEL_LIMIT, SHARD_WIRE_LIMIT};
+use crate::artifacts::{
+    download_model, download_replay_chunk, download_resume, unpack, Corrupt, MODEL_LIMIT,
+    SHARD_WIRE_LIMIT,
+};
 use crate::cache::{ensure_downloaded, upload_artifact, ChecksumMismatch};
 use crate::engines::EnginePaths;
 use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
 
 const MAX_SHARD_DOWNLOAD_CONCURRENCY: usize = 6;
 const MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY: usize = 4;
+const MAX_REPLAY_CHUNK_DOWNLOAD_CONCURRENCY: usize = 4;
 const MAX_PREFETCH_SHARDS_PER_ROUND: usize = 12;
 const PREFETCH_POLL_INTERVAL_SECS: u64 = 8;
+const ACTOR_PREFETCH_INITIAL_DELAY_SECS: u64 = 15;
+const ACTOR_PREFETCH_POLL_INTERVAL_SECS: u64 = 20;
 const PREFETCH_STALE_SECS: u64 = 600;
 
 pub(crate) fn complete_shard_raw_limit(
@@ -289,6 +295,80 @@ fn spawn_learn_prefetch(
                     }
                 })
                 .await;
+        }
+    }))
+}
+
+fn spawn_actor_prefetch(
+    client: Client,
+    hub_url: String,
+    api_token: String,
+    node_id: String,
+    lease_id: String,
+    current_model_round: i64,
+    cache_dir: PathBuf,
+    work_dir: PathBuf,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut seen_sha: Option<String> = None;
+        let url = format!(
+            "{}/api/v1/tasks/{lease_id}/prefetch",
+            hub_url.trim_end_matches('/')
+        );
+        let req_body = TaskPrefetchRequest { node_id };
+        let wire_dir = work_dir.join("actor_prefetch");
+        let _ = tokio::fs::create_dir_all(&wire_dir).await;
+
+        tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_INITIAL_DELAY_SECS)).await;
+        loop {
+            let Ok(resp) = client
+                .post(&url)
+                .bearer_auth(&api_token)
+                .json(&req_body)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+            else {
+                tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_POLL_INTERVAL_SECS)).await;
+                continue;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            if let Ok(payload) = resp.json::<TaskPrefetchResponse>().await {
+                if let Some(m) = payload.actor_model {
+                    let sha = m.sha256.to_ascii_lowercase();
+                    if m.round > current_model_round
+                        && sha.len() == 64
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                        && m.size_bytes <= MODEL_LIMIT
+                        && seen_sha.as_deref() != Some(sha.as_str())
+                    {
+                        let tmp = wire_dir.join(format!("actor_r{}_{}.zst", m.round, &sha[..12]));
+                        if ensure_downloaded(
+                            &client,
+                            &hub_url,
+                            &cache_dir,
+                            &m.url,
+                            Some(&sha),
+                            Some(m.size_bytes),
+                            &tmp,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            seen_sha = Some(sha);
+                            tracing::info!(
+                                round = m.round,
+                                size_bytes = m.size_bytes,
+                                "Prefetched next actor model into cache during self-play"
+                            );
+                        }
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(ACTOR_PREFETCH_POLL_INTERVAL_SECS)).await;
         }
     }))
 }
@@ -729,6 +809,16 @@ impl RuntimeDriver for NetworkDriver {
         crate::telemetry::actor_backend(self.native.as_ref().map_or("pytorch", crate::native::Native::backend_name));
         let model_path = input_dir.join(&model_download.filename);
         download_model(client,hub_url,cache_dir,model_download,&model_path).await?;
+        let _actor_prefetch = spawn_actor_prefetch(
+            client.clone(),
+            hub_url.to_owned(),
+            api_token.to_owned(),
+            self.node_id.clone(),
+            lease.lease_id.clone(),
+            *model_round,
+            cache_dir.to_path_buf(),
+            work_dir.to_path_buf(),
+        );
 
         let shard_out = output_dir.join("shard.npz");
         let spec = json!({
@@ -905,6 +995,7 @@ impl RuntimeDriver for NetworkDriver {
             shards,
             verify_models,
             resume_download,
+            resume_replay_chunks,
             upload_resume, session_id,
             config_overrides, ..
         } = &lease.payload
@@ -971,6 +1062,33 @@ impl RuntimeDriver for NetworkDriver {
             }));
         }
         let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
+        let replay_chunks_dir = work_dir.join("replay_chunks").join(&run.id);
+        tokio::fs::create_dir_all(&replay_chunks_dir).await?;
+        let downloaded_replay_chunks: Vec<Value> = if resume_replay_chunks.is_empty() {
+            Vec::new()
+        } else {
+            let chunk_in_dir = input_dir.join("replay_chunks");
+            tokio::fs::create_dir_all(&chunk_in_dir).await?;
+            let items: Vec<(usize, tengen_protocol::ArtifactDownload)> =
+                resume_replay_chunks.iter().cloned().enumerate().collect();
+            let results: Vec<(String, PathBuf)> = stream::iter(items)
+                .map(|(idx, ch)| {
+                    let out = chunk_in_dir.join(format!("chunk_{idx:03}.rc"));
+                    let client = client.clone();
+                    let hub = hub_url.to_owned();
+                    let cache = cache_dir.to_path_buf();
+                    async move {
+                        download_replay_chunk(&client, &hub, &cache, &ch, &out).await
+                    }
+                })
+                .buffered(MAX_REPLAY_CHUNK_DOWNLOAD_CONCURRENCY)
+                .try_collect()
+                .await?;
+            results
+                .into_iter()
+                .map(|(wire_sha, path)| json!({ "wire_sha256": wire_sha, "path": path }))
+                .collect()
+        };
         let actor_out = output_dir.join("latest_actor_model.safetensors");
         let resume_out = output_dir.join("resume.pt");
 
@@ -994,7 +1112,10 @@ impl RuntimeDriver for NetworkDriver {
             "target_round": target_round,
             "shards": shard_specs, "verify_models":models,
             "prefetch_ready_dir": prefetch_dir.join("ready"),
-            "resume_path": resume_path_opt, "session_id":session_id, "upload_resume":upload_resume,
+            "resume_path": resume_path_opt,
+            "resume_replay_chunks": downloaded_replay_chunks,
+            "replay_chunks_dir": replay_chunks_dir,
+            "session_id":session_id, "upload_resume":upload_resume,
             "output_actor_model_path": actor_out,
             "output_resume_path": resume_out,
             "config_overrides": config_overrides,
@@ -1020,10 +1141,34 @@ impl RuntimeDriver for NetworkDriver {
         let _ = (&mut prefetch_guard.0).await;
         let res = learn_res?;
 
+        if let Some(loaded) = res.get("loaded_replay_chunks").and_then(|v| v.as_array()) {
+            let pairs: Vec<(String, String)> = loaded
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_string();
+                    let wire = item.get("wire_sha256")?.as_str()?.to_string();
+                    Some((id, wire))
+                })
+                .collect();
+            if !pairs.is_empty() {
+                self.resume_uploader
+                    .register_committed_chunks(&run.id, run.epoch, pairs);
+            }
+        }
+
         upload_artifact(client,hub_url,api_token,cache_dir,&self.node_id,&lease.lease_id,ArtifactKind::ActorModel,&actor_out).await?;
         if *upload_resume {
             let staged_path =
                 stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
+            let replay_chunk_ids: Vec<String> = res
+                .get("resume_replay_chunk_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             self.resume_uploader
                 .stage(ResumeUploadJob {
                     lease_id: lease.lease_id.clone(),
@@ -1031,6 +1176,12 @@ impl RuntimeDriver for NetworkDriver {
                     epoch: run.epoch,
                     target_round: *target_round,
                     staged_path,
+                    replay_chunks_dir: if replay_chunk_ids.is_empty() {
+                        None
+                    } else {
+                        Some(replay_chunks_dir)
+                    },
+                    replay_chunk_ids,
                     client: client.clone(),
                     hub_url: hub_url.to_owned(),
                     api_token: api_token.to_owned(),
@@ -1159,6 +1310,16 @@ impl RuntimeDriver for RustRolloutDriver {
 
         let model_path = input_dir.join(&model_download.filename);
         download_model(client,hub_url,cache_dir,model_download,&model_path).await?;
+        let _actor_prefetch = spawn_actor_prefetch(
+            client.clone(),
+            hub_url.to_owned(),
+            api_token.to_owned(),
+            self.node_id.clone(),
+            lease.lease_id.clone(),
+            *model_round,
+            cache_dir.to_path_buf(),
+            work_dir.to_path_buf(),
+        );
 
         let compute = crate::telemetry::timer("run");
         let kind = GameKind::from_name(&run.game).map_err(|e| anyhow!(e))?;
@@ -1535,6 +1696,8 @@ impl RuntimeDriver for RustRolloutDriver {
                     epoch: run.epoch,
                     target_round: *target_round,
                     staged_path,
+                    replay_chunks_dir: None,
+                    replay_chunk_ids: Vec::new(),
                     client: client.clone(),
                     hub_url: hub_url.to_owned(),
                     api_token: api_token.to_owned(),

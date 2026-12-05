@@ -61,6 +61,61 @@ fn cache_blob_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     cache_dir.join("blobs").join(prefix).join(clean)
 }
 
+fn cache_lock_path(cache_dir: &Path, sha256: &str) -> PathBuf {
+    let clean = sha256.trim().to_ascii_lowercase();
+    let prefix = clean.get(0..2).unwrap_or("00");
+    cache_dir.join("blobs").join(prefix).join(format!(".{clean}.lock"))
+}
+
+async fn try_serve_from_cache(
+    blob: &Path,
+    digest: &str,
+    size_limit: u64,
+    dest_path: &Path,
+) -> Result<Option<(String, u64)>> {
+    if !blob.exists() {
+        return Ok(None);
+    }
+    let _cache_clock = crate::telemetry::timer("cache_read");
+    let temp = tempfile::tempdir_in(dest_path.parent().context("missing task input directory")?)?;
+    let input = temp.path().join("wire");
+    if tokio::fs::hard_link(blob, &input).await.is_err() {
+        tokio::fs::copy(blob, &input).await?;
+    }
+    let (got_sha, size) = sha256_file(&input).await?;
+    if got_sha.eq_ignore_ascii_case(digest) {
+        if size != size_limit {
+            return Err(crate::artifacts::Corrupt("cached size differs from lease".into()).into());
+        }
+        tokio::fs::rename(input, dest_path).await?;
+        crate::telemetry::bytes("cache_hit_bytes", size);
+        crate::telemetry::bytes("download_bytes", 0);
+        crate::telemetry::add("download", 0.);
+        return Ok(Some((got_sha, size)));
+    }
+    let _ = tokio::fs::remove_file(blob).await;
+    Ok(None)
+}
+
+async fn acquire_download_lock(lock_path: PathBuf) -> Result<std::fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let f = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open cache lock {}", lock_path.display()))?;
+        f.lock()
+            .with_context(|| format!("Failed to acquire cache lock {}", lock_path.display()))?;
+        Ok(f)
+    })
+    .await?
+}
+
 async fn cache_wire(source: &Path, blob: &Path) -> Result<()> {
     let parent = blob.parent().context("missing blob directory")?;
     tokio::fs::create_dir_all(parent).await?;
@@ -88,6 +143,31 @@ pub async fn ensure_downloaded(
     expected_size: Option<u64>,
     dest_path: &Path,
 ) -> Result<(String, u64)> {
+    let p2p = crate::p2p::active();
+    ensure_downloaded_with_p2p(
+        client,
+        hub_url,
+        cache_dir,
+        raw_url,
+        expected_sha256,
+        expected_size,
+        dest_path,
+        p2p.as_deref(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_downloaded_with_p2p(
+    client: &Client,
+    hub_url: &str,
+    cache_dir: &Path,
+    raw_url: &str,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    dest_path: &Path,
+    p2p: Option<&crate::p2p::P2pNode>,
+) -> Result<(String, u64)> {
     let size_limit = expected_size.context("missing artifact size")?;
     let digest = expected_sha256.context("missing artifact SHA-256")?;
     anyhow::ensure!(
@@ -98,32 +178,31 @@ pub async fn ensure_downloaded(
         tokio::fs::create_dir_all(parent).await?;
     }
     let blob = cache_blob_path(cache_dir, digest);
-    if blob.exists() {
-        let _cache_clock = crate::telemetry::timer("cache_read");
-        let temp =
-            tempfile::tempdir_in(dest_path.parent().context("missing task input directory")?)?;
-        let input = temp.path().join("wire");
-        if tokio::fs::hard_link(&blob, &input).await.is_err() {
-            tokio::fs::copy(&blob, &input).await?;
-        }
-        let (got_sha, size) = sha256_file(&input).await?;
-        if got_sha.eq_ignore_ascii_case(digest) {
-            if size != size_limit {
-                return Err(
-                    crate::artifacts::Corrupt("cached size differs from lease".into()).into(),
-                );
-            }
-            tokio::fs::rename(input, dest_path).await?;
-            crate::telemetry::bytes("cache_hit_bytes", size);
+    if let Some(hit) = try_serve_from_cache(&blob, digest, size_limit, dest_path).await? {
+        return Ok(hit);
+    }
+
+    // Cross-process singleflight: if two workers share `cache_dir` on the same machine,
+    // only one downloads from P2P/R2 while the sibling waits and reuses the cached blob.
+    let _lock = acquire_download_lock(cache_lock_path(cache_dir, digest)).await?;
+    if let Some(hit) = try_serve_from_cache(&blob, digest, size_limit, dest_path).await? {
+        return Ok(hit);
+    }
+
+    let tmp_path = dest_path.with_added_extension("download.partial");
+    if let Some(peer_node) = p2p {
+        if let Some((got_sha, size)) = peer_node
+            .try_fetch_blob(digest, size_limit, &tmp_path)
+            .await
+        {
             crate::telemetry::bytes("download_bytes", 0);
-            crate::telemetry::add("download", 0.);
+            cache_wire(&tmp_path, &blob).await?;
+            tokio::fs::rename(&tmp_path, dest_path).await?;
             return Ok((got_sha, size));
         }
-        let _ = tokio::fs::remove_file(&blob).await;
     }
 
     let url = resolve_hub_or_signed_url(hub_url, raw_url);
-    let tmp_path = dest_path.with_added_extension("download.partial");
     let result = {
         let _network_clock = crate::telemetry::timer("download");
         connection::retry(|| download_once(client, &url, &tmp_path, size_limit)).await
@@ -216,7 +295,8 @@ pub async fn upload_artifact(
     upload_wire(
         client, hub_url, api_token, cache_dir, node_id, lease_id, kind, &wire,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub async fn upload_wire(
@@ -228,7 +308,7 @@ pub async fn upload_wire(
     lease_id: &str,
     kind: ArtifactKind,
     local_path: &Path,
-) -> Result<()> {
+) -> Result<String> {
     let (sha256, size_bytes) = sha256_file(local_path).await?;
     if kind == ArtifactKind::Shard {
         anyhow::ensure!(
@@ -238,6 +318,9 @@ pub async fn upload_wire(
     }
     if kind == ArtifactKind::Resume {
         anyhow::ensure!(size_bytes <= 4 << 30, "resume exceeds 4 GiB");
+    }
+    if kind == ArtifactKind::ReplayChunk {
+        anyhow::ensure!(size_bytes <= 1 << 30, "replay chunk exceeds 1 GiB");
     }
     let grant_url = format!(
         "{}/api/v1/tasks/{lease_id}/uploads",
@@ -255,7 +338,7 @@ pub async fn upload_wire(
     if let Err(error) = cache_wire(local_path, &blob).await {
         tracing::warn!(%error, "Uploaded artifact could not be cached");
     }
-    Ok(())
+    Ok(req.sha256)
 }
 
 async fn upload_once(
@@ -345,6 +428,143 @@ pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn concurrent_shared_cache_downloads_fetch_origin_only_once() {
+        let payload = b"shared-cache-singleflight-model-blob-data".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload_srv = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_srv);
+                let body = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("shared_cache");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let hub = format!("http://127.0.0.1:{port}");
+        let dst1 = dir.path().join("w1/model.zst");
+        let dst2 = dir.path().join("w2/model.zst");
+
+        let (r1, r2) = tokio::join!(
+            ensure_downloaded_with_p2p(
+                &client,
+                &hub,
+                &cache_dir,
+                "/model.zst",
+                Some(&digest),
+                Some(payload.len() as u64),
+                &dst1,
+                None,
+            ),
+            ensure_downloaded_with_p2p(
+                &client,
+                &hub,
+                &cache_dir,
+                "/model.zst",
+                Some(&digest),
+                Some(payload.len() as u64),
+                &dst2,
+                None,
+            ),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(std::fs::read(&dst1).unwrap(), payload);
+        assert_eq!(std::fs::read(&dst2).unwrap(), payload);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "shared cache lock must coalesce concurrent downloads to 1 origin request"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn p2p_hit_bypasses_origin_and_populates_local_cache() {
+        let peer_cache = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_cache = local_dir.path().join("cache");
+        let payload = b"bf16-model-served-over-lan-p2p".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let peer_blob = cache_blob_path(peer_cache.path(), &digest);
+        std::fs::create_dir_all(peer_blob.parent().unwrap()).unwrap();
+        std::fs::write(&peer_blob, &payload).unwrap();
+
+        let peer = crate::p2p::P2pNode::start(
+            peer_cache.path().to_path_buf(),
+            crate::p2p::P2pOptions {
+                enabled: true,
+                listen_port: 0,
+                advertise_addrs: vec![],
+                static_peers: vec![],
+                udp_discovery_port: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let local_p2p = crate::p2p::P2pNode::start(
+            local_cache.clone(),
+            crate::p2p::P2pOptions {
+                enabled: true,
+                listen_port: 0,
+                advertise_addrs: vec![],
+                static_peers: vec![format!("127.0.0.1:{}", peer.http_port())],
+                udp_discovery_port: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let dst = local_dir.path().join("model.zst");
+        // Point origin at an unreachable port; download MUST succeed purely via LAN P2P.
+        let (got_sha, got_size) = ensure_downloaded_with_p2p(
+            &client,
+            "http://127.0.0.1:1",
+            &local_cache,
+            "/unreachable",
+            Some(&digest),
+            Some(payload.len() as u64),
+            &dst,
+            Some(&local_p2p),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_sha, digest);
+        assert_eq!(got_size, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert!(cache_blob_path(&local_cache, &digest).is_file());
+
+        local_p2p.shutdown();
+        peer.shutdown();
+    }
 
     #[tokio::test]
     async fn locally_produced_artifact_is_verified_without_a_download() {

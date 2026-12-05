@@ -646,6 +646,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         models=models_by_round,
         callback=_on_round,
         upload_resume=task["upload_resume"],
+        replay_chunks_dir=task.get("replay_chunks_dir"),
+        resume_replay_chunks=task.get("resume_replay_chunks") or [],
         sample_credit=run["sample_credit"], reuse=run["reuse"], samples_per_round=run["samples_per_round"],
     )
     if session_id is None or reopened_session:
@@ -748,6 +750,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         "wall_sec": perf_counter() - t0,
         "shard_verdicts": res["shard_verdicts"],
         "verification_sec": last["verification_sec"],
+        "resume_replay_chunk_ids": list(inputs.get("resume_replay_chunk_ids") or []),
+        "loaded_replay_chunks": list(inputs.get("loaded_replay_chunks") or []),
     }
 
 

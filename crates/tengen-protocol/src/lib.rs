@@ -62,6 +62,9 @@ pub struct NodeCapabilities {
     pub internal_eval: bool,
     #[serde(default)]
     pub eval_opponent_pairs: bool,
+    /// Optional LAN/Tailscale `host:port` endpoints where this worker serves verified cache blobs to same-account peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub p2p_addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +73,20 @@ pub struct RegisterNodeRequest {
     pub machine_fingerprint: String,
     pub roles: Vec<WorkerRole>,
     pub capabilities: NodeCapabilities,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPeer {
+    pub node_id: String,
+    pub node_name: String,
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AccountPeersResponse {
+    #[serde(default)]
+    pub peers: Vec<AccountPeer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,6 +98,8 @@ pub struct RegisterNodeResponse {
     pub can_learn: bool,
     pub can_evaluate: bool,
     pub allowed_roles: Vec<WorkerRole>,
+    #[serde(default)]
+    pub peers: Vec<AccountPeer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,6 +258,8 @@ pub enum TaskPayload {
         target_round: i64,
         shards: Vec<ShardInput>,
         resume_download: Option<ArtifactDownload>,
+        #[serde(default)]
+        resume_replay_chunks: Vec<ArtifactDownload>,
         upload_resume: bool,
         is_milestone: bool,
         session_id: Option<String>,
@@ -305,6 +326,7 @@ pub enum ArtifactKind {
     Report,
     ActorModel,
     Resume,
+    ReplayChunk,
 }
 
 /// `POST /api/v1/tasks/{lease_id}/uploads`, sent after the file exists and before it is uploaded.
@@ -328,9 +350,20 @@ pub struct UploadGrant {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumeCommitRequest {
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay_chunks: Vec<String>,
 }
 
-/// `POST /api/v1/tasks/{lease_id}/prefetch`, read-only poll for next-round pending shards during training.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrefetchActorModel {
+    pub round: i64,
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub filename: String,
+}
+
+/// `POST /api/v1/tasks/{lease_id}/prefetch`, read-only poll for next-round pending shards or latest actor model.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskPrefetchRequest {
     pub node_id: String,
@@ -342,6 +375,8 @@ pub struct TaskPrefetchResponse {
     pub shards: Vec<ShardInput>,
     #[serde(default)]
     pub verify_models: Vec<VerifyModel>,
+    #[serde(default)]
+    pub actor_model: Option<PrefetchActorModel>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -473,11 +508,20 @@ mod tests {
         assert_eq!(IDLE_MAX_SECS, 120);
         let req = ResumeCommitRequest {
             node_id: "node_42".to_string(),
+            replay_chunks: vec![],
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v, json!({"node_id": "node_42"}));
         let dec: ResumeCommitRequest = serde_json::from_value(v).unwrap();
         assert_eq!(dec, req);
+        let chunked = ResumeCommitRequest {
+            node_id: "node_42".to_string(),
+            replay_chunks: vec!["ab".repeat(32)],
+        };
+        assert_eq!(
+            serde_json::to_value(&chunked).unwrap(),
+            json!({"node_id": "node_42", "replay_chunks": ["ab".repeat(32)]})
+        );
     }
 
     #[test]

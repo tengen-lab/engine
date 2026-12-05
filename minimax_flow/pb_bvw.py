@@ -2934,6 +2934,30 @@ class _SparsePolicyMatrix:
             self[s:e] = sel[s:e]
 
 
+_REPLAY_ARRAY_NAMES = (
+    "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
+    "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
+    "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
+)
+DEFAULT_REPLAY_CHUNK_MAX_ROWS = 262_144
+
+
+import hashlib
+import shutil
+
+
+def _sha256_file_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _load_replay_chunk_file(path: Path) -> dict[str, Any]:
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
 class RootReplayBuffer:
     """Replay buffer for KataGo/Gumbel-AZ root, fast value/field, UOS aux & EWS work targets."""
 
@@ -2991,6 +3015,7 @@ class RootReplayBuffer:
         self.size = 0
         self.cursor = 0
         self.total_rows_added = 0
+        self._sealed_chunks: list[dict[str, Any]] = []
         self._version: int = 0
         self._frozen_depth: int = 0
         self._sampling_cdf_cache: tuple[int, int, int, int, np.ndarray] | None = None
@@ -3425,11 +3450,7 @@ class RootReplayBuffer:
             "maxlen": int(self.maxlen),
             "total_rows_added": int(max(n, self.total_rows_added)),
         }
-        for name in (
-            "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
-            "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
-            "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
-        ):
+        for name in _REPLAY_ARRAY_NAMES:
             arr = getattr(self, name, None)
             if arr is not None:
                 if isinstance(arr, (_PackedBoolMatrix, _SparsePolicyMatrix)):
@@ -3438,8 +3459,107 @@ class RootReplayBuffer:
                     sd[name] = _pack_replay_array(arr[:n])
         return sd
 
-    def load_state_dict(self, sd: dict, *, allow_resize: bool = False) -> None:
-        """Restore serialized replay buffer arrays, optionally resizing maxlen while keeping newest chronological rows."""
+    def export_incremental_chunks(
+        self,
+        chunks_dir: Path,
+        *,
+        max_chunk_rows: int = DEFAULT_REPLAY_CHUNK_MAX_ROWS,
+    ) -> dict:
+        """Write only newly appended immutable replay chunks to `chunks_dir` and return a lightweight manifest."""
+        import io as _io
+
+        n = int(self.size)
+        m = int(self.maxlen)
+        cur = int(self.cursor)
+        live_end = int(max(n, self.total_rows_added))
+        live_start = live_end - n
+        if n <= 0:
+            self._sealed_chunks = []
+            return {
+                "format": "chunked_v1",
+                "size": 0,
+                "cursor": cur,
+                "maxlen": m,
+                "total_rows_added": live_end,
+                "chunks": [],
+            }
+
+        chunks_dir = Path(chunks_dir)
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+
+        kept = [dict(c) for c in self._sealed_chunks if int(c["end_row"]) > live_start]
+        contiguous = bool(kept)
+        if contiguous:
+            if int(kept[0]["start_row"]) > live_start or int(kept[-1]["end_row"]) > live_end:
+                contiguous = False
+            else:
+                for prev, nxt in zip(kept, kept[1:]):
+                    if int(prev["end_row"]) != int(nxt["start_row"]):
+                        contiguous = False
+                        break
+        if not contiguous:
+            kept = []
+
+        covered_end = int(kept[-1]["end_row"]) if kept else live_start
+        base = 0 if n < m else cur
+        step = max(1, int(max_chunk_rows))
+
+        while covered_end < live_end:
+            chunk_end = min(live_end, covered_end + step)
+            o0 = covered_end - live_start
+            o1 = chunk_end - live_start
+            idxs = (base + np.arange(o0, o1, dtype=np.int64)) % m
+            fields: dict[str, Any] = {}
+            for name in _REPLAY_ARRAY_NAMES:
+                arr = getattr(self, name, None)
+                if arr is not None:
+                    fields[name] = _pack_replay_array(arr[idxs])
+            chunk_payload = {
+                "format": "replay_chunk_v1",
+                "start_row": int(covered_end),
+                "end_row": int(chunk_end),
+                "n_rows": int(chunk_end - covered_end),
+                "fields": fields,
+            }
+            buf_io = _io.BytesIO()
+            torch.save(chunk_payload, buf_io)
+            raw_bytes = buf_io.getvalue()
+            chunk_id = hashlib.sha256(raw_bytes).hexdigest()
+            dst = chunks_dir / f"{chunk_id}.rc"
+            if not dst.is_file():
+                tmp_fd, tmp_name = tempfile.mkstemp(dir=str(chunks_dir), prefix=f".{chunk_id[:12]}.", suffix=".rc.tmp")
+                try:
+                    with os.fdopen(tmp_fd, "wb") as fh:
+                        fh.write(raw_bytes)
+                        fh.flush()
+                    os.replace(tmp_name, dst)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            kept.append({"id": chunk_id, "start_row": int(covered_end), "end_row": int(chunk_end)})
+            covered_end = chunk_end
+
+        self._sealed_chunks = kept
+        return {
+            "format": "chunked_v1",
+            "size": n,
+            "cursor": cur,
+            "maxlen": m,
+            "total_rows_added": live_end,
+            "chunks": [dict(c) for c in kept],
+        }
+
+    def load_state_dict(
+        self,
+        sd: dict,
+        *,
+        allow_resize: bool = False,
+        chunk_paths: dict[str, Path] | None = None,
+    ) -> None:
+        """Restore serialized replay buffer arrays (monolithic or `chunked_v1`), optionally resizing maxlen."""
         saved_maxlen = int(sd.get("maxlen", self.maxlen))
         n_raw = int(sd.get("size", 0))
         if n_raw < 0 or n_raw > saved_maxlen:
@@ -3457,6 +3577,81 @@ class RootReplayBuffer:
                 self.cursor = 0
                 self._resize_physical(phys)
         eff_allow_resize = bool(allow_resize or self.unbounded)
+
+        if sd.get("format") == "chunked_v1":
+            if saved_maxlen != self.maxlen and not eff_allow_resize:
+                raise ValueError(
+                    f"RootReplayBuffer maxlen mismatch on resume: checkpoint={saved_maxlen} vs configured={self.maxlen}"
+                )
+            if n_raw <= 0:
+                self.size = 0
+                self.cursor = 0
+                self._sealed_chunks = []
+                return
+            if chunk_paths is None:
+                raise ValueError("Chunked replay buffer resume requires chunk_paths")
+            chunks_meta = sd.get("chunks")
+            if not isinstance(chunks_meta, list) or not chunks_meta:
+                raise ValueError("Chunked replay buffer manifest missing chunks")
+            live_end = int(self.total_rows_added)
+            live_start = live_end - n_raw
+            if saved_maxlen != self.maxlen:
+                n_keep = min(n_raw, self.maxlen)
+                keep_start = live_end - n_keep
+                self.size = int(n_keep)
+                self.cursor = int(n_keep % max(1, self.maxlen))
+                dst_base = 0
+            else:
+                n_keep = n_raw
+                keep_start = live_start
+                self.size = int(n_raw)
+                self.cursor = int(sd.get("cursor", n_raw)) % max(1, self.maxlen)
+                dst_base = 0 if n_raw < self.maxlen else self.cursor
+
+            covered = keep_start
+            kept_meta: list[dict[str, Any]] = []
+            for entry in chunks_meta:
+                cid = str(entry["id"]).lower()
+                c_start = int(entry["start_row"])
+                c_end = int(entry["end_row"])
+                if c_end <= c_start:
+                    raise ValueError(f"Invalid replay chunk range: [{c_start}, {c_end})")
+                if c_end <= keep_start:
+                    continue
+                if cid not in chunk_paths:
+                    raise FileNotFoundError(f"Missing replay chunk file for id={cid}")
+                c_path = Path(chunk_paths[cid])
+                chunk = _load_replay_chunk_file(c_path)
+                if chunk.get("format") != "replay_chunk_v1":
+                    raise ValueError(f"Unsupported replay chunk format: {chunk.get('format')!r}")
+                c_n = int(chunk["n_rows"])
+                if int(chunk["start_row"]) != c_start or int(chunk["end_row"]) != c_end or c_n != (c_end - c_start):
+                    raise ValueError(f"Replay chunk metadata mismatch for id={cid}")
+                ov_start = max(c_start, keep_start)
+                ov_end = min(c_end, live_end)
+                if ov_start != covered:
+                    raise ValueError(f"Non-contiguous replay chunks: expected start {covered}, got {ov_start}")
+                if ov_start < ov_end:
+                    src_lo = ov_start - c_start
+                    src_hi = ov_end - c_start
+                    dst_o0 = ov_start - keep_start
+                    dst_o1 = ov_end - keep_start
+                    dst_idxs = (dst_base + np.arange(dst_o0, dst_o1, dtype=np.int64)) % self.maxlen
+                    fields = chunk["fields"]
+                    for name in _REPLAY_ARRAY_NAMES:
+                        dst = getattr(self, name, None)
+                        src_raw = fields.get(name)
+                        if dst is not None and src_raw is not None:
+                            src = _unpack_replay_array(src_raw, (c_n, *dst.shape[1:]), dst.dtype)
+                            dst[dst_idxs] = src[src_lo:src_hi]
+                    covered = ov_end
+                    kept_meta.append({"id": cid, "start_row": c_start, "end_row": c_end})
+            if covered != live_end:
+                raise ValueError(f"Incomplete replay chunks: covered up to {covered}, expected {live_end}")
+            self._sealed_chunks = kept_meta
+            return
+
+        self._sealed_chunks = []
         if saved_maxlen != self.maxlen:
             if not eff_allow_resize:
                 raise ValueError(
@@ -3475,11 +3670,7 @@ class RootReplayBuffer:
             keep = chrono[-n_keep:]
             self.size = int(n_keep)
             self.cursor = int(n_keep % max(1, self.maxlen))
-            for name in (
-                "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
-                "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
-                "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
-            ):
+            for name in _REPLAY_ARRAY_NAMES:
                 dst = getattr(self, name, None)
                 src_raw = sd.get(name)
                 if dst is not None and src_raw is not None:
@@ -3494,11 +3685,7 @@ class RootReplayBuffer:
         self.cursor = int(sd.get("cursor", n)) % max(1, self.maxlen)
         if n <= 0:
             return
-        for name in (
-            "tokens", "masks", "pi_tgt", "v_tgt", "field_tgt", "has_pi",
-            "log_work_tgt", "draw_prob", "score_tgt", "st_v_tgt", "has_opp_pi",
-            "surprise_w", "traj_id", "opp_pi_tgt", "intra_tokens", "intra_masks", "intra_pi_tgt", "intra_w",
-        ):
+        for name in _REPLAY_ARRAY_NAMES:
             dst = getattr(self, name, None)
             src_raw = sd.get(name)
             if dst is not None and src_raw is not None:
@@ -6777,7 +6964,35 @@ def train_gumbel_rounds(
         ck_round = int(ck.get("round", 0))
         ck_cum_evals = int(ck.get("cum_evals", 0))
         if "buf" in ck:
-            buf.load_state_dict(ck["buf"], allow_resize=bool(cfg.allow_buf_resize))
+            chunk_paths_by_id: dict[str, Path] | None = None
+            if isinstance(ck["buf"], dict) and ck["buf"].get("format") == "chunked_v1":
+                chunk_paths_by_id = {}
+                loaded_pairs: list[dict[str, str]] = []
+                rc_dir = Path(live_round["replay_chunks_dir"]) if (live_round and live_round.get("replay_chunks_dir")) else None
+                if rc_dir is not None:
+                    rc_dir.mkdir(parents=True, exist_ok=True)
+                for item in (live_round.get("resume_replay_chunks") or [] if live_round else []):
+                    c_fp = Path(item["path"])
+                    cid = _sha256_file_bytes(c_fp)
+                    if rc_dir is not None:
+                        stable = rc_dir / f"{cid}.rc"
+                        if not stable.is_file():
+                            try:
+                                os.link(c_fp, stable)
+                            except OSError:
+                                shutil.copyfile(c_fp, stable)
+                        chunk_paths_by_id[cid] = stable
+                    else:
+                        chunk_paths_by_id[cid] = c_fp
+                    if item.get("wire_sha256"):
+                        loaded_pairs.append({"id": cid, "wire_sha256": str(item["wire_sha256"])})
+                if live_round is not None:
+                    live_round["loaded_replay_chunks"] = loaded_pairs
+            buf.load_state_dict(
+                ck["buf"],
+                allow_resize=bool(cfg.allow_buf_resize),
+                chunk_paths=chunk_paths_by_id,
+            )
             if cfg.allow_schedule_migration and "total_rows_added" not in ck["buf"]:
                 saved_size = int(ck["buf"].get("size", 0))
                 saved_maxlen = int(ck["buf"].get("maxlen", buf.maxlen))
@@ -7039,13 +7254,26 @@ def train_gumbel_rounds(
     def _save_round_resume(r_done: int) -> None:
         if save_dir is None:
             return
+        rc_dir = (
+            Path(live_round["replay_chunks_dir"])
+            if (live_round is not None and live_round.get("replay_chunks_dir"))
+            else None
+        )
+        if rc_dir is not None:
+            buf_state = buf.export_incremental_chunks(
+                rc_dir,
+                max_chunk_rows=int(live_round.get("replay_chunk_max_rows", DEFAULT_REPLAY_CHUNK_MAX_ROWS)),
+            )
+            live_round["resume_replay_chunk_ids"] = [str(c["id"]) for c in buf_state.get("chunks", [])]
+        else:
+            buf_state = buf.state_dict()
         ck_obj = {
             "round": r_done,
             "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(),
-            "buf": buf.state_dict(),
+            "buf": buf_state,
             "sp_slots": sp_slots,
             "cum_evals": int(cum_evals),
             "train_rows": int(train_rows),
