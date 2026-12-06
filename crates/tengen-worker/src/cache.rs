@@ -90,6 +90,7 @@ async fn try_serve_from_cache(
     let _cache_clock = crate::telemetry::timer("cache_read");
     let temp = tempfile::tempdir_in(dest_path.parent().context("missing task input directory")?)?;
     let input = temp.path().join("wire");
+    // The cache is pruned while other tasks run: a blob gone since the check above is a miss.
     if tokio::fs::hard_link(blob, &input).await.is_err() {
         match tokio::fs::copy(blob, &input).await {
             Ok(_) => {}
@@ -538,6 +539,14 @@ pub async fn upload_artifact(
     Ok(())
 }
 
+/// How an actor model reached the Hub. A `Full` upload of a round that was offered a delta anchor moves the anchor,
+/// so a round leased before that was known must not upload against the old anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelUploadMode {
+    Delta,
+    Full,
+}
+
 /// Upload an actor model, using a lossless anchor-relative delta when Hub offered an anchor
 /// that is present in local `cache_dir` and the delta saves >= 10% over the anchor size.
 /// Automatically falls back to full upload if the base is absent, mismatched, not smaller, or rejected.
@@ -551,7 +560,7 @@ pub async fn upload_actor_model(
     lease_id: &str,
     local_path: &Path,
     delta_base: Option<&DeltaBaseHint>,
-) -> Result<()> {
+) -> Result<ModelUploadMode> {
     if let Some(hint) = delta_base {
         let base_blob = cache_blob_path(cache_dir, &hint.sha256);
         if base_blob.is_file() {
@@ -577,7 +586,7 @@ pub async fn upload_actor_model(
                         {
                             Ok(_) => {
                                 let _ = tokio::fs::remove_file(&delta_wire).await;
-                                return Ok(());
+                                return Ok(ModelUploadMode::Delta);
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "Delta actor_model upload failed; falling back to full model upload");
@@ -611,7 +620,8 @@ pub async fn upload_actor_model(
         ArtifactKind::ActorModel,
         local_path,
     )
-    .await
+    .await?;
+    Ok(ModelUploadMode::Full)
 }
 
 pub async fn upload_wire(
@@ -1108,6 +1118,35 @@ mod tests {
         assert!(measurement["cache_read"].as_f64().unwrap() > 0.);
         assert_eq!(measurement["download"], 0.);
         assert_eq!(measurement["download_bytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn actor_upload_reports_whether_it_used_the_delta_anchor() {
+        use crate::mock_hub::{cached_anchor, grant_uploads, weights_pair, MockHub, Reply};
+        let server = MockHub::start(|r| grant_uploads(r).unwrap_or_else(|| Reply::status(404))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let (base, next) = weights_pair(7);
+        let hint = cached_anchor(dir.path(), &cache_dir, &base);
+        let actor = dir.path().join("actor.safetensors");
+        std::fs::write(&actor, &next).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let upload = |lease: &'static str, hint: Option<DeltaBaseHint>| {
+            let (client, url, cache_dir, actor) = (client.clone(), server.url.clone(), cache_dir.clone(), actor.clone());
+            async move { upload_actor_model(&client, &url, "tok", &cache_dir, "n", lease, &actor, hint.as_ref()).await.unwrap() }
+        };
+        assert_eq!(upload("full", None).await, ModelUploadMode::Full);
+        assert_eq!(upload("delta", Some(hint.clone())).await, ModelUploadMode::Delta);
+        let missing = DeltaBaseHint { sha256: "ab".repeat(32), ..hint.clone() };
+        assert_eq!(upload("missing", Some(missing)).await, ModelUploadMode::Full, "anchor not cached");
+        let (unrelated, _) = weights_pair(99);
+        std::fs::write(&actor, &unrelated).unwrap();
+        assert_eq!(upload("unrelated", Some(hint.clone())).await, ModelUploadMode::Full, "delta saves < 10%");
+        let declared = |lease: &str| server.calls(&format!("/{lease}/uploads"))[0].json()["delta_base_sha256"].clone();
+        assert_eq!(declared("delta"), serde_json::json!(hint.sha256));
+        for lease in ["full", "missing", "unrelated"] {
+            assert!(declared(lease).is_null(), "{lease}");
+        }
     }
 
     #[test]

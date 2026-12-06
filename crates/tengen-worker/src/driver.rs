@@ -6,9 +6,10 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::{oneshot, watch, Mutex};
-use tengen_protocol::{LiveSession, TaskPrefetchRequest, TaskPrefetchResponse, VerifyModel};
+use tokio::sync::{watch, Mutex};
+use tengen_protocol::{DeltaBaseHint, LiveSession, RunSummary, TaskPrefetchRequest, TaskPrefetchResponse, VerifyModel};
 use crate::executor::Executor;
+use crate::pipeline::{HubCtx, Lookahead};
 use crate::resume_uploader::{stage_resume_file, ResumeUploadJob, ResumeUploader};
 use tengen_games::{find_game_descriptor, GameKind, GameState};
 use tengen_protocol::{ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
@@ -17,15 +18,16 @@ use crate::artifacts::{
     download_model, download_replay_chunk, download_resume, unpack, Corrupt, MODEL_LIMIT,
     SHARD_WIRE_LIMIT,
 };
-use crate::cache::{ensure_downloaded, upload_actor_model, upload_artifact, ChecksumMismatch};
+use crate::cache::{ensure_downloaded, upload_actor_model, upload_artifact, ChecksumMismatch, ModelUploadMode};
 use crate::engines::EnginePaths;
 use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
 
 const MAX_SHARD_DOWNLOAD_CONCURRENCY: usize = 6;
 const MAX_VERIFY_MODEL_DOWNLOAD_CONCURRENCY: usize = 4;
 const MAX_REPLAY_CHUNK_DOWNLOAD_CONCURRENCY: usize = 4;
-const MAX_PREFETCH_SHARDS_PER_ROUND: usize = 12;
-const PREFETCH_POLL_INTERVAL_SECS: u64 = 8;
+/// Matches MAX_PREFETCHED_SHARDS in scripts/run_hub_task.py, which keeps this many prepared shards.
+const MAX_PREFETCH_SHARDS_PER_ROUND: usize = 24;
+const PREFETCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 const ACTOR_PREFETCH_MIN_ELAPSED_SECS: u64 = 15;
 const ACTOR_PREFETCH_FALLBACK_DELAY_SECS: u64 = 35;
 const PREFETCH_STALE_SECS: u64 = 600;
@@ -126,11 +128,14 @@ fn spawn_learn_prefetch(
     prefetch_dir: PathBuf,
     mut seen_shards: HashSet<String>,
     mut seen_models: HashSet<String>,
-    train_rx: oneshot::Receiver<Value>,
+    mut train_rx: watch::Receiver<Option<Value>>,
+    poll_interval: std::time::Duration,
 ) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
-        let Ok(info) = train_rx.await else {
-            return;
+        // Polls until the round ends (the guard is dropped) or enough shards are staged.
+        let info = match train_rx.wait_for(Option::is_some).await {
+            Ok(info) => info.clone().unwrap_or_default(),
+            Err(_) => return,
         };
         let (Some(parallel), Some(plies), Some(search), Some(n_actions)) = (
             info["parallel"].as_u64(),
@@ -154,14 +159,13 @@ fn spawn_learn_prefetch(
             return;
         }
         let mut staged_count = 0usize;
-        for poll_idx in 0..3usize {
-            if poll_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(PREFETCH_POLL_INTERVAL_SECS))
-                    .await;
+        let mut first = true;
+        while staged_count < MAX_PREFETCH_SHARDS_PER_ROUND {
+            if !first {
+                tokio::time::sleep(poll_interval).await;
             }
-            if staged_count >= MAX_PREFETCH_SHARDS_PER_ROUND {
-                break;
-            }
+            first = false;
+            // A failed poll is retried at the next interval; the prefetch is only an optimization.
             let Ok(resp) = client
                 .post(&url)
                 .bearer_auth(&api_token)
@@ -172,13 +176,13 @@ fn spawn_learn_prefetch(
                 .send()
                 .await
             else {
-                break;
+                continue;
             };
             if !resp.status().is_success() {
-                break;
+                continue;
             }
             let Ok(payload) = resp.json::<TaskPrefetchResponse>().await else {
-                break;
+                continue;
             };
             for model in &payload.verify_models {
                 if let Some(base) = &model.delta_base {
@@ -494,6 +498,26 @@ async fn download_shard(
     }
 }
 
+/// The Python view of a downloaded shard: its Hub lease entry plus the local path.
+fn shard_spec(sh: &ShardInput, path: &Path) -> Value {
+    json!({
+        "shard_id": sh.shard_id,
+        "path": path,
+        "sha256": sh.sha256,
+        "model_round": sh.model_round,
+        "actor_id": sh.actor_id,
+        "node_id": sh.node_id,
+        "target_evals": sh.target_evals,
+        "config_overrides": sh.config_overrides,
+        "producer_epoch": sh.producer_epoch,
+        "model_rounds": sh.model_rounds,
+        "check_level": sh.check_level,
+        "evals_spent": sh.evals_spent,
+        "rows_count": sh.rows_count,
+        "audit": sh.audit,
+    })
+}
+
 fn corrupt_shard(sh: &ShardInput) -> ShardVerdict {
     ShardVerdict { max_numeric_ratio: None, shard_id: sh.shard_id.clone(), outcome: ShardOutcome::Rejected, reason_code: Some(RejectReason::Corrupt), games_skipped: 0,
         reason: Some("Shard bytes do not match the declared file".into()), log_e: None,
@@ -557,7 +581,189 @@ async fn download_verify_models_concurrent(
         .await
 }
 
-pub trait RuntimeDriver: Send + Sync {
+/// How a round's actor model reached the Hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActorUpload {
+    pub mode: ModelUploadMode,
+    /// The lease offered a delta anchor.
+    pub hinted: bool,
+}
+
+impl ActorUpload {
+    /// A hinted round that still uploaded in full moved the Hub's anchor: a successor leased against the old
+    /// anchor must upload in full too.
+    pub fn moved_anchor(self) -> bool {
+        self.hinted && self.mode == ModelUploadMode::Full
+    }
+}
+
+struct PendingResume {
+    work_dir: PathBuf,
+    run_id: String,
+    epoch: i64,
+    target_round: i64,
+    resume_out: PathBuf,
+    replay_chunks_dir: Option<PathBuf>,
+    replay_chunk_ids: Vec<String>,
+}
+
+/// A learning round whose training is done. What is left (`deliver`: actor upload and resume staging) needs no
+/// Python, so it may run in the background while the session trains the next round.
+pub(crate) struct TrainedRound {
+    report: CompletionReport,
+    hub: HubCtx,
+    cache_dir: PathBuf,
+    lease_id: String,
+    actor_out: PathBuf,
+    delta_base: Option<DeltaBaseHint>,
+    resume: Option<PendingResume>,
+    uploader: ResumeUploader,
+}
+
+impl TrainedRound {
+    /// Upload the actor model (in full when `force_full`) and stage the resume for after `/complete`.
+    pub async fn deliver(self, force_full: bool) -> Result<(CompletionReport, ActorUpload)> {
+        if force_full && self.delta_base.is_some() {
+            tracing::info!(lease_id = %self.lease_id, "The previous round moved the delta anchor; uploading this actor model in full");
+        }
+        let mode = upload_actor_model(
+            &self.hub.client,
+            &self.hub.hub_url,
+            &self.hub.api_token,
+            &self.cache_dir,
+            &self.hub.node_id,
+            &self.lease_id,
+            &self.actor_out,
+            self.delta_base.as_ref().filter(|_| !force_full),
+        )
+        .await?;
+        if let Some(resume) = self.resume {
+            let staged_path =
+                stage_resume_file(&resume.work_dir, &self.lease_id, resume.target_round, &resume.resume_out).await?;
+            self.uploader
+                .stage(ResumeUploadJob {
+                    lease_id: self.lease_id.clone(),
+                    run_id: resume.run_id,
+                    epoch: resume.epoch,
+                    target_round: resume.target_round,
+                    staged_path,
+                    replay_chunks_dir: resume.replay_chunks_dir,
+                    replay_chunk_ids: resume.replay_chunk_ids,
+                    client: self.hub.client.clone(),
+                    hub_url: self.hub.hub_url.clone(),
+                    api_token: self.hub.api_token.clone(),
+                    cache_dir: self.cache_dir.clone(),
+                    node_id: self.hub.node_id.clone(),
+                })
+                .await;
+        }
+        Ok((self.report, ActorUpload { mode, hinted: self.delta_base.is_some() }))
+    }
+}
+
+#[cfg(test)]
+impl TrainedRound {
+    pub(crate) fn for_test(
+        hub: HubCtx,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        actor_out: PathBuf,
+        delta_base: Option<DeltaBaseHint>,
+        uploader: ResumeUploader,
+    ) -> Self {
+        let TaskPayload::LearnRound { from_round, target_round, session_id, .. } = &lease.payload else {
+            panic!("learn lease expected");
+        };
+        Self {
+            report: CompletionReport::LearnDone {
+                session_id: session_id.clone().unwrap_or_default(),
+                from_round: *from_round,
+                new_round: *target_round,
+                evals_added: 0,
+                games_added: 0,
+                rows_added: 0,
+                samples_trained: 0,
+                flops_added: 0.0,
+                loss_total: 0.0,
+                loss_policy: 0.0,
+                loss_value: 0.0,
+                wall_sec: 0.0,
+                shard_verdicts: vec![],
+            },
+            hub,
+            cache_dir: cache_dir.to_path_buf(),
+            lease_id: lease.lease_id.clone(),
+            actor_out,
+            delta_base,
+            resume: None,
+            uploader,
+        }
+    }
+}
+
+/// A native self-play shard that left the GPU. Its CPU self-check, upload and report (`deliver`) may run in the
+/// background while the GPU plays the next lease.
+pub(crate) struct PlayedBatch {
+    played: crate::native::PlayedShard,
+    checker: crate::native::SelfChecker,
+    hub: HubCtx,
+    cache_dir: PathBuf,
+    lease_id: String,
+    shard_out: PathBuf,
+    epoch: i64,
+    model_round: i64,
+    target_evals: i64,
+}
+
+impl PlayedBatch {
+    pub async fn deliver(self) -> Result<CompletionReport> {
+        let res = self.checker.check(self.played).await?;
+        upload_artifact(
+            &self.hub.client,
+            &self.hub.hub_url,
+            &self.hub.api_token,
+            &self.cache_dir,
+            &self.hub.node_id,
+            &self.lease_id,
+            ArtifactKind::Shard,
+            &self.shard_out,
+        )
+        .await?;
+        selfplay_report(self.epoch, self.model_round, self.target_evals, &res)
+    }
+}
+
+pub(crate) enum SelfPlayStage {
+    /// Played natively; the self-check and upload are still to do.
+    Played(Box<PlayedBatch>),
+    Done(CompletionReport),
+}
+
+fn selfplay_report(epoch: i64, model_round: i64, target_evals: i64, res: &Value) -> Result<CompletionReport> {
+    Ok(CompletionReport::SelfPlayDone {
+        self_check_sec: serde_json::from_value(res["self_check_sec"].clone())?,
+        epoch,
+        model_rounds: serde_json::from_value(res["model_rounds"].clone())?,
+        model_round,
+        evals_spent: res["evals_spent"].as_i64().unwrap_or(target_evals),
+        games_count: res["games_count"].as_i64().unwrap_or(0),
+        rows_count: res["rows_count"].as_i64().unwrap_or(0),
+        wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
+        signature_json: res["signature_json"]
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "{}".to_string()),
+    })
+}
+
+/// Downloaded inputs of a shard-verifying task: Python specs of the intact shards, corrupt verdicts for the rest.
+struct ShardInputs {
+    models: Vec<Value>,
+    specs: Vec<Value>,
+    verdicts: Vec<ShardVerdict>,
+}
+
+pub(crate) trait RuntimeDriver: Send + Sync {
     fn driver_name(&self) -> &'static str;
 
     fn execute_selfplay(
@@ -582,7 +788,22 @@ pub trait RuntimeDriver: Send + Sync {
         progress: &watch::Sender<ProgressSample>,
     ) -> impl Future<Output = Result<CompletionReport>> + Send;
 
-    fn execute_learn(
+    /// Download and train a learning round; `lookahead` asks for the next round once training started.
+    #[allow(clippy::too_many_arguments)]
+    fn train_learn(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+        lookahead: Option<&Lookahead>,
+    ) -> impl Future<Output = Result<TrainedRound>> + Send;
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_verify_shards(
         &self,
         work_dir: &Path,
         client: &Client,
@@ -619,7 +840,13 @@ pub trait RuntimeDriver: Send + Sync {
                     .await
                 }
                 TaskPayload::LearnRound { .. } => {
-                    self.execute_learn(
+                    let trained = self
+                        .train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress, None)
+                        .await?;
+                    Ok(trained.deliver(false).await?.0)
+                }
+                TaskPayload::VerifyShards { .. } => {
+                    self.execute_verify_shards(
                         work_dir, client, hub_url, api_token, cache_dir, lease, progress,
                     )
                     .await
@@ -635,12 +862,36 @@ pub enum AnyDriver {
 }
 
 impl AnyDriver {
-    fn resume_uploader(&self) -> &ResumeUploader {
+    pub(crate) fn resume_uploader(&self) -> &ResumeUploader {
         match self {
             Self::Network(d) => &d.resume_uploader,
             Self::RustRollout(d) => &d.resume_uploader,
         }
     }
+    /// Run a self-play lease up to its native self-check, which the caller may finish in the background.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn stage_selfplay(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+    ) -> Result<SelfPlayStage> {
+        match self {
+            Self::Network(d) => {
+                d.stage_selfplay(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
+                    .await
+            }
+            Self::RustRollout(d) => Ok(SelfPlayStage::Done(
+                d.execute_selfplay(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
+                    .await?,
+            )),
+        }
+    }
+
     pub async fn commit_staged_resume(&self, lease_id: &str) {
         self.resume_uploader().commit_staged(lease_id).await;
     }
@@ -761,7 +1012,30 @@ impl RuntimeDriver for AnyDriver {
         }
     }
 
-    async fn execute_learn(
+    async fn train_learn(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+        lookahead: Option<&Lookahead>,
+    ) -> Result<TrainedRound> {
+        match self {
+            AnyDriver::Network(d) => {
+                d.train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress, lookahead)
+                    .await
+            }
+            AnyDriver::RustRollout(d) => {
+                d.train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress, lookahead)
+                    .await
+            }
+        }
+    }
+
+    async fn execute_verify_shards(
         &self,
         work_dir: &Path,
         client: &Client,
@@ -773,16 +1047,12 @@ impl RuntimeDriver for AnyDriver {
     ) -> Result<CompletionReport> {
         match self {
             AnyDriver::Network(d) => {
-                d.execute_learn(
-                    work_dir, client, hub_url, api_token, cache_dir, lease, progress,
-                )
-                .await
+                d.execute_verify_shards(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
+                    .await
             }
             AnyDriver::RustRollout(d) => {
-                d.execute_learn(
-                    work_dir, client, hub_url, api_token, cache_dir, lease, progress,
-                )
-                .await
+                d.execute_verify_shards(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
+                    .await
             }
         }
     }
@@ -844,7 +1114,7 @@ impl NetworkDriver {
         &self,
         task_spec: Value,
         progress: &watch::Sender<ProgressSample>,
-        on_train_started: Option<oneshot::Sender<Value>>,
+        on_train_started: Option<watch::Sender<Option<Value>>>,
     ) -> Result<Value> {
         crate::telemetry::actor_backend("pytorch");
         let engine = self.engine_dir.as_deref().context("This task needs a Python engine. Run tengen setup --with-learner or provide --engine-dir")?;
@@ -853,14 +1123,8 @@ impl NetworkDriver {
             .await
     }
 
-}
-
-impl RuntimeDriver for NetworkDriver {
-    fn driver_name(&self) -> &'static str {
-        "pytorch"
-    }
-
-    async fn execute_selfplay(
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_selfplay(
         &self,
         work_dir: &Path,
         client: &Client,
@@ -869,7 +1133,7 @@ impl RuntimeDriver for NetworkDriver {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-    ) -> Result<CompletionReport> {
+    ) -> Result<SelfPlayStage> {
         let TaskPayload::SelfPlayBatch {
             run,
             model_round,
@@ -903,6 +1167,35 @@ impl RuntimeDriver for NetworkDriver {
         );
 
         let shard_out = output_dir.join("shard.npz");
+        if let Some(actor) = &self.native {
+            match actor.play(lease,&self.node_id,&model_path,&shard_out,work_dir,progress).await {
+                Ok(played) => {
+                    return Ok(SelfPlayStage::Played(Box::new(PlayedBatch {
+                        played,
+                        checker: actor.checker(),
+                        hub: HubCtx {
+                            client: client.clone(),
+                            hub_url: hub_url.to_owned(),
+                            api_token: api_token.to_owned(),
+                            node_id: self.node_id.clone(),
+                        },
+                        cache_dir: cache_dir.to_path_buf(),
+                        lease_id: lease.lease_id.clone(),
+                        shard_out,
+                        epoch: run.epoch,
+                        model_round: *model_round,
+                        target_evals: *target_evals,
+                    })));
+                }
+                Err(e) if self.engine_dir.is_some() && e.is::<tengen_infer::UnsupportedNetwork>() => {
+                    tracing::info!(run_id=%run.id, reason=%e, "这条训练线使用了新的网络结构，已改用 Python 下棋。请更新客户端以使用原生推理。");
+                }
+                Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
+                    tracing::info!(reason=%e, "Using Python for this self-play lease");
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let spec = json!({
             "kind": "self_play_batch",
             "lease_id": lease.lease_id,
@@ -916,27 +1209,7 @@ impl RuntimeDriver for NetworkDriver {
             "output_shard_path": shard_out,
             "config_overrides": config_overrides,
         });
-
-        let native = if let Some(actor) = &self.native {
-            match actor.execute(lease,&self.node_id,&model_path,&shard_out,work_dir,progress).await {
-                Ok(data) => Some(data),
-                Err(e) if self.engine_dir.is_some() && e.is::<tengen_infer::UnsupportedNetwork>() => {
-                    tracing::info!(run_id=%run.id, reason=%e, "这条训练线使用了新的网络结构，已改用 Python 下棋。请更新客户端以使用原生推理。");
-                    None
-                }
-                Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
-                    tracing::info!(reason=%e, "Using Python for this self-play lease");
-                    None
-                }
-                Err(e) => return Err(e),
-            }
-        } else { None };
-        let res = match native {
-            Some(res) => res,
-            None => {
-                self.invoke_python_runner(spec, progress).await?
-            }
-        };
+        let res = self.invoke_python_runner(spec, progress).await?;
         upload_artifact(
             client,
             hub_url,
@@ -948,21 +1221,80 @@ impl RuntimeDriver for NetworkDriver {
             &shard_out,
         )
         .await?;
+        Ok(SelfPlayStage::Done(selfplay_report(run.epoch, *model_round, *target_evals, &res)?))
+    }
 
-        Ok(CompletionReport::SelfPlayDone {
-            self_check_sec: serde_json::from_value(res["self_check_sec"].clone())?,
-            epoch: run.epoch,
-            model_rounds: serde_json::from_value(res["model_rounds"].clone())?,
-            model_round: *model_round,
-            evals_spent: res["evals_spent"].as_i64().unwrap_or(*target_evals),
-            games_count: res["games_count"].as_i64().unwrap_or(0),
-            rows_count: res["rows_count"].as_i64().unwrap_or(0),
-            wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
-            signature_json: res["signature_json"]
-                .as_str()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "{}".to_string()),
-        })
+    /// Download the verification models and shards of a learning or audit task.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_shard_inputs(
+        &self,
+        client: &Client,
+        hub_url: &str,
+        cache_dir: &Path,
+        input_dir: &Path,
+        run: &RunSummary,
+        config_overrides: &Value,
+        shards: &[ShardInput],
+        verify_models: &[VerifyModel],
+        progress: &watch::Sender<ProgressSample>,
+    ) -> Result<ShardInputs> {
+        let shards_dir = input_dir.join("shards");
+        tokio::fs::create_dir_all(&shards_dir).await?;
+        let models =
+            download_verify_models_concurrent(client, hub_url, cache_dir, input_dir, verify_models).await?;
+        let limits: Vec<u64> = if shards.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_value(
+                self.invoke_python_runner(
+                    json!({"kind":"shard_limits","run":run,
+                        "config_overrides":config_overrides,"device":self.device,
+                        "shard_overrides":shards.iter().map(|s| &s.config_overrides).collect::<Vec<_>>(),
+                        "shard_rounds":shards.iter().map(|s| s.model_round).collect::<Vec<_>>(),
+                        "verify_models":&models,
+                        "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),
+                    progress,
+                )
+                .await?["limits"]
+                    .clone(),
+            )?
+        };
+        let downloaded =
+            download_shards_concurrent(client, hub_url, cache_dir, &shards_dir, shards, &limits).await?;
+        let mut inputs = ShardInputs { models, specs: Vec::new(), verdicts: Vec::new() };
+        for (sh, (p, intact)) in shards.iter().zip(downloaded) {
+            if intact {
+                inputs.specs.push(shard_spec(sh, &p));
+            } else {
+                inputs.verdicts.push(corrupt_shard(sh));
+            }
+        }
+        Ok(inputs)
+    }
+}
+
+impl RuntimeDriver for NetworkDriver {
+    fn driver_name(&self) -> &'static str {
+        "pytorch"
+    }
+
+    async fn execute_selfplay(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+    ) -> Result<CompletionReport> {
+        match self
+            .stage_selfplay(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
+            .await?
+        {
+            SelfPlayStage::Played(played) => played.deliver().await,
+            SelfPlayStage::Done(report) => Ok(report),
+        }
     }
 
     async fn execute_eval(
@@ -1060,7 +1392,7 @@ impl RuntimeDriver for NetworkDriver {
         })
     }
 
-    async fn execute_learn(
+    async fn train_learn(
         &self,
         work_dir: &Path,
         client: &Client,
@@ -1069,7 +1401,8 @@ impl RuntimeDriver for NetworkDriver {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-    ) -> Result<CompletionReport> {
+        lookahead: Option<&Lookahead>,
+    ) -> Result<TrainedRound> {
         let TaskPayload::LearnRound {
             run,
             from_round,
@@ -1081,7 +1414,8 @@ impl RuntimeDriver for NetworkDriver {
             chunked_resume,
             delta_base,
             upload_resume, session_id,
-            config_overrides, ..
+            config_overrides,
+            sample_credit_from_session, ..
         } = &lease.payload
         else {
             return Err(anyhow!("Expected LearnRound payload"));
@@ -1094,57 +1428,13 @@ impl RuntimeDriver for NetworkDriver {
 
         let lease_dir = work_dir.join("leases").join(&lease.lease_id);
         let input_dir = lease_dir.join("inputs");
-        let shards_dir = input_dir.join("shards");
         let output_dir = lease_dir.join("outputs");
-        tokio::fs::create_dir_all(&shards_dir).await?;
         tokio::fs::create_dir_all(&output_dir).await?;
 
-        let models = download_verify_models_concurrent(
-            client,
-            hub_url,
-            cache_dir,
-            &input_dir,
-            verify_models,
-        )
-        .await?;
-
-        let mut shard_verdicts = Vec::new();
-        let mut shard_specs = Vec::with_capacity(shards.len());
-        let limits: Vec<u64> = if shards.is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_value(
-                self.invoke_python_runner(
-                    json!({"kind":"shard_limits","run":run,
-                        "config_overrides":config_overrides,"device":self.device,
-                        "shard_overrides":shards.iter().map(|s| &s.config_overrides).collect::<Vec<_>>(),
-                        "shard_rounds":shards.iter().map(|s| s.model_round).collect::<Vec<_>>(),
-                        "verify_models":&models,
-                        "targets":shards.iter().map(|s|s.target_evals).collect::<Vec<_>>() }),
-                    progress,
-                )
-                .await?["limits"]
-                    .clone(),
-            )?
-        };
-        let downloaded_shards =
-            download_shards_concurrent(client, hub_url, cache_dir, &shards_dir, shards, &limits)
-                .await?;
-        for (sh, (p, intact)) in shards.iter().zip(downloaded_shards) {
-            if !intact {
-                shard_verdicts.push(corrupt_shard(sh));
-                continue;
-            }
-            shard_specs.push(json!({
-                "shard_id": sh.shard_id,
-                "path": p,
-                "sha256": sh.sha256,
-                "model_round": sh.model_round,
-                "actor_id": sh.actor_id, "node_id": sh.node_id, "target_evals": sh.target_evals,
-                "config_overrides": sh.config_overrides,
-                "producer_epoch":sh.producer_epoch, "model_rounds": sh.model_rounds, "check_level": sh.check_level, "evals_spent":sh.evals_spent, "rows_count":sh.rows_count,
-            }));
-        }
+        let fetched = self
+            .fetch_shard_inputs(client, hub_url, cache_dir, &input_dir, run, config_overrides, shards, verify_models, progress)
+            .await?;
+        let mut shard_verdicts = fetched.verdicts;
         let resume_path_opt = download_resume(client,hub_url,cache_dir,resume_download.as_ref(),&input_dir.join("resume.pt")).await?;
         let use_chunked_resume = *chunked_resume || !resume_replay_chunks.is_empty();
         let replay_chunks_dir = if use_chunked_resume {
@@ -1200,18 +1490,22 @@ impl RuntimeDriver for NetworkDriver {
             "device": self.device,
             "from_round": from_round,
             "target_round": target_round,
-            "shards": shard_specs, "verify_models":models,
+            "shards": fetched.specs, "verify_models":fetched.models,
             "prefetch_ready_dir": prefetch_dir.join("ready"),
             "resume_path": resume_path_opt,
             "resume_replay_chunks": downloaded_replay_chunks,
             "replay_chunks_dir": replay_chunks_dir,
             "session_id":session_id, "upload_resume":upload_resume,
+            "sample_credit_from_session": sample_credit_from_session,
             "output_actor_model_path": actor_out,
             "output_resume_path": resume_out,
             "config_overrides": config_overrides,
         });
 
-        let (train_tx, train_rx) = oneshot::channel();
+        let (train_tx, train_rx) = watch::channel(None);
+        if let Some(lookahead) = lookahead {
+            lookahead.start(train_rx.clone());
+        }
         let mut prefetch_guard = spawn_learn_prefetch(
             client.clone(),
             hub_url.to_owned(),
@@ -1223,6 +1517,7 @@ impl RuntimeDriver for NetworkDriver {
             seen_shards,
             seen_models,
             train_rx,
+            PREFETCH_POLL_INTERVAL,
         );
         let learn_res = self
             .invoke_python_runner_with_train_hook(spec, progress, Some(train_tx))
@@ -1246,20 +1541,7 @@ impl RuntimeDriver for NetworkDriver {
             }
         }
 
-        upload_actor_model(
-            client,
-            hub_url,
-            api_token,
-            cache_dir,
-            &self.node_id,
-            &lease.lease_id,
-            &actor_out,
-            delta_base.as_ref(),
-        )
-        .await?;
-        if *upload_resume {
-            let staged_path =
-                stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
+        let resume = upload_resume.then(|| {
             let replay_chunk_ids: Vec<String> = if use_chunked_resume {
                 res.get("resume_replay_chunk_ids")
                     .and_then(|v| v.as_array())
@@ -1272,29 +1554,20 @@ impl RuntimeDriver for NetworkDriver {
             } else {
                 Vec::new()
             };
-            self.resume_uploader
-                .stage(ResumeUploadJob {
-                    lease_id: lease.lease_id.clone(),
-                    run_id: run.id.clone(),
-                    epoch: run.epoch,
-                    target_round: *target_round,
-                    staged_path,
-                    replay_chunks_dir: replay_chunks_dir
-                        .clone()
-                        .filter(|_| !replay_chunk_ids.is_empty()),
-                    replay_chunk_ids,
-                    client: client.clone(),
-                    hub_url: hub_url.to_owned(),
-                    api_token: api_token.to_owned(),
-                    cache_dir: cache_dir.to_path_buf(),
-                    node_id: self.node_id.clone(),
-                })
-                .await;
-        }
+            PendingResume {
+                work_dir: work_dir.to_path_buf(),
+                run_id: run.id.clone(),
+                epoch: run.epoch,
+                target_round: *target_round,
+                resume_out,
+                replay_chunks_dir: replay_chunks_dir.filter(|_| !replay_chunk_ids.is_empty()),
+                replay_chunk_ids,
+            }
+        });
 
         shard_verdicts.extend(serde_json::from_value::<Vec<ShardVerdict>>(res["shard_verdicts"].clone())?);
 
-        Ok(CompletionReport::LearnDone {
+        let report = CompletionReport::LearnDone {
             session_id: serde_json::from_value(res["session_id"].clone())?,
             from_round: *from_round,
             new_round: res["new_round"].as_i64().unwrap_or(*target_round),
@@ -1307,6 +1580,60 @@ impl RuntimeDriver for NetworkDriver {
             loss_policy: res["loss_policy"].as_f64().unwrap_or(0.0),
             loss_value: res["loss_value"].as_f64().unwrap_or(0.0),
             wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
+            shard_verdicts,
+        };
+        Ok(TrainedRound {
+            report,
+            hub: HubCtx {
+                client: client.clone(),
+                hub_url: hub_url.to_owned(),
+                api_token: api_token.to_owned(),
+                node_id: self.node_id.clone(),
+            },
+            cache_dir: cache_dir.to_path_buf(),
+            lease_id: lease.lease_id.clone(),
+            actor_out,
+            delta_base: delta_base.clone(),
+            resume,
+            uploader: self.resume_uploader.clone(),
+        })
+    }
+
+    async fn execute_verify_shards(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        _api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+    ) -> Result<CompletionReport> {
+        let TaskPayload::VerifyShards { run, shards, verify_models, config_overrides } = &lease.payload else {
+            return Err(anyhow!("Expected VerifyShards payload"));
+        };
+        let started = std::time::Instant::now();
+        let input_dir = work_dir.join("leases").join(&lease.lease_id).join("inputs");
+        let fetched = self
+            .fetch_shard_inputs(client, hub_url, cache_dir, &input_dir, run, config_overrides, shards, verify_models, progress)
+            .await?;
+        let mut shard_verdicts = fetched.verdicts;
+        let mut self_check_sec = 0.0;
+        if !fetched.specs.is_empty() {
+            let res = self
+                .invoke_python_runner(
+                    json!({"kind": "verify_shards", "run": run, "device": self.device, "shards": fetched.specs,
+                        "verify_models": fetched.models, "config_overrides": config_overrides}),
+                    progress,
+                )
+                .await?;
+            self_check_sec = serde_json::from_value(res["self_check_sec"].clone())?;
+            shard_verdicts.extend(serde_json::from_value::<Vec<ShardVerdict>>(res["shard_verdicts"].clone())?);
+        }
+        Ok(CompletionReport::VerifyShardsDone {
+            epoch: run.epoch,
+            self_check_sec,
+            wall_sec: started.elapsed().as_secs_f64(),
             shard_verdicts,
         })
     }
@@ -1680,7 +2007,20 @@ impl RuntimeDriver for RustRolloutDriver {
         })
     }
 
-    async fn execute_learn(
+    async fn execute_verify_shards(
+        &self,
+        _work_dir: &Path,
+        _client: &Client,
+        _hub_url: &str,
+        _api_token: &str,
+        _cache_dir: &Path,
+        _lease: &TaskLease,
+        _progress: &watch::Sender<ProgressSample>,
+    ) -> Result<CompletionReport> {
+        Err(anyhow!("Shard audits need the PyTorch driver"))
+    }
+
+    async fn train_learn(
         &self,
         work_dir: &Path,
         client: &Client,
@@ -1689,7 +2029,8 @@ impl RuntimeDriver for RustRolloutDriver {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-    ) -> Result<CompletionReport> {
+        _lookahead: Option<&Lookahead>,
+    ) -> Result<TrainedRound> {
         let TaskPayload::LearnRound {
             run,
             from_round,
@@ -1789,37 +2130,6 @@ impl RuntimeDriver for RustRolloutDriver {
         if *upload_resume { tokio::fs::write(&resume_out, &raw_bytes).await?; }
 
         drop(publish);
-        upload_actor_model(
-            client,
-            hub_url,
-            api_token,
-            cache_dir,
-            &self.node_id,
-            &lease.lease_id,
-            &actor_out,
-            delta_base.as_ref(),
-        )
-        .await?;
-        if *upload_resume {
-            let staged_path =
-                stage_resume_file(work_dir, &lease.lease_id, *target_round, &resume_out).await?;
-            self.resume_uploader
-                .stage(ResumeUploadJob {
-                    lease_id: lease.lease_id.clone(),
-                    run_id: run.id.clone(),
-                    epoch: run.epoch,
-                    target_round: *target_round,
-                    staged_path,
-                    replay_chunks_dir: None,
-                    replay_chunk_ids: Vec::new(),
-                    client: client.clone(),
-                    hub_url: hub_url.to_owned(),
-                    api_token: api_token.to_owned(),
-                    cache_dir: cache_dir.to_path_buf(),
-                    node_id: self.node_id.clone(),
-                })
-                .await;
-        }
 
         let r_f = (*target_round).max(0) as f64;
         let loss_policy = 1.15 / (1.0 + 0.18 * r_f);
@@ -1828,7 +2138,7 @@ impl RuntimeDriver for RustRolloutDriver {
 
         self.sessions.lock().await.insert(run.id.clone(),LiveSession {run_id:run.id.clone(),epoch:run.epoch,
             round:*target_round,session_id:id.clone()});
-        Ok(CompletionReport::LearnDone {
+        let report = CompletionReport::LearnDone {
             session_id: id,
             from_round: *from_round,
             new_round: *target_round,
@@ -1842,6 +2152,29 @@ impl RuntimeDriver for RustRolloutDriver {
             loss_value,
             wall_sec: t0.elapsed().as_secs_f64(),
             shard_verdicts,
+        };
+        Ok(TrainedRound {
+            report,
+            hub: HubCtx {
+                client: client.clone(),
+                hub_url: hub_url.to_owned(),
+                api_token: api_token.to_owned(),
+                node_id: self.node_id.clone(),
+            },
+            cache_dir: cache_dir.to_path_buf(),
+            lease_id: lease.lease_id.clone(),
+            actor_out,
+            delta_base: delta_base.clone(),
+            resume: upload_resume.then(|| PendingResume {
+                work_dir: work_dir.to_path_buf(),
+                run_id: run.id.clone(),
+                epoch: run.epoch,
+                target_round: *target_round,
+                resume_out,
+                replay_chunks_dir: None,
+                replay_chunk_ids: Vec::new(),
+            }),
+            uploader: self.resume_uploader.clone(),
         })
     }
 }
@@ -1852,6 +2185,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
     use tengen_protocol::CheckLevel;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1962,6 +2296,7 @@ mod tests {
                 actor_id: "a".into(),
                 evals_spent: 64,
                 games_count: 1,
+                audit: (i % 2 == 1).then(|| ShardInput::AUDIT_DEFERRED.to_string()),
                 rows_count: 10,
                 signature_json: "{}".into(),
                 config_overrides: json!({}),
@@ -2000,6 +2335,7 @@ mod tests {
             );
             if i == 2 || i == 5 {
                 assert!(!intact, "shard {i} should be flagged corrupt");
+                assert_eq!(corrupt_shard(&shards[i]).reason_code.map(|r| format!("{r:?}")), Some("Corrupt".into()));
             } else {
                 assert!(*intact, "shard {i} should be intact");
                 assert_eq!(
@@ -2007,8 +2343,114 @@ mod tests {
                     format!("shard-payload-{i}").into_bytes()
                 );
             }
+            // Python sees the Hub's audit decision for every shard it verifies.
+            let spec = shard_spec(&shards[i], path);
+            assert_eq!(spec["path"], json!(path));
+            assert_eq!(spec["shard_id"], json!(format!("s{i}")));
+            assert_eq!(spec["audit"], if i % 2 == 1 { json!("deferred") } else { Value::Null });
         }
         server.abort();
+    }
+
+    fn prefetch_shard(id: &str, sha: &str, size: usize) -> Value {
+        json!({
+            "producer_epoch": 0, "node_id": "n1", "target_evals": 64, "model_rounds": [1],
+            "check_level": "normal", "shard_id": id, "url": format!("/blob/{id}"),
+            "sha256": sha, "size_bytes": size, "model_round": 1,
+            "actor_id": "n1", "evals_spent": 64, "games_count": 1, "rows_count": 10,
+            "signature_json": "{}"
+        })
+    }
+
+    #[tokio::test]
+    async fn learn_prefetch_keeps_polling_through_failures_until_cancelled() {
+        use crate::mock_hub::{MockHub, Reply};
+        let (a_wire, a_sha) = compress_bytes(b"first-shard", ArtifactKind::Shard);
+        let (b_wire, b_sha) = compress_bytes(b"second-shard", ArtifactKind::Shard);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&polls);
+        let (a, b) = (prefetch_shard("a", &a_sha, a_wire.len()), prefetch_shard("b", &b_sha, b_wire.len()));
+        let server = MockHub::start(move |r| match r.path.as_str() {
+            "/api/v1/tasks/L/prefetch" => match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => Reply::json(json!({"shards": [a], "verify_models": []})),
+                1 => Reply::status(503),
+                2 => Reply::json(json!({"shards": [a, b], "verify_models": []})),
+                _ => Reply::json(json!({"shards": [], "verify_models": []})),
+            },
+            "/blob/a" => Reply { status: 200, body: a_wire.clone(), delay: Duration::ZERO },
+            "/blob/b" => Reply { status: 200, body: b_wire.clone(), delay: Duration::ZERO },
+            _ => Reply::status(404),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let prefetch_dir = dir.path().join("prefetch");
+        prepare_prefetch_dir(&prefetch_dir, &HashSet::new()).await;
+        let (train_tx, train_rx) = watch::channel(None);
+        let guard = spawn_learn_prefetch(
+            Client::builder().no_proxy().build().unwrap(),
+            server.url.clone(),
+            "tok".into(),
+            "node_1".into(),
+            "L".into(),
+            dir.path().join("cache"),
+            prefetch_dir.clone(),
+            HashSet::new(),
+            HashSet::new(),
+            train_rx,
+            Duration::from_millis(50),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "nothing is polled before training starts");
+        train_tx.send_replace(Some(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81})));
+        let ready_b = prefetch_dir.join("ready").join(format!("{b_sha}.json"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready_b.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready_b.exists(), "a shard published after a failed poll is still prefetched");
+        assert!(prefetch_dir.join("ready").join(format!("{a_sha}.npz")).exists());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before_cancel = polls.load(Ordering::SeqCst);
+        assert!(before_cancel >= 5, "keeps polling every interval: {before_cancel}");
+        assert_eq!(server.calls("/blob/a").len(), 1, "a shard already staged is not fetched again");
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(polls.load(Ordering::SeqCst) <= before_cancel + 1, "dropping the guard stops polling");
+    }
+
+    #[tokio::test]
+    async fn learn_prefetch_stops_polling_at_the_shard_cap() {
+        use crate::mock_hub::{MockHub, Reply};
+        let many: Vec<Value> = (0..MAX_PREFETCH_SHARDS_PER_ROUND + 6)
+            .map(|i| prefetch_shard(&format!("s{i}"), &format!("{i:064x}"), 100))
+            .collect();
+        let server = MockHub::start(move |r| {
+            if r.path.ends_with("/prefetch") {
+                Reply::json(json!({"shards": many, "verify_models": []}))
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_train_tx, train_rx) = watch::channel(Some(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81})));
+        let _guard = spawn_learn_prefetch(
+            Client::builder().no_proxy().build().unwrap(),
+            server.url.clone(),
+            "tok".into(),
+            "node_1".into(),
+            "L".into(),
+            dir.path().join("cache"),
+            dir.path().join("prefetch"),
+            HashSet::new(),
+            HashSet::new(),
+            train_rx,
+            Duration::from_millis(30),
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(server.calls("/prefetch").len(), 1);
+        let fetched = server.requests().iter().filter(|r| r.path.starts_with("/blob/")).count();
+        assert_eq!(fetched, MAX_PREFETCH_SHARDS_PER_ROUND, "at most the cap is fetched per round");
     }
 
     #[tokio::test]
@@ -2158,7 +2600,7 @@ mod tests {
         prepare_prefetch_dir(&prefetch_dir, &seen_shards).await;
 
         let client = Client::builder().no_proxy().build().unwrap();
-        let (train_tx, train_rx) = oneshot::channel();
+        let (train_tx, train_rx) = watch::channel(None);
 
         let mut handle = spawn_learn_prefetch(
             client,
@@ -2171,10 +2613,9 @@ mod tests {
             seen_shards,
             HashSet::new(),
             train_rx,
+            PREFETCH_POLL_INTERVAL,
         );
-        train_tx
-            .send(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81}))
-            .unwrap();
+        train_tx.send_replace(Some(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81})));
 
         // Wait until ready/<fresh_sha>.json appears (before the 8s second poll).
         let ready_json = prefetch_dir.join("ready").join(format!("{fresh_sha}.json"));
@@ -2255,7 +2696,7 @@ mod tests {
         prepare_prefetch_dir(&prefetch_dir, &HashSet::new()).await;
 
         let client = Client::builder().no_proxy().build().unwrap();
-        let (train_tx, train_rx) = oneshot::channel();
+        let (train_tx, train_rx) = watch::channel(None);
         let guard = spawn_learn_prefetch(
             client,
             hub_url,
@@ -2267,10 +2708,9 @@ mod tests {
             HashSet::new(),
             HashSet::new(),
             train_rx,
+            PREFETCH_POLL_INTERVAL,
         );
-        train_tx
-            .send(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81}))
-            .unwrap();
+        train_tx.send_replace(Some(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81})));
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         // Simulate run_leased_task cancelling execute_learn by dropping the guard.
         drop(guard);

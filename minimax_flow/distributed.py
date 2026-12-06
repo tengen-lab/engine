@@ -29,7 +29,7 @@ import torch
 from minimax_flow.actor_weights import actor_file_format, load_actor_weights, read_actor_config, save_actor_weights
 from minimax_flow.games import Game, GAMES
 from minimax_flow.shard_records import MAX_HUB_ROOTS, limits, max_game_plies, encode, read_shard, trim_recent_games
-from minimax_flow.shard_verification import verify_games
+from minimax_flow.shard_verification import PreparedShard, verify_games
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
     is_recorded_milestone,
@@ -280,6 +280,191 @@ def _zero_ingest_stats(traj_counter: int) -> dict[str, Any]:
     }
 
 
+AUDIT_DEFERRED = "deferred"
+# The work `verify_games` did on a shard. It is spent whatever the verdict, so it is counted for every shard that
+# reached it (rejected, deferred or ingested); otherwise the replay share absorbs it.
+VERIFY_COST_KEYS = (
+    "verify_forward_sec", "verify_tree_sec", "verify_research_sec",
+    "spotcheck_moves", "trees_recomputed", "verify_root_positions", "verify_leaf_positions",
+)
+
+
+def _new_verdict(shard_id: str) -> dict[str, Any]:
+    return dict(
+        shard_id=shard_id,
+        outcome="rejected",
+        reason_code="violation",
+        reason=None,
+        games_skipped=0,
+        log_e=None,
+        evals_verified=0,
+        games_verified=0,
+        outcomes=[],
+    )
+
+
+def _verify_leased_shard(
+    path: Path,
+    lease: dict[str, Any],
+    verdict: dict[str, Any],
+    *,
+    game,
+    game_name: str,
+    cfg_for_shard,
+    target_evals: int,
+    current_round: int | None,
+    max_model_lag_rounds: int,
+    verify_models,
+    load_model,
+    recent,
+    rng,
+    prepared: PreparedShard | None,
+    audit: bool,
+    collect_outputs: bool,
+    costs: dict[str, Any],
+):
+    """Check one shard file against its Hub lease and verify its games.
+
+    Returns ``(meta, batches, digests, verified, stats, skips)``, or None after recording the rejection in
+    ``verdict``. ``current_round=None`` is a later audit: the learner's lag window no longer applies, but a round
+    missing from ``verify_models`` is still stale. Once ``verify_games`` ran, its ``VERIFY_COST_KEYS`` are moved
+    from ``stats`` into ``costs``, whatever the verdict. Nothing outside ``verdict``, ``costs`` and ``rng`` is
+    changed.
+    """
+    try:
+        pre_cfg = cfg_for_shard(path, lease, int(lease["model_round"]) if "model_round" in lease else None)
+        shard_target = lease.get("target_evals", max(1, target_evals))
+        if prepared is not None:
+            meta, arrays = prepared.meta, prepared.arrays
+            pre_unpacked = (prepared.unpacked, prepared.token_cache, prepared.mask_cache)
+            _, lim = limits(game, pre_cfg, shard_target, complete=bool(lease))
+            for k, max_b in lim.items():
+                if k in arrays and arrays[k].nbytes > max_b:
+                    raise ValueError(f"{k} exceeds shard limit")
+        else:
+            meta, arrays = read_shard(path, game, pre_cfg, shard_target, complete=bool(lease))
+            pre_unpacked = None
+        if lease and meta["epoch"] != lease["producer_epoch"]:
+            raise ValueError("record epoch differs from original actor lease")
+        for k, expected in (
+            ("game_name", game_name),
+            ("arch", pre_cfg.arch),
+            ("d_model", pre_cfg.d_model),
+            ("depth", pre_cfg.depth),
+            ("continual", bool(pre_cfg.replay_window_enabled)),
+        ):
+            if meta.get(k) != expected:
+                raise ValueError(f"{k} differs from training recipe")
+        rounds = sorted(set(arrays["rounds"].tolist()) - {-1})
+        if rounds != meta["model_rounds"] or ("model_rounds" in lease and rounds != lease["model_rounds"]):
+            raise ValueError("model round inventory differs from records or lease")
+        r = meta["model_round"]
+        if (
+            "model_round" in lease
+            and r != lease["model_round"]
+            or current_round is not None
+            and r > current_round
+            or any(t > r for t in rounds)
+        ):
+            raise ValueError("invalid producing round")
+        if lease and rounds != [r]:
+            raise ValueError("Hub games must use only the leased model round")
+        if lease and meta["rows"] != lease["rows_count"]:
+            raise ValueError("leased rows_count differs from shard")
+        if lease and meta["evals"] != lease["evals_spent"]:
+            raise ValueError("reported evaluations differ from leased shard")
+        lagging = current_round is not None and current_round - r > max_model_lag_rounds
+        if lagging or any(t not in verify_models for t in rounds):
+            verdict["reason_code"] = "stale"
+            raise ValueError(f"weights outside accepted rounds: produced={r}, used={rounds}")
+        ver_cfg = cfg_for_shard(path, lease, r)
+        batches, digests, verified, stats = verify_games(
+            arrays,
+            game,
+            ver_cfg,
+            load_model,
+            recent,
+            check_level=lease.get("check_level", "normal"),
+            tau_play=ver_cfg.tau_play_start if lease else meta["tau_play"],
+            rng=rng,
+            pre_unpacked=pre_unpacked,
+            audit=audit,
+            collect_outputs=collect_outputs,
+        )
+        for k in VERIFY_COST_KEYS:
+            costs[k] += stats.pop(k)
+        verdict["max_numeric_ratio"] = stats.pop("max_numeric_ratio")
+        skips = stats.pop("duplicates")
+        numeric_error = stats.pop("numeric_error")
+        if meta["n_trajs_added"] != len(digests) + skips or meta["rows"] != stats.pop("rows_submitted"):
+            raise ValueError("declared row or game count differs from replay")
+    except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
+        verdict.update(reason_code="corrupt", reason=str(exc)[:500])
+        return None
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
+        verdict["reason"] = str(exc)[:500]
+        return None
+    if numeric_error:
+        verdict.update(reason_code="numeric", reason=numeric_error, log_e=verified["log_e"])
+        return None
+    return meta, batches, digests, verified, stats, skips
+
+
+def audit_shards_for_task(
+    shards: list[dict[str, Any]],
+    *,
+    game,
+    game_name: str,
+    cfg_for_shard,
+    verify_models,
+    load_model,
+    rng=None,
+) -> dict[str, Any]:
+    """Evaluator side of a deferred audit: fully re-verify shards a learner already ingested.
+
+    Each shard dict is its Hub lease entry plus a local ``path``. Duplicates are only judged within a shard (the
+    learner's replay history is not known here). Returns ``shard_verdicts`` (one per shard: "ingested" when the
+    audit passed, else "rejected" with its reason) and the summed verification timings. No spool, replay buffer
+    or quarantine state is touched.
+    """
+    started = perf_counter()
+    rng = np.random.default_rng() if rng is None else rng
+    verdicts = []
+    totals: dict[str, Any] = dict.fromkeys(VERIFY_COST_KEYS, 0)
+    for sh in shards:
+        verdict = _new_verdict(sh["shard_id"])
+        checked = _verify_leased_shard(
+            Path(sh["path"]),
+            sh,
+            verdict,
+            game=game,
+            game_name=game_name,
+            cfg_for_shard=cfg_for_shard,
+            target_evals=int(sh["target_evals"]),
+            current_round=None,
+            max_model_lag_rounds=0,
+            verify_models=verify_models,
+            load_model=load_model,
+            recent={},
+            rng=rng,
+            prepared=None,
+            audit=True,
+            collect_outputs=False,
+            costs=totals,
+        )
+        if checked is not None:
+            _, _, _, verified, _, skips = checked
+            verdict.update(
+                verified,
+                outcome="ingested",
+                reason_code=None,
+                games_skipped=skips,
+                reason=f"Skipped {skips} duplicate games" if skips else None,
+            )
+        verdicts.append(verdict)
+    return dict(shard_verdicts=verdicts, verification_sec=perf_counter() - started, **totals)
+
+
 def ingest_shards_for_round(
     spool_dir: Path,
     *,
@@ -350,94 +535,31 @@ def ingest_shards_for_round(
 
     for path in sorted((p for p in spool.incoming_dir.glob("*.npz") if not p.name.startswith(".")), key=priority):
         lease = shard_inputs[path.name] if shard_inputs is not None else {}
-        verdict = dict(
-            shard_id=lease.get("shard_id", path.name),
-            outcome="rejected",
-            reason_code="violation",
-            reason=None,
-            games_skipped=0,
-            log_e=None,
-            evals_verified=0,
-            games_verified=0,
-            outcomes=[],
-        )
+        verdict = _new_verdict(lease.get("shard_id", path.name))
         verdicts[path.name] = verdict
-        try:
-            pre_cfg = _cfg_for_shard(path, lease, int(lease["model_round"]) if "model_round" in lease else None)
-            prepared = prepared_shards(path, lease) if prepared_shards is not None else None
-            if prepared is not None:
-                meta, arrays = prepared.meta, prepared.arrays
-                pre_unpacked = (prepared.unpacked, prepared.token_cache, prepared.mask_cache)
-                _, lim = limits(game, pre_cfg, lease.get("target_evals", max(1, target_evals)), complete=bool(lease))
-                for k, max_b in lim.items():
-                    if k in arrays and arrays[k].nbytes > max_b:
-                        raise ValueError(f"{k} exceeds shard limit")
-            else:
-                meta, arrays = read_shard(
-                    path,
-                    game,
-                    pre_cfg,
-                    lease.get("target_evals", max(1, target_evals)),
-                    complete=bool(lease),
-                )
-                pre_unpacked = None
-            if lease and meta["epoch"] != lease["producer_epoch"]:
-                raise ValueError("record epoch differs from original actor lease")
-            for k, expected in (
-                ("game_name", game_name),
-                ("arch", pre_cfg.arch),
-                ("d_model", pre_cfg.d_model),
-                ("depth", pre_cfg.depth),
-                ("continual", bool(pre_cfg.replay_window_enabled)),
-            ):
-                if meta.get(k) != expected:
-                    raise ValueError(f"{k} differs from training recipe")
-            rounds = sorted(set(arrays["rounds"].tolist()) - {-1})
-            if rounds != meta["model_rounds"] or ("model_rounds" in lease and rounds != lease["model_rounds"]):
-                raise ValueError("model round inventory differs from records or lease")
-            r = meta["model_round"]
-            if (
-                "model_round" in lease
-                and r != lease["model_round"]
-                or r > current_round
-                or any(t > r for t in rounds)
-            ):
-                raise ValueError("invalid producing round")
-            if lease and rounds != [r]:
-                raise ValueError("Hub games must use only the leased model round")
-            if lease and meta["rows"] != lease["rows_count"]:
-                raise ValueError("leased rows_count differs from shard")
-            if lease and meta["evals"] != lease["evals_spent"]:
-                raise ValueError("reported evaluations differ from leased shard")
-            if current_round - r > max_model_lag_rounds or any(t not in verify_models for t in rounds):
-                verdict["reason_code"] = "stale"
-                raise ValueError(f"weights outside accepted rounds: produced={r}, used={rounds}")
-            ver_cfg = _cfg_for_shard(path, lease, r)
-            batches, digests, verified, stats = verify_games(
-                arrays,
-                game,
-                ver_cfg,
-                verification_model or load_model,
-                recent,
-                check_level=lease.get("check_level", "normal"),
-                tau_play=ver_cfg.tau_play_start if lease else meta["tau_play"],
-                rng=rng,
-                pre_unpacked=pre_unpacked,
-            )
-            verdict["max_numeric_ratio"] = stats.pop("max_numeric_ratio")
-            skips = stats.pop("duplicates")
-            numeric_error = stats.pop("numeric_error")
-            if meta["n_trajs_added"] != len(batches) + skips or meta["rows"] != stats.pop("rows_submitted"):
-                raise ValueError("declared row or game count differs from replay")
-        except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
-            verdict.update(reason_code="corrupt", reason=str(exc)[:500])
+        audit_inline = lease.get("audit") != AUDIT_DEFERRED
+        checked = _verify_leased_shard(
+            path,
+            lease,
+            verdict,
+            game=game,
+            game_name=game_name,
+            cfg_for_shard=_cfg_for_shard,
+            target_evals=target_evals,
+            current_round=current_round,
+            max_model_lag_rounds=max_model_lag_rounds,
+            verify_models=verify_models,
+            load_model=verification_model or load_model,
+            recent=recent,
+            rng=rng,
+            prepared=prepared_shards(path, lease) if prepared_shards is not None else None,
+            audit=audit_inline,
+            collect_outputs=True,
+            costs=out,
+        )
+        if checked is None:
             continue
-        except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
-            verdict["reason"] = str(exc)[:500]
-            continue
-        if numeric_error:
-            verdict.update(reason_code="numeric", reason=numeric_error, log_e=verified["log_e"])
-            continue
+        meta, batches, digests, verified, stats, skips = checked
         if shard_inputs is None and verified["games_verified"] and (
             out["ingested_evals"] >= target_evals
             or (
@@ -460,6 +582,9 @@ def ingest_shards_for_round(
             games_skipped=skips,
             reason=f"Skipped {skips} duplicate games" if skips else None,
         )
+        if not audit_inline:
+            # The statistical evidence comes from the evaluator's later audit, not from this partial check.
+            verdict["log_e"] = None
         out["ingested_evals"] += verified["evals_verified"]
         out["n_trajs_added"] += len(batches)
         out["shards_consumed"] += 1

@@ -7,7 +7,7 @@ use std::process::Stdio;
 use tengen_protocol::LiveSession;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{watch, Mutex};
 
 struct Process {
     child: Child,
@@ -61,7 +61,7 @@ impl Executor {
         engines: &EnginePaths,
         task: Value,
         progress: &watch::Sender<ProgressSample>,
-        mut on_train_started: Option<oneshot::Sender<Value>>,
+        on_train_started: Option<watch::Sender<Option<Value>>>,
     ) -> Result<Value> {
         let mut lock = self.0.lock().await;
         // Dropping this future during a task drops the local process and its entire group.
@@ -149,8 +149,8 @@ impl Executor {
                 continue;
             }
             if msg["event"] == "train_started" {
-                if let Some(tx) = on_train_started.take() {
-                    let _ = tx.send(msg["data"].clone());
+                if let Some(tx) = &on_train_started {
+                    tx.send_replace(Some(msg["data"].clone()));
                 }
                 continue;
             }

@@ -8,6 +8,8 @@ use std::{
 };
 
 const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes p2p_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+/// Verification time split: CPU replay, root forward (needed for training targets), audited tree recompute, re-search.
+const VERIFY_FIELDS: [&str; 4] = ["replay", "forward", "recompute", "research"];
 const LEARNER_FIELDS: &str = "first_wins draws first_losses game_length_p10 game_length_p50 game_length_p90 fresh_loss_policy fresh_loss_value fresh_policy_top1 fresh_value_accuracy fresh_positions policy_top1";
 pub type Shared = Arc<Mutex<Record>>;
 pub struct Record {
@@ -44,7 +46,7 @@ pub fn new(wait: Option<f64>) -> Shared {
         v[k] = Value::Null;
     }
     v["wait_before"] = json!(wait);
-    v["verify"] = json!({"replay":null,"recompute":null,"research":null});
+    v["verify"] = json!({"replay":null,"forward":null,"recompute":null,"research":null});
     v["deliver_retries"] = json!({"count":0,"seconds":0.0});
     Arc::new(Mutex::new(Record {
         started: Instant::now(),
@@ -134,7 +136,7 @@ pub fn measurements(data: &Value) {
             if let Some(map) = data.as_object() {
                 for (k, v) in map {
                     if k == "verify" {
-                        for field in ["replay", "recompute", "research"] {
+                        for field in VERIFY_FIELDS {
                             if let Some(n) = v[field].as_f64().filter(|x| x.is_finite() && *x >= 0.)
                             {
                                 r.values[k][field] = json!(n);
@@ -430,6 +432,29 @@ mod tests {
             assert!(snapshot(&data)["run"].is_null());
             add("run", 0.25);
             assert_eq!(snapshot(&data)["run"], 0.25);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn verify_measurements_accept_forward_and_reject_bad_values() {
+        let data = new(None);
+        TASK.scope(data.clone(), async {
+            assert_eq!(
+                snapshot(&data)["verify"],
+                json!({"replay": null, "forward": null, "recompute": null, "research": null})
+            );
+            measurements(&json!({"verify": {"replay": 1.5, "forward": 0.75, "recompute": 2.0, "research": 0.25}}));
+            assert_eq!(
+                snapshot(&data)["verify"],
+                json!({"replay": 1.5, "forward": 0.75, "recompute": 2.0, "research": 0.25})
+            );
+            // An old client omits forward; a negative or unknown field never overwrites a valid value.
+            measurements(&json!({"verify": {"forward": -1.0, "unknown": 3.0, "recompute": 4.0}}));
+            let verify = snapshot(&data)["verify"].clone();
+            assert_eq!(verify["forward"], json!(0.75));
+            assert_eq!(verify["recompute"], json!(4.0));
+            assert!(verify.get("unknown").is_none());
         })
         .await;
     }

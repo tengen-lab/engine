@@ -232,6 +232,19 @@ pub struct ShardInput {
     pub signature_json: String,
     #[serde(default)]
     pub config_overrides: Value,
+    /// `Some("deferred")` when the Hub leaves the neural audit of this shard to a separate evaluator: the learner
+    /// still replays and root-checks it to build exact training targets, but skips the sampled leaf trees and
+    /// re-searches. Absent means the learner audits inline as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<String>,
+}
+
+impl ShardInput {
+    pub const AUDIT_DEFERRED: &'static str = "deferred";
+
+    pub fn audit_deferred(&self) -> bool {
+        self.audit.as_deref() == Some(Self::AUDIT_DEFERRED)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -281,6 +294,17 @@ pub enum TaskPayload {
         is_milestone: bool,
         session_id: Option<String>,
         config_overrides: Value,
+        /// Set on a lookahead lease: the sample credit comes from the resident session's previous round instead of
+        /// `run.sample_credit`, which predates the parent round that has not been committed yet.
+        #[serde(default)]
+        sample_credit_from_session: bool,
+    },
+    /// Audit shards a learner already ingested with `audit: "deferred"`, without uploading anything.
+    VerifyShards {
+        run: RunSummary,
+        shards: Vec<ShardInput>,
+        verify_models: Vec<VerifyModel>,
+        config_overrides: Value,
     },
 }
 
@@ -311,6 +335,19 @@ pub struct TaskLeaseRequest {
     pub games: Vec<String>,
     pub run_id: Option<String>,
     pub driver: String,
+    /// An actor lease whose self-check, upload and `/complete` still run in the background: the Hub must not
+    /// reclaim it while granting the next lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalizing_lease_id: Option<String>,
+}
+
+/// `POST /api/v1/tasks/{lease_id}/lookahead`, sent by a learner once its round started training, asking for the
+/// next round on the same resident session. Answered with a `TaskLeaseResponse`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLookaheadRequest {
+    pub node_id: String,
+    pub accepted_rows: i64,
+    pub planned_samples: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -462,6 +499,12 @@ pub enum CompletionReport {
         loss_total: f64,
         loss_policy: f64,
         loss_value: f64,
+        wall_sec: f64,
+        shard_verdicts: Vec<ShardVerdict>,
+    },
+    VerifyShardsDone {
+        epoch: i64,
+        self_check_sec: f64,
         wall_sec: f64,
         shard_verdicts: Vec<ShardVerdict>,
     },
@@ -677,5 +720,149 @@ mod tests {
                 "sessions": [{"run_id": "r1", "session_id": "sess-1", "round": 10, "epoch": 0}]
             })
         );
+    }
+
+    fn run_json() -> Value {
+        json!({
+            "epoch": 17, "id": "r1", "title": "Run", "game": "xiangqi", "arm": "XQ_b6c512",
+            "seed": 17, "status": "active", "current_round": 3069, "target_rounds": 0,
+            "samples_per_round": 65536, "reuse": 4, "sample_credit": 0, "milestone_interval": 16,
+            "max_model_lag_rounds": 32, "total_evals": 0, "total_games": 0, "total_rows": 0
+        })
+    }
+
+    fn shard_json() -> Value {
+        json!({
+            "shard_id": "s1", "url": "/blob/s1", "sha256": "ab".repeat(32), "size_bytes": 12345,
+            "model_round": 3070, "node_id": "n1", "producer_epoch": 17, "model_rounds": [3070],
+            "target_evals": 270000, "check_level": "normal", "actor_id": "a1",
+            "evals_spent": 270000, "games_count": 330, "rows_count": 8100,
+            "signature_json": "{}", "config_overrides": {}
+        })
+    }
+
+    #[test]
+    fn shard_audit_defaults_to_inline_and_roundtrips_deferred() {
+        let legacy: ShardInput = serde_json::from_value(shard_json()).unwrap();
+        assert_eq!(legacy.audit, None);
+        assert!(!legacy.audit_deferred());
+        assert!(serde_json::to_value(&legacy).unwrap().get("audit").is_none());
+
+        let mut deferred = shard_json();
+        deferred["audit"] = json!("deferred");
+        let parsed: ShardInput = serde_json::from_value(deferred.clone()).unwrap();
+        assert!(parsed.audit_deferred());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), deferred);
+
+        let mut explicit_null = shard_json();
+        explicit_null["audit"] = Value::Null;
+        let parsed: ShardInput = serde_json::from_value(explicit_null).unwrap();
+        assert!(!parsed.audit_deferred());
+
+        let mut other = shard_json();
+        other["audit"] = json!("inline");
+        let parsed: ShardInput = serde_json::from_value(other).unwrap();
+        assert!(!parsed.audit_deferred(), "only the exact contract value defers the audit");
+    }
+
+    #[test]
+    fn learn_round_sample_credit_from_session_defaults_false() {
+        let mut learn = json!({
+            "kind": "learn_round", "verify_models": [], "run": run_json(), "from_round": 3070,
+            "target_round": 3071, "shards": [shard_json()], "resume_download": null, "upload_resume": false,
+            "is_milestone": false, "session_id": "sess", "config_overrides": {}
+        });
+        match serde_json::from_value::<TaskPayload>(learn.clone()).unwrap() {
+            TaskPayload::LearnRound { sample_credit_from_session, .. } => assert!(!sample_credit_from_session),
+            _ => panic!("expected LearnRound"),
+        }
+        learn["sample_credit_from_session"] = json!(true);
+        let parsed: TaskPayload = serde_json::from_value(learn).unwrap();
+        match &parsed {
+            TaskPayload::LearnRound { sample_credit_from_session, .. } => assert!(*sample_credit_from_session),
+            _ => panic!("expected LearnRound"),
+        }
+        assert_eq!(serde_json::to_value(&parsed).unwrap()["sample_credit_from_session"], json!(true));
+    }
+
+    #[test]
+    fn verify_shards_payload_and_report_match_the_contract() {
+        let model = json!({"round": 3070, "url": "/m", "sha256": "cd".repeat(32), "size_bytes": 99, "filename": "m.safetensors"});
+        let payload = json!({
+            "kind": "verify_shards", "run": run_json(), "shards": [shard_json()],
+            "verify_models": [model], "config_overrides": {}
+        });
+        let parsed: TaskPayload = serde_json::from_value(payload.clone()).unwrap();
+        match &parsed {
+            TaskPayload::VerifyShards { shards, verify_models, .. } => {
+                assert_eq!(shards.len(), 1);
+                assert_eq!(verify_models[0].round, 3070);
+            }
+            _ => panic!("expected VerifyShards"),
+        }
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), payload);
+
+        let report = CompletionReport::VerifyShardsDone {
+            epoch: 17,
+            self_check_sec: 0.12,
+            wall_sec: 3.45,
+            shard_verdicts: vec![ShardVerdict {
+                max_numeric_ratio: Some(0.12),
+                shard_id: "s1".into(),
+                outcome: ShardOutcome::Ingested,
+                reason_code: None,
+                games_skipped: 0,
+                reason: None,
+                log_e: Some(-0.683),
+                evals_verified: 270000,
+                games_verified: 330,
+                outcomes: vec![],
+            }],
+        };
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "kind": "verify_shards_done", "epoch": 17, "self_check_sec": 0.12, "wall_sec": 3.45,
+                "shard_verdicts": [{
+                    "shard_id": "s1", "outcome": "ingested", "reason_code": null, "reason": null,
+                    "games_skipped": 0, "log_e": -0.683, "evals_verified": 270000, "games_verified": 330,
+                    "outcomes": [], "max_numeric_ratio": 0.12
+                }]
+            })
+        );
+        let rejected: ShardVerdict = serde_json::from_value(json!({
+            "shard_id": "s2", "outcome": "rejected", "reason_code": "stale", "reason": "x",
+            "games_skipped": 0, "log_e": null, "evals_verified": 0, "games_verified": 0,
+            "outcomes": [], "max_numeric_ratio": null
+        }))
+        .unwrap();
+        assert!(matches!(rejected.reason_code, Some(RejectReason::Stale)));
+    }
+
+    #[test]
+    fn lease_request_finalizing_id_is_optional_on_the_wire() {
+        let mut req = TaskLeaseRequest {
+            exclude_runs: vec![],
+            live_sessions: vec![],
+            node_id: "n".into(),
+            roles: vec![WorkerRole::Actor],
+            games: vec!["xiangqi".into()],
+            run_id: None,
+            driver: "pytorch".into(),
+            finalizing_lease_id: None,
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert!(v.get("finalizing_lease_id").is_none());
+        let legacy: TaskLeaseRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(legacy.finalizing_lease_id, None);
+        req.finalizing_lease_id = Some("lease_b".into());
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["finalizing_lease_id"], json!("lease_b"));
+
+        let look = TaskLookaheadRequest { node_id: "node_1".into(), accepted_rows: 24500, planned_samples: 65536 };
+        let v = serde_json::to_value(&look).unwrap();
+        assert_eq!(v, json!({"node_id": "node_1", "accepted_rows": 24500, "planned_samples": 65536}));
+        assert_eq!(serde_json::from_value::<TaskLookaheadRequest>(v).unwrap(), look);
     }
 }

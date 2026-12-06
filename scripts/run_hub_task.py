@@ -41,7 +41,7 @@ if str(REPO) not in sys.path:
 import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
 from minimax_flow.actor_weights import load_actor_weights, read_actor_config
-from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, publish_actor_model_file
+from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, audit_shards_for_task, publish_actor_model_file
 from minimax_flow.shard_records import max_game_plies
 from minimax_flow.shard_verification import PrefetchCancelled, PreparedShard, prepare_shard, verifier_self_test
 from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
@@ -62,7 +62,8 @@ INTERNAL_EVAL = True
 EVAL_OPPONENT_PAIRS = True
 
 
-MAX_PREFETCHED_SHARDS = 12
+# Matches MAX_PREFETCH_SHARDS_PER_ROUND in crates/tengen-worker/src/driver.rs.
+MAX_PREFETCHED_SHARDS = 24
 MAX_PREFETCHED_BYTES = 1536 * 1024 * 1024
 
 
@@ -431,6 +432,87 @@ def _print_progress(evals_done: int, games_done: int, wall_sec: float) -> None:
         print(f"[progress] {json.dumps(payload)}", flush=True)
 
 
+def _round_sample_credit(task: dict[str, Any], previous: dict[str, Any] | None, from_round: int) -> int:
+    """Sample credit this round starts from.
+
+    A lookahead lease is granted before its parent round is committed, so ``run.sample_credit`` is one round stale;
+    the resident session that trained the parent carries the credit the Hub will commit with it.
+    """
+    if not task.get("sample_credit_from_session"):
+        return int(task["run"]["sample_credit"])
+    if task.get("session_id") is None or previous is None:
+        raise ValueError("sample_credit_from_session needs the resident learning session")
+    if previous["descriptor"]["round"] != from_round:
+        raise ValueError(
+            f"sample_credit_from_session: session is at round {previous['descriptor']['round']}, lease starts at {from_round}"
+        )
+    credit = previous.get("sample_credit_after")
+    if credit is None:
+        raise ValueError("sample_credit_from_session: the previous round recorded no sample credit")
+    return int(credit)
+
+
+def _verify_timings(stats: dict[str, Any], load_sec: float) -> dict[str, float]:
+    """Split verification time: CPU replay, root forward (training targets), audited trees, re-searches."""
+    forward = float(stats["verify_forward_sec"])
+    recompute = float(stats["verify_tree_sec"])
+    research = float(stats["verify_research_sec"])
+    replay = max(0.0, float(stats["verification_sec"]) - forward - recompute - research - load_sec)
+    return dict(replay=replay, forward=forward, recompute=recompute, research=research)
+
+
+def _handle_verify_shards(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    """Evaluator audit of shards a learner ingested with ``audit: "deferred"``; nothing is uploaded."""
+    t0 = perf_counter()
+    run = task["run"]
+    overrides = dict(task.get("config_overrides") or {})
+    setup = resolve_run_setup(run, overrides, device)
+    executor = _active.get() or HubExecutor()
+    weights = {int(m["round"]): m for m in task["verify_models"]}
+    models_by_round = {r: Path(m["path"]) for r, m in weights.items()}
+
+    def verification_model(r):
+        item = weights[r]
+        return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
+
+    def cfg_for_shard(_path, lease: dict[str, Any], model_round: int | None) -> PBBVWConfig:
+        model_path = models_by_round.get(model_round) if model_round is not None else None
+        return _resolve_shard_cfg(
+            run, setup.cfg, overrides, lease.get("config_overrides"), model_path=model_path, device=device,
+        )
+
+    checking = perf_counter()
+    for sh in task["shards"]:
+        r = int(sh["model_round"])
+        if r in weights:
+            # Cached per verification config, so each distinct recipe is tested once.
+            verifier_self_test(setup.game, cfg_for_shard(None, sh, r), verification_model(r), device)
+    self_check_sec = perf_counter() - checking
+    loaded = executor.load_sec
+    audited = audit_shards_for_task(
+        task["shards"],
+        game=setup.game,
+        game_name=setup.game.name,
+        cfg_for_shard=cfg_for_shard,
+        verify_models=models_by_round,
+        load_model=verification_model,
+    )
+    verdicts = audited["shard_verdicts"]
+    measure(
+        self_check=self_check_sec,
+        verify=_verify_timings(audited, executor.load_sec - loaded),
+        shards_accepted=sum(v["outcome"] == "ingested" for v in verdicts),
+        shards_rejected=sum(v["outcome"] == "rejected" for v in verdicts),
+        max_deviation_ratio=max(
+            (v["max_numeric_ratio"] for v in verdicts if v.get("max_numeric_ratio") is not None), default=None
+        ),
+        spotcheck_moves=audited["spotcheck_moves"],
+    )
+    for verdict in verdicts:
+        print(f"[shard_audit] {json.dumps(verdict)}", flush=True)
+    return {"self_check_sec": self_check_sec, "wall_sec": perf_counter() - t0, "shard_verdicts": verdicts}
+
+
 def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
@@ -453,6 +535,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     executor = _active.get() or HubExecutor()
     previous = executor.sessions.get(run["id"])
     session_id = task["session_id"]
+    sample_credit = _round_sample_credit(task, previous, from_round)
     structural_key = (
         run["game"],
         run["arm"],
@@ -591,7 +674,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             if not found_work:
                 stop_prefetch.wait(0.25)
 
-    def _on_train_start() -> None:
+    def _on_train_start(accepted_rows: int, planned_samples: int) -> None:
         nonlocal prefetch_thread
         search_cap = max(
             int(cfg.n_evals_full),
@@ -606,6 +689,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
             "plies": int(max_game_plies(game)),
             "search": int(search_cap),
             "n_actions": int(game.n_actions),
+            "accepted_rows": int(accepted_rows),
+            "planned_samples": int(planned_samples),
         }
         if _protocol.get() is not None:
             print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
@@ -648,7 +733,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         upload_resume=task["upload_resume"],
         replay_chunks_dir=task.get("replay_chunks_dir"),
         resume_replay_chunks=task.get("resume_replay_chunks") or [],
-        sample_credit=run["sample_credit"], reuse=run["reuse"], samples_per_round=run["samples_per_round"],
+        sample_credit=sample_credit, reuse=run["reuse"], samples_per_round=run["samples_per_round"],
     )
     if session_id is None or reopened_session:
         if session_id is None:
@@ -709,12 +794,11 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     history = res["history"]
     last = history[-1]
     prev = history[-2] if len(history) > 1 else {}
+    executor.sessions[run["id"]]["sample_credit_after"] = last.get("sample_credit_after")
 
     def _added(key: str) -> float:
         return last[key] - prev.get(key, 0)
 
-    recompute = last["verify_forward_sec"] + last["verify_tree_sec"]
-    research = last["verify_research_sec"]
     verify_load = executor.load_sec
     executor.load_sec += inputs.get("load_session_sec", 0.0)
     games_added = int(_added("n_trajs"))
@@ -723,7 +807,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         self_check=inputs.get("self_check_sec"),
         avg_game_length=last["sp_len_mean"] if games_added else None,
         avg_batch_size=cfg.node_batch_size + cfg.td_batch_size if last["samples_trained"] else None,
-        verify=dict(replay=max(0.0,last["verification_sec"]-recompute-research-verify_load),recompute=recompute,research=research),
+        verify=_verify_timings(last, verify_load),
         train=last["train_seconds"],publish=last["publish_seconds"]+perf_counter()-copying,
         steps=last["samples_trained"]//(cfg.node_batch_size+cfg.td_batch_size), lr=last["lr"],
         loss_total=last["train_loss"],loss_policy=last["train_policy_loss"],loss_value=last["train_value_loss"],
@@ -996,6 +1080,8 @@ def execute(task):
         res = _handle_selfplay(task, device)
     elif kind == "learn_round":
         res = _handle_learn(task, device)
+    elif kind == "verify_shards":
+        res = _handle_verify_shards(task, device)
     elif kind == "verify_eval":
         from scripts.hub_verify_eval import verify_report
 
