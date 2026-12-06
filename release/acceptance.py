@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -269,14 +270,20 @@ def check_official(official, fixtures):
         "official engine package differs from the one the acceptance builds tested"
     )
     expected = f"{manifest['release']} {manifest['client_version']}"
-    for name, image in OFFICIAL_CHECK_IMAGES.items():
+
+    def run_one(item):
+        name, image = item
         got = cmd(
             "docker", "run", "--rm", "--platform", "linux/amd64", "-u", "65534",
             "-v", f"{official}:/official:ro", image,
             "/official/tengen-x86_64-unknown-linux-gnu", "release-info",
         )
         assert got == expected, (name, got, expected)
-        print(f"PASS {name} official client release-info {got}", flush=True)
+        return f"PASS {name} official client release-info {got}"
+
+    with ThreadPoolExecutor(max_workers=len(OFFICIAL_CHECK_IMAGES)) as pool:
+        for line in pool.map(run_one, OFFICIAL_CHECK_IMAGES.items()):
+            print(line, flush=True)
 
 
 def main():

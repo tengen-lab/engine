@@ -1,16 +1,13 @@
 name: Build, sign and publish release
 
-# A pushed v* tag runs the full release pipeline end to end:
+# A pushed v* tag runs the full release pipeline end to end in two jobs:
 # 1. `build` (no secrets): requires passing workspace tests (test.yml) and release candidate
 #    (candidate.yml) for the tagged commit, promotes prebuilt official files (or builds with a
-#    warm cache), verifies engine byte identity and container acceptance on Ubuntu 22.04,
-#    Debian 12 and Rocky 9.
+#    warm cache), and checks the official client concurrently on Ubuntu 22.04, Debian 12 and
+#    Rocky 9.
 # 2. `publish` (`release-signing` environment, v* tags only): signs manifest.json into
-#    latest.json with the Ed25519 signing key, verifies the signed bundle with
-#    release/verify_published.py, and publishes the public GitHub Release.
-# 3. `sync_site` (`release-site` environment, R2 credentials only): downloads the published
-#    GitHub Release, re-verifies it against the tagged source, uploads to the immutable R2
-#    version path, reads every file back from https://tengen.atoma.one, and promotes `latest`.
+#    latest.json, verifies the signed bundle with release/verify_published.py, then publishes
+#    the GitHub Release and syncs/promotes R2 (https://tengen.atoma.one) in parallel.
 
 on:
   push:
@@ -92,10 +89,19 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     environment: release-signing
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SITE: https://tengen.atoma.one
+      BUCKET: tengen-releases
+      VERSION: ${{ needs.build.outputs.version }}
+      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -109,15 +115,17 @@ jobs:
           name: unsigned-distribution
           path: distribution
       - name: Sign and verify distribution
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           [[ -n $RELEASE_SIGNING_KEY ]] || { echo "RELEASE_SIGNING_KEY secret is missing in release-signing environment" >&2; exit 1; }
+          [[ -n $AWS_ACCESS_KEY_ID ]] || { echo "R2_ACCESS_KEY_ID secret is missing in release-signing environment" >&2; exit 1; }
+          [[ -n $AWS_SECRET_ACCESS_KEY ]] || { echo "R2_SECRET_ACCESS_KEY secret is missing in release-signing environment" >&2; exit 1; }
+          [[ -n $R2_ENDPOINT ]] || { echo "R2_ENDPOINT secret is missing in release-signing environment" >&2; exit 1; }
           (cd distribution && sha256sum -c SHA256SUMS)
           printf '%s' "$RELEASE_SIGNING_KEY" | python3 -I release/sign.py distribution/manifest.json > distribution/latest.json
           rm distribution/manifest.json
           python3 -I - distribution <<'PY'
+          import base64
           import hashlib
           import json
           import sys
@@ -125,7 +133,6 @@ jobs:
 
           d = Path(sys.argv[1])
           latest = json.loads((d / "latest.json").read_bytes())
-          import base64
           manifest = json.loads(base64.b64decode(latest["manifest"], validate=True))
           names = [
               "install.sh",
@@ -143,59 +150,36 @@ jobs:
           PY
           python3 release/verify_published.py distribution --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . > files.txt
           cat files.txt
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Publish GitHub Release and sync R2 site in parallel
         run: |
           set -euo pipefail
-          mapfile -t files < <(sed 's|^|distribution/|' files.txt)
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-            if [[ $is_draft == true ]]; then
-              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
-              if [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "manifest.json")') == true ]]; then
-                gh release delete-asset "$GITHUB_REF_NAME" manifest.json --repo "$GITHUB_REPOSITORY" --yes
+          publish_github() {
+            mapfile -t files < <(sed 's|^|distribution/|' files.txt)
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+              if [[ $is_draft == true ]]; then
+                gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+                if [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "manifest.json")') == true ]]; then
+                  gh release delete-asset "$GITHUB_REF_NAME" manifest.json --repo "$GITHUB_REPOSITORY" --yes
+                fi
+                gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest --notes "Signed Tengen release $GITHUB_REF_NAME."
+              else
+                echo "Release $GITHUB_REF_NAME is already published; verifying existing assets"
+                mkdir -p existing
+                gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir existing --pattern '*'
+                python3 release/verify_published.py existing --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . >/dev/null
               fi
-              gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest --notes "Signed Tengen release $GITHUB_REF_NAME."
             else
-              echo "Release $GITHUB_REF_NAME is already published; verifying existing assets"
-              mkdir -p existing
-              gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir existing --pattern '*'
-              python3 release/verify_published.py existing --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . >/dev/null
+              gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$GITHUB_REF_NAME" --notes "Signed Tengen release $GITHUB_REF_NAME." "${files[@]}"
             fi
-          else
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$GITHUB_REF_NAME" --notes "Signed Tengen release $GITHUB_REF_NAME." "${files[@]}"
-          fi
+          }
 
-  sync_site:
-    needs: [build, publish]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: release-site
-    permissions:
-      contents: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      SITE: https://tengen.atoma.one
-      BUCKET: tengen-releases
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            release
-            hub_client_version
-          sparse-checkout-cone-mode: false
-      - name: Download and verify the published release
-        run: |
-          set -euo pipefail
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
-          python3 release/verify_published.py dist --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . > files.txt
-          cat files.txt
-      - name: Upload to R2, read back, and promote latest
-        env:
-          VERSION: ${{ needs.build.outputs.version }}
-        run: python3 release/sync_site.py --dir dist --files files.txt --version "$VERSION" --promote
+          publish_github &
+          pid_gh=$!
+          python3 release/sync_site.py --dir distribution --files files.txt --version "$VERSION" --promote &
+          pid_r2=$!
+
+          rc=0
+          wait "$pid_gh" || rc=1
+          wait "$pid_r2" || rc=1
+          exit "$rc"
