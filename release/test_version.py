@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from release.assemble import assemble
-from release.sign import decode_secret_pem, sign
+from release.sign import decode_secret_pem, generate_mldsa65_keypair, sign
 from release.sync_site import sync_release
 from release.verify_published import verify_directory
 from release.version import SEMVER_RELEASE_BASE, main as version_cli, parse_version
@@ -197,6 +197,104 @@ class ReleaseVersionTest(unittest.TestCase):
 
             # Tampering with install.sh must fail verification.
             (dist / "install.sh").write_text((dist / "install.sh").read_text() + "# tampered\n")
+            with self.assertRaises(SystemExit):
+                verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+
+    def test_hybrid_ed25519_and_mldsa65_sign_and_verify(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        repo_release = repo_root / "release"
+        cpython = json.loads((repo_release / "locks/downloads.json").read_bytes())["cpython"]
+        commit = "c" * 40
+        raw_ver = "0.22.0"
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            ed_priv = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+            ed_pub_der = subprocess.check_output(
+                ["openssl", "pkey", "-pubout", "-outform", "DER"], input=ed_priv
+            )
+            ed_pub_b64 = base64.b64encode(ed_pub_der[-32:]).decode()
+            ml_priv, ml_pub_b64 = generate_mldsa65_keypair()
+
+            src = work / "src"
+            shutil.copytree(repo_release, src / "release")
+            (src / "hub_client_version").write_text((repo_root / "hub_client_version").read_text())
+            (src / "release" / "public-key").write_text(ed_pub_b64 + "\n")
+            (src / "release" / "mldsa65-public-key").write_text(
+                f"# test hybrid key\n{ml_pub_b64}\n"
+            )
+
+            real_bytes = b"cpython-stub-hybrid"
+            stub_sha = hashlib.sha256(real_bytes).hexdigest()
+            (src / "release" / "locks" / "downloads.json").write_text(
+                json.dumps(
+                    {
+                        "cpython": {
+                            "filename": cpython["filename"],
+                            "size": len(real_bytes),
+                            "sha256": stub_sha,
+                        }
+                    }
+                )
+            )
+
+            dist = work / "dist"
+            dist.mkdir()
+            (dist / "tengen-x86_64-unknown-linux-gnu").write_bytes(b"client-bin")
+            (dist / f"engine-{raw_ver}.tar.zst").write_bytes(b"engine-tar")
+            (dist / cpython["filename"]).write_bytes(real_bytes)
+
+            subprocess.run(
+                ["python3", str(src / "release" / "assemble.py"), str(dist), raw_ver, commit],
+                check=True,
+                cwd=src,
+            )
+
+            # Missing ML-DSA-65 private key must fail when public key is configured.
+            with self.assertRaises(ValueError):
+                sign(dist / "manifest.json", ed_priv, ed_pub_b64, mldsa65_public=ml_pub_b64)
+
+            signed = sign(
+                dist / "manifest.json",
+                ed_priv,
+                ed_pub_b64,
+                mldsa65_secret=ml_priv,
+                mldsa65_public=ml_pub_b64,
+            )
+            self.assertIn("mldsa65_signature", signed)
+            self.assertEqual(len(base64.b64decode(signed["mldsa65_signature"])), 3309)
+
+            (dist / "latest.json").write_text(json.dumps(signed, separators=(",", ":")))
+            (dist / "manifest.json").unlink()
+            pub_files = [
+                "install.sh",
+                "tengen-x86_64-unknown-linux-gnu",
+                f"engine-{raw_ver}.tar.zst",
+                cpython["filename"],
+                "latest.json",
+            ]
+            (dist / "SHA256SUMS").write_text(
+                "".join(
+                    f"{hashlib.sha256((dist / name).read_bytes()).hexdigest()}  {name}\n"
+                    for name in pub_files
+                )
+            )
+
+            verified = verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+            self.assertEqual(verified, [*pub_files, "SHA256SUMS"])
+
+            # Corrupting ML-DSA-65 signature must fail verification.
+            bad = dict(signed)
+            raw_sig = bytearray(base64.b64decode(bad["mldsa65_signature"]))
+            raw_sig[0] ^= 0xFF
+            bad["mldsa65_signature"] = base64.b64encode(bytes(raw_sig)).decode()
+            (dist / "latest.json").write_text(json.dumps(bad, separators=(",", ":")))
+            with self.assertRaises(SystemExit):
+                verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+
+            # Dropping mldsa65_signature must fail verification when key is configured.
+            ed_only = {k: v for k, v in signed.items() if k != "mldsa65_signature"}
+            (dist / "latest.json").write_text(json.dumps(ed_only, separators=(",", ":")))
             with self.assertRaises(SystemExit):
                 verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
 

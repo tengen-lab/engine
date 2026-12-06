@@ -2,6 +2,8 @@ use crate::install_download as dl;
 use crate::release_version::{self, SEMVER_RELEASE_BASE};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -19,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use tengen_infer::CudaDevice;
 
 const KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/public-key"));
+const MLDSA65_KEY: &str = include_str!(concat!(env!("OUT_DIR"), "/mldsa65-public-key"));
 const UV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uv.zst"));
 const PYTHON: &str = "3.12.13";
 const BINARY: &str = "tengen-x86_64-unknown-linux-gnu";
@@ -53,6 +56,8 @@ pub fn managed_mode(engine: Option<&Path>, python: Option<&str>) -> bool {
 struct Envelope {
     manifest: String,
     signature: String,
+    #[serde(default)]
+    mldsa65_signature: Option<String>,
 }
 #[derive(Deserialize)]
 struct Asset {
@@ -83,12 +88,40 @@ impl Release {
         format!("v{}", self.version_label())
     }
 }
-fn verified(envelope: &[u8], key: &str) -> Result<Release> {
+fn clean_key_b64(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<String>()
+}
+
+fn verified(envelope: &[u8], key: &str, mldsa65_key: &str) -> Result<Release> {
     let env: Envelope = serde_json::from_slice(envelope)?;
     let bytes = STANDARD.decode(env.manifest)?;
-    UnparsedPublicKey::new(&ED25519, STANDARD.decode(key.trim())?)
+    UnparsedPublicKey::new(&ED25519, STANDARD.decode(clean_key_b64(key))?)
         .verify(&bytes, &STANDARD.decode(env.signature)?)
         .map_err(|_| anyhow!("Invalid release signature"))?;
+    let mldsa_b64 = clean_key_b64(mldsa65_key);
+    if !mldsa_b64.is_empty() {
+        let sig_b64 = env
+            .mldsa65_signature
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing ML-DSA-65 release signature"))?;
+        let pk_bytes: [u8; ml_dsa_65::PK_LEN] = STANDARD
+            .decode(mldsa_b64)?
+            .try_into()
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 public key length"))?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 public key"))?;
+        let sig_bytes: [u8; ml_dsa_65::SIG_LEN] = STANDARD
+            .decode(sig_b64.trim())?
+            .try_into()
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 release signature"))?;
+        ensure!(
+            pk.verify(&bytes, &sig_bytes, &[]),
+            "Invalid ML-DSA-65 release signature"
+        );
+    }
     let r: Release = serde_json::from_slice(&bytes)?;
     ensure!(
         r.schema == 1
@@ -159,10 +192,11 @@ async fn release_manifest(
     path: &str,
     minimum: u64,
     key: &str,
+    mldsa65_key: &str,
 ) -> Result<Release> {
     let mut last = anyhow!("No release sources");
     for source in sources {
-        match fetch_manifest(c, source.join(path)?.as_str(), key).await {
+        match fetch_manifest(c, source.join(path)?.as_str(), key, mldsa65_key).await {
             Ok(r) if r.release >= minimum => return Ok(r),
             Ok(r) => {
                 last = anyhow!(
@@ -183,7 +217,12 @@ async fn release_manifest(
     }
     Err(last)
 }
-async fn fetch_manifest(client: &Client, url: &str, key: &str) -> Result<Release> {
+async fn fetch_manifest(
+    client: &Client,
+    url: &str,
+    key: &str,
+    mldsa65_key: &str,
+) -> Result<Release> {
     let res = client
         .get(url)
         .timeout(Duration::from_secs(25))
@@ -202,7 +241,7 @@ async fn fetch_manifest(client: &Client, url: &str, key: &str) -> Result<Release
         );
         envelope.extend_from_slice(&part);
     }
-    verified(&envelope, key)
+    verified(&envelope, key, mldsa65_key)
 }
 
 pub async fn verify_install() -> Result<()> {
@@ -215,6 +254,7 @@ pub async fn verify_install() -> Result<()> {
         &format!("download/{expected_tag}/latest.json"),
         built(),
         KEY,
+        MLDSA65_KEY,
     )
     .await?;
     ensure!(
@@ -588,6 +628,7 @@ pub async fn setup(device: &str, engine: bool, reason: UpdateReason) -> Result<b
         "latest/download/latest.json",
         minimum,
         KEY,
+        MLDSA65_KEY,
     )
     .await?;
     let engine_matches = !engine
@@ -863,6 +904,7 @@ fn doctor_pytorch(slot: &Path, device: &str, flavor: &str, gpu: Option<CudaDevic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fips204::traits::{KeyGen as _, Signer as _};
     use ring::{
         rand::SystemRandom,
         signature::{Ed25519KeyPair, KeyPair},
@@ -903,18 +945,18 @@ mod tests {
         let bytes = serde_json::to_vec(&data).unwrap();
         let mut message = json!({"manifest":STANDARD.encode(&bytes),"signature":STANDARD.encode(key.sign(&bytes).as_ref())});
         assert_eq!(
-            verified(&serde_json::to_vec(&message).unwrap(), &public)
+            verified(&serde_json::to_vec(&message).unwrap(), &public, "")
                 .unwrap()
                 .release,
             2
         );
         data["engine"]["sha256"] = json!("c".repeat(64));
         message["manifest"] = json!(STANDARD.encode(serde_json::to_vec(&data).unwrap()));
-        assert!(verified(&serde_json::to_vec(&message).unwrap(), &public).is_err());
+        assert!(verified(&serde_json::to_vec(&message).unwrap(), &public, "").is_err());
         data["engine"]["filename"] = json!("../current/tengen");
         let wrong = serde_json::to_vec(&data).unwrap();
         let escape = json!({"manifest":STANDARD.encode(&wrong),"signature":STANDARD.encode(key.sign(&wrong).as_ref())});
-        assert!(verified(&serde_json::to_vec(&escape).unwrap(), &public).is_err());
+        assert!(verified(&serde_json::to_vec(&escape).unwrap(), &public, "").is_err());
 
         // SemVer manifest binds version, monotonic release number, and engine filename.
         let mut semver = json!({"schema":1,"target":"x86_64-unknown-linux-gnu","release":1_000_017_000u64,"version":"0.17.0","client_version":11,"engine_commit":"b".repeat(40),
@@ -925,23 +967,91 @@ mod tests {
             let b = serde_json::to_vec(v).unwrap();
             serde_json::to_vec(&json!({"manifest":STANDARD.encode(&b),"signature":STANDARD.encode(key.sign(&b).as_ref())})).unwrap()
         };
-        let parsed = verified(&sign_json(&semver), &public).unwrap();
+        let parsed = verified(&sign_json(&semver), &public, "").unwrap();
         assert_eq!(parsed.release, 1_000_017_000);
         assert_eq!(parsed.download_tag(), "v0.17.0");
 
         // Mismatched version vs release number must be rejected.
         semver["release"] = json!(17);
-        assert!(verified(&sign_json(&semver), &public).is_err());
+        assert!(verified(&sign_json(&semver), &public, "").is_err());
 
         // Legacy numeric string inside `version` must be rejected.
         semver["version"] = json!("17");
-        assert!(verified(&sign_json(&semver), &public).is_err());
+        assert!(verified(&sign_json(&semver), &public, "").is_err());
 
         // SemVer release number without `version` field must be rejected.
         semver.as_object_mut().unwrap().remove("version");
         semver["release"] = json!(1_000_017_000u64);
         semver["engine"]["filename"] = json!("engine-1000017000.tar.zst");
-        assert!(verified(&sign_json(&semver), &public).is_err());
+        assert!(verified(&sign_json(&semver), &public, "").is_err());
+    }
+
+    #[test]
+    fn hybrid_ed25519_and_mldsa65_requires_both_signatures() {
+        let ed_private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let ed_key = Ed25519KeyPair::from_pkcs8(ed_private.as_ref()).unwrap();
+        let ed_pub = STANDARD.encode(ed_key.public_key().as_ref());
+
+        let (ml_pk, ml_sk) = ml_dsa_65::KG::try_keygen().unwrap();
+        let ml_pub = format!("# comment\n{}\n", STANDARD.encode(ml_pk.into_bytes()));
+
+        let cp = &dl::CATALOG.cpython;
+        let payload = json!({
+            "schema": 1,
+            "target": "x86_64-unknown-linux-gnu",
+            "release": 1_000_022_000u64,
+            "version": "0.22.0",
+            "client_version": 13,
+            "engine_commit": "d".repeat(40),
+            "client": {"filename": BINARY, "size_bytes": 42, "sha256": "a".repeat(64)},
+            "engine": {"filename": "engine-0.22.0.tar.zst", "size_bytes": 15, "sha256": "b".repeat(64)},
+            "cpython": {"filename": cp.filename, "size_bytes": cp.size, "sha256": cp.sha256}
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let ed_sig = STANDARD.encode(ed_key.sign(&bytes).as_ref());
+        let mut ml_sig_raw = ml_sk.try_sign(&bytes, &[]).unwrap();
+        let ml_sig = STANDARD.encode(ml_sig_raw);
+
+        // Both valid -> accepted.
+        let both = serde_json::to_vec(&json!({
+            "manifest": STANDARD.encode(&bytes),
+            "signature": ed_sig,
+            "mldsa65_signature": ml_sig,
+        }))
+        .unwrap();
+        assert_eq!(verified(&both, &ed_pub, &ml_pub).unwrap().release, 1_000_022_000);
+
+        // Old client (empty ml_pub) ignores mldsa65_signature and upgrades smoothly.
+        assert_eq!(verified(&both, &ed_pub, "").unwrap().release, 1_000_022_000);
+
+        // Missing ML-DSA-65 signature -> rejected when ML-DSA-65 key is embedded.
+        let ed_only = serde_json::to_vec(&json!({
+            "manifest": STANDARD.encode(&bytes),
+            "signature": ed_sig,
+        }))
+        .unwrap();
+        let err = verified(&ed_only, &ed_pub, &ml_pub).err().unwrap().to_string();
+        assert!(err.to_lowercase().contains("signature"), "{err}");
+
+        // Corrupted ML-DSA-65 signature -> rejected.
+        ml_sig_raw[0] ^= 0xff;
+        let bad_ml = serde_json::to_vec(&json!({
+            "manifest": STANDARD.encode(&bytes),
+            "signature": ed_sig,
+            "mldsa65_signature": STANDARD.encode(ml_sig_raw),
+        }))
+        .unwrap();
+        let err = verified(&bad_ml, &ed_pub, &ml_pub).err().unwrap().to_string();
+        assert!(err.to_lowercase().contains("signature"), "{err}");
+
+        // Corrupted Ed25519 signature -> rejected even if ML-DSA-65 is valid.
+        let bad_ed = serde_json::to_vec(&json!({
+            "manifest": STANDARD.encode(&bytes),
+            "signature": STANDARD.encode([0u8; 64]),
+            "mldsa65_signature": ml_sig,
+        }))
+        .unwrap();
+        assert!(verified(&bad_ed, &ed_pub, &ml_pub).is_err());
     }
 
     #[tokio::test]
@@ -992,12 +1102,12 @@ mod tests {
             }
         });
         let c = Client::builder().no_proxy().build().unwrap();
-        let upgraded = release_manifest(&c, &sources, "latest", 17, &public)
+        let upgraded = release_manifest(&c, &sources, "latest", 17, &public, "")
             .await
             .unwrap();
         assert_eq!(upgraded.release, 1_000_017_000);
         assert_eq!(upgraded.download_tag(), "v0.17.0");
-        let err = release_manifest(&c, &sources, "latest", 1_000_017_001, &public)
+        let err = release_manifest(&c, &sources, "latest", 1_000_017_001, &public, "")
             .await
             .err()
             .unwrap();

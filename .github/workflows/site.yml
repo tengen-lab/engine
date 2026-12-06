@@ -67,6 +67,11 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          if grep -qvE '^\s*(#|$)' src/release/mldsa65-public-key 2>/dev/null; then
+            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+              python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
+            fi
+          fi
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
           python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
           cat files.txt
@@ -114,6 +119,11 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          if grep -qvE '^\s*(#|$)' src/release/mldsa65-public-key 2>/dev/null; then
+            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+              python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
+            fi
+          fi
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
           python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
           cat files.txt

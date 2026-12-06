@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from sign import sign
+from sign import generate_mldsa65_keypair, sign
 from version import parse_version
 
 FIRST_VERSION = "1"
@@ -152,6 +152,19 @@ def container_test(root, official, os_name, image, driver):
         try:
             err = inside(setup, ok=False)
             assert "signature" in err.lower() and inside(running) == old
+            # Also verify corrupted and missing ML-DSA-65 signatures are rejected.
+            bad_ml = json.loads(original)
+            if "mldsa65_signature" in bad_ml:
+                ml_raw = bytearray(base64.b64decode(bad_ml["mldsa65_signature"]))
+                ml_raw[0] ^= 1
+                bad_ml["mldsa65_signature"] = base64.b64encode(bytes(ml_raw)).decode()
+                signed.write_text(json.dumps(bad_ml))
+                err = inside(setup, ok=False)
+                assert "signature" in err.lower() and inside(running) == old
+                bad_ml.pop("mldsa65_signature")
+                signed.write_text(json.dumps(bad_ml))
+                err = inside(setup, ok=False)
+                assert "signature" in err.lower() and inside(running) == old
         finally:
             signed.write_bytes(original)
         asset = (
@@ -235,24 +248,39 @@ OFFICIAL_CHECK_IMAGES = {"Ubuntu 22.04": UBUNTU, "Debian 12": DEBIAN, "Rocky 9":
 
 def build_fixtures(root):
     """Build and sign the two test-key releases the container tests update between."""
-    # The throwaway signing key exists only in this process. The workflow has no production key.
+    # The throwaway signing keys exist only in this process. The workflow has no production key.
     secret = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
     der = subprocess.check_output(
         ["openssl", "pkey", "-pubout", "-outform", "DER"], input=secret
     )
     key = base64.b64encode(der[-32:])
+    mldsa_secret, mldsa_key = generate_mldsa65_keypair()
     root.mkdir(parents=True, exist_ok=True)
     public = root / "test.pub"
     public.write_bytes(key)
+    mldsa_public = root / "test-mldsa65.pub"
+    mldsa_public.write_text(mldsa_key + "\n")
     for version in (FIRST_VERSION, SECOND_VERSION):
         out = root / version
         subprocess.run(
             ["bash", str(HERE / "build.sh"), version, str(out)],
-            env={**os.environ, "TENGEN_BUILD_KEY_FILE": str(public)},
+            env={
+                **os.environ,
+                "TENGEN_BUILD_KEY_FILE": str(public),
+                "TENGEN_BUILD_MLDSA65_KEY_FILE": str(mldsa_public),
+            },
             check=True,
         )
         (out / "latest.json").write_text(
-            json.dumps(sign(out / "manifest.json", secret, key))
+            json.dumps(
+                sign(
+                    out / "manifest.json",
+                    secret,
+                    key,
+                    mldsa65_secret=mldsa_secret,
+                    mldsa65_public=mldsa_key,
+                )
+            )
         )
     engines = {fixture_engine(root, v) for v in (FIRST_VERSION, SECOND_VERSION)}
     assert len(engines) == 1, "engine package differs across builds"

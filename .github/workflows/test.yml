@@ -79,6 +79,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/test-env
+      - name: Ensure ML-DSA-65 support for release unit tests
+        run: |
+          if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+            uv pip install --quiet 'cryptography>=47'
+          fi
       - env:
           SHARD: ${{ matrix.shard }}
           MODULES: ${{ needs.plan.outputs.modules }}

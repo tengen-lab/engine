@@ -99,6 +99,7 @@ jobs:
       BUCKET: tengen-releases
       VERSION: ${{ needs.build.outputs.version }}
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+      RELEASE_MLDSA65_SIGNING_KEY: ${{ secrets.RELEASE_MLDSA65_SIGNING_KEY }}
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -121,6 +122,12 @@ jobs:
           [[ -n $AWS_ACCESS_KEY_ID ]] || { echo "R2_ACCESS_KEY_ID secret is missing in release-signing environment" >&2; exit 1; }
           [[ -n $AWS_SECRET_ACCESS_KEY ]] || { echo "R2_SECRET_ACCESS_KEY secret is missing in release-signing environment" >&2; exit 1; }
           [[ -n $R2_ENDPOINT ]] || { echo "R2_ENDPOINT secret is missing in release-signing environment" >&2; exit 1; }
+          if grep -qvE '^\s*(#|$)' release/mldsa65-public-key 2>/dev/null; then
+            [[ -n $RELEASE_MLDSA65_SIGNING_KEY ]] || { echo "RELEASE_MLDSA65_SIGNING_KEY secret is missing in release-signing environment" >&2; exit 1; }
+            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+              python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
+            fi
+          fi
           (cd distribution && sha256sum -c SHA256SUMS)
           printf '%s' "$RELEASE_SIGNING_KEY" | python3 -I release/sign.py distribution/manifest.json > distribution/latest.json
           rm distribution/manifest.json

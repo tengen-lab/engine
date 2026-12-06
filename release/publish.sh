@@ -14,7 +14,13 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/draft"
 gh release download "$tag" --repo "$repo" --dir "$tmp/draft" --pattern '*'
 commit=$(git -C "$here" rev-parse "$tag^{commit}")
-python3 -I "$here/sign.py" "$dir/manifest.json" > "$tmp/latest.json"
+git -C "$here" show "$tag:release/public-key" > "$tmp/public-key"
+if git -C "$here" show "$tag:release/mldsa65-public-key" > "$tmp/mldsa65-public-key" 2>/dev/null; then
+  :
+else
+  : > "$tmp/mldsa65-public-key"
+fi
+python3 -I "$here/sign.py" "$dir/manifest.json" --public-key "$tmp/public-key" --mldsa65-public-key "$tmp/mldsa65-public-key" > "$tmp/latest.json"
 git -C "$here" show "$tag:release/locks/downloads.json" > "$tmp/catalog.json"
 python3 -I - "$dir" "$tmp" "$version" "$release" "$is_semver" "$commit" <<'PY'
 import hashlib

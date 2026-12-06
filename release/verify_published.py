@@ -3,6 +3,8 @@
 
 Checks:
 * latest.json carries a manifest signed by release/public-key (Ed25519);
+* when release/mldsa65-public-key is non-empty, latest.json also carries a valid
+  FIPS 204 ML-DSA-65 signature (`mldsa65_signature`) matching that key;
 * the manifest names this tag's release number/version and the tagged commit;
 * re-assembling the client, engine and CPython archive with the tagged
   release/assemble.py reproduces the signed manifest byte for byte and the
@@ -65,13 +67,18 @@ def verify_directory(
     commit: str,
     source: Path,
     public_key: Path | None = None,
+    mldsa65_public_key: Path | None = None,
 ) -> list[str]:
     d, root = directory.resolve(), source.resolve()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from sign import clean_key_b64, verify_mldsa65
     from version import parse_version
 
     parsed = parse_version(tag, require_v_prefix=True)
     pub_path = (public_key or (root / "release" / "public-key")).resolve()
+    mldsa_pub_path = (
+        mldsa65_public_key or (root / "release" / "mldsa65-public-key")
+    ).resolve()
 
     latest = json.loads((d / "latest.json").read_bytes())
     manifest_bytes = base64.b64decode(latest["manifest"], validate=True)
@@ -80,9 +87,24 @@ def verify_directory(
         verify_signature(
             manifest_bytes,
             base64.b64decode(latest["signature"], validate=True),
-            pub_path.read_text(),
+            clean_key_b64(pub_path.read_text()),
             work,
         )
+        mldsa_pub_b64 = (
+            clean_key_b64(mldsa_pub_path.read_text()) if mldsa_pub_path.is_file() else ""
+        )
+        if mldsa_pub_b64:
+            if not latest.get("mldsa65_signature"):
+                raise SystemExit("latest.json is missing required mldsa65_signature")
+            try:
+                verify_mldsa65(
+                    manifest_bytes,
+                    base64.b64decode(latest["mldsa65_signature"], validate=True),
+                    mldsa_pub_b64,
+                )
+            except ValueError as exc:
+                raise SystemExit(f"latest.json ML-DSA-65 signature failed: {exc}") from exc
+
         manifest = json.loads(manifest_bytes)
         problems = []
         if manifest.get("release") != parsed.release:
@@ -154,6 +176,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="override public key path (default: <source>/release/public-key)",
     )
+    p.add_argument(
+        "--mldsa65-public-key",
+        type=Path,
+        default=None,
+        help="override ML-DSA-65 public key path (default: <source>/release/mldsa65-public-key)",
+    )
     args = p.parse_args(argv)
     files = verify_directory(
         args.directory,
@@ -161,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         commit=args.commit,
         source=args.source,
         public_key=args.public_key,
+        mldsa65_public_key=args.mldsa65_public_key,
     )
     print("\n".join(files))
     print(f"verified {args.tag} ({args.commit})", file=sys.stderr)
