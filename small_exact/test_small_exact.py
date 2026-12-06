@@ -235,14 +235,14 @@ class SmallExactTests(unittest.TestCase):
             [0.4, 0.3, 0.2],
             mode="truncate_fast_boot",
         )
-        assert np.allclose(draws, np.array([0.5, 0.5, 0.5], dtype=np.float32))
+        np.testing.assert_array_equal(draws, np.array([0.7, 0.65, 0.6], dtype=np.float32))
         draws_cut = pb_mod._compute_consistent_traj_draws(
             1.0,
             [True, False, True],
             [0.4, 0.25, 0.2],
             mode="truncate_fast_boot",
         )
-        assert np.allclose(draws_cut, np.array([0.25, 0.5, 0.5], dtype=np.float32))
+        np.testing.assert_array_equal(draws_cut, np.array([0.325, 0.25, 0.6], dtype=np.float32))
 
 
 if __name__ == "__main__":

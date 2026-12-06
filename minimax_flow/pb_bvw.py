@@ -5556,34 +5556,49 @@ def _validate_gumbel_resume(
             raise ValueError(f"Resume swa_start_round mismatch: checkpoint={ck['swa_start_round']} vs configured={cfg.swa_start_round}")
 
 
-def _compute_consistent_traj_draws(
+def _compute_consistent_traj_wdl(
+    term: float,
     is_draw_term: float,
     is_full: list[bool],
+    vmix: list[float],
+    vraw: list[float],
     draw_raw: list[float],
     *,
     mode: str,
     td_lambda: float = 0.8,
-) -> np.ndarray:
-    """Compute consistent trajectory draw-probability targets matching `_compute_consistent_traj_values`."""
-    length = len(is_full)
-    out = np.empty((length,), dtype=np.float32)
-    if mode == "vmix":
-        for t in range(length):
-            out[t] = float(max(0.0, min(1.0, draw_raw[t])))
-        return out
-    lam = max(0.0, min(1.0, float(td_lambda)))
-    g_after = float(is_draw_term)
-    for t in range(length - 1, -1, -1):
-        boot_d = float(max(0.0, min(1.0, 2.0 * float(draw_raw[t]))))
-        if mode == "truncate_fast_boot":
-            out[t] = 0.5 * g_after if is_full[t] else boot_d
-            g_after = g_after if is_full[t] else boot_d
-        elif mode == "td_lambda_full":
-            out[t] = 0.5 * g_after if is_full[t] else boot_d
-            g_after = ((1.0 - lam) * boot_d + lam * g_after) if is_full[t] else boot_d
-        else:
-            raise ValueError(f"Unsupported value_target_mode: {mode!r}")
-    return np.clip(out, 0.0, 1.0)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return player-to-move value and draw probability for every ply."""
+    full = np.asarray(is_full, dtype=bool)
+    values = np.clip(np.asarray(np.where(full, vmix, vraw), dtype=np.float64), -1.0, 1.0)
+    draws = np.clip(np.asarray(draw_raw, dtype=np.float64), 0.0, 1.0 - np.abs(values))
+    term_v = float(np.clip(term, -1.0, 1.0))
+    term_d = float(np.clip(is_draw_term, 0.0, 1.0 - abs(term_v)))
+
+    if mode == "mix50":
+        # Fast rows use the signed outcome alone. Keep the full-row average in float64.
+        remaining = np.arange(len(full), 0, -1)
+        signed_term = np.where(remaining % 2 == 0, term_v, -term_v)
+        values = np.where(full, 0.5 * signed_term + 0.5 * values, signed_term)
+        draws = np.where(full, 0.5 * term_d + 0.5 * draws, term_d)
+    elif mode in ("truncate_fast_boot", "td_lambda_full"):
+        targets = np.column_stack((values, draws))
+        after = np.array([term_v, term_d])
+        lam = float(np.clip(td_lambda, 0.0, 1.0))
+        for t in range(len(full) - 1, -1, -1):
+            after[0] = -after[0]  # Switching sides swaps wins and losses, preserving draws.
+            if not full[t]:
+                after[:] = targets[t]
+            elif mode == "truncate_fast_boot":
+                targets[t] = 0.5 * after + 0.5 * targets[t]
+            else:
+                bootstrap = (1.0 - lam) * targets[t] + lam * after
+                targets[t] = after
+                after = bootstrap
+        values, draws = targets.T
+    elif mode != "vmix":
+        raise ValueError(f"Unsupported value_target_mode: {mode!r}")
+
+    return values.astype(np.float32), draws.astype(np.float32)
 
 
 def _compute_consistent_traj_values(
@@ -5595,26 +5610,31 @@ def _compute_consistent_traj_values(
     mode: str,
     td_lambda: float = 0.8,
 ) -> np.ndarray:
-    """Compute per-step trajectory value targets from player-to-move perspective."""
-    length = len(is_full)
-    out = np.empty((length,), dtype=np.float32)
-    if mode == "vmix":
-        for t in range(length):
-            out[t] = float(vmix[t]) if is_full[t] else float(vraw[t])
-        return out
-    lam = max(0.0, min(1.0, float(td_lambda)))
-    g_after = float(term)
-    for t in range(length - 1, -1, -1):
-        ret_t = -g_after
-        if mode == "truncate_fast_boot":
-            out[t] = (0.5 * ret_t + 0.5 * float(vmix[t])) if is_full[t] else float(vraw[t])
-            g_after = ret_t if is_full[t] else float(vraw[t])
-        elif mode == "td_lambda_full":
-            out[t] = ret_t if is_full[t] else float(vraw[t])
-            g_after = ((1.0 - lam) * float(vmix[t]) + lam * ret_t) if is_full[t] else float(vraw[t])
-        else:
-            raise ValueError(f"Unsupported value_target_mode: {mode!r}")
-    return np.clip(out, -1.0, 1.0)
+    values, _ = _compute_consistent_traj_wdl(
+        term, 0.0, is_full, vmix, vraw, [0.0] * len(is_full), mode=mode, td_lambda=td_lambda
+    )
+    return values
+
+
+def _compute_consistent_traj_draws(
+    is_draw_term: float,
+    is_full: list[bool],
+    draw_raw: list[float],
+    *,
+    term: float = 0.0,
+    vmix: list[float] | None = None,
+    vraw: list[float] | None = None,
+    mode: str,
+    td_lambda: float = 0.8,
+) -> np.ndarray:
+    """Omitted value channels represent neutral positions."""
+    _, draws = _compute_consistent_traj_wdl(
+        term, is_draw_term, is_full,
+        vmix if vmix is not None else [0.0] * len(is_full),
+        vraw if vraw is not None else [0.0] * len(is_full),
+        draw_raw, mode=mode, td_lambda=td_lambda,
+    )
+    return draws
 
 
 def compute_fast_move_temp(
@@ -6086,19 +6106,17 @@ def finished_game_rows(game, cfg, sl, nxt):
         for t in np.flatnonzero(has_opp_all).tolist():
             opp_pis_all[t] = sl["pis"][t + 1]
     surp_all = np.clip(np.asarray(sl["kl"], dtype=np.float32), 0.05, 5.0)
+    vs, dps = _compute_consistent_traj_wdl(
+        term_f64, is_draw_term, sl["is_full"], sl["vmix"], sl["vraw"], sl["draw_raw"],
+        mode=cfg.value_target_mode, td_lambda=cfg.value_td_lambda,
+    )
     batch_dict: dict[str, Any] | None = None
     if cfg.train_fast_value_field:
-        signed_term = np.where(rem_par_arr == 0, term_f64, -term_f64)
-        vmix_f64 = np.asarray(sl["vmix"], dtype=np.float64)
-        vs = np.where(hps, 0.5 * signed_term + 0.5 * vmix_f64, signed_term).astype(np.float32)
         pis_all = np.zeros((length, game.n_actions), dtype=np.float32)
         for t in np.flatnonzero(hps).tolist():
             pis_all[t] = sl["pis"][t]
         flds = np.where((rem_par_arr == 0)[:, None], t_even, t_odd).astype(np.uint8, copy=False)
         lws = np.asarray(sl["log_work"], dtype=np.float32)
-        draw_f64 = np.asarray(sl["draw_raw"], dtype=np.float64)
-        capped_draw = np.minimum(draw_f64, np.maximum(0.0, 1.0 - np.abs(vmix_f64)))
-        dps = np.where(hps, 0.5 * is_draw_term + 0.5 * capped_draw, is_draw_term).astype(np.float32)
         batch_dict = {
             "tokens": np.stack(sl["tokens"], axis=0).astype(np.uint8, copy=False),
             "masks": np.stack(sl["masks"], axis=0).astype(bool, copy=False),
@@ -6123,42 +6141,17 @@ def finished_game_rows(game, cfg, sl, nxt):
         if len(keep_arr):
             keep_list = keep_arr.tolist()
             rem_par_kept = rem_par_arr[keep_arr]
-            if str(cfg.value_target_mode) == "mix50":
-                signed_term = np.where(rem_par_kept == 0, term_f64, -term_f64)
-                vmix_kept = np.asarray([sl["vmix"][t] for t in keep_list], dtype=np.float64)
-                draw_kept = np.asarray([sl["draw_raw"][t] for t in keep_list], dtype=np.float64)
-                vs = (0.5 * signed_term + 0.5 * vmix_kept).astype(np.float32)
-                capped_draw = np.minimum(draw_kept, np.maximum(0.0, 1.0 - np.abs(vmix_kept)))
-                dps = (0.5 * is_draw_term + 0.5 * capped_draw).astype(np.float32)
-            else:
-                vs_all = _compute_consistent_traj_values(
-                    term_f64,
-                    sl["is_full"],
-                    sl["vmix"],
-                    sl["vraw"],
-                    mode=str(cfg.value_target_mode),
-                    td_lambda=float(cfg.value_td_lambda),
-                )
-                vs = vs_all[keep_arr]
-                dps_all = _compute_consistent_traj_draws(
-                    is_draw_term,
-                    sl["is_full"],
-                    sl["draw_raw"],
-                    mode=str(cfg.value_target_mode),
-                    td_lambda=float(cfg.value_td_lambda),
-                )
-                dps = dps_all[keep_arr]
             flds = np.where((rem_par_kept == 0)[:, None], t_even, t_odd).astype(np.uint8, copy=False)
             lws = np.asarray([sl["log_work"][t] for t in keep_list], dtype=np.float32)
             batch_dict = {
                 "tokens": np.stack([sl["tokens"][t] for t in keep_list], axis=0).astype(np.uint8, copy=False),
                 "masks": np.stack([sl["masks"][t] for t in keep_list], axis=0).astype(bool, copy=False),
                 "pis": np.stack([sl["pis"][t] for t in keep_list], axis=0).astype(np.float32, copy=False),
-                "vs": vs,
+                "vs": vs[keep_arr],
                 "fields": flds,
                 "has_pi": None,
                 "log_works": lws,
-                "draw_probs": dps,
+                "draw_probs": dps[keep_arr],
                 "scores": scores_all[keep_arr],
                 "st_vs": st_vs_all[keep_arr],
                 "opp_pis": opp_pis_all[keep_arr] if opp_pis_all is not None else None,

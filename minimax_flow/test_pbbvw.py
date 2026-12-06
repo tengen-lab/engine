@@ -1,6 +1,7 @@
 """Unit tests for idea-0023 PB-BVW (Rust PBSearchForest, GumbelSearchForest, D4 symmetry, IID TD, SDPA, and training)."""
 from __future__ import annotations
 
+from itertools import product
 import math
 from pathlib import Path
 import tempfile
@@ -20,6 +21,9 @@ from minimax_flow.pb_bvw import (
     PBBVWConfig,
     PBSearchAgent,
     RootReplayBuffer,
+    _compute_consistent_traj_draws,
+    _compute_consistent_traj_values,
+    _compute_consistent_traj_wdl,
     _compute_field_cells_grad,
     _compute_lr_multiplier,
     _make_interface_grad_hook,
@@ -38,6 +42,76 @@ from minimax_flow.self_cond import (
     compute_manual_phase_bucket,
 )
 from minimax_flow.symmetry import D4Symmetry
+
+
+class TrajectoryWDLTests(unittest.TestCase):
+    modes = ("mix50", "vmix", "truncate_fast_boot", "td_lambda_full")
+
+    def test_stationary_targets(self) -> None:
+        for length in (1, 4):
+            for full in product((True, False), repeat=length):
+                for term, draw in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, 0.37)):
+                    values = [term * (-1) ** (length - t) for t in range(length)]
+                    draws = [draw] * length
+                    for mode, lam in product(self.modes, (0.0, 0.375, 0.8, 1.0)):
+                        with self.subTest(full=full, term=term, draw=draw, mode=mode, lam=lam):
+                            v, d = _compute_consistent_traj_wdl(
+                                term, draw, full, values, values, draws, mode=mode, td_lambda=lam
+                            )
+                            np.testing.assert_array_equal(v, np.float32(values))
+                            np.testing.assert_array_equal(d, np.float32(draws))
+
+    def test_full_returns_and_fast_bootstraps(self) -> None:
+        full = [True, True, False, True, True]
+        vmix = [0.125, -0.25, -1.0, 0.75, -0.5]
+        vraw = [0.0, 0.0, 0.5, 0.0, 0.0]
+        draws = [0.5, 0.9, 0.9, 0.5, 0.375]
+        expected = {
+            "vmix": ([0.125, -0.25, 0.5, 0.75, -0.5], [0.5, 0.75, 0.5, 0.25, 0.375]),
+            "truncate_fast_boot": ([0.3125, -0.375, 0.5, -0.125, 0.25], [0.5, 0.625, 0.5, 0.125, 0.1875]),
+            "td_lambda_full": ([0.3125, -0.5, 0.5, 0.125, 1.0], [0.6875, 0.5, 0.5, 0.28125, 0.0]),
+        }
+        for mode, (expected_v, expected_d) in expected.items():
+            with self.subTest(mode=mode):
+                v, d = _compute_consistent_traj_wdl(-1.0, 0.0, full, vmix, vraw, draws, mode=mode, td_lambda=0.25)
+                np.testing.assert_array_equal(v, expected_v)
+                np.testing.assert_array_equal(d, expected_d)
+                np.testing.assert_array_equal(v, _compute_consistent_traj_values(
+                    -1.0, full, vmix, vraw, mode=mode, td_lambda=0.25
+                ))
+                np.testing.assert_array_equal(d, _compute_consistent_traj_draws(
+                    0.0, full, draws, term=-1.0, vmix=vmix, vraw=vraw, mode=mode, td_lambda=0.25
+                ))
+
+    def test_wdl_loss_preserves_target_mean_and_draw(self) -> None:
+        rng = np.random.default_rng(17)
+        n = 193
+        full = rng.integers(2, size=n).astype(bool)
+        vmix, vraw = rng.uniform(-1.25, 1.25, size=(2, n))
+        draws = rng.uniform(-0.25, 1.25, size=n)
+        full[0], vmix[0], draws[0] = True, 0.95, 0.90
+        for mode, (term, draw) in product(self.modes, ((-1.2, 1.0), (0.4, 0.9), (0.0, 1.0))):
+            with self.subTest(mode=mode, term=term):
+                v, d = _compute_consistent_traj_wdl(term, draw, full, vmix, vraw, draws, mode=mode)
+                if mode == "vmix":
+                    np.testing.assert_array_equal((v[0], d[0]), np.float32([0.95, 0.05]))
+                self.assertTrue(((v >= -1.0) & (v <= 1.0)).all())
+                self.assertTrue(((d >= 0.0) & (d <= 1.0 - np.abs(v) + 1e-6)).all())
+                # At zero logits the mean cross-entropy gradient is (1/3 - target) / n.
+                logits = torch.zeros(n, 3, requires_grad=True)
+                wdl_value_loss(logits, torch.from_numpy(v), torch.from_numpy(d)).backward()
+                p_l, p_d, p_w = (1.0 / 3.0 - n * logits.grad.numpy()).T
+                np.testing.assert_allclose(p_w - p_l, v, atol=2e-7, rtol=0)
+                np.testing.assert_allclose(p_d, d, atol=2e-7, rtol=0)
+
+    def test_terminal_and_lambda_bounds(self) -> None:
+        for lam, first in ((-0.5, (0.75, 0.25)), (1.5, (0.5, 0.5))):
+            v, d = _compute_consistent_traj_wdl(
+                0.5, 1.0, [True, True], [0.0, -0.75], [0.0, 0.0], [1.0, 1.0],
+                mode="td_lambda_full", td_lambda=lam,
+            )
+            np.testing.assert_array_equal([v[0], d[0]], first)
+            np.testing.assert_array_equal([v[1], d[1]], [-0.5, 0.5])
 
 
 class SymmetrySDPAIIDTests(unittest.TestCase):
