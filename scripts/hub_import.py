@@ -16,6 +16,7 @@ from minimax_flow.pb_bvw import (
     _validate_gumbel_resume,
     _unpack_replay_array,
     _pack_replay_array,
+    should_reset_swa_on_scale_change,
 )
 
 
@@ -98,7 +99,6 @@ def prepare_import(task, setup):
         "decouple_wd_groups",
         "adam_beta2",
         "random_opening_max_plies",
-        "swa_scale",
         "swa_start_round",
         "n_parallel_sp",
         "n_evals_full",
@@ -125,6 +125,14 @@ def prepare_import(task, setup):
             check(meta, meta_key, overrides[key] != "off", "meta")
             if key == "compile_eval" and cfg.compile_eval:
                 check(meta, "compile_eval_mode", cfg.compile_eval_mode, "meta")
+    if "swa_scale" not in meta:
+        issues.append("meta.swa_scale missing")
+    elif "swa_scale" in overrides:
+        meta_swa = int(meta["swa_scale"])
+        if meta_swa != int(cfg.swa_scale) and not (meta_swa > 0 and int(cfg.swa_scale) >= 0):
+            issues.append(f"meta.swa_scale: got {meta['swa_scale']!r}, expected {cfg.swa_scale!r}")
+    else:
+        check(meta, "swa_scale", cfg.swa_scale, "meta")
     check(ck, "round", task["round"], "resume")
     check(ck, "cum_evals", run["total_evals"], "resume")
     check(ck, "n_trajs", run["total_games"], "resume")
@@ -240,7 +248,28 @@ def prepare_import(task, setup):
     ck.setdefault("recent_games", [])
     ck.setdefault("latest_policy_loss", 0.0)
     ck.setdefault("latest_value_loss", 0.0)
-    save_actor_weights(task["output_actor_model_path"], model, run["game"], run["arm"], cfg)
+    ck_swa_scale = int(ck.get("swa_scale", 0))
+    ck_swa_count = max(0, int(ck.get("swa_count", 0)))
+    ck_swa_params = ck.get("swa_params")
+    if (
+        cfg.swa_scale <= 0
+        or ck_swa_params is None
+        or ck_swa_count <= 0
+        or should_reset_swa_on_scale_change(ck_swa_scale, cfg.swa_scale, ck_swa_count)
+    ):
+        ck["swa_params"] = None
+        ck["swa_count"] = 0
+    ck["swa_scale"] = int(cfg.swa_scale)
+    use_swa_import = bool(cfg.publish_swa_actor and cfg.swa_scale > 0 and ck.get("swa_params") is not None and ck["swa_count"] > 0)
+    save_actor_weights(
+        task["output_actor_model_path"],
+        model,
+        run["game"],
+        run["arm"],
+        cfg,
+        swa_params=ck["swa_params"] if use_swa_import else None,
+        swa_count=ck["swa_count"] if use_swa_import else 0,
+    )
     torch.save(ck, task["output_resume_path"])
     return dict(
         round=ck["round"],

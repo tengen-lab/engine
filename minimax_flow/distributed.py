@@ -26,7 +26,13 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from minimax_flow.actor_weights import actor_file_format, load_actor_weights, read_actor_config, save_actor_weights
+from minimax_flow.actor_weights import (
+    actor_file_format,
+    load_actor_weights,
+    read_actor_config,
+    read_actor_metadata,
+    save_actor_weights,
+)
 from minimax_flow.games import Game, GAMES
 from minimax_flow.shard_records import MAX_HUB_ROOTS, limits, max_game_plies, encode, read_shard, trim_recent_games
 from minimax_flow.shard_verification import PreparedShard, verify_games
@@ -96,6 +102,9 @@ def _actor_model_meta(
     rule_cond_modes: int,
     save_dtype: str,
     tau_play: float | None,
+    weights_source: str = "raw",
+    swa_count: int = 0,
+    swa_scale: int | None = None,
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "schema_version": 1,
@@ -103,6 +112,9 @@ def _actor_model_meta(
         "cum_evals": int(cum_evals),
         "sha256": sha256,
         "save_dtype": save_dtype,
+        "weights_source": str(weights_source),
+        "swa_count": int(swa_count),
+        "swa_scale": int(cfg.swa_scale if swa_scale is None else swa_scale),
         "game_name": str(game_name),
         "arm_name": str(arm_name),
         "arch": str(cfg.arch),
@@ -144,6 +156,18 @@ def publish_actor_model_file(
             os.replace(temp.name, destination)
         finally:
             Path(temp.name).unlink(missing_ok=True)
+    header_meta = read_actor_metadata(destination) if fmt == "safetensors" else None
+    header_cfg = read_actor_config(destination) if fmt == "safetensors" else None
+    weights_source = str(header_meta.get("weights_source", "raw")) if isinstance(header_meta, dict) else "raw"
+    try:
+        swa_count = int(header_meta.get("swa_count", 0)) if isinstance(header_meta, dict) else 0
+    except (TypeError, ValueError):
+        swa_count = 0
+    swa_scale = (
+        int(header_cfg["swa_scale"])
+        if isinstance(header_cfg, dict) and "swa_scale" in header_cfg
+        else int(cfg.swa_scale)
+    )
     meta = _actor_model_meta(
         sha256=digest.hexdigest(),
         round_idx=round_idx,
@@ -154,6 +178,9 @@ def publish_actor_model_file(
         rule_cond_modes=int(getattr(game, "rule_cond_modes", 0)),
         save_dtype="preserve",
         tau_play=tau_play,
+        weights_source=weights_source,
+        swa_count=swa_count,
+        swa_scale=swa_scale,
     )
     meta["weights_format"] = fmt
     save_json_atomic(spool.model_json_path, meta)
@@ -170,11 +197,22 @@ def publish_actor_model(
     arm_name: str,
     cfg: PBBVWConfig,
     tau_play: float | None = None,
+    swa_params: list[torch.Tensor] | None = None,
+    swa_count: int = 0,
 ) -> dict[str, Any]:
     """Atomically publish Learner's current weights (safetensors first, then JSON with SHA-256) for Actors."""
     spool = ActorSpool(spool_dir)
-    save_actor_weights(spool.model_path, model, game_name, arm_name, cfg)
+    save_actor_weights(
+        spool.model_path,
+        model,
+        game_name,
+        arm_name,
+        cfg,
+        swa_params=swa_params,
+        swa_count=swa_count,
+    )
     raw = getattr(model, "_orig_mod", model)
+    use_swa = swa_params is not None
     meta = _actor_model_meta(
         sha256=compute_file_sha256(spool.model_path),
         round_idx=round_idx,
@@ -185,6 +223,9 @@ def publish_actor_model(
         rule_cond_modes=int(getattr(raw, "rule_cond_modes", 0)),
         save_dtype="bfloat16",
         tau_play=tau_play,
+        weights_source="swa" if use_swa else "raw",
+        swa_count=int(swa_count) if use_swa else 0,
+        swa_scale=int(cfg.swa_scale),
     )
     meta["weights_format"] = "safetensors"
     archive = spool.models_dir / f"round_{round_idx}.safetensors"

@@ -30,6 +30,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from minimax_flow.actor_weights import build_swa_state_dict
 from minimax_flow.conservation import Trajectory, TransitionReplayBuffer, batch_iid_td1_loss
 from minimax_flow.games import Game
 from minimax_flow.model import BoardTransformer, RMSNorm, hl_gauss_loss, wdl_value_loss
@@ -233,6 +234,7 @@ class PBBVWConfig:
     swa_scale: int = 0
     swa_every: int = 1
     swa_start_round: int = 16
+    publish_swa_actor: bool = False
     pos_mode: str = "edge_dist"
     edge_dist_k: int = 5
     loop_mid_iters: int = 1
@@ -330,6 +332,8 @@ def apply_continual_selfplay_preset(
     root_buf_cap: int = 0,
     allow_schedule_migration: bool = False,
     auto_scale_evals_full: bool = False,
+    swa_scale: int | None = None,
+    publish_swa_actor: bool = False,
 ) -> PBBVWConfig:
     """Configure `cfg` for open-ended continual self-play without fixed round horizons."""
     op = _CONTINUAL_OPENING_PRESETS.get(
@@ -350,7 +354,8 @@ def apply_continual_selfplay_preset(
     cfg.weight_decay = 0.01
     cfg.decouple_wd_groups = True
     cfg.adam_beta2 = 0.99
-    cfg.swa_scale = 128
+    cfg.swa_scale = 128 if swa_scale is None else int(swa_scale)
+    cfg.publish_swa_actor = bool(publish_swa_actor)
     cfg.replay_window_enabled = True
     cfg.replay_window_r0 = 0.40
     cfg.replay_window_c = 0.0
@@ -1514,15 +1519,25 @@ def _save_ckpt(path: Path, model: BoardTransformer) -> None:
     _save_state_dict(path, model.state_dict())
 
 
+def should_reset_swa_on_scale_change(old_scale: int, new_scale: int, swa_count: int) -> bool:
+    """Return True when changing SWA window requires discarding the accumulated buffer.
+
+    Shrinking `swa_scale` below the buffer's effective averaging window `min(swa_count, old_scale)`
+    would otherwise carry long-window lag for ~3*new_scale rounds (e.g., 72 rounds for 128 -> 24).
+    When `swa_count <= new_scale`, the buffer is already an exact equal-weight average since warmup
+    and needs no redundant reset. Disabling SWA (`new_scale <= 0`) always clears the buffer.
+    """
+    new_s = int(new_scale)
+    if new_s <= 0:
+        return True
+    old_s = int(old_scale)
+    cnt = max(0, int(swa_count))
+    return old_s > 0 and min(cnt, old_s) > new_s
+
+
 def _build_swa_state_dict(model: BoardTransformer, swa_params: list[torch.Tensor]) -> dict[str, torch.Tensor]:
     """Build CPU state_dict with FP32 SWA weights while preserving non-parameter buffers."""
-    sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    named_params = list(model.named_parameters())
-    if len(named_params) != len(swa_params):
-        raise ValueError(f"SWA parameter count mismatch: model has {len(named_params)}, got {len(swa_params)}")
-    for (name, _), sp in zip(named_params, swa_params):
-        sd[name] = sp.detach().cpu().clone()
-    return sd
+    return build_swa_state_dict(model, swa_params)
 
 
 def _save_resume_ckpt(path: Path, payload: dict) -> None:
@@ -5441,8 +5456,13 @@ def _validate_gumbel_resume(
         raise ValueError(f"Resume gate_min_floor mismatch: checkpoint={ck['gate_min_floor']!r} vs configured={cfg.gate_min_floor!r}")
     if "gate_weight_decay" in ck and not math.isclose(float(ck["gate_weight_decay"]), float(cfg.gate_weight_decay), rel_tol=1e-9, abs_tol=1e-12):
         raise ValueError(f"Resume gate_weight_decay mismatch: checkpoint={ck['gate_weight_decay']!r} vs configured={cfg.gate_weight_decay!r}")
-    if not cfg.allow_schedule_migration and int(ck.get("swa_scale", 0)) != int(cfg.swa_scale):
-        raise ValueError(f"Resume swa_scale mismatch: checkpoint={ck.get('swa_scale', 0)} vs configured={cfg.swa_scale}")
+    ck_swa_scale = int(ck.get("swa_scale", 0))
+    if not cfg.allow_schedule_migration and not allow_hot_patch and ck_swa_scale != int(cfg.swa_scale):
+        # Local CLI resumes and imports allow tuning or disabling an already-active SWA window
+        # (old > 0, new >= 0) without relaxing other schedule/optimizer guards, while keeping
+        # legacy 0 -> >0 rejection intact. Hub live_round resumes set allow_hot_patch=True.
+        if not (ck_swa_scale > 0 and int(cfg.swa_scale) >= 0):
+            raise ValueError(f"Resume swa_scale mismatch: checkpoint={ck_swa_scale} vs configured={cfg.swa_scale}")
     if bool(ck.get("promote_voluntary_end_fast", False)) != bool(cfg.promote_voluntary_end_fast):
         raise ValueError(
             f"Resume promote_voluntary_end_fast mismatch: checkpoint={bool(ck.get('promote_voluntary_end_fast', False))} "
@@ -6837,6 +6857,7 @@ def train_gumbel_rounds(
     swa_start = max(1, int(cfg.swa_start_round))
     swa_count = 0
     swa_params: list[torch.Tensor] | None = None
+    swa_buffer_scale = swa_scale if swa_enabled else 0
 
     # Match total gradient rows per step cleanly (node_batch_size + td_batch_size)
     gumbel_batch_size = int(cfg.node_batch_size + cfg.td_batch_size)
@@ -7108,9 +7129,28 @@ def train_gumbel_rounds(
                 eff_tau_schedule_evals = int(ck["tau_schedule_evals"])
             if ck.get("last_tau_play") is not None:
                 prev_tau_play = float(ck["last_tau_play"])
-        swa_count = int(ck.get("swa_count", 0))
-        if swa_enabled and ck.get("swa_params") is not None:
-            swa_params = [t.to(device=device, dtype=torch.float32).clone() for t in ck["swa_params"]]
+        ck_swa_params_raw = ck.get("swa_params")
+        ck_swa_count = max(0, int(ck.get("swa_count", 0)))
+        ck_swa_scale = int(ck.get("swa_scale", 0))
+        if swa_enabled and ck_swa_params_raw is not None and ck_swa_count > 0:
+            eff_old_scale = ck_swa_scale if ck_swa_scale > 0 else swa_scale
+            if should_reset_swa_on_scale_change(eff_old_scale, swa_scale, ck_swa_count):
+                print(
+                    f"[swa] resume swa_scale shrunk {eff_old_scale} -> {swa_scale} "
+                    f"(swa_count={ck_swa_count}); resetting SWA buffer",
+                    flush=True,
+                )
+                swa_params = None
+                swa_count = 0
+                swa_buffer_scale = 0
+            else:
+                swa_params = [t.to(device=device, dtype=torch.float32).clone() for t in ck_swa_params_raw]
+                swa_count = ck_swa_count
+                swa_buffer_scale = eff_old_scale
+        else:
+            swa_params = None
+            swa_count = 0
+            swa_buffer_scale = 0
         if ck.get("train_steps_by_iters"):
             runner.train_steps_by_iters = {int(k): int(v) for k, v in ck["train_steps_by_iters"].items()}
         if ck.get("attempted_steps_by_iters"):
@@ -7122,7 +7162,7 @@ def train_gumbel_rounds(
             milestone_records = {str(k): dict(v) for k, v in ck["milestone_records"].items()}
         if "saved_swa_milestones" in ck:
             saved_swa_milestones = set(int(x) for x in ck["saved_swa_milestones"])
-        elif swa_params is not None and not migrated_from_other_tag:
+        elif ck_swa_params_raw is not None and not migrated_from_other_tag:
             for ms in saved_milestones:
                 if not (save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt").exists():
                     continue
@@ -7359,7 +7399,7 @@ def train_gumbel_rounds(
             "swa_scale": int(cfg.swa_scale),
             "swa_every": int(cfg.swa_every),
             "swa_start_round": int(cfg.swa_start_round),
-            "swa_count": int(swa_count),
+            "swa_count": int(swa_count) if swa_params is not None else 0,
             "swa_params": [t.detach().cpu() for t in swa_params] if swa_params is not None else None,
             "torch_rng_state": torch.get_rng_state().cpu(),
             "np_global_rng_state": np.random.get_state(),
@@ -7421,13 +7461,25 @@ def train_gumbel_rounds(
 
     spool_path = Path(actor_spool_dir) if actor_spool_dir is not None else None
     if spool_path is not None:
-        from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model
+        from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model, publish_actor_model_file
         from minimax_flow.shard_verification import verifier_self_test
         checking = perf_counter()
         verifier_self_test(game,cfg,eval_model,device)
         if live_round is not None:
             live_round["self_check_sec"] = perf_counter() - checking
 
+        existing_start_path = (
+            next(
+                (
+                    p
+                    for ext in ("safetensors", "pt")
+                    if (p := spool_path / "models" / f"round_{start_round}.{ext}").is_file()
+                ),
+                None,
+            )
+            if (resumed and live_round is None)
+            else None
+        )
         if start_round < end_round:
             if math.isclose(float(cfg.tau_play_start), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
                 init_tau = float(cfg.tau_play_start)
@@ -7436,16 +7488,31 @@ def train_gumbel_rounds(
                 init_tau = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** init_frac)
                 if cfg.tau_play_end <= cfg.tau_play_start and resumed:
                     init_tau = min(cur_tau_play, float(init_tau))
-            publish_actor_model(
-                spool_path,
-                model=model,
-                round_idx=start_round,
-                cum_evals=cum_evals,
-                game_name=game.name,
-                arm_name=actor_arm or arm_name,
-                cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
-                tau_play=float(init_tau),
-            )
+            if existing_start_path is not None:
+                publish_actor_model_file(
+                    spool_path,
+                    model_path=existing_start_path,
+                    round_idx=start_round,
+                    cum_evals=cum_evals,
+                    game=game,
+                    arm_name=actor_arm or arm_name,
+                    cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
+                    tau_play=float(init_tau),
+                )
+            else:
+                use_swa_init = bool(cfg.publish_swa_actor and swa_enabled and swa_params is not None and swa_count > 0)
+                publish_actor_model(
+                    spool_path,
+                    model=model,
+                    round_idx=start_round,
+                    cum_evals=cum_evals,
+                    game_name=game.name,
+                    arm_name=actor_arm or arm_name,
+                    cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
+                    tau_play=float(init_tau),
+                    swa_params=swa_params if use_swa_init else None,
+                    swa_count=swa_count if use_swa_init else 0,
+                )
 
     def _emit_local_trajectory(traj_data: dict[str, Any]) -> None:
         nonlocal n_trajs, traj_counter
@@ -7477,6 +7544,25 @@ def train_gumbel_rounds(
                 buf.window_beta = float(cfg.replay_window_beta)
                 buf.window_min = int(cfg.replay_window_min)
                 buf.configure_capacity(cfg.root_buf_cap)
+                swa_enabled = int(cfg.swa_scale) > 0
+                swa_scale = int(cfg.swa_scale)
+                swa_every = int(cfg.swa_every)
+                swa_start = max(1, int(cfg.swa_start_round))
+                if not swa_enabled or swa_params is None or swa_count <= 0:
+                    swa_params = None
+                    swa_count = 0
+                    swa_buffer_scale = 0
+                elif should_reset_swa_on_scale_change(swa_buffer_scale, swa_scale, swa_count):
+                    print(
+                        f"[swa] hot-patch swa_scale shrunk {swa_buffer_scale} -> {swa_scale} "
+                        f"(swa_count={swa_count}); resetting SWA buffer",
+                        flush=True,
+                    )
+                    swa_params = None
+                    swa_count = 0
+                    swa_buffer_scale = 0
+                else:
+                    swa_buffer_scale = swa_scale
             if "train_steps" in live_round:
                 train_steps_per_round = int(live_round["train_steps"])
             if "max_model_lag_rounds" in live_round:
@@ -7742,13 +7828,19 @@ def train_gumbel_rounds(
             and ((round_num - swa_start) % swa_every == 0)
         ):
             with torch.no_grad():
+                if swa_params is None:
+                    swa_count = 0
                 swa_count += 1
                 alpha = 1.0 / float(min(swa_count, swa_scale))
+                swa_buffer_scale = swa_scale
                 if swa_params is None:
                     swa_params = [p.detach().float().clone() for p in model.parameters()]
                 else:
                     for sp, p in zip(swa_params, model.parameters()):
                         sp.lerp_(p.detach().float(), alpha)
+
+        swa_ready = bool(swa_enabled and swa_params is not None and swa_count > 0)
+        use_swa_pub = bool(cfg.publish_swa_actor and swa_ready)
 
         new_milestone_saved = False
         if save_dir is not None and milestone_evals:
@@ -7768,7 +7860,7 @@ def train_gumbel_rounds(
                     saved_milestones.add(ms)
                     _save_ckpt(save_dir / f"{game.name}_{arm_name}_e{ms}.pt", model)
                     ms_swa_fp = save_dir / f"{game.name}_{arm_name}_e{ms}_swa.pt"
-                    if swa_params is not None:
+                    if swa_ready:
                         _save_state_dict(ms_swa_fp, _build_swa_state_dict(model, swa_params))
                         saved_swa_milestones.add(ms)
                     else:
@@ -7777,8 +7869,8 @@ def train_gumbel_rounds(
                         "milestone": int(ms),
                         "round": int(r + 1),
                         "cum_nn_evals": int(cum_evals),
-                        "swa_count": int(swa_count),
-                        "swa_saved": bool(swa_params is not None),
+                        "swa_count": int(swa_count) if swa_ready else 0,
+                        "swa_saved": bool(swa_ready),
                     }
                     new_milestone_saved = True
 
@@ -7902,7 +7994,7 @@ def train_gumbel_rounds(
                 "wnorm": float(wnorm),
                 "lr": float(cur_lr),
                 "tau_play": float(cur_tau_play),
-                "swa_count": int(swa_count),
+                "swa_count": int(swa_count) if swa_ready else 0,
                 "intra_w_mean": float(intra_w_mean),
                 "intra_valid_frac": float(intra_valid_frac),
                 "intra_n1_frac": float(intra_n1_frac),
@@ -7918,7 +8010,7 @@ def train_gumbel_rounds(
             if len(history) > 4096:
                 history = history[-2048:]
             round_entry = entry
-            swa_tag = f" swa={swa_count}" if swa_enabled else ""
+            swa_tag = f" swa={swa_count if swa_ready else 0}/{swa_scale}({'swa' if use_swa_pub else 'raw'})" if swa_enabled else ""
             gate_lrs = [float(pg["lr"]) for pg in optimizer.param_groups if pg.get("group_name") == "auto_gate_logits"]
             gate_lr_tag = f" lr_g={gate_lrs[0]:.2e}" if gate_lrs else ""
             print(
@@ -7939,6 +8031,8 @@ def train_gumbel_rounds(
                 arm_name=actor_arm or arm_name,
                 cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
                 tau_play=float(cur_tau_play),
+                swa_params=swa_params if use_swa_pub else None,
+                swa_count=swa_count if use_swa_pub else 0,
             )
 
         if round_callback is not None:
@@ -7957,7 +8051,7 @@ def train_gumbel_rounds(
                     "cum_nn_evals": int(cum_evals),
                     "train_rows": int(train_rows),
                     "tau_play": float(cur_tau_play),
-                    "swa_count": int(swa_count),
+                    "swa_count": int(swa_count) if swa_ready else 0,
                     "new_milestone": bool(new_milestone_saved),
                     "migrated_at_evals": int(migrated_at_evals),
                     "milestone_records": dict(milestone_records),
@@ -7966,7 +8060,7 @@ def train_gumbel_rounds(
                     "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
                     "history": history,
                 }
-            round_callback(int(r + 1), model, swa_params, buf, cb_entry)
+            round_callback(int(r + 1), model, swa_params if swa_ready else None, buf, cb_entry)
 
         saved_now = False
         save_checkpoint = (live_round["upload_resume"] if live_round is not None else
@@ -8004,7 +8098,7 @@ def train_gumbel_rounds(
                     "cum_nn_evals": int(cum_evals),
                     "train_rows": int(train_rows),
                     "tau_play": float(cur_tau_play),
-                    "swa_count": int(swa_count),
+                    "swa_count": int(swa_count) if swa_ready else 0,
                     "total_petaflops": float(flop_ledger.total_petaflops()),
                     "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
                 }
@@ -8021,13 +8115,13 @@ def train_gumbel_rounds(
             return base
 
         if live_round is None and saved_now and save_dir is not None and round_callback is not None:
-            round_callback(int(r + 1), model, swa_params, buf, _make_post_cb_entry(sigterm_checkpoint=bool(_stop_requested)))
+            round_callback(int(r + 1), model, swa_params if swa_ready else None, buf, _make_post_cb_entry(sigterm_checkpoint=bool(_stop_requested)))
 
         if _stop_requested:
             if save_dir is not None and not saved_now:
                 _save_round_resume(r + 1)
                 if round_callback is not None:
-                    round_callback(int(r + 1), model, swa_params, buf, _make_post_cb_entry(sigterm_checkpoint=True))
+                    round_callback(int(r + 1), model, swa_params if swa_ready else None, buf, _make_post_cb_entry(sigterm_checkpoint=True))
             print(
                 f"  [{game.name}|{arm_name}|s{seed}] SIGTERM graceful checkpoint at r={r+1}/{rounds} evals={cum_evals}",
                 flush=True,
@@ -8065,7 +8159,7 @@ def train_gumbel_rounds(
     if save_dir is not None:
         _save_ckpt(save_dir / f"{game.name}_{arm_name}.pt", model)
         final_swa_fp = save_dir / f"{game.name}_{arm_name}_swa.pt"
-        if swa_params is not None:
+        if swa_enabled and swa_params is not None and swa_count > 0:
             _save_state_dict(final_swa_fp, _build_swa_state_dict(model, swa_params))
         else:
             final_swa_fp.unlink(missing_ok=True)
@@ -8121,7 +8215,7 @@ def train_gumbel_rounds(
         "swa_scale": int(cfg.swa_scale),
         "swa_every": int(cfg.swa_every),
         "swa_start_round": int(cfg.swa_start_round),
-        "swa_count": int(swa_count),
+        "swa_count": int(swa_count) if (swa_enabled and swa_params is not None and swa_count > 0) else 0,
         "total_petaflops": flop_ledger.total_petaflops(),
         "estimated_petaflops": flop_ledger.total_petaflops(),
         "wall_seconds": float(wall_offset + (perf_counter() - wall_start)),
