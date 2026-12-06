@@ -14,6 +14,7 @@ from unittest import mock
 
 from release.assemble import assemble
 from release.sign import decode_secret_pem, sign
+from release.sync_site import sync_release
 from release.verify_published import verify_directory
 from release.version import SEMVER_RELEASE_BASE, main as version_cli, parse_version
 
@@ -198,6 +199,85 @@ class ReleaseVersionTest(unittest.TestCase):
             (dist / "install.sh").write_text((dist / "install.sh").read_text() + "# tampered\n")
             with self.assertRaises(SystemExit):
                 verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+
+    def test_sync_site_uploads_verifies_and_protects_immutability(self):
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "install.sh").write_bytes(b"#!/bin/sh\necho ok\n")
+            (dist / "latest.json").write_bytes(b'{"manifest":"a","signature":"b"}')
+            (dist / "SHA256SUMS").write_bytes(b"sums\n")
+
+            bucket_objects: dict[str, bytes] = {
+                "v0.21.0/install.sh": (dist / "install.sh").read_bytes(),
+            }
+            uploaded_keys: list[str] = []
+
+            def fake_head(url: str, *, timeout: float = 30.0) -> int:
+                key = url.split("/releases/download/", 1)[1]
+                return 200 if key in bucket_objects else 404
+
+            def fake_sha(url: str, *, retries: int = 3, timeout: float = 120.0) -> str:
+                if "/releases/latest/download/" in url:
+                    ver = bucket_objects["latest"].decode().strip()
+                    name = url.split("/releases/latest/download/", 1)[1]
+                    key = f"v{ver}/{name}"
+                else:
+                    key = url.split("/releases/download/", 1)[1]
+                return hashlib.sha256(bucket_objects[key]).hexdigest()
+
+            def fake_run(cmd, *, input=None, check=True, env=None):
+                dst = cmd[4]
+                key = dst.split("s3://tengen-releases/", 1)[1]
+                if cmd[3] == "-":
+                    bucket_objects[key] = input
+                else:
+                    bucket_objects[key] = Path(cmd[3]).read_bytes()
+                uploaded_keys.append(key)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch("release.sync_site.http_head_status", side_effect=fake_head),
+                mock.patch("release.sync_site.http_sha256", side_effect=fake_sha),
+                mock.patch("release.sync_site.subprocess.run", side_effect=fake_run),
+            ):
+                sync_release(
+                    directory=dist,
+                    files=["install.sh", "latest.json", "SHA256SUMS"],
+                    version="0.21.0",
+                    site="https://tengen.atoma.one",
+                    bucket="tengen-releases",
+                    endpoint="https://example.r2.cloudflarestorage.com",
+                    promote=True,
+                    env={},
+                    poll_interval=0.01,
+                    max_wait=1.0,
+                )
+
+            # install.sh was already present with identical bytes -> must not be re-uploaded.
+            self.assertNotIn("v0.21.0/install.sh", uploaded_keys)
+            self.assertIn("v0.21.0/latest.json", uploaded_keys)
+            self.assertIn("v0.21.0/SHA256SUMS", uploaded_keys)
+            self.assertIn("latest", uploaded_keys)
+            self.assertEqual(bucket_objects["latest"], b"0.21.0\n")
+
+            # Existing file with mismatched content must raise instead of overwriting.
+            bucket_objects["v0.21.0/install.sh"] = b"tampered"
+            with (
+                mock.patch("release.sync_site.http_head_status", side_effect=fake_head),
+                mock.patch("release.sync_site.http_sha256", side_effect=fake_sha),
+                mock.patch("release.sync_site.subprocess.run", side_effect=fake_run),
+                self.assertRaises(RuntimeError),
+            ):
+                sync_release(
+                    directory=dist,
+                    files=["install.sh"],
+                    version="0.21.0",
+                    site="https://tengen.atoma.one",
+                    bucket="tengen-releases",
+                    endpoint="https://example.r2.cloudflarestorage.com",
+                    promote=False,
+                    env={},
+                )
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ on:
   pull_request:
     paths:
       - "release/verify_published.py"
-      - "release/sync_site.sh"
+      - "release/sync_site.py"
       - ".github/workflows/site.yml"
       - ".github/workflows/release.yml"
 
@@ -42,6 +42,10 @@ jobs:
         with:
           persist-credentials: false
           path: tool
+          sparse-checkout: |
+            release
+            hub_client_version
+          sparse-checkout-cone-mode: false
       - id: tag
         name: Choose the latest published release
         run: |
@@ -55,6 +59,10 @@ jobs:
           persist-credentials: false
           ref: ${{ steps.tag.outputs.tag }}
           path: src
+          sparse-checkout: |
+            release
+            hub_client_version
+          sparse-checkout-cone-mode: false
       - name: Download and verify the published files
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -80,6 +88,10 @@ jobs:
         with:
           persist-credentials: false
           path: tool
+          sparse-checkout: |
+            release
+            hub_client_version
+          sparse-checkout-cone-mode: false
       - id: tag
         name: Validate release tag
         env:
@@ -94,6 +106,10 @@ jobs:
           persist-credentials: false
           ref: ${{ steps.tag.outputs.tag }}
           path: src
+          sparse-checkout: |
+            release
+            hub_client_version
+          sparse-checkout-cone-mode: false
       - name: Download and verify the published files
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -110,4 +126,4 @@ jobs:
           if [[ $PROMOTE == true ]]; then
             args+=(--promote)
           fi
-          bash tool/release/sync_site.sh "${args[@]}"
+          python3 tool/release/sync_site.py "${args[@]}"

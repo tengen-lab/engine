@@ -53,7 +53,7 @@ CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链�
 - **Build, sign and publish release**（`release.yml`）：推送形如 `v0.17.0`（或兼容过渡期正整数 `v16`）的标签时触发一条龙发布。标签必须打在已推送到 main 的提交上：
   1. `build`（无密钥）：等待该提交由推送触发的 `test.yml` 与 `candidate.yml` 通过（失败、取消或不存在都会中止）；优先通过 `release/check_prebuilt.py` 复用预构建正式附件，否则用构建缓存现场构建；随后核对正式引擎包与验收测试过的引擎包 SHA-256 相同，并在 Ubuntu 22.04、Debian 12、Rocky 9 上运行正式客户端自检。
   2. `publish`（GitHub 环境 `release-signing`，仅允许 `v*` 标签，只持有 `RELEASE_SIGNING_KEY`）：通过管道把 Ed25519 私钥喂给 `release/sign.py` 生成 `latest.json`（同时接受原始 PEM 与 Base64 编码 PEM），重算 `SHA256SUMS`，用 `release/verify_published.py` 对照标签源码端到端验签并逐字节核对清单和 `install.sh`，然后发布公开的 GitHub Release。
-  3. `sync_site`（GitHub 环境 `release-site`，仅持有只能读写 `tengen-releases` 桶的 R2 凭据，不接触签名私钥）：下载刚公开的 GitHub Release 再次验签，通过 `release/sync_site.sh` 上传到不可变版本路径 `v<版本>/`，从 `https://tengen.atoma.one` 逐文件回读校验 SHA-256，再切换站点 `latest` 并等待新版本生效。
+  3. `sync_site`（GitHub 环境 `release-site`，仅持有只能读写 `tengen-releases` 桶的 R2 凭据，不接触签名私钥）：下载刚公开的 GitHub Release 再次验签，通过 `release/sync_site.py` 并发上传到不可变版本路径 `v<版本>/`，从 `https://tengen.atoma.one` 并发回读校验 SHA-256，再切换站点 `latest` 并等待新版本生效。
 - **Sync release site**（`site.yml`）：手动兜底与回滚入口（`workflow_dispatch`，指定已公开标签和是否切换 `latest`），用于补同步 R2 或紧急把 `latest` 切回旧版本；PR 改动发布同步脚本时只下载最新已公开版本演练 `release/verify_published.py`，不上传。
 
 `release/build.sh` 在 manylinux2014 构建 GNU 客户端和 abi3 引擎包。设置 `TENGEN_BUILD_CACHE` 时保留 Rust 工具链、依赖、编译目录、pip 缓存和固定下载；源码的修改时间每次重置为当前时间，所以本仓库的包总是重新编译，只有锁定的第三方依赖来自缓存。构建用 objdump 检查动态库及 glibc 符号版本上限 2.17。TLS 使用 rustls。Ubuntu 22.04、Debian 12、Rocky 9 各用普通用户完成登录、随机走子、从 `v1` 到 `v0.2.0` 的 426 跨格式更新、损坏回退和缺少驱动提示检查。Ubuntu 另跑一次真实 PyTorch 学习和外部编译器检查。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。
