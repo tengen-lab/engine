@@ -192,6 +192,178 @@ class HubSessions(unittest.TestCase):
             for field in ("first_wins", "fresh_positions", "policy_top1"):
                 self.assertNotIn(field, measured["history"][-1])
 
+    def test_lookahead_round_takes_sample_credit_from_the_resident_session(self):
+        import io
+
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = {"n_parallel_sp": 2, "n_evals_full": 4, "root_buf_cap": 320}
+        fixtures = {}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def train(from_session):
+                executor = hub.HubExecutor()
+                token = hub._active.set(executor)
+                wire = io.StringIO()
+                protocol = hub._protocol.set(wire)
+                credit, live, rounds = 0, None, []
+                try:
+                    for r in range(1, 5):
+                        directory = root / f"{from_session}" / str(r)
+                        if r > 1 and r not in fixtures:
+                            play = _selfplay_task(root, run, root / "False" / str(r - 1) / "actor.pt", f"sample{r}",
+                                                  model_round=r - 1, target_evals=1300, config_overrides=opts)
+                            res = hub._handle_selfplay(play, torch.device("cpu"))
+                            fixtures[r] = dict(shard_id=f"s{r}", path=play["output_shard_path"], model_round=r - 1,
+                                               producer_epoch=0, target_evals=1300,
+                                               **{k: res[k] for k in ("rows_count", "model_rounds", "evals_spent")})
+                        lookahead = from_session and r > 1
+                        task = _learn_task(
+                            directory,
+                            # A lookahead lease carries the run summary from before its parent round committed.
+                            {**run, "sample_credit": 999_999 if lookahead else credit},
+                            shards=[fixtures[r]] if r > 1 else [],
+                            verify_models=[dict(round=r - 1, path=str(root / "False" / str(r - 1) / "actor.pt"))] if r > 1 else [],
+                            from_round=r - 1, target_round=r, session_id=live, upload_resume=r == 4,
+                            config_overrides=opts, sample_credit_from_session=lookahead,
+                        )
+                        result = hub._handle_learn(task, torch.device("cpu"))
+                        earned = credit + result["rows_added"] * run["reuse"]
+                        credit = min(run["samples_per_round"], earned - result["samples_trained"])
+                        self.assertEqual(executor.sessions[run["id"]]["sample_credit_after"], credit)
+                        live = result["session_id"]
+                        rounds.append((result["rows_added"], result["samples_trained"]))
+                    events = [json.loads(line) for line in wire.getvalue().splitlines()]
+                    return torch.load(directory / "resume.pt", weights_only=False), rounds, events, executor, live
+                finally:
+                    hub._protocol.reset(protocol)
+                    hub._active.reset(token)
+
+            explicit, explicit_rounds, _, _, _ = train(False)
+            chained, chained_rounds, events, executor, live = train(True)
+            self.assertEqual(explicit_rounds, chained_rounds)
+            self.assertTrue(any(samples for _, samples in chained_rounds))
+            def same(a, b):
+                if torch.is_tensor(a):
+                    self.assertTrue(torch.equal(a, b))
+                elif isinstance(a, np.ndarray):
+                    np.testing.assert_array_equal(a, b)
+                elif isinstance(a, dict):
+                    self.assertEqual(a.keys(), b.keys())
+                    for k in a:
+                        same(a[k], b[k])
+                elif isinstance(a, (list, tuple)):
+                    self.assertEqual(len(a), len(b))
+                    for x, y in zip(a, b):
+                        same(x, y)
+                else:
+                    self.assertEqual(a, b)
+
+            for field in ("model", "optimizer", "buf", "n_trajs", "cum_evals", "train_rows"):
+                same(explicit[field], chained[field])
+            started = [e["data"] for e in events if e["event"] == "train_started"]
+            trained = [(rows, samples) for rows, samples in chained_rounds if samples]
+            self.assertEqual([(e["accepted_rows"], e["planned_samples"]) for e in started], trained)
+            for e in started:
+                self.assertTrue({"parallel", "plies", "search", "n_actions"} <= e.keys())
+
+            # The session must be exactly at the lease's start round, and a cold lease cannot borrow credit.
+            for from_round, session_id in ((3, live), (4, None)):
+                with self.subTest(from_round=from_round, session_id=session_id), self.assertRaises(ValueError):
+                    hub._round_sample_credit(
+                        {"run": run, "session_id": session_id, "sample_credit_from_session": True},
+                        executor.sessions.get(run["id"]) if session_id else None,
+                        from_round,
+                    )
+            self.assertEqual(
+                hub._round_sample_credit({"run": {**run, "sample_credit": 7}, "session_id": None}, None, 0), 7
+            )
+
+    def test_train_start_hook_accepts_old_and_new_callbacks(self):
+        from minimax_flow.pb_bvw import _notify_train_start, _sample_credit_after
+
+        seen = []
+        _notify_train_start(lambda: seen.append("legacy"), 10, 512)
+        _notify_train_start(lambda rows, planned: seen.append((rows, planned)), 10, 512)
+        _notify_train_start(lambda *counts: seen.append(counts), 3, 4)
+
+        def broken(rows, planned):
+            raise TypeError("raised inside the hook")
+
+        with self.assertRaisesRegex(TypeError, "inside the hook"):
+            _notify_train_start(broken, 1, 2)
+        self.assertEqual(seen, ["legacy", (10, 512), (3, 4)])
+        # Same formula as the Hub's commit: earned credit minus what was trained, capped at one round.
+        self.assertEqual(_sample_credit_after(65536, 0 + 8192 * 4, 32768), 0)
+        self.assertEqual(_sample_credit_after(65536, 30000 + 32768 * 4, 65536), 65536)
+        self.assertEqual(_sample_credit_after(65536, 1000 + 100 * 4, 1024), 376)
+
+    def test_verify_shards_task_audits_what_a_deferred_learner_ingested(self):
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = {"n_parallel_sp": 2, "n_evals_full": 4, "root_buf_cap": 320}
+        cpu = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = hub.HubExecutor()
+            token = hub._active.set(executor)
+            try:
+                first = hub._handle_learn(_learn_task(root / "1", run, config_overrides=opts, upload_resume=False), cpu)
+                actor = root / "1" / "actor.pt"
+                play = _selfplay_task(root, run, actor, "sample", model_round=1, target_evals=1300, config_overrides=opts)
+                res = hub._handle_selfplay(play, cpu)
+                shard = dict(shard_id="s1", path=play["output_shard_path"], model_round=1, producer_epoch=0,
+                             target_evals=1300, check_level="normal", config_overrides=opts,
+                             **{k: res[k] for k in ("rows_count", "model_rounds", "evals_spent")})
+                verify_models = [dict(round=1, path=str(actor), sha256="ab" * 32)]
+                metrics = {}
+                measured = hub._measurements.set(metrics)
+                try:
+                    learned = hub._handle_learn(
+                        _learn_task(root / "2", run, shards=[{**shard, "audit": "deferred"}], verify_models=verify_models,
+                                    from_round=1, target_round=2, session_id=first["session_id"],
+                                    upload_resume=False, config_overrides=opts),
+                        cpu,
+                    )
+                finally:
+                    hub._measurements.reset(measured)
+                (ingested,) = learned["shard_verdicts"]
+                self.assertEqual((ingested["outcome"], ingested["log_e"]), ("ingested", None), ingested)
+                self.assertEqual(set(metrics["verify"]), {"replay", "forward", "recompute", "research"})
+                self.assertGreater(metrics["verify"]["forward"], 0.0)
+                self.assertEqual((metrics["verify"]["recompute"], metrics["verify"]["research"]), (0.0, 0.0))
+                self.assertEqual(metrics["spotcheck_moves"], 0)
+
+                tampered = root / "tampered.npz"
+                with np.load(shard["path"], allow_pickle=False) as z:
+                    payload = dict(z)
+                payload["games"]["result"][0] = 5
+                np.savez(tampered, **payload)
+                task = {"kind": "verify_shards", "run": run, "device": "cpu", "config_overrides": opts,
+                        "verify_models": verify_models,
+                        "shards": [{**shard, "audit": "deferred"}, {**shard, "shard_id": "s2", "path": str(tampered)}]}
+                audit_metrics = {}
+                measured = hub._measurements.set(audit_metrics)
+                try:
+                    with mock.patch.object(hub, "verifier_self_test", wraps=hub.verifier_self_test) as self_test:
+                        audited = hub.execute(task)
+                finally:
+                    hub._measurements.reset(measured)
+                self.assertEqual(self_test.call_count, 2)
+                passed, rejected = audited["shard_verdicts"]
+                self.assertEqual((passed["shard_id"], passed["outcome"], passed["reason_code"]), ("s1", "ingested", None))
+                self.assertIsNotNone(passed["log_e"])
+                for key in ("evals_verified", "games_verified", "outcomes"):
+                    self.assertEqual(passed[key], ingested[key], key)
+                self.assertEqual((rejected["shard_id"], rejected["outcome"], rejected["reason_code"]),
+                                 ("s2", "rejected", "violation"))
+                self.assertGreaterEqual(audited["self_check_sec"], 0.0)
+                self.assertGreaterEqual(audited["wall_sec"], audited["self_check_sec"])
+                self.assertGreater(audit_metrics["verify"]["recompute"], 0.0)
+                self.assertEqual((audit_metrics["shards_accepted"], audit_metrics["shards_rejected"]), (1, 1))
+                json.dumps(audited, allow_nan=False)
+            finally:
+                hub._active.reset(token)
+
     def test_import_dense_and_packed_resume_have_identical_next_update(self):
         from minimax_flow.pb_bvw import train_gumbel_az
         from scripts.check_hub_import import same_training_state

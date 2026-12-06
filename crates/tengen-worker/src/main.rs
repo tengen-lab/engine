@@ -12,7 +12,10 @@ mod ladder;
 mod managed;
 mod native;
 mod native_check;
+#[cfg(test)]
+mod mock_hub;
 mod p2p;
+mod pipeline;
 mod release_version;
 mod resume_uploader;
 mod telemetry;

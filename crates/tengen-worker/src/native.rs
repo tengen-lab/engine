@@ -1,10 +1,18 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fmt, fs::File, io::Read, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 use tengen_infer::{Backend, DeviceInfo, Inference, Precision, UnsupportedNetwork};
 use tengen_protocol::{TaskLease, TaskPayload};
-use tengen_selfplay::{play, RegretPool, Task};
+use tengen_selfplay::{play, RegretPool, RootSample, Task};
 use tokio::sync::{watch, Mutex};
 
 use crate::driver::ProgressSample;
@@ -63,6 +71,107 @@ pub struct Native {
     index: usize,
     session: Arc<Mutex<Session>>,
     pool: Arc<rayon::ThreadPool>,
+    checker: SelfChecker,
+}
+
+/// Threads of the CPU self-check pool, separate from the two that feed the GPU.
+const SELF_CHECK_THREADS: usize = 4;
+
+type ReferenceLoader = dyn Fn(&Path, Precision) -> Result<Box<dyn Inference>> + Send + Sync;
+
+/// CPU reference networks of the weights checked last. Consecutive shards of one round reuse them.
+struct References {
+    key: (String, String, Precision),
+    high: Box<dyn Inference>,
+    low: Option<Box<dyn Inference>>,
+}
+
+/// Checks played shards against CPU reference networks. It shares nothing with the GPU session, so the next
+/// lease can play while the previous shard is checked.
+#[derive(Clone)]
+pub struct SelfChecker {
+    references: Arc<std::sync::Mutex<Option<References>>>,
+    pool: Arc<rayon::ThreadPool>,
+    load: Arc<ReferenceLoader>,
+}
+
+/// A shard played on the GPU whose self-check has not run yet.
+pub struct PlayedShard {
+    /// Owns the hard link to the weights the check reloads and cites as evidence.
+    _dir: tempfile::TempDir,
+    weights: PathBuf,
+    samples: Vec<RootSample>,
+    precision: Precision,
+    width: usize,
+    depth: usize,
+    logs: PathBuf,
+    evidence: Value,
+    arm: String,
+    digest: String,
+    result: Value,
+    started: Instant,
+}
+
+impl SelfChecker {
+    fn new(threads: usize, load: Arc<ReferenceLoader>) -> Result<Self> {
+        Ok(Self {
+            references: Default::default(),
+            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?),
+            load,
+        })
+    }
+
+    /// Run the self-check of a played shard; returns the task result with `self_check_sec` and `wall_sec`.
+    pub async fn check(&self, played: PlayedShard) -> Result<Value> {
+        let this = self.clone();
+        let metrics = crate::telemetry::TASK.try_with(Arc::clone).ok();
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let work = || this.check_blocking(played);
+            pool.install(move || match metrics {
+                Some(m) => crate::telemetry::TASK.sync_scope(m, work),
+                None => work(),
+            })
+        })
+        .await?
+    }
+
+    fn check_blocking(&self, played: PlayedShard) -> Result<Value> {
+        let key = (played.arm.clone(), played.digest.clone(), played.precision);
+        let mut cached = self.references.lock().unwrap();
+        if cached.as_ref().is_none_or(|r| r.key != key) {
+            // Free the previous networks before loading the next ones.
+            *cached = None;
+            let _load = crate::telemetry::timer("load_model");
+            let high = (self.load)(&played.weights, Precision::Float32)?;
+            let low = match played.precision {
+                Precision::Float32 => None,
+                precision => Some((self.load)(&played.weights, precision)?),
+            };
+            *cached = Some(References { key, high, low });
+        }
+        let references = cached.as_mut().unwrap();
+        let checking = Instant::now();
+        let clock = crate::telemetry::timer("self_check");
+        crate::native_check::check(
+            &played.samples,
+            &mut *references.high,
+            references.low.as_mut().map(|m| &mut **m as &mut dyn Inference),
+            played.precision,
+            played.width,
+            played.depth,
+            &played.logs,
+            &played.weights,
+            played.evidence,
+        )?;
+        drop(clock);
+        let self_check = checking.elapsed().as_secs_f64();
+        crate::telemetry::measurements(&json!({"self_check": self_check}));
+        let mut result = played.result;
+        result["self_check_sec"] = json!(self_check);
+        result["wall_sec"] = json!(played.started.elapsed().as_secs_f64());
+        Ok(result)
+    }
 }
 
 struct Recipe {
@@ -191,7 +300,12 @@ impl Native {
             index,
             session: Default::default(),
             pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build()?),
+            checker: SelfChecker::new(SELF_CHECK_THREADS, Arc::new(tengen_infer::reference))?,
         })
+    }
+
+    pub fn checker(&self) -> SelfChecker {
+        self.checker.clone()
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -202,7 +316,9 @@ impl Native {
         self.session.lock().await.model = None;
     }
 
-    pub async fn execute(
+    /// Play a self-play lease on the GPU and write its shard to `output`. The GPU session is released when this
+    /// returns; the shard still needs `SelfChecker::check` before it may be uploaded.
+    pub async fn play(
         &self,
         lease: &TaskLease,
         actor: &str,
@@ -210,7 +326,7 @@ impl Native {
         output: &Path,
         work_dir: &Path,
         progress: &watch::Sender<ProgressSample>,
-    ) -> Result<Value> {
+    ) -> Result<PlayedShard> {
         let actor = actor.to_owned();
         let lease = lease.clone();
         let logs = work_dir.join("logs");
@@ -228,20 +344,33 @@ impl Native {
         let owned_weights = dir.path().join("actor");
         tokio::fs::hard_link(weights, &owned_weights).await?;
         let raw = dir.path().join("shard.npz");
-        let computed = tokio::task::spawn_blocking(move || {
+        let played = tokio::task::spawn_blocking(move || {
             let work = || -> Result<_, anyhow::Error> {
-                let result = session.play(
+                let played = session.play(
                     backend,
                     index,
                     &lease,
                     &actor,
                     &owned_weights,
                     &raw,
-                    &logs,
                     &progress,
                     &cancel,
                 )?;
-                Ok((dir, result))
+                // The session lock is released with `session` when this closure returns.
+                Ok(PlayedShard {
+                    _dir: dir,
+                    weights: owned_weights,
+                    samples: played.samples,
+                    precision: played.precision,
+                    width: played.width,
+                    depth: played.depth,
+                    logs,
+                    evidence: played.evidence,
+                    arm: played.arm,
+                    digest: played.digest,
+                    result: played.result,
+                    started: played.started,
+                })
             };
             pool.install(move || match metrics {
                 Some(m) => crate::telemetry::TASK.sync_scope(m, work),
@@ -250,12 +379,26 @@ impl Native {
         })
         .await??;
         drop(active);
-        tokio::fs::rename(computed.0.path().join("shard.npz"), output).await?;
-        Ok(computed.1)
+        tokio::fs::rename(played._dir.path().join("shard.npz"), output).await?;
+        Ok(played)
     }
 }
 
+/// What the GPU session returns for a played shard.
+struct Played {
+    samples: Vec<RootSample>,
+    precision: Precision,
+    width: usize,
+    depth: usize,
+    evidence: Value,
+    arm: String,
+    digest: String,
+    result: Value,
+    started: Instant,
+}
+
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn play(
         &mut self,
         backend: Backend,
@@ -264,10 +407,9 @@ impl Session {
         actor: &str,
         weights: &Path,
         raw: &Path,
-        logs: &Path,
         progress: &watch::Sender<ProgressSample>,
         cancel: &watch::Receiver<()>,
-    ) -> Result<Value> {
+    ) -> Result<Played> {
         let TaskPayload::SelfPlayBatch {
             run,
             model_round,
@@ -367,35 +509,11 @@ impl Session {
         );
         crate::telemetry::add("publish", shard.publish_sec);
         ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
-        let load_reference = crate::telemetry::timer("load_model");
         let precision = model.precision();
-        let mut high = tengen_infer::reference(weights, Precision::Float32)?;
-        let mut low = if precision == Precision::Float32 {
-            None
-        } else {
-            Some(tengen_infer::reference(weights, precision)?)
-        };
-        drop(load_reference);
-        let checking = Instant::now();
-        let clock = crate::telemetry::timer("self_check");
-        crate::native_check::check(
-            &shard.samples,
-            &mut *high,
-            low.as_mut().map(|m| &mut **m as &mut dyn Inference),
-            precision,
-            recipe.width,
-            recipe.depth,
-            logs,
-            weights,
-            json!({"lease_id":lease.lease_id,"run_id":run.id,
-                    "round":model_round,"kind":"self_play_batch","game":run.game,"arm":run.arm,"model_artifact_sha256":digest}),
-        )?;
-        drop(clock);
-        let self_check = checking.elapsed().as_secs_f64();
-        ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
         let m = shard.meta;
         let evals = m["evals"].as_u64().unwrap();
         let games = m["n_trajs_added"].as_u64().unwrap();
+        // Committed with the shard, so a lease played while this one is still checked gets the next sequence.
         history.cost = Some(evals as f64 / games as f64);
         history.sequence = seq;
         let elapsed = started.elapsed().as_secs_f64();
@@ -405,15 +523,24 @@ impl Session {
             sps: evals as f64 / elapsed,
         });
         crate::telemetry::measurements(
-            &json!({"self_check":self_check,"evals":evals,"games":games,"rows":m["rows"],
+            &json!({"evals":evals,"games":games,"rows":m["rows"],
                     "avg_game_length":shard.average_length,"avg_batch_size":shard.average_batch}),
         );
         let sig = json!({"game_name":run.game,"arch":"u_dw_ray","d_model":recipe.width,"depth":recipe.depth,
                     "continual":true,"tau_play":0.25,"n_evals_full":recipe.full_evals,"model_round":model_round});
-        Ok(
-            json!({"model_rounds":[model_round],"evals_spent":evals,"games_count":games,"rows_count":m["rows"],
-                    "self_check_sec":self_check,"signature_json":sig.to_string(),"wall_sec":elapsed}),
-        )
+        Ok(Played {
+            samples: shard.samples,
+            precision,
+            width: recipe.width,
+            depth: recipe.depth,
+            evidence: json!({"lease_id":lease.lease_id,"run_id":run.id,
+                    "round":model_round,"kind":"self_play_batch","game":run.game,"arm":run.arm,"model_artifact_sha256":digest}),
+            arm: run.arm.clone(),
+            digest: digest.to_owned(),
+            result: json!({"model_rounds":[model_round],"evals_spent":evals,"games_count":games,"rows_count":m["rows"],
+                    "signature_json":sig.to_string()}),
+            started,
+        })
     }
 }
 
@@ -451,6 +578,84 @@ mod tests {
             (history.epoch, history.cost, history.sequence),
             (2, Some(500.0), 3)
         );
+    }
+
+    fn played(dir: &Path, digest: &str, precision: Precision) -> PlayedShard {
+        let tmp = tempfile::tempdir_in(dir).unwrap();
+        let weights = tmp.path().join("actor");
+        std::fs::write(&weights, b"weights").unwrap();
+        PlayedShard {
+            _dir: tmp,
+            weights,
+            samples: vec![],
+            precision,
+            width: 64,
+            depth: 2,
+            logs: dir.join("logs"),
+            evidence: json!({}),
+            arm: "XQ_b4c384".into(),
+            digest: digest.into(),
+            result: json!({"model_rounds": [7], "evals_spent": 4096, "games_count": 3, "rows_count": 90, "signature_json": "{}"}),
+            started: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn self_check_reuses_reference_networks_until_the_weights_change() {
+        let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&loads);
+        let checker = SelfChecker::new(
+            SELF_CHECK_THREADS,
+            Arc::new(move |_: &Path, precision: Precision| -> Result<Box<dyn Inference>> {
+                seen.lock().unwrap().push(precision);
+                Ok(Box::new(tengen_infer::Uniform))
+            }),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = crate::telemetry::new(None);
+        let first = crate::telemetry::TASK
+            .scope(metrics.clone(), checker.check(played(dir.path(), "d1", Precision::BFloat16)))
+            .await
+            .unwrap();
+        assert_eq!(first["evals_spent"], 4096);
+        assert!(first["self_check_sec"].as_f64().unwrap() >= 0.0);
+        assert!(first["wall_sec"].as_f64().unwrap() >= first["self_check_sec"].as_f64().unwrap());
+        let timings = crate::telemetry::snapshot(&metrics);
+        assert!(timings["self_check"].as_f64().is_some(), "{timings}");
+        assert_eq!(timings["self_check_outliers"], 0);
+        checker.check(played(dir.path(), "d1", Precision::BFloat16)).await.unwrap();
+        assert_eq!(*loads.lock().unwrap(), [Precision::Float32, Precision::BFloat16], "same weights: no reload");
+        checker.check(played(dir.path(), "d2", Precision::BFloat16)).await.unwrap();
+        checker.check(played(dir.path(), "d2", Precision::Float32)).await.unwrap();
+        assert_eq!(
+            *loads.lock().unwrap(),
+            [Precision::Float32, Precision::BFloat16, Precision::Float32, Precision::BFloat16, Precision::Float32],
+            "new weights or precision reload the references"
+        );
+        // The check runs on its own pool of SELF_CHECK_THREADS threads.
+        assert_eq!(checker.pool.current_num_threads(), SELF_CHECK_THREADS);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reference_load_is_retried_with_the_next_shard() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let checker = SelfChecker::new(
+            1,
+            Arc::new(move |_: &Path, _| -> Result<Box<dyn Inference>> {
+                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    anyhow::bail!("weights unreadable")
+                }
+                Ok(Box::new(tengen_infer::Uniform))
+            }),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = checker.check(played(dir.path(), "d1", Precision::Float32)).await.unwrap_err();
+        assert!(err.to_string().contains("weights unreadable"));
+        checker.check(played(dir.path(), "d1", Precision::Float32)).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -81,6 +81,11 @@ def _populate_state_caches(game, states, token_cache, mask_cache):
             mask_cache[s] = msks[i]
 
 
+# A deferred audit still needs the measured float32-vs-low-precision spread of each precision for check_root;
+# this many roots per precision measure it (one small batch), and a failing check re-measures every root.
+DEFERRED_DELTA_PROBE_ROOTS = 16
+
+
 class PrefetchCancelled(Exception):
     pass
 
@@ -787,7 +792,16 @@ def verify_games(
     rng,
     stage_batch=None,
     pre_unpacked=None,
+    audit=True,
+    collect_outputs=True,
 ):
+    """Replay, root-check and (with ``audit``) statistically audit one shard.
+
+    ``audit=False`` is the learner side of a deferred audit: the CPU replay, every root forward and ``check_root``
+    still run, so training rows, digests, row counts and outcomes are bitwise identical to ``audit=True``, but the
+    sampled leaf trees, fast-move spot checks and re-searches are left to the evaluator.
+    ``collect_outputs=False`` runs every check and count without building training rows (evaluator side).
+    """
     errors = {"max_ratio": 0.0, "reason": None}
     token = _numeric.set(errors)
     try:
@@ -803,6 +817,8 @@ def verify_games(
             errors,
             stage_batch,
             pre_unpacked,
+            audit,
+            collect_outputs,
         )
     finally:
         _numeric.reset(token)
@@ -820,6 +836,8 @@ def _verify_games(
     errors,
     stage_batch,
     pre_unpacked,
+    audit,
+    collect_outputs,
 ):
     root_seconds = tree_seconds = research_seconds = 0.0
     root_positions = leaf_positions = 0
@@ -867,6 +885,12 @@ def _verify_games(
     audited = research | set(
         rng.choice(remainder, audit_count - len(research), replace=False).tolist()
     )
+    # The samples are drawn either way so the random stream and the routing of audited steps (Python trees on
+    # xiangqi) stay identical; a deferred audit only drops the neural work on them.
+    tree_audit = audited if audit else frozenset()
+    if not audit:
+        research = fast_sample = frozenset()
+    delta_probe = defaultdict(lambda: DEFERRED_DELTA_PROBE_ROOTS)
     needs_fast = (cfg.enable_aux_heads and cfg.st_value_weight > 0) or (
         not cfg.train_fast_value_field
         and cfg.value_target_mode in ("td_lambda_full", "truncate_fast_boot")
@@ -874,7 +898,7 @@ def _verify_games(
     selected = (arrays["steps"]["mode"] != 0).copy()
     if needs_fast:
         selected[:] = True
-    measure_roots = audited | fast_sample
+    measure_roots = audited | fast_sample if audit else frozenset()
     unmeasured_roots = np.zeros(len(arrays["steps"]), dtype=bool)
     if pre_unpacked is None:
         unpacked = list(unpack_games(arrays, game, cfg, digests=precomputed_digests))
@@ -984,7 +1008,7 @@ def _verify_games(
     for steps, *_ in unpacked:
         for step in steps:
             key = (step[0], step[5])
-            if index in audited:
+            if index in tree_audit:
                 tree = SearchTree(game, cfg, step[1], step[6], cfg.n_evals_full)
                 outputs = {}
                 audit_trees[index] = (tree, outputs)
@@ -998,7 +1022,8 @@ def _verify_games(
                 if len(chunk) == 256:
                     flush()
                 if step[5] != "float32":
-                    if index in measure_roots:
+                    if index in measure_roots or (not audit and delta_probe[step[5]] > 0):
+                        delta_probe[step[5]] -= 1
                         delta_batches[key].append(step[1])
                         if len(delta_batches[key]) == 256:
                             flush_delta_roots(key)
@@ -1080,10 +1105,9 @@ def _verify_games(
         flush_fb()
 
     check_rng_state = copy.deepcopy(rng.bit_generator.state)
-    batches, outcomes, digests = [], Counter(), []
-    verified = roots = 0
-    lengths, ends, replay_games = [], [], []
-    rows_submitted = fast_steps = skips = 0
+    batches, replay_games = [], []
+    outcomes, digests, lengths, ends = Counter(), [], [], []
+    verified = roots = rows_submitted = fast_steps = skips = 0
     zero_tokens = np.zeros(game.n_cells, np.uint8)
     zero_mask = np.zeros(game.n_actions, bool)
     zero_policy = np.zeros(game.n_actions, np.float32)
@@ -1097,9 +1121,13 @@ def _verify_games(
                 f"{field}: difference={d:.8g}, measured={measured:.8g}, tolerance={tol:.8g}"
             )
 
-    def run_check_pass(*, collect_outputs):
+    def run_check_pass(*, emit_rows):
+        # Every pass recounts what it checks; only a pass with ``emit_rows`` builds training rows.
         nonlocal tree_seconds, research_seconds
         nonlocal verified, roots, rows_submitted, fast_steps, skips
+        nonlocal outcomes, digests, lengths, ends
+        verified = roots = rows_submitted = fast_steps = skips = 0
+        outcomes, digests, lengths, ends = Counter(), [], [], []
         errors["max_ratio"] = 0.0
         errors["reason"] = None
         pass_p_values = []
@@ -1242,7 +1270,7 @@ def _verify_games(
                     bool(cfg.intra_tree_policy),
                     c_visit_f,
                     c_scale_f,
-                    bool(collect_outputs),
+                    bool(emit_rows),
                 )
                 fast_slot_arr = np.full(len(arrays["steps"]), -1, dtype=np.int32)
                 fast_slot_arr[step_indices] = np.arange(n_fast, dtype=np.int32)
@@ -1253,7 +1281,7 @@ def _verify_games(
                 sum_f64_list = (
                     np.frombuffer(sum_f64_b, dtype="<f8").reshape(n_fast, 5).tolist()
                 )
-                if collect_outputs:
+                if emit_rows:
                     r_offs = np.frombuffer(r_offs_b, dtype="<u4")
                     r_acts = np.frombuffer(r_acts_b, dtype="<u2")
                     i_offs = np.frombuffer(i_offs_b, dtype="<u4")
@@ -1296,7 +1324,7 @@ def _verify_games(
         for steps, terminal, rule, source, result, digest in unpacked:
             pending = defaultdict(list)
             include = bool(new_steps[index])
-            emit_game = collect_outputs and include
+            emit_game = emit_rows and include
             game_full_steps = 0
             if emit_game:
                 sl = _new_sp_slot(steps[0][1], steps[0][3])
@@ -1348,7 +1376,7 @@ def _verify_games(
                 if fslot >= 0:
                     mask = get_mask(st) if (emit_game and needs_row) else None
                     nn_evals_t, max_vis_t, flags_t = sum_u32_list[fslot]
-                    if emit_game:
+                    if include:
                         verified += nn_evals_t + (1 if mode == 2 else 0)
                     if mode:
                         val_d, pi_d, lpi_d, work, kl = sum_f64_list[fslot]
@@ -1412,7 +1440,7 @@ def _verify_games(
                     )
                     tree = (
                         audit_trees[index][0]
-                        if index in audited
+                        if index in tree_audit
                         else SearchTree(
                             game,
                             cfg,
@@ -1421,7 +1449,7 @@ def _verify_games(
                             cfg.n_evals_full if mode else cfg.n_evals_fast,
                         )
                     )
-                    if emit_game:
+                    if include:
                         verified += tree.nn_evals_used + int(mode == 2)
                     if not mode:
                         tree.set_root_q(edges, root_q)
@@ -1466,7 +1494,7 @@ def _verify_games(
                         )
                         if emit_game:
                             work = _compute_root_ews_log_work(tree, subset, value)
-                        if index in audited:
+                        if index in tree_audit:
                             _, outputs = audit_trees[index]
                             outputs[0] = (lp, raw, draw, delta)
                             pending[r, precision].append(
@@ -1501,7 +1529,7 @@ def _verify_games(
                     if len(edges) != 0:
                         raise ValueError("fast move contains search tree")
                     mask = get_mask(st) if (emit_game and needs_row) else None
-                    if emit_game:
+                    if include:
                         verified += 1
                     if index in fast_sample:
                         errors["precision"] = torch_prec_by_name[precision]
@@ -1510,10 +1538,11 @@ def _verify_games(
                         if p is not None:
                             pass_p_values.append(p)
 
-                if emit_game:
+                if include:
                     roots += 1 + (1 if mode == 2 else 0)
                     if mode != 1:
                         fast_steps += 1
+                if emit_game:
                     ap_tok(get_tokens(st) if needs_row else None)
                     ap_msk(mask)
                     ap_full(bool(mode))
@@ -1529,7 +1558,7 @@ def _verify_games(
                     ap_iw(weight)
                 index += 1
 
-            started = perf_counter()
+            started = perf_counter() if pending else None
             for (r, precision), trees in pending.items():
                 errors["precision"] = torch_prec_by_name[precision]
                 for tree, outputs, inode, subset, ipi, value, keys, claimed_q in trees:
@@ -1567,24 +1596,24 @@ def _verify_games(
                         )
                         close(q, backed, delta, cfg, "audited root Q")
                 pass_trees += len(trees)
-            tree_seconds += perf_counter() - started
-            if not collect_outputs:
-                continue
+            if started is not None:
+                tree_seconds += perf_counter() - started
             rows_submitted += (
                 len(steps) if cfg.train_fast_value_field else game_full_steps
             )
             if not include:
                 skips += 1
                 continue
-            batch = finished_game_rows(game, cfg, sl, terminal)
-            batches.append(stage_batch(batch) if stage_batch is not None else batch)
             length = steps[-1][3] + 1
             lengths.append(length)
             ends.append(int(game.piece_count(terminal)))
             digests.append(digest)
             first_result = -result if length % 2 else result
-            if batch is not None:
-                replay_games.append((length, first_result))
+            if emit_rows:
+                batch = finished_game_rows(game, cfg, sl, terminal)
+                batches.append(stage_batch(batch) if stage_batch is not None else batch)
+                if batch is not None:
+                    replay_games.append((length, first_result))
             if source != "rgsc":
                 rule_name = (
                     ("freestyle", "standard", "renju")[rule]
@@ -1594,11 +1623,11 @@ def _verify_games(
                 outcomes[steps[-1][0], rule_name, first_result] += 1
         return pass_p_values, pass_trees
 
-    p_values, n_trees = run_check_pass(collect_outputs=True)
+    p_values, n_trees = run_check_pass(emit_rows=collect_outputs)
     if errors["reason"] is not None and bool(unmeasured_roots.any()):
         measure_remaining_deltas()
         rng.bit_generator.state = copy.deepcopy(check_rng_state)
-        p_values, n_trees = run_check_pass(collect_outputs=False)
+        p_values, n_trees = run_check_pass(emit_rows=False)
     distribution = [
         dict(
             model_round=r,
@@ -1619,7 +1648,7 @@ def _verify_games(
         dict(evals_verified=verified, games_verified=len(digests), log_e=log_e, outcomes=distribution),
         dict(
             verify_forward_sec=root_seconds, verify_tree_sec=tree_seconds, verify_research_sec=research_seconds,
-            spotcheck_moves=len(audited), trees_recomputed=n_trees,
+            spotcheck_moves=len(tree_audit), trees_recomputed=n_trees,
             verify_root_positions=root_positions, verify_leaf_positions=leaf_positions,
             root_evals=roots,
             leaf_evals=verified - roots,

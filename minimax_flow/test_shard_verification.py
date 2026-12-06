@@ -1,16 +1,26 @@
 import json
 import math
+from collections import Counter
 import sys
 import tempfile
+import shutil
 import unittest
 import zipfile
 from copy import deepcopy
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
 
-from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, ingest_shards_for_round, publish_actor_model
+from minimax_flow.distributed import (
+    ActorSpool,
+    SelfPlayActorWorker,
+    audit_shards_for_task,
+    ingest_shards_for_round,
+    publish_actor_model,
+)
+import minimax_flow.shard_verification as shard_verification
 from minimax_flow.games import GAMES
 from minimax_flow.go9 import Go9Game
 from minimax_flow.xiangqi import XiangqiGame
@@ -107,6 +117,271 @@ class ShardChecks(unittest.TestCase):
                     sum(o[k] for o in v["outcomes"] for k in ("first_wins", "second_wins", "draws")),
                     v["games_verified"],
                 )
+
+    def _bf16_shard(self, game, cfg, budget):
+        actor = self.worker(game, cfg, budget=budget)
+        # CPU autocast gives real low-precision roots, so check_root needs a measured delta.
+        actor.amp_dtype = torch.bfloat16
+        path = actor.run_one_shard()
+        _, arrays = read_shard(path, game, cfg, budget)
+        path.unlink()
+        return actor, arrays
+
+    def _verify_counting_forward(self, arrays, game, cfg, model, tau, **kwargs):
+        calls = []
+        real_forward = shard_verification.forward
+
+        def counting(*args, **kw):
+            calls.append((kw.get("leaf", False), kw.get("measure_delta", True), args[4], len(args[3])))
+            return real_forward(*args, **kw)
+
+        with mock.patch.object(shard_verification, "forward", counting):
+            out = verify_games(
+                arrays, game, cfg, lambda _: model, {}, check_level="normal", tau_play=tau,
+                rng=np.random.default_rng(7), **kwargs,
+            )
+        return (*out, calls)
+
+    def assert_same_batches(self, expected, actual):
+        self.assertEqual(len(expected), len(actual))
+        for a, b in zip(expected, actual, strict=True):
+            self.assertEqual(a is None, b is None)
+            if a is None:
+                continue
+            self.assertEqual(a.keys(), b.keys())
+            for field in a:
+                x, y = a[field], b[field]
+                if isinstance(x, np.ndarray):
+                    self.assertEqual(x.dtype, y.dtype, field)
+                    np.testing.assert_array_equal(x, y, err_msg=field)
+                else:
+                    self.assertEqual(x, y, field)
+
+    def test_deferred_audit_keeps_training_rows_bitwise_and_skips_neural_audit(self):
+        for game in (self.game, XiangqiGame(max_moves=20), Go9Game(max_moves=16)):
+            with self.subTest(game=game.name):
+                cfg = _mini_cfg(n_parallel_sp=1)
+                cfg.use_proof_bounds = game.name != "go9"
+                cfg.promote_voluntary_end_fast = True
+                actor, arrays = self._bf16_shard(game, cfg, 512)
+                low = {"float32": 0, "bfloat16": 1, "float16": 2}
+                self.assertIn(low["bfloat16"], arrays["steps"]["precision"])
+                tau = actor.resolve_tau_play()
+                b_full, d_full, v_full, s_full, c_full = self._verify_counting_forward(arrays, game, cfg, actor.model, tau)
+                b_def, d_def, v_def, s_def, c_def = self._verify_counting_forward(
+                    arrays, game, cfg, actor.model, tau, audit=False
+                )
+                self.assertIsNone(s_full["numeric_error"], s_full)
+                self.assertIsNone(s_def["numeric_error"], s_def)
+                self.assert_same_batches(b_full, b_def)
+                self.assertGreater(len(b_def), 0)
+                self.assertEqual(d_full, d_def)
+                for key in ("evals_verified", "games_verified", "outcomes"):
+                    self.assertEqual(v_full[key], v_def[key], key)
+                for key in ("rows_submitted", "duplicates", "sp_steps", "sp_fast_steps", "root_evals", "leaf_evals",
+                            "sp_lengths", "replay_games", "sp_end_pieces"):
+                    self.assertEqual(s_full[key], s_def[key], key)
+                # Only the evaluator's part is gone: no leaf trees, re-searches or spot checks.
+                self.assertGreater(s_full["spotcheck_moves"], 0)
+                self.assertGreater(sum(n for leaf, *_ , n in c_full if leaf), 0)
+                self.assertEqual(sum(n for leaf, *_, n in c_def if leaf), 0)
+                self.assertEqual((s_def["verify_tree_sec"], s_def["verify_research_sec"]), (0.0, 0.0))
+                self.assertEqual((s_def["spotcheck_moves"], s_def["trees_recomputed"], s_def["verify_leaf_positions"]), (0, 0, 0))
+                probed = Counter()
+                for leaf, measure, precision, n in c_def:
+                    if measure and not leaf:
+                        probed[precision] += n
+                self.assertTrue(probed, "a deferred audit must still measure the low-precision delta")
+                self.assertLessEqual(max(probed.values()), shard_verification.DEFERRED_DELTA_PROBE_ROOTS)
+                self.assertNotIn("float32", probed)
+                if game.name == "xiangqi":
+                    self.assertTrue(hasattr(game._core, "xiangqi_verify_trees_fast"))
+                print(f"[deferred] {game.name} rows={s_def['rows_submitted']} probed={dict(probed)} "
+                      f"forward_full={s_full['verify_forward_sec']:.3f}s forward_deferred={s_def['verify_forward_sec']:.3f}s "
+                      f"tree_full={s_full['verify_tree_sec']:.3f}s")
+
+    def test_deferred_audit_measures_delta_so_valid_low_precision_roots_pass(self):
+        cfg = _mini_cfg(n_parallel_sp=1)
+        actor, arrays = self._bf16_shard(self.game, cfg, 400)
+        tau = actor.resolve_tau_play()
+        real_forward = shard_verification.forward
+
+        def device_noise(game, cfg_, model, states, precision, **kw):
+            # CPU replays the actor's bfloat16 roots exactly; a GPU does not. Model that: low-precision root
+            # outputs drift by 0.2 in value, and the measured float32 spread (delta) covers it.
+            out = real_forward(game, cfg_, model, states, precision, **kw)
+            if precision == "float32":
+                return out
+            if kw.get("measure_delta", True):
+                return [(lp, raw, draw, 1.0) for lp, raw, draw, _ in out]
+            if kw.get("leaf", False):
+                return out
+            return [(lp, raw + 0.2, draw, delta) for lp, raw, draw, delta in out]
+
+        steps = arrays["steps"]
+        needs_fast = (cfg.enable_aux_heads and cfg.st_value_weight > 0) or (
+            not cfg.train_fast_value_field and cfg.value_target_mode in ("td_lambda_full", "truncate_fast_boot")
+        )
+        low_roots = int((((steps["mode"] != 0) | needs_fast) & (steps["precision"] != 0)).sum())
+        self.assertGreater(low_roots, shard_verification.DEFERRED_DELTA_PROBE_ROOTS)
+        with mock.patch.object(shard_verification, "forward", device_noise):
+            reference, *_, ref_stats = verify_games(
+                arrays, self.game, cfg, lambda _: actor.model, {}, check_level="normal", tau_play=tau,
+                rng=np.random.default_rng(7),
+            )
+            self.assertIsNone(ref_stats["numeric_error"], ref_stats)
+            measured = {}
+            for probe in (shard_verification.DEFERRED_DELTA_PROBE_ROOTS, 0):
+                with mock.patch.object(shard_verification, "DEFERRED_DELTA_PROBE_ROOTS", probe):
+                    b, _, _, stats, calls = self._verify_counting_forward(
+                        arrays, self.game, cfg, actor.model, tau, audit=False
+                    )
+                self.assertIsNone(stats["numeric_error"], (probe, stats))
+                self.assert_same_batches(reference, b)
+                measured[probe] = sum(n for leaf, m, precision, n in calls if m and not leaf and precision != "float32")
+        # One small probe batch is enough; without it the first pass meets a zero delta, rejects the drift and
+        # re-measures every low-precision root before accepting the shard.
+        self.assertEqual(measured[shard_verification.DEFERRED_DELTA_PROBE_ROOTS], shard_verification.DEFERRED_DELTA_PROBE_ROOTS)
+        self.assertEqual(measured[0], low_roots)
+
+    def test_evaluator_audit_counts_without_rows(self):
+        cfg = _mini_cfg(n_parallel_sp=1)
+        actor, arrays = self._bf16_shard(self.game, cfg, 400)
+        tau = actor.resolve_tau_play()
+        b_full, d_full, v_full, s_full, c_full = self._verify_counting_forward(arrays, self.game, cfg, actor.model, tau)
+        b_eval, d_eval, v_eval, s_eval, c_eval = self._verify_counting_forward(
+            arrays, self.game, cfg, actor.model, tau, collect_outputs=False
+        )
+        self.assertEqual(b_eval, [])
+        self.assertEqual(s_eval["replay_games"], [])
+        self.assertEqual(d_full, d_eval)
+        self.assertEqual(v_full, v_eval)
+        self.assertIsNotNone(v_eval["log_e"])
+        for key in ("rows_submitted", "duplicates", "numeric_error", "spotcheck_moves", "trees_recomputed",
+                    "verify_leaf_positions", "sp_lengths", "root_evals"):
+            self.assertEqual(s_full[key], s_eval[key], key)
+        self.assertEqual([c[:3] for c in c_full], [c[:3] for c in c_eval])
+
+    def test_deferred_ingest_and_sidecar_audit_share_shard_checks(self):
+        actor = self.worker(budget=300)
+        path = actor.run_one_shard()
+        with np.load(path, allow_pickle=False) as z:
+            payload = dict(z)
+        meta = json.loads(payload["meta_json"].tobytes())
+        lease = dict(
+            shard_id="s1", model_round=1, model_rounds=[1], producer_epoch=meta["epoch"], target_evals=300,
+            rows_count=meta["rows"], evals_spent=meta["evals"], check_level="normal", config_overrides={},
+        )
+        kept = Path(self.tmp.name) / "kept.npz"
+        shutil.copy(path, kept)
+        path.unlink()
+        models = {int(p.stem.split("_")[1]): p for p in self.spool.models_dir.glob("round_*.*") if p.suffix != ".json"}
+        self.assertIn(1, models)
+
+        verdicts = {}
+        for audit in (None, "deferred"):
+            name = "shard_r00001_hub_0000.npz"
+            shutil.copy(kept, self.spool.incoming_dir / name)
+            buf = RootReplayBuffer(1024, self.game.n_cells, self.game.n_actions, store_intra=self.cfg.intra_tree_policy)
+            result = ingest_shards_for_round(
+                self.spool.root, buf=buf, game_name=self.game.name, game=self.game, cfg=self.cfg, current_round=2,
+                target_evals=300, max_model_lag_rounds=4, traj_counter_start=0, verify_models=models,
+                shard_inputs={name: {**lease, **({"audit": audit} if audit else {})}},
+                verification_model=lambda _: actor.model,
+            )
+            (v,) = result["shard_verdicts"]
+            self.assertEqual(v["outcome"], "ingested", v)
+            verdicts[audit] = (v, result, buf.total_rows_added)
+        (inline, inline_out, inline_rows), (deferred, deferred_out, deferred_rows) = verdicts[None], verdicts["deferred"]
+        self.assertIsNotNone(inline["log_e"])
+        self.assertIsNone(deferred["log_e"])
+        self.assertEqual(inline_rows, deferred_rows)
+        self.assertEqual(inline_out["n_trajs_added"], deferred_out["n_trajs_added"])
+        self.assertEqual((deferred_out["verify_tree_sec"], deferred_out["trees_recomputed"]), (0.0, 0))
+        self.assertGreater(inline_out["trees_recomputed"], 0)
+        for key in ("evals_verified", "games_verified", "outcomes", "games_skipped"):
+            self.assertEqual(inline[key], deferred[key], key)
+
+        shard = {**lease, "path": str(kept)}
+        audited = audit_shards_for_task(
+            [shard], game=self.game, game_name=self.game.name, cfg_for_shard=lambda *_: self.cfg,
+            verify_models=models, load_model=lambda _: actor.model,
+        )
+        (v,) = audited["shard_verdicts"]
+        self.assertEqual((v["outcome"], v["reason_code"]), ("ingested", None), v)
+        self.assertIsNotNone(v["log_e"])
+        self.assertGreater(audited["verify_tree_sec"], 0.0)
+        for key in ("evals_verified", "games_verified", "outcomes"):
+            self.assertEqual(inline[key], v[key], key)
+        # Side-effect free: the input stays, nothing is spooled or quarantined.
+        self.assertTrue(kept.is_file())
+        self.assertEqual(list(self.spool.incoming_dir.glob("*")), [])
+        self.assertFalse(any(self.spool.root.glob("quarantine/**/*.npz")))
+
+        tampered = Path(self.tmp.name) / "tampered.npz"
+        games = payload["games"].copy()
+        games["result"][0] = 5
+        np.savez(tampered, **{**payload, "games": games})
+        garbage = Path(self.tmp.name) / "garbage.npz"
+        garbage.write_bytes(b"not a zip archive at all")
+        late = audit_shards_for_task(
+            [shard, {**shard, "shard_id": "s2", "path": str(tampered)}, {**shard, "shard_id": "s3", "path": str(garbage)}],
+            game=self.game, game_name=self.game.name, cfg_for_shard=lambda *_: self.cfg,
+            verify_models={}, load_model=lambda _: actor.model,
+        )["shard_verdicts"]
+        self.assertEqual([(x["shard_id"], x["outcome"], x["reason_code"]) for x in late],
+                         [("s1", "rejected", "stale"), ("s2", "rejected", "stale"), ("s3", "rejected", "corrupt")])
+        (bad,) = audit_shards_for_task(
+            [{**shard, "path": str(tampered)}], game=self.game, game_name=self.game.name,
+            cfg_for_shard=lambda *_: self.cfg, verify_models=models, load_model=lambda _: actor.model,
+        )["shard_verdicts"]
+        self.assertEqual((bad["outcome"], bad["reason_code"], bad["games_verified"]), ("rejected", "violation", 0))
+
+    def test_numeric_rejection_keeps_the_verification_work_it_measured(self):
+        actor = self.worker(budget=250)
+        path = actor.run_one_shard()
+        with np.load(path, allow_pickle=False) as z:
+            meta = json.loads(z["meta_json"].tobytes())
+        lease = dict(
+            shard_id="s1", model_round=1, model_rounds=[1], producer_epoch=meta["epoch"], target_evals=250,
+            rows_count=meta["rows"], evals_spent=meta["evals"], check_level="normal", config_overrides={},
+        )
+        models = {int(p.stem.split("_")[1]): p for p in self.spool.models_dir.glob("round_*.*") if p.suffix != ".json"}
+        # Weights that differ from the producer's: the replay holds, the network outputs do not.
+        other = _build_gumbel_model_and_eval(self.game, self.cfg, self.device)[0].eval()
+        other.load_state_dict(actor.model.state_dict())
+        with torch.no_grad():
+            for p in other.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+        kept = Path(self.tmp.name) / "numeric.npz"
+        shutil.copy(path, kept)
+        path.unlink()
+        cost_keys = ("verify_forward_sec", "verify_tree_sec", "verify_research_sec", "spotcheck_moves")
+
+        audited = audit_shards_for_task(
+            [{**lease, "path": str(kept)}], game=self.game, game_name=self.game.name,
+            cfg_for_shard=lambda *_: self.cfg, verify_models=models, load_model=lambda _: other,
+            rng=np.random.default_rng(5),
+        )
+        (v,) = audited["shard_verdicts"]
+        self.assertEqual((v["outcome"], v["reason_code"]), ("rejected", "numeric"), v)
+        for key in cost_keys:
+            self.assertGreater(audited[key], 0, (key, audited))
+        self.assertNotIn("verify_forward_sec", v, "timings are not part of the verdict sent to the Hub")
+
+        name = "shard_r00001_hub_0000.npz"
+        shutil.copy(kept, self.spool.incoming_dir / name)
+        buf = RootReplayBuffer(1024, self.game.n_cells, self.game.n_actions, store_intra=self.cfg.intra_tree_policy)
+        ingested = ingest_shards_for_round(
+            self.spool.root, buf=buf, game_name=self.game.name, game=self.game, cfg=self.cfg, current_round=2,
+            target_evals=250, max_model_lag_rounds=4, traj_counter_start=0, verify_models=models,
+            shard_inputs={name: lease}, verification_model=lambda _: other,
+        )
+        (v,) = ingested["shard_verdicts"]
+        self.assertEqual((v["outcome"], v["reason_code"]), ("rejected", "numeric"), v)
+        self.assertEqual((ingested["shards_consumed"], buf.total_rows_added), (0, 0))
+        for key in cost_keys:
+            self.assertGreater(ingested[key], 0, (key, ingested))
 
     def test_every_row_field(self):
         cfg, game = self.cfg, self.game

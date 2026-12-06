@@ -7,6 +7,7 @@ from collections import deque
 import contextlib
 import copy
 from dataclasses import dataclass, replace
+import inspect
 import json
 import math
 import os
@@ -6691,6 +6692,24 @@ def train_gumbel_az(game, cfg, **kwargs):
     raise RuntimeError("unexpected suspension outside a Hub learning session")
 
 
+def _notify_train_start(callback, accepted_rows: int, planned_samples: int) -> None:
+    """Call a live round's ``on_train_start`` hook with this round's intake, or without arguments for old hooks."""
+    try:
+        inspect.signature(callback).bind(accepted_rows, planned_samples)
+        takes_counts = True
+    except (TypeError, ValueError):
+        takes_counts = False
+    if takes_counts:
+        callback(int(accepted_rows), int(planned_samples))
+    else:
+        callback()
+
+
+def _sample_credit_after(samples_per_round: int, credit: int, samples_trained: int) -> int:
+    """Sample credit carried into the next round; the Hub applies the same formula when it commits the round."""
+    return int(min(int(samples_per_round), int(credit) - int(samples_trained)))
+
+
 def train_gumbel_rounds(
     game: Game,
     cfg: PBBVWConfig,
@@ -7637,10 +7656,10 @@ def train_gumbel_rounds(
         metrics_rng = None
         report_metrics = live_round is not None and live_round.get("report_training_metrics", False)
         fresh_rows = min(rows_added, buf.size) if report_metrics else 0
+        credit = live_round["sample_credit"] + rows_added * live_round["reuse"] if live_round is not None else 0
         if buf.size >= (1 if live_round is not None else 16):
             w_eff = buf.active_window_size()
             if live_round is not None:
-                credit = live_round["sample_credit"] + rows_added * live_round["reuse"]
                 eff_train_steps = min(live_round["samples_per_round"], credit) // gumbel_batch_size if r else 0
             elif float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0 and w_eff > 0:
                 eff_bs = min(int(gumbel_batch_size), int(w_eff))
@@ -7651,7 +7670,7 @@ def train_gumbel_rounds(
             if live_round is not None and eff_train_steps > 0:
                 on_train_start = live_round.get("on_train_start")
                 if on_train_start is not None:
-                    on_train_start()
+                    _notify_train_start(on_train_start, rows_added, eff_train_steps * gumbel_batch_size)
             if fresh_rows and eff_train_steps > 0:
                 sampling = perf_counter()
                 metrics_rng = np.random.default_rng([seed, r])
@@ -7806,6 +7825,13 @@ def train_gumbel_rounds(
                 "local_sp_evals": int(local_sp_evals),
                 "rows_added": rows_added,
                 "samples_trained": round_steps_applied * gumbel_batch_size,
+                **(
+                    {"sample_credit_after": _sample_credit_after(
+                        live_round["samples_per_round"], credit, round_steps_applied * gumbel_batch_size
+                    )}
+                    if live_round is not None
+                    else {}
+                ),
                 "train_seconds": train_seconds, "grad_norm": runner.last_grad_norm, "replay_window": buf.active_window_size(),
             })
         if cfg.arch in _LOOP_ARCHS:

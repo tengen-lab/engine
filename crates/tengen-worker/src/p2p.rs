@@ -1673,6 +1673,9 @@ async fn handle_fetch_http_conn(
         let fp = blob_path(&state.cache_dir, &sha_lc);
         let upstream_budget = upstream_fetch_budget(size_bytes);
         let deadline = tokio::time::Instant::now() + upstream_budget;
+        // The blob this request fetched, opened before it is published: `prune_cache` may evict `fp` as soon as
+        // it appears, and the open handle keeps the file readable for this response.
+        let mut fetched: Option<tokio::sync::oneshot::Receiver<tokio::fs::File>> = None;
 
         if !fp.is_file() {
             match state.inflight.try_begin_origin(&sha_lc) {
@@ -1713,6 +1716,8 @@ async fn handle_fetch_http_conn(
                 }
                 Ok(tx) => {
                     let rx = tx.subscribe();
+                    let (fetched_tx, fetched_rx) = tokio::sync::oneshot::channel();
+                    fetched = Some(fetched_rx);
                     let guard = OriginFetchGuard {
                         registry: Arc::clone(&state.inflight),
                         sha: sha_lc.clone(),
@@ -1721,7 +1726,6 @@ async fn handle_fetch_http_conn(
                     let st = state.clone();
                     let origin = origin_url.to_string();
                     let sha_task = sha_lc.clone();
-                    let fp_task = fp.clone();
                     // Detach the origin download from this client connection so a single
                     // disconnecting follower never aborts an in-flight download shared by others.
                     tokio::spawn(async move {
@@ -1731,8 +1735,8 @@ async fn handle_fetch_http_conn(
                             &origin,
                             &sha_task,
                             size_bytes,
-                            &fp_task,
                             deadline,
+                            fetched_tx,
                         )
                         .await;
                     });
@@ -1762,14 +1766,20 @@ async fn handle_fetch_http_conn(
             }
         }
 
-        let Ok(mut file) = tokio::fs::File::open(&fp).await else {
-            return write_http_status(
-                &mut writer,
-                "502 Bad Gateway",
-                "text/plain",
-                "cache read failed",
-            )
-            .await;
+        let mut file = match fetched.and_then(|mut rx| rx.try_recv().ok()) {
+            Some(file) => file,
+            None => match tokio::fs::File::open(&fp).await {
+                Ok(file) => file,
+                Err(_) => {
+                    return write_http_status(
+                        &mut writer,
+                        "502 Bad Gateway",
+                        "text/plain",
+                        "cache read failed",
+                    )
+                    .await;
+                }
+            },
         };
         let len = file.metadata().await?.len();
         if len != size_bytes {
@@ -1825,9 +1835,10 @@ async fn run_singleflight_origin_fetch(
     origin_url: &str,
     sha_lc: &str,
     size_bytes: u64,
-    fp: &Path,
     deadline: tokio::time::Instant,
+    fetched: tokio::sync::oneshot::Sender<tokio::fs::File>,
 ) {
+    let fp = &blob_path(&state.cache_dir, sha_lc);
     if fp.is_file() {
         guard.complete_ok();
         return;
@@ -1899,6 +1910,10 @@ async fn run_singleflight_origin_fetch(
         Ok(Ok((_, got_size))) => {
             if let Ok(mut eg) = state.egress.write() {
                 eg.record_success(got_size, started.elapsed());
+            }
+            // Hand the requester a handle before publishing; sent ahead of `complete_ok` so it is there on wake-up.
+            if let Ok(file) = tokio::fs::File::open(&tmp).await {
+                let _ = fetched.send(file);
             }
             if tokio::fs::rename(&tmp, fp).await.is_err() {
                 if !fp.is_file() {
@@ -2406,5 +2421,72 @@ mod tests {
         assert!(validate_proxy_origin_url("https://tengen.atoma.one:8443/api/v1/blobs/a", &allow).is_err());
         assert!(upstream_fetch_budget(256 << 20) > Duration::from_secs(1800));
         node.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cache_proxy_serves_its_fetch_while_the_cache_is_pruned() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let sha = hex::encode(Sha256::digest(&payload));
+        // An origin that sends half the object, then waits to be released.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let (body, gate) = (payload.clone(), release.clone());
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(hdr.as_bytes()).await.unwrap();
+            stream.write_all(&body[..body.len() / 2]).await.unwrap();
+            stream.flush().await.unwrap();
+            gate.notified().await;
+            stream.write_all(&body[body.len() / 2..]).await.unwrap();
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy = spawn_cache_proxy_on_listener(proxy_listener, cache.path().to_path_buf(), 1 << 30, vec!["http://127.0.0.1".into()]).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("blob.zst");
+        let (mirror, origin) = (format!("http://127.0.0.1:{proxy_port}"), format!("http://127.0.0.1:{origin_port}/blob"));
+        let fetch = tokio::spawn({
+            let (sha, out, size) = (sha.clone(), out.clone(), payload.len() as u64);
+            async move { fetch_from_blob_mirror(&mirror, &origin, &sha, size, &out).await }
+        });
+
+        // A worker sharing the cache prunes everything while the proxy is half way through its download.
+        let partial = blob_path(cache.path(), &sha).with_file_name(format!(".{sha}.proxy.partial"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::metadata(&partial).map_or(true, |m| m.len() == 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the proxy stages the download");
+        crate::cache::prune_cache(cache.path(), 0).unwrap();
+        assert!(partial.is_file(), "a download in progress is not pruned");
+
+        // And keeps pruning as the download is published: the response is still served whole.
+        let stop = Arc::new(AtomicBool::new(false));
+        let pruner = tokio::task::spawn_blocking({
+            let (dir, stop) = (cache.path().to_path_buf(), stop.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = crate::cache::prune_cache(&dir, 0);
+                }
+            }
+        });
+        release.notify_one();
+        let fetched = tokio::time::timeout(Duration::from_secs(10), fetch).await.unwrap().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        pruner.await.unwrap();
+        assert_eq!(fetched, Some((sha.clone(), payload.len() as u64)));
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+        proxy.abort();
+        origin_task.abort();
     }
 }

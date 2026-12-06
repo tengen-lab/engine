@@ -1,6 +1,7 @@
 use crate::driver::{AnyDriver, ProgressSample, NetworkDriver};
 use crate::engines::EnginePaths;
-use crate::worker::{report_fail, run_leased_task, spawn_shutdown_signals, TaskEnd};
+use crate::pipeline::{post_fail, HubCtx, Stop};
+use crate::worker::{run_leased_task, spawn_shutdown_signals, RunOptions, TaskEnd};
 use crate::{auth, cache, config, connection, telemetry};
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Client;
@@ -61,7 +62,9 @@ pub async fn command(
         node_id: reg.node_id.clone(),
         resume_uploader: Default::default(),
     });
+    // The signal task lives until the failure report below is done, so Ctrl+C still bounds that report.
     let (shutdown_rx, force_abort_rx, signal) = spawn_shutdown_signals();
+    let stop = Stop::new(shutdown_rx.clone(), force_abort_rx.clone());
     telemetry::lease(Some(&lease.lease_id));
     let stats = telemetry::new(None);
     let result = telemetry::TASK
@@ -77,15 +80,16 @@ pub async fn command(
                 force_abort_rx.clone(),
                 None,
                 Some((&source, meta.as_deref())),
+                RunOptions::default(),
             ),
         )
         .await;
-    signal.abort();
     let _ = tokio::fs::remove_dir_all(cfg.work_dir.join("leases").join(&lease.lease_id)).await;
     let result = match result {
         Ok(TaskEnd::Completed(_)) => Ok(()),
         Ok(TaskEnd::Cancelled(s) | TaskEnd::UnsupportedNetwork(s)) => Err(anyhow!(s)),
         Ok(TaskEnd::Failed(e)) | Err(e) => Err(e),
+        Ok(TaskEnd::Trained(_) | TaskEnd::Played(_)) => Err(anyhow!("An import lease has no staged delivery")),
     };
     let timings = telemetry::snapshot(&stats);
     let round = match lease.payload {
@@ -97,24 +101,37 @@ pub async fn command(
         "result":if result.is_ok(){"completed"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)}),
     );
     if let Err(e) = result {
-        if !*force_abort_rx.borrow() {
-            report_fail(
-                &client,
-                &cfg,
-                &reg.node_id,
-                &lease.lease_id,
-                &e.to_string(),
-                Some(timings),
-            )
-            .await?;
-        }
+        let aborted = *force_abort_rx.borrow();
+        let e = if aborted {
+            e
+        } else {
+            let hub = HubCtx::new(&client, &cfg, &reg.node_id);
+            report_import_failure(&hub, &lease.lease_id, e, timings, &stop).await
+        };
+        signal.abort();
         return Err(e);
     }
+    signal.abort();
     println!(
         "Imported round {}. The run is paused.",
         round.unwrap_or_default()
     );
     Ok(())
+}
+
+/// Report a failed import to the Hub and return the import's error. The report gives way to Ctrl+C (`Stop::bound`):
+/// after a second one, or a Hub error that stops the client, the report's error is added to the import's.
+async fn report_import_failure(
+    hub: &HubCtx,
+    lease_id: &str,
+    error: anyhow::Error,
+    timings: serde_json::Value,
+    stop: &Stop,
+) -> anyhow::Error {
+    match post_fail(hub, lease_id, &error.to_string(), Some(timings), Some(stop)).await {
+        Ok(()) => error,
+        Err(report) => error.context(format!("{report:#}")),
+    }
 }
 
 pub async fn execute(
@@ -168,4 +185,35 @@ pub async fn execute(
         samples_per_round: serde_json::from_value(result["samples_per_round"].clone())?,
         config_overrides: result["config_overrides"].clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_hub::{MockHub, Reply};
+
+    #[tokio::test]
+    async fn a_failed_import_report_gives_way_to_a_second_ctrl_c() {
+        let server = MockHub::start(|_| Reply::status(503)).await;
+        let hub = HubCtx {
+            client: Client::builder().no_proxy().build().unwrap(),
+            hub_url: server.url.clone(),
+            api_token: "tok".into(),
+            node_id: "node_1".into(),
+        };
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (abort_tx, force_abort) = watch::channel(false);
+        let stop = Stop::new(shutdown, force_abort);
+        shutdown_tx.send_replace(true);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            abort_tx.send_replace(true);
+        });
+        let begun = std::time::Instant::now();
+        let err = report_import_failure(&hub, "imp", anyhow!("executor crashed"), json!({}), &stop).await;
+        assert!(begun.elapsed() < Duration::from_secs(5), "the 503 retries stop at the second Ctrl+C");
+        let text = format!("{err:#}");
+        assert!(text.contains("second Ctrl+C") && text.contains("executor crashed"), "{text}");
+        assert!(!server.calls("/imp/fail").is_empty());
+    }
 }
