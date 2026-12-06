@@ -90,12 +90,12 @@ class PrefetchCancelled(Exception):
     pass
 
 
-def _needs_all_step_encodings(cfg) -> bool:
-    needs_fast = (cfg.enable_aux_heads and cfg.st_value_weight > 0) or (
-        not cfg.train_fast_value_field
-        and cfg.value_target_mode in ("td_lambda_full", "truncate_fast_boot")
+def _needs_fast_predictions(cfg) -> bool:
+    return (
+        (cfg.enable_aux_heads and cfg.st_value_weight > 0)
+        or cfg.value_target_mode in ("td_lambda_full", "truncate_fast_boot")
+        or (cfg.value_target_mode == "vmix" and cfg.train_fast_value_field)
     )
-    return bool(cfg.train_fast_value_field or needs_fast)
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ def prepare_shard(path, game, cfg, target_evals, *, complete=False, cancel_event
         raise PrefetchCancelled()
     token_cache: dict[Any, np.ndarray] = {}
     mask_cache: dict[Any, np.ndarray] = {}
-    needs_all = _needs_all_step_encodings(cfg)
+    needs_all = cfg.train_fast_value_field or _needs_fast_predictions(cfg)
     _populate_state_caches(
         game,
         (step[1] for steps, *_ in unpacked for step in steps if needs_all or step[4] != 0),
@@ -891,10 +891,7 @@ def _verify_games(
     if not audit:
         research = fast_sample = frozenset()
     delta_probe = defaultdict(lambda: DEFERRED_DELTA_PROBE_ROOTS)
-    needs_fast = (cfg.enable_aux_heads and cfg.st_value_weight > 0) or (
-        not cfg.train_fast_value_field
-        and cfg.value_target_mode in ("td_lambda_full", "truncate_fast_boot")
-    )
+    needs_fast = _needs_fast_predictions(cfg)
     selected = (arrays["steps"]["mode"] != 0).copy()
     if needs_fast:
         selected[:] = True

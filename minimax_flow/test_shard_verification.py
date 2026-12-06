@@ -26,6 +26,7 @@ from minimax_flow.go9 import Go9Game
 from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.pb_bvw import (
     _build_gumbel_model_and_eval,
+    _compute_consistent_traj_wdl,
     _new_sp_slot,
     collect_gumbel_selfplay_batch,
     gumbel_search_batch,
@@ -219,10 +220,7 @@ class ShardChecks(unittest.TestCase):
             return [(lp, raw + 0.2, draw, delta) for lp, raw, draw, delta in out]
 
         steps = arrays["steps"]
-        needs_fast = (cfg.enable_aux_heads and cfg.st_value_weight > 0) or (
-            not cfg.train_fast_value_field and cfg.value_target_mode in ("td_lambda_full", "truncate_fast_boot")
-        )
-        low_roots = int((((steps["mode"] != 0) | needs_fast) & (steps["precision"] != 0)).sum())
+        low_roots = int(((steps["mode"] != 0) & (steps["precision"] != 0)).sum())
         self.assertGreater(low_roots, shard_verification.DEFERRED_DELTA_PROBE_ROOTS)
         with mock.patch.object(shard_verification, "forward", device_noise):
             reference, *_, ref_stats = verify_games(
@@ -423,6 +421,52 @@ class ShardChecks(unittest.TestCase):
         for original, batch in zip(emitted, batches, strict=True):
             for field, expected in original["batch"].items():
                 np.testing.assert_array_equal(batch[field], expected, err_msg=field)
+
+    def test_selfplay_and_shard_wdl_targets(self):
+        cfg, game = self.cfg, self.game
+        cfg.value_bins = 3
+        cfg.value_td_lambda = 0.375
+        model = _build_gumbel_model_and_eval(game, cfg, self.device)[0].eval()
+        with torch.no_grad():
+            model.v_head.bias.copy_(torch.tensor([-1.0, 2.0, 1.0]))
+        for mode in ("mix50", "vmix", "truncate_fast_boot", "td_lambda_full"):
+            for keep_fast in (False, True):
+                with self.subTest(mode=mode, keep_fast=keep_fast):
+                    cfg.value_target_mode = mode
+                    cfg.train_fast_value_field = keep_fast
+                    emitted, records = [], []
+                    collect_gumbel_selfplay_batch(
+                        game, cfg, model, self.device, None, [_new_sp_slot(game.initial_state(), 0)],
+                        target_evals=None, tau_play=cfg.tau_play_start, tau_m=1.0,
+                        rng=np.random.default_rng(44), model_round=1,
+                        out_records=records, emit_trajectory=emitted.append,
+                    )
+                    batches, _, _, stats = verify_games(
+                        encode({}, records), game, cfg, lambda _: model, {}, check_level="normal",
+                        tau_play=cfg.tau_play_start, rng=np.random.default_rng(55),
+                    )
+                    self.assertIsNone(stats["numeric_error"])
+                    (local,), (replayed,) = emitted, batches
+                    sl, term = local["slot"], float(local["terminal"])
+                    full = np.asarray(sl["is_full"])
+                    self.assertTrue(full.any() and not full.all())
+                    draw_term = float(term == 0.0)
+                    if mode == "mix50":
+                        # Reference the original float64 row formulas independently of the helper.
+                        signed = np.where(np.arange(len(full), 0, -1) % 2 == 0, term, -term)
+                        vmix = np.asarray(sl["vmix"], dtype=np.float64)
+                        cap = np.minimum(sl["draw_raw"], np.maximum(0.0, 1.0 - np.abs(vmix)))
+                        vs = np.where(full, 0.5 * signed + 0.5 * vmix, signed)
+                        ds = np.where(full, 0.5 * draw_term + 0.5 * cap, draw_term)
+                    else:
+                        vs, ds = _compute_consistent_traj_wdl(
+                            term, draw_term, full, sl["vmix"], sl["vraw"], sl["draw_raw"],
+                            mode=mode, td_lambda=cfg.value_td_lambda,
+                        )
+                    for key, target in (("vs", vs), ("draw_probs", ds)):
+                        expected = np.float32(target if keep_fast else target[full])
+                        for batch in (local["batch"], replayed):
+                            np.testing.assert_array_equal(batch[key].view(np.uint32), expected.view(np.uint32))
 
     def test_inconsistent_records_never_enter_buffer(self):
         actor = self.worker()
