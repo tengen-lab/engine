@@ -40,11 +40,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: cache
-        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
           key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
@@ -58,7 +58,7 @@ jobs:
           fi
           python3 release/acceptance.py --fixtures "$RUNNER_TEMP/fixtures" --build-only
       - if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
-        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -70,13 +70,13 @@ jobs:
             mkdir -p "$RUNNER_TEMP/manifests/$(basename "$v")"
             cp "$v/manifest.json" "$v/latest.json" "$RUNNER_TEMP/manifests/$(basename "$v")/"
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: acceptance-fixtures
           path: ${{ runner.temp }}/fixtures.tar
           retention-days: 3
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-manifests
           path: ${{ runner.temp }}/manifests/
@@ -93,14 +93,14 @@ jobs:
       matrix:
         system: [ubuntu, debian, rocky, ubuntu-pytorch]
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
             release
             hub_client_version
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: acceptance-fixtures
           path: ${{ runner.temp }}
@@ -116,7 +116,7 @@ jobs:
     outputs:
       next: ${{ steps.next.outputs.next }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -140,10 +140,10 @@ jobs:
       matrix:
         version: ${{ fromJSON(needs.versions.outputs.next) }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
           key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
@@ -155,7 +155,7 @@ jobs:
         run: |
           bash release/build.sh "$VERSION" "$RUNNER_TEMP/distribution"
           tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/official.tar" distribution
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: official-${{ matrix.version }}
           path: ${{ runner.temp }}/official.tar
@@ -174,7 +174,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: v
@@ -187,7 +187,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 release/wait_checks.py --sha "$BASE" --workflow test.yml --timeout 900
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: official-${{ steps.v.outputs.version }}
           path: ${{ runner.temp }}/prebuilt
@@ -199,7 +199,7 @@ jobs:
         run: |
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/prebuilt/official.tar"
           python3 release/check_prebuilt.py "$RUNNER_TEMP/distribution" --tag "v$VERSION" --commit "$(git rev-parse HEAD)"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: candidate-manifests
           path: ${{ runner.temp }}/candidate
@@ -217,7 +217,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: bash release/test.sh

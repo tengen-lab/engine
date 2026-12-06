@@ -38,7 +38,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: tool
@@ -54,7 +54,7 @@ jobs:
           read -r version _release _semver _tag < <(python3 tool/release/version.py --tag "$tag")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ steps.tag.outputs.tag }}
@@ -67,13 +67,17 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          VERIFY_PYTHON=python3
           if grep -qvE '^\s*(#|$)' src/release/mldsa65-public-key 2>/dev/null; then
-            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
-              python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
+            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -I -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+              VERIFY_VENV="$RUNNER_TEMP/verify-venv"
+              python3 -m venv "$VERIFY_VENV"
+              "$VERIFY_VENV/bin/python" -m pip install --quiet 'cryptography>=47'
+              VERIFY_PYTHON="$VERIFY_VENV/bin/python"
             fi
           fi
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
-          python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
+          "$VERIFY_PYTHON" -I tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
           cat files.txt
 
   sync:
@@ -89,7 +93,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: tool
@@ -106,7 +110,7 @@ jobs:
           read -r version _release _semver _tag < <(python3 tool/release/version.py --tag "$INPUT_TAG")
           echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ steps.tag.outputs.tag }}
@@ -119,13 +123,17 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          VERIFY_PYTHON=python3
           if grep -qvE '^\s*(#|$)' src/release/mldsa65-public-key 2>/dev/null; then
-            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
-              python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
+            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -I -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+              VERIFY_VENV="$RUNNER_TEMP/verify-venv"
+              python3 -m venv "$VERIFY_VENV"
+              "$VERIFY_VENV/bin/python" -m pip install --quiet 'cryptography>=47'
+              VERIFY_PYTHON="$VERIFY_VENV/bin/python"
             fi
           fi
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
-          python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
+          "$VERIFY_PYTHON" -I tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
           cat files.txt
       - name: Upload to R2 and optionally promote latest
         env:
