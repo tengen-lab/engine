@@ -50,20 +50,23 @@ CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链�
 
 - **Workspace tests**（`test.yml`）：每次推送到 main 都运行，见 [testing.md](testing.md)。
 - **Release candidate**（`candidate.yml`）：每次推送到 main 都用内存临时密钥构建两个测试版本并签名，再在四个并行任务里做下面的容器验收；同时按 `release/next_versions.py` 推测的下一个版本号（上一个正整数加一，或语义化版本的补丁、次版本、主版本加一）预先构建正式附件。改动发布相关文件的 PR 运行同样的验收，只预构建第一个推测版本，并按打标签时的步骤核对、采用这份预构建，同时用 PR 基准提交演练对检查结果的查询。每晚定时任务按改动前的完整流程从零执行：全新容器测试、无缓存构建、两次测试构建与正式构建核对同一引擎指纹、四项容器验收。
-- **Build and verify release**（`release.yml`）：推送形如 `v0.17.0`（或兼容过渡期正整数 `v16`）的标签时触发。标签必须打在已推送到 main 的提交上：它等待该提交由推送触发的前两个工作流通过（失败、取消或不存在都会中止）；如果该版本号已预先构建，用 `release/check_prebuilt.py` 核对校验和、引擎提交和版本号后直接采用，否则用构建缓存现场构建。随后核对正式引擎包与验收测试过的引擎包 SHA-256 相同，并在 Ubuntu 22.04、Debian 12、Rocky 9 上运行正式客户端的版本自检，最后附到草稿。
+- **Build, sign and publish release**（`release.yml`）：推送形如 `v0.17.0`（或兼容过渡期正整数 `v16`）的标签时触发一条龙发布。标签必须打在已推送到 main 的提交上：
+  1. `build`（无密钥）：等待该提交由推送触发的 `test.yml` 与 `candidate.yml` 通过（失败、取消或不存在都会中止）；优先通过 `release/check_prebuilt.py` 复用预构建正式附件，否则用构建缓存现场构建；随后核对正式引擎包与验收测试过的引擎包 SHA-256 相同，并并发在 Ubuntu 22.04、Debian 12、Rocky 9 上运行正式客户端自检。
+  2. `publish`（GitHub 环境 `release-signing`，仅允许 `v*` 标签，持有 `RELEASE_SIGNING_KEY` 与仅限 `tengen-releases` 单桶的 R2 凭据）：通过管道把 Ed25519 私钥喂给 `release/sign.py` 生成 `latest.json`（同时接受原始 PEM 与 Base64 编码 PEM），重算 `SHA256SUMS`，用 `release/verify_published.py` 对照标签源码端到端验签并逐字节核对清单和 `install.sh`，然后**并发**执行两路发布——一路发布公开的 GitHub Release，一路通过 `release/sync_site.py` 并发上传到不可变版本路径 `v<版本>/`、并发从 `https://tengen.atoma.one` 回读校验 SHA-256、切换站点 `latest` 并等待生效。
+- **Sync release site**（`site.yml`）：手动兜底与回滚入口（`workflow_dispatch`，使用仅含 R2 凭据、不含私钥的 `release-site` 环境，指定已公开标签和是否切换 `latest`），用于补同步 R2 或紧急把 `latest` 切回旧版本；PR 改动发布同步脚本时只下载最新已公开版本演练 `release/verify_published.py`，不上传。
 
 `release/build.sh` 在 manylinux2014 构建 GNU 客户端和 abi3 引擎包。设置 `TENGEN_BUILD_CACHE` 时保留 Rust 工具链、依赖、编译目录、pip 缓存和固定下载；源码的修改时间每次重置为当前时间，所以本仓库的包总是重新编译，只有锁定的第三方依赖来自缓存。构建用 objdump 检查动态库及 glibc 符号版本上限 2.17。TLS 使用 rustls。Ubuntu 22.04、Debian 12、Rocky 9 各用普通用户完成登录、随机走子、从 `v1` 到 `v0.2.0` 的 426 跨格式更新、损坏回退和缺少驱动提示检查。Ubuntu 另跑一次真实 PyTorch 学习和外部编译器检查。验收日志记录从安装到首次领任务和完成首盘的时间、外网接收字节及本地发布镜像字节。验收签名使用内存中生成的临时密钥。
 
-通过后，工作流创建草稿并附上 install.sh、tengen-x86_64-unknown-linux-gnu、engine-<版本>.tar.zst、锁定的 CPython .tar.gz、manifest.json 和 SHA256SUMS。维护者先下载草稿并核对本地检出的标签提交。下例中的已审目录必须保存全部六个文件。签发需要 gh、Python 3.11 或更高版本及支持 Ed25519 的 OpenSSL。
+如遇 GitHub Actions 凭据不可用等应急场景，仍可从草稿下载六个未签名附件，在本机用 `release/publish.sh` 离线签名并公开：
 
 ```sh
 gh release download "v$VERSION" --repo "$(cat release/repository)" --dir "$REVIEWED"
 (cd "$REVIEWED" && sha256sum -c SHA256SUMS)
-# 将密钥管理器输出的 Base64 PEM 直接通过 stdin 传入。
+# 将密钥管理器输出的原始 PEM 或 Base64 PEM 直接通过 stdin 传入。
 read_release_key | bash release/publish.sh "$VERSION" "$REVIEWED"
 ```
 
-其中 read_release_key 代表维护者读取发布密钥的命令。脚本重新下载并逐文件比对草稿，核对清单提交、文件大小、指纹和公钥。随后上传签好的 latest.json、更新 SHA256SUMS、移除草稿清单，再公开含六个附件的版本。中断后可用同一批已审文件重跑，脚本核对已上传的签名和附件后补齐缺失的校验和。维护者将同一套已签附件同步到天元发布站的版本路径和 latest 路径，站点根路径的 install.sh 提供引导脚本。私钥的内容只经过本机管道和内存。独立签名可以使用 `python3 release/sign.py manifest.json`，从标准输入读取相同格式的密钥。
+独立签名可以使用 `python3 release/sign.py manifest.json`，从标准输入读取相同格式的密钥。
 
 在有 Docker 的 Linux 机器上也可以复跑完整验收。输出目录使用绝对路径。
 

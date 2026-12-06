@@ -1,12 +1,13 @@
-name: Build and verify release
+name: Build, sign and publish release
 
-# A tag reuses what already passed for its commit: the workspace tests (test.yml) and the
-# release candidate (candidate.yml), which ran the test-key builds and container acceptance
-# and, on main, built the official files for the likely next versions. If this tag's
-# version was prebuilt, the job verifies and promotes it; otherwise it builds with a warm
-# cache. Either way it checks that the official engine is byte-identical to the tested one
-# and that the official client runs on Ubuntu 22.04, Debian 12 and Rocky 9 before
-# attaching the unsigned files to a draft.
+# A pushed v* tag runs the full release pipeline end to end in two jobs:
+# 1. `build` (no secrets): requires passing workspace tests (test.yml) and release candidate
+#    (candidate.yml) for the tagged commit, promotes prebuilt official files (or builds with a
+#    warm cache), and checks the official client concurrently on Ubuntu 22.04, Debian 12 and
+#    Rocky 9.
+# 2. `publish` (`release-signing` environment, v* tags only): signs manifest.json into
+#    latest.json, verifies the signed bundle with release/verify_published.py, then publishes
+#    the GitHub Release and syncs/promotes R2 (https://tengen.atoma.one) in parallel.
 
 on:
   push:
@@ -26,6 +27,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -33,6 +36,7 @@ jobs:
       - id: tag
         name: Check release tag
         run: |
+          [[ $GITHUB_REF_NAME != v1 ]] || { echo "v1 is reserved as an unpublished draft" >&2; exit 1; }
           read -r version _release _semver _tag < <(python3 release/version.py --tag "$GITHUB_REF_NAME")
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: checks
@@ -82,29 +86,100 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  draft:
+  publish:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
+    environment: release-signing
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SITE: https://tengen.atoma.one
+      BUCKET: tengen-releases
+      VERSION: ${{ needs.build.outputs.version }}
+      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            release
+            hub_client_version
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: unsigned-distribution
           path: distribution
-      - name: Attach verified unsigned files to the draft
-        working-directory: distribution
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Sign and verify distribution
         run: |
           set -euo pipefail
-          sha256sum -c SHA256SUMS
-          files=(install.sh tengen-x86_64-unknown-linux-gnu "engine-${GITHUB_REF_NAME#v}.tar.zst" "$(jq -er .cpython.filename manifest.json)" manifest.json SHA256SUMS)
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]
-            [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "latest.json")') == false ]]
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
-          else
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes "Unsigned artifacts awaiting local verification and signing." "${files[@]}"
-          fi
+          [[ -n $RELEASE_SIGNING_KEY ]] || { echo "RELEASE_SIGNING_KEY secret is missing in release-signing environment" >&2; exit 1; }
+          [[ -n $AWS_ACCESS_KEY_ID ]] || { echo "R2_ACCESS_KEY_ID secret is missing in release-signing environment" >&2; exit 1; }
+          [[ -n $AWS_SECRET_ACCESS_KEY ]] || { echo "R2_SECRET_ACCESS_KEY secret is missing in release-signing environment" >&2; exit 1; }
+          [[ -n $R2_ENDPOINT ]] || { echo "R2_ENDPOINT secret is missing in release-signing environment" >&2; exit 1; }
+          (cd distribution && sha256sum -c SHA256SUMS)
+          printf '%s' "$RELEASE_SIGNING_KEY" | python3 -I release/sign.py distribution/manifest.json > distribution/latest.json
+          rm distribution/manifest.json
+          python3 -I - distribution <<'PY'
+          import base64
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          d = Path(sys.argv[1])
+          latest = json.loads((d / "latest.json").read_bytes())
+          manifest = json.loads(base64.b64decode(latest["manifest"], validate=True))
+          names = [
+              "install.sh",
+              manifest["client"]["filename"],
+              manifest["engine"]["filename"],
+              manifest["cpython"]["filename"],
+              "latest.json",
+          ]
+          lines = []
+          for name in names:
+              with (d / name).open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              lines.append(f"{digest}  {name}\n")
+          (d / "SHA256SUMS").write_text("".join(lines))
+          PY
+          python3 release/verify_published.py distribution --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . > files.txt
+          cat files.txt
+      - name: Publish GitHub Release and sync R2 site in parallel
+        run: |
+          set -euo pipefail
+          publish_github() {
+            mapfile -t files < <(sed 's|^|distribution/|' files.txt)
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+              if [[ $is_draft == true ]]; then
+                gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+                if [[ $(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "manifest.json")') == true ]]; then
+                  gh release delete-asset "$GITHUB_REF_NAME" manifest.json --repo "$GITHUB_REPOSITORY" --yes
+                fi
+                gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest --notes "Signed Tengen release $GITHUB_REF_NAME."
+              else
+                echo "Release $GITHUB_REF_NAME is already published; verifying existing assets"
+                mkdir -p existing
+                gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir existing --pattern '*'
+                python3 release/verify_published.py existing --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . >/dev/null
+              fi
+            else
+              gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$GITHUB_REF_NAME" --notes "Signed Tengen release $GITHUB_REF_NAME." "${files[@]}"
+            fi
+          }
+
+          publish_github &
+          pid_gh=$!
+          python3 release/sync_site.py --dir distribution --files files.txt --version "$VERSION" --promote &
+          pid_r2=$!
+
+          rc=0
+          wait "$pid_gh" || rc=1
+          wait "$pid_r2" || rc=1
+          exit "$rc"

@@ -1,15 +1,21 @@
 """Unit tests for SemVer and legacy numeric release versioning and assembly."""
 
+import base64
 import contextlib
 import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 from release.assemble import assemble
+from release.sign import decode_secret_pem, sign
+from release.sync_site import sync_release
+from release.verify_published import verify_directory
 from release.version import SEMVER_RELEASE_BASE, main as version_cli, parse_version
 
 
@@ -107,6 +113,171 @@ class ReleaseVersionTest(unittest.TestCase):
                 self.assertIn(f"release={expected_release}\n", install_sh)
                 self.assertNotIn("@VERSION@", install_sh)
                 self.assertNotIn("@RELEASE@", install_sh)
+
+    def test_sign_and_verify_published_roundtrip(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        repo_release = repo_root / "release"
+        cpython = json.loads((repo_release / "locks/downloads.json").read_bytes())["cpython"]
+        commit = "b" * 40
+        raw_ver = "0.21.0"
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            priv_pem = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+            pub_der = subprocess.check_output(
+                ["openssl", "pkey", "-pubout", "-outform", "DER"], input=priv_pem
+            )
+            pub_raw = pub_der[-32:]
+            pub_b64 = base64.b64encode(pub_raw).decode()
+
+            self.assertEqual(decode_secret_pem(priv_pem), priv_pem.strip() + b"\n")
+            self.assertEqual(
+                decode_secret_pem(base64.b64encode(priv_pem)), priv_pem
+            )
+
+            # Prepare an isolated source copy whose downloads.json pins our stub cpython archive.
+            src = work / "src"
+            shutil.copytree(repo_release, src / "release")
+            (src / "hub_client_version").write_text((repo_root / "hub_client_version").read_text())
+            (src / "release" / "public-key").write_text(pub_b64 + "\n")
+
+            real_bytes = b"cpython-stub-archive"
+            stub_sha = hashlib.sha256(real_bytes).hexdigest()
+            (src / "release" / "locks" / "downloads.json").write_text(
+                json.dumps(
+                    {
+                        "cpython": {
+                            "filename": cpython["filename"],
+                            "size": len(real_bytes),
+                            "sha256": stub_sha,
+                        }
+                    }
+                )
+            )
+
+            dist = work / "dist"
+            dist.mkdir()
+            (dist / "tengen-x86_64-unknown-linux-gnu").write_bytes(b"client-bin")
+            (dist / f"engine-{raw_ver}.tar.zst").write_bytes(b"engine-tar")
+            (dist / cpython["filename"]).write_bytes(real_bytes)
+
+            subprocess.run(
+                ["python3", str(src / "release" / "assemble.py"), str(dist), raw_ver, commit],
+                check=True,
+                cwd=src,
+            )
+
+            # Sign via sign.py using raw PEM and Base64 PEM; both must produce identical latest.json.
+            signed_raw = sign(dist / "manifest.json", decode_secret_pem(priv_pem), pub_b64.encode())
+            signed_b64 = sign(
+                dist / "manifest.json",
+                decode_secret_pem(base64.b64encode(priv_pem)),
+                pub_b64.encode(),
+            )
+            self.assertEqual(signed_raw, signed_b64)
+
+            (dist / "latest.json").write_text(json.dumps(signed_raw, separators=(",", ":")))
+            (dist / "manifest.json").unlink()
+            pub_files = [
+                "install.sh",
+                "tengen-x86_64-unknown-linux-gnu",
+                f"engine-{raw_ver}.tar.zst",
+                cpython["filename"],
+                "latest.json",
+            ]
+            (dist / "SHA256SUMS").write_text(
+                "".join(
+                    f"{hashlib.sha256((dist / name).read_bytes()).hexdigest()}  {name}\n"
+                    for name in pub_files
+                )
+            )
+
+            verified = verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+            self.assertEqual(verified, [*pub_files, "SHA256SUMS"])
+
+            # Tampering with install.sh must fail verification.
+            (dist / "install.sh").write_text((dist / "install.sh").read_text() + "# tampered\n")
+            with self.assertRaises(SystemExit):
+                verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+
+    def test_sync_site_uploads_verifies_and_protects_immutability(self):
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            (dist / "install.sh").write_bytes(b"#!/bin/sh\necho ok\n")
+            (dist / "latest.json").write_bytes(b'{"manifest":"a","signature":"b"}')
+            (dist / "SHA256SUMS").write_bytes(b"sums\n")
+
+            bucket_objects: dict[str, bytes] = {
+                "v0.21.0/install.sh": (dist / "install.sh").read_bytes(),
+            }
+            uploaded_keys: list[str] = []
+
+            def fake_head(url: str, *, timeout: float = 30.0) -> int:
+                key = url.split("/releases/download/", 1)[1]
+                return 200 if key in bucket_objects else 404
+
+            def fake_sha(url: str, *, retries: int = 3, timeout: float = 120.0) -> str:
+                if "/releases/latest/download/" in url:
+                    ver = bucket_objects["latest"].decode().strip()
+                    name = url.split("/releases/latest/download/", 1)[1]
+                    key = f"v{ver}/{name}"
+                else:
+                    key = url.split("/releases/download/", 1)[1]
+                return hashlib.sha256(bucket_objects[key]).hexdigest()
+
+            def fake_run(cmd, *, input=None, check=True, env=None):
+                dst = cmd[4]
+                key = dst.split("s3://tengen-releases/", 1)[1]
+                if cmd[3] == "-":
+                    bucket_objects[key] = input
+                else:
+                    bucket_objects[key] = Path(cmd[3]).read_bytes()
+                uploaded_keys.append(key)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch("release.sync_site.http_head_status", side_effect=fake_head),
+                mock.patch("release.sync_site.http_sha256", side_effect=fake_sha),
+                mock.patch("release.sync_site.subprocess.run", side_effect=fake_run),
+            ):
+                sync_release(
+                    directory=dist,
+                    files=["install.sh", "latest.json", "SHA256SUMS"],
+                    version="0.21.0",
+                    site="https://tengen.atoma.one",
+                    bucket="tengen-releases",
+                    endpoint="https://example.r2.cloudflarestorage.com",
+                    promote=True,
+                    env={},
+                    poll_interval=0.01,
+                    max_wait=1.0,
+                )
+
+            # install.sh was already present with identical bytes -> must not be re-uploaded.
+            self.assertNotIn("v0.21.0/install.sh", uploaded_keys)
+            self.assertIn("v0.21.0/latest.json", uploaded_keys)
+            self.assertIn("v0.21.0/SHA256SUMS", uploaded_keys)
+            self.assertIn("latest", uploaded_keys)
+            self.assertEqual(bucket_objects["latest"], b"0.21.0\n")
+
+            # Existing file with mismatched content must raise instead of overwriting.
+            bucket_objects["v0.21.0/install.sh"] = b"tampered"
+            with (
+                mock.patch("release.sync_site.http_head_status", side_effect=fake_head),
+                mock.patch("release.sync_site.http_sha256", side_effect=fake_sha),
+                mock.patch("release.sync_site.subprocess.run", side_effect=fake_run),
+                self.assertRaises(RuntimeError),
+            ):
+                sync_release(
+                    directory=dist,
+                    files=["install.sh"],
+                    version="0.21.0",
+                    site="https://tengen.atoma.one",
+                    bucket="tengen-releases",
+                    endpoint="https://example.r2.cloudflarestorage.com",
+                    promote=False,
+                    env={},
+                )
 
 
 if __name__ == "__main__":
