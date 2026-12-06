@@ -12,12 +12,16 @@ from scripts.run_hub_task import resolve_run_setup
 
 
 class LadderInferenceTest(unittest.TestCase):
-    def test_pascal_keeps_original_search(self):
+    def test_pascal_enables_graphs_and_maxwell_keeps_original_search(self):
         agent = SimpleNamespace(model=object(), select_actions_batch=lambda states, *, max_batch: states)
         with patch.object(torch.cuda, "get_device_capability", return_value=(6, 1)):
-            inference = LadderInference("xiangqi", torch.device("cuda"))
-        self.assertFalse(inference.enabled)
-        self.assertEqual(inference.select_actions(agent, [3], max_batch=16), [3])
+            pascal_inf = LadderInference("xiangqi", torch.device("cuda"))
+        self.assertTrue(pascal_inf.enabled)
+
+        with patch.object(torch.cuda, "get_device_capability", return_value=(5, 2)):
+            maxwell_inf = LadderInference("xiangqi", torch.device("cuda"))
+        self.assertFalse(maxwell_inf.enabled)
+        self.assertEqual(maxwell_inf.select_actions(agent, [3], max_batch=16), [3])
 
     def test_capture_oom_retries_with_original_model_and_disables_graphs(self):
         model = torch.nn.Linear(2, 1)
@@ -55,6 +59,7 @@ class LadderInferenceTest(unittest.TestCase):
             self.assertTrue(model.training)
             self.assertFalse(inference.enabled)
             self.assertIsNone(inference._model)
+            self.assertIsNone(inference._graph_pool)
             torch.testing.assert_close(inference.select_actions(agent, inputs, max_batch=16), result)
             capture.assert_called_once()
             empty_cache.assert_called_once()
@@ -84,8 +89,8 @@ class LadderInferenceTest(unittest.TestCase):
     @torch.no_grad()
     def test_full_size_graph_replays_current_weights_after_switching(self):
         device = torch.device("cuda:0")
-        if torch.cuda.get_device_capability(device) < (7, 0):
-            self.skipTest("CUDA graph ladder requires SM 7.0 or later")
+        if torch.cuda.get_device_capability(device) < (6, 0):
+            self.skipTest("CUDA graph ladder requires SM 6.0 or later")
         run = dict(game="xiangqi", arm="XQ_b6c512", seed=17, samples_per_round=2048)
         setup = resolve_run_setup(run, {}, device)
         models = [_build_gumbel_model_and_eval(setup.game, setup.cfg, device)[0].eval() for _ in range(2)]
@@ -101,7 +106,8 @@ class LadderInferenceTest(unittest.TestCase):
             for model in (*models, models[0]):
                 with self.subTest(rows=rows, model=models.index(model)):
                     inference._source = model
-                    with torch.amp.autocast("cuda", enabled=dtype is not None, dtype=dtype):
+                    amp_ctx = torch.amp.autocast("cuda", dtype=dtype) if dtype is not None else nullcontext()
+                    with amp_ctx:
                         actual = inference(tokens.repeat(rows, 1), legal.repeat(rows, 1), tau=1.0)
                         expected = model(tokens.repeat(bucket, 1), legal.repeat(bucket, 1), tau=1.0)
                     self.assertTrue(inference.enabled)
@@ -110,4 +116,5 @@ class LadderInferenceTest(unittest.TestCase):
                     if previous is not None:
                         self.assertFalse(torch.equal(actual["v"], previous))
                     previous = actual["v"]
+        self.assertIsNotNone(inference._graph_pool)
         self.assertEqual(len(inference._graphs), 5)

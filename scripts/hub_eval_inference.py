@@ -19,9 +19,10 @@ class LadderInference:
         self.device = device
         self.enabled = (
             enabled and game_name == "xiangqi" and device.type == "cuda"
-            and torch.cuda.get_device_capability(device) >= (7, 0)
+            and torch.cuda.get_device_capability(device) >= (6, 0)
         )
         self._graphs = {}
+        self._graph_pool = None
         self._model = None
         self._loaded = None
         self._source = None
@@ -99,6 +100,8 @@ class LadderInference:
         # Autocast conversions must run on replay after every weight switch.
         dtype = torch.get_autocast_dtype("cuda")
         amp = torch.is_autocast_enabled("cuda")
+        if self._graph_pool is None:
+            self._graph_pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
         with torch.amp.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
             with torch.cuda.stream(self._stream):
@@ -106,7 +109,9 @@ class LadderInference:
                     self._model(static_tokens, static_legal, **kwargs)
             current.wait_stream(self._stream)
             # Restore the caller's stream even if capture_end raises.
-            with torch.cuda.stream(self._stream), torch.cuda.graph(graph, stream=self._stream):
+            with torch.cuda.stream(self._stream), torch.cuda.graph(
+                graph, pool=self._graph_pool, stream=self._stream, capture_error_mode="thread_local"
+            ):
                 out = self._model(static_tokens, static_legal, **kwargs)
         return graph, static_tokens, static_legal, out["log_pi"], out["v"]
 
@@ -137,6 +142,6 @@ class LadderInference:
                 logging.getLogger(__name__).warning("Internal ladder CUDA graphs disabled: %r", exc)
             self.enabled = False
             self._graphs.clear()
-            self._model = self._loaded = self._stream = None
+            self._model = self._loaded = self._stream = self._graph_pool = None
             torch.cuda.empty_cache()
         return self._source(tokens, legal, **kwargs)
