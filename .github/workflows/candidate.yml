@@ -96,6 +96,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          sparse-checkout: |
+            release
+            hub_client_version
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: acceptance-fixtures
@@ -115,6 +119,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          sparse-checkout: |
+            release
+          sparse-checkout-cone-mode: false
       - id: next
         env:
           # A pull request prebuilds only the first guess, enough to exercise the release dry run.
