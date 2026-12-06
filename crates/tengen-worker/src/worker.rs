@@ -292,6 +292,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     .await?;
     cfg.save(opts.config_path)?;
     if let Some(p2p) = &p2p_node {
+        p2p.configure_account_scope(&cfg.hub_url, &reg.owner_user_id);
         p2p.update_hub_peers(&reg.peers);
     }
     let mut next_peer_refresh = Instant::now() + Duration::from_secs(900);

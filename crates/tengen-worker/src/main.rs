@@ -496,6 +496,7 @@ async fn main() -> Result<()> {
                     advertise_addrs: parse_csv(&p2p_advertise),
                     static_peers: parse_csv(&p2p_peers),
                     udp_discovery_port: p2p::DEFAULT_UDP_DISCOVERY_PORT,
+                    fetch_allow_hosts: Vec::new(),
                 },
                 once,
                 once_if_available,

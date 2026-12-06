@@ -91,9 +91,22 @@ async fn try_serve_from_cache(
     let temp = tempfile::tempdir_in(dest_path.parent().context("missing task input directory")?)?;
     let input = temp.path().join("wire");
     if tokio::fs::hard_link(blob, &input).await.is_err() {
-        tokio::fs::copy(blob, &input).await?;
+        match tokio::fs::copy(blob, &input).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
     }
-    let (got_sha, size) = sha256_file(&input).await?;
+    let (got_sha, size) = match sha256_file(&input).await {
+        Ok(v) => v,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     if got_sha.eq_ignore_ascii_case(digest) {
         if size != size_limit {
             return Err(crate::artifacts::Corrupt("cached size differs from lease".into()).into());
@@ -252,7 +265,21 @@ async fn ensure_downloaded_inner(
     let tmp_path = dest_path.with_added_extension("download.partial");
     let url = resolve_hub_or_signed_url(hub_url, raw_url);
     if !private {
-        if let Some(mirror) = crate::p2p::blob_mirror() {
+        let configured_mirror = crate::p2p::blob_mirror();
+        // 1) Check already-cached LAN P2P peers first (fast HEAD; skip UDP wait when a dedicated mirror is set).
+        if let Some(peer_node) = p2p {
+            if let Some((got_sha, size)) = peer_node
+                .try_fetch_blob(digest, size_limit, &tmp_path, configured_mirror.is_none())
+                .await
+            {
+                crate::telemetry::bytes("download_bytes", 0);
+                cache_wire(&tmp_path, &blob).await?;
+                tokio::fs::rename(&tmp_path, dest_path).await?;
+                return Ok((got_sha, size));
+            }
+        }
+        // 2) Explicit LAN pull-through mirror (--blob-mirror / TENGEN_BLOB_MIRROR).
+        if let Some(mirror) = configured_mirror {
             if let Some((got_sha, size)) = crate::p2p::fetch_from_blob_mirror(
                 &mirror,
                 &url,
@@ -268,9 +295,10 @@ async fn ensure_downloaded_inner(
                 return Ok((got_sha, size));
             }
         }
+        // 3) P2P consensus leader-fetch (EWMA + Rendezvous singleflight across same-account LAN peers).
         if let Some(peer_node) = p2p {
             if let Some((got_sha, size)) = peer_node
-                .try_fetch_blob(digest, size_limit, &tmp_path)
+                .try_leader_fetch_blob(&url, digest, size_limit, &tmp_path)
                 .await
             {
                 crate::telemetry::bytes("download_bytes", 0);
@@ -281,18 +309,88 @@ async fn ensure_downloaded_inner(
         }
     }
 
+    // 4) Direct R2 download fallback (coalesced with any incoming P2P `/fetch` for the same sha).
+    let mut origin_guard = None;
+    if !private {
+        if let Some(peer_node) = p2p {
+            let wait_budget = Duration::from_secs(
+                (size_limit / MIN_BYTES_PER_SEC).saturating_add(60).max(60),
+            );
+            for _ in 0..3 {
+                match peer_node.begin_origin_fetch(digest) {
+                    crate::p2p::OriginFetchRegistration::Owner(guard) => {
+                        if let Some(hit) =
+                            try_serve_from_cache(&blob, digest, size_limit, dest_path).await?
+                        {
+                            guard.complete_ok();
+                            return Ok(hit);
+                        }
+                        origin_guard = Some(guard);
+                        break;
+                    }
+                    crate::p2p::OriginFetchRegistration::Joined(rx) => {
+                        let _ = crate::p2p::wait_for_origin_fetch(rx, wait_budget).await;
+                        if let Some(hit) =
+                            try_serve_from_cache(&blob, digest, size_limit, dest_path).await?
+                        {
+                            return Ok(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let origin_guard = std::sync::Mutex::new(origin_guard);
+    let attempt_num = std::sync::atomic::AtomicUsize::new(0);
+    let served_from_peer_retry = std::sync::atomic::AtomicBool::new(false);
+    let started = std::time::Instant::now();
     let result = {
         let _network_clock = crate::telemetry::timer("download");
-        connection::retry(|| download_once(client, &url, &tmp_path, size_limit)).await
+        connection::retry(|| async {
+            let attempt = attempt_num.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if attempt > 0 && !private {
+                // On retry, a LAN follower may have failed over to a healthier peer and cached
+                // the blob; check LAN peers before hammering a broken local R2 route again.
+                if let Some(peer_node) = p2p {
+                    if let Some((got_sha, size)) = peer_node
+                        .try_fetch_blob(digest, size_limit, &tmp_path, false)
+                        .await
+                    {
+                        served_from_peer_retry.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok((got_sha, size));
+                    }
+                }
+            }
+            let res = download_once(client, &url, &tmp_path, size_limit).await;
+            if res.is_err() && !private {
+                if let Some(peer_node) = p2p {
+                    peer_node.record_origin_failure();
+                }
+                // Release singleflight ownership on first origin failure so waiting LAN followers
+                // can immediately fail over to a healthy peer instead of waiting on our backoff.
+                if let Some(guard) = origin_guard.lock().ok().and_then(|mut g| g.take()) {
+                    guard.complete_failed(false);
+                }
+            }
+            res
+        })
+        .await
     };
     let (got_sha, size) = match result {
         Ok(v) => v,
         Err(e) => {
+            if let Some(guard) = origin_guard.lock().ok().and_then(|mut g| g.take()) {
+                guard.complete_failed(false);
+            }
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(e.context(format!("download {}", without_query(&url))));
         }
     };
     if !got_sha.eq_ignore_ascii_case(digest) {
+        if let Some(guard) = origin_guard.lock().ok().and_then(|mut g| g.take()) {
+            guard.complete_failed(false);
+        }
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(ChecksumMismatch {
             expected: digest.to_owned(),
@@ -300,8 +398,17 @@ async fn ensure_downloaded_inner(
         }
         .into());
     }
-    crate::telemetry::bytes("download_bytes", size);
+    let from_peer_retry = served_from_peer_retry.load(std::sync::atomic::Ordering::Relaxed);
+    if !from_peer_retry && !private {
+        if let Some(peer_node) = p2p {
+            peer_node.record_origin_success(size, started.elapsed());
+        }
+    }
+    crate::telemetry::bytes("download_bytes", if from_peer_retry { 0 } else { size });
     cache_wire(&tmp_path, &blob).await?;
+    if let Some(guard) = origin_guard.lock().ok().and_then(|mut g| g.take()) {
+        guard.complete_ok();
+    }
     tokio::fs::rename(&tmp_path, dest_path).await?;
     Ok((got_sha, size))
 }
@@ -701,6 +808,7 @@ mod tests {
                 advertise_addrs: vec![],
                 static_peers: vec![],
                 udp_discovery_port: 0,
+                fetch_allow_hosts: vec![],
             },
         )
         .await
@@ -713,6 +821,7 @@ mod tests {
                 advertise_addrs: vec![],
                 static_peers: vec![format!("127.0.0.1:{}", peer.http_port())],
                 udp_discovery_port: 0,
+                fetch_allow_hosts: vec![],
             },
         )
         .await
@@ -740,6 +849,137 @@ mod tests {
 
         local_p2p.shutdown();
         peer.shutdown();
+    }
+
+    #[tokio::test]
+    async fn three_cold_lan_peers_elect_one_leader_and_hit_origin_once() {
+        let payload = vec![0x7Cu8; 96 * 1024];
+        let digest = hex::encode(Sha256::digest(&payload));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload_srv = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_srv);
+                let body = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let origin = format!("http://127.0.0.1:{port}");
+        let allow = vec![origin.clone()];
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+
+        let mut nodes = Vec::new();
+        for d in &dirs {
+            let n = crate::p2p::P2pNode::start(
+                d.path().join("cache"),
+                crate::p2p::P2pOptions {
+                    enabled: true,
+                    listen_port: 0,
+                    advertise_addrs: vec![],
+                    static_peers: vec![],
+                    udp_discovery_port: 0,
+                    fetch_allow_hosts: allow.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            n.configure_account_scope("https://tengen.atoma.one", "acct_consensus");
+            nodes.push(n);
+        }
+
+        // Wire full mesh via Hub account_peers (exact production path).
+        let mesh: Vec<tengen_protocol::AccountPeer> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| tengen_protocol::AccountPeer {
+                node_id: format!("node_{i}"),
+                node_name: format!("peer-{i}"),
+                addrs: vec![format!("127.0.0.1:{}", n.http_port())],
+            })
+            .collect();
+        for n in &nodes {
+            n.update_hub_peers(&mesh);
+        }
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cache0 = dirs[0].path().join("cache");
+        let cache1 = dirs[1].path().join("cache");
+        let cache2 = dirs[2].path().join("cache");
+        let dst0 = dirs[0].path().join("out.zst");
+        let dst1 = dirs[1].path().join("out.zst");
+        let dst2 = dirs[2].path().join("out.zst");
+
+        let (r0, r1, r2) = tokio::join!(
+            ensure_downloaded_with_p2p(
+                &client,
+                &origin,
+                &cache0,
+                "/r2000.zst",
+                Some(&digest),
+                Some(payload.len() as u64),
+                &dst0,
+                Some(&nodes[0]),
+            ),
+            ensure_downloaded_with_p2p(
+                &client,
+                &origin,
+                &cache1,
+                "/r2000.zst",
+                Some(&digest),
+                Some(payload.len() as u64),
+                &dst1,
+                Some(&nodes[1]),
+            ),
+            ensure_downloaded_with_p2p(
+                &client,
+                &origin,
+                &cache2,
+                "/r2000.zst",
+                Some(&digest),
+                Some(payload.len() as u64),
+                &dst2,
+                Some(&nodes[2]),
+            ),
+        );
+        r0.unwrap();
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(std::fs::read(&dst0).unwrap(), payload);
+        assert_eq!(std::fs::read(&dst1).unwrap(), payload);
+        assert_eq!(std::fs::read(&dst2).unwrap(), payload);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "3 cold LAN peers must elect 1 consensus leader and fetch origin exactly once"
+        );
+
+        for n in &nodes {
+            n.shutdown();
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -799,7 +1039,96 @@ mod tests {
         prune_cache(dir.path(), 20).unwrap();
         assert!(!blobs.join("aa/aa1").exists());
         assert!(blobs.join("bb/bb2").exists() && blobs.join("cc/cc3").exists());
+        // Hidden in-progress proxy partial files must never be evicted by prune_cache.
+        let shared = dir.path().join("shared_blobs/aa");
+        std::fs::create_dir_all(&shared).unwrap();
+        let partial = shared.join(".deadbeef.proxy.partial");
+        std::fs::write(&partial, vec![0u8; 64]).unwrap();
+        prune_cache(dir.path(), 0).unwrap();
+        assert!(partial.exists());
         prune_cache(&dir.path().join("missing"), 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn origin_retry_picks_up_blob_cached_by_lan_peer_after_first_503() {
+        let payload = b"recovered-from-healthy-lan-peer-after-503".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+
+        let peer_dir = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let peer_cache = peer_dir.path().join("cache");
+        let local_cache = local_dir.path().join("cache");
+
+        let peer = crate::p2p::P2pNode::start(
+            peer_cache.clone(),
+            crate::p2p::P2pOptions {
+                enabled: true,
+                listen_port: 0,
+                advertise_addrs: vec![],
+                static_peers: vec![],
+                udp_discovery_port: 0,
+                fetch_allow_hosts: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let local_p2p = crate::p2p::P2pNode::start(
+            local_cache.clone(),
+            crate::p2p::P2pOptions {
+                enabled: true,
+                listen_port: 0,
+                advertise_addrs: vec![],
+                static_peers: vec![format!("127.0.0.1:{}", peer.http_port())],
+                udp_discovery_port: 0,
+                fetch_allow_hosts: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        // Mock origin returns 503 and after the first attempt simulates the healthy LAN peer
+        // finishing the download and caching the blob.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer_blob = cache_blob_path(&peer_cache, &digest);
+        let payload_srv = payload.clone();
+        let server = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count += 1;
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                if count == 1 {
+                    std::fs::create_dir_all(peer_blob.parent().unwrap()).unwrap();
+                    std::fs::write(&peer_blob, &payload_srv).unwrap();
+                }
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let dst = local_dir.path().join("recovered.zst");
+        let (got_sha, got_size) = ensure_downloaded_with_p2p(
+            &client,
+            &format!("http://127.0.0.1:{port}"),
+            &local_cache,
+            "/model.zst",
+            Some(&digest),
+            Some(payload.len() as u64),
+            &dst,
+            Some(&local_p2p),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_sha, digest);
+        assert_eq!(got_size, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+
+        local_p2p.shutdown();
+        peer.shutdown();
+        server.abort();
     }
 
     #[test]
