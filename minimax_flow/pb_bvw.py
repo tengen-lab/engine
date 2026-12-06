@@ -7489,24 +7489,16 @@ def train_gumbel_rounds(
                 if cfg.tau_play_end <= cfg.tau_play_start and resumed:
                     init_tau = min(cur_tau_play, float(init_tau))
             if existing_start_path is not None:
-                latest_json_fp = spool_path / "models" / "latest_actor_model.json"
-                latest_round = None
-                if latest_json_fp.is_file():
-                    try:
-                        latest_round = int(json.loads(latest_json_fp.read_text(encoding="utf-8")).get("round"))
-                    except (OSError, ValueError, TypeError):
-                        latest_round = None
-                if latest_round != start_round:
-                    publish_actor_model_file(
-                        spool_path,
-                        model_path=existing_start_path,
-                        round_idx=start_round,
-                        cum_evals=cum_evals,
-                        game=game,
-                        arm_name=actor_arm or arm_name,
-                        cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
-                        tau_play=float(init_tau),
-                    )
+                publish_actor_model_file(
+                    spool_path,
+                    model_path=existing_start_path,
+                    round_idx=start_round,
+                    cum_evals=cum_evals,
+                    game=game,
+                    arm_name=actor_arm or arm_name,
+                    cfg=replace(cfg, n_evals_full=compute_continual_evals_full(cfg, buf.total_rows_added)),
+                    tau_play=float(init_tau),
+                )
             else:
                 use_swa_init = bool(cfg.publish_swa_actor and swa_enabled and swa_params is not None and swa_count > 0)
                 publish_actor_model(

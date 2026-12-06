@@ -206,12 +206,12 @@ class TestActorSwaExport(unittest.TestCase):
 
             r3_sha_before = compute_file_sha256(spool.models_dir / "round_3.safetensors")
 
-            # Simulate a crash after an abandoned round 4 was published past the round 3 checkpoint:
-            # resuming from round 3 must restore latest_actor_model back to round 3 (same SHA) before round 4 runs,
-            # without overwriting the round_3 archive file.
-            latest_meta = json.loads(spool.model_json_path.read_text(encoding="utf-8"))
-            latest_meta["round"] = 4
-            spool.model_json_path.write_text(json.dumps(latest_meta), encoding="utf-8")
+            # Simulate a torn publish crash: latest weight was atomically replaced by an abandoned round while
+            # latest_actor_model.json still says round=3 (stale/corrupt latest weight vs round=3 json).
+            # Unlink first so the hard-linked round_3 archive remains intact, matching atomic os.replace().
+            spool.model_path.unlink()
+            spool.model_path.write_bytes(b"torn_abandoned_round4_weights")
+            self.assertEqual(json.loads(spool.model_json_path.read_text(encoding="utf-8"))["round"], 3)
 
             observed_before_r4: list[tuple[int, str]] = []
             orig_publish = __import__("minimax_flow.distributed", fromlist=["publish_actor_model"]).publish_actor_model
