@@ -251,6 +251,8 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
                     | "n_evals_full"
                     | "root_buf_cap"
                     | "lr_decay_rounds"
+                    | "swa_scale"
+                    | "publish_swa_actor"
                     | "compile_eval"
                     | "compile_train"
                     | "grad_checkpoint"
@@ -715,5 +717,38 @@ mod tests {
 
         let pinned = read_recipe(&weights, "xiangqi", "XQ_b4c384", &json!({"n_evals_full": 128})).unwrap();
         assert_eq!(pinned.full_evals, 128);
+
+        let with_swa_overrides = read_recipe(
+            &weights,
+            "xiangqi",
+            "XQ_b4c384",
+            &json!({"swa_scale": 24, "publish_swa_actor": "on"}),
+        )
+        .unwrap();
+        assert_eq!(with_swa_overrides.full_evals, 96);
+
+        let swa_header = serde_json::to_vec(&json!({
+            "__metadata__": {
+                "format": "tengen-actor-1",
+                "game": "xiangqi",
+                "arm": "XQ_b4c384",
+                "weights_source": "swa",
+                "swa_count": "24",
+                "config": cfg.to_string(),
+            }
+        }))
+        .unwrap();
+        let mut swa_bytes = (swa_header.len() as u64).to_le_bytes().to_vec();
+        swa_bytes.extend_from_slice(&swa_header);
+        let swa_weights = dir.path().join("actor_swa.safetensors");
+        std::fs::write(&swa_weights, &swa_bytes).unwrap();
+        let swa_recipe = read_recipe(
+            &swa_weights,
+            "xiangqi",
+            "XQ_b4c384",
+            &json!({"swa_scale": 24, "publish_swa_actor": "on"}),
+        )
+        .unwrap();
+        assert_eq!(swa_recipe.full_evals, 96);
     }
 }

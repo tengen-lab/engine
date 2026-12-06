@@ -123,14 +123,16 @@ def build_xq_cfg(
     n_parallel_sp: int = 256,
     root_buf_cap: int = 500000,
     tau_schedule_evals: int = 0,
-    swa_scale: int = 64,
+    swa_scale: int | None = None,
     swa_start_round: int = 24,
+    publish_swa_actor: bool = False,
     continual: bool = False,
     lr_decay_rounds: int = 256,
     migrate_continual: bool = False,
     auto_scale_evals_full: bool = False,
     game_name: str = "xiangqi",
 ) -> PBBVWConfig:
+    eff_swa_scale = 64 if swa_scale is None else int(swa_scale)
     cfg = PBBVWConfig(
         arch=str(spec["arch"]),
         d_model=int(spec["d_model"]),
@@ -155,9 +157,10 @@ def build_xq_cfg(
         gate_lr_mult=10.0,
         gate_weight_decay=0.0,
         gate_min_floor=0.0,
-        swa_scale=int(swa_scale),
+        swa_scale=eff_swa_scale,
         swa_every=1,
         swa_start_round=int(swa_start_round),
+        publish_swa_actor=bool(publish_swa_actor),
         n_evals_full=int(n_evals_full),
         n_evals_fast=int(n_evals_fast),
         p_full_mode="uniform",
@@ -206,6 +209,8 @@ def build_xq_cfg(
             root_buf_cap=int(root_buf_cap),
             allow_schedule_migration=bool(migrate_continual),
             auto_scale_evals_full=bool(auto_scale_evals_full),
+            swa_scale=swa_scale,
+            publish_swa_actor=bool(publish_swa_actor),
         )
     return cfg
 
@@ -246,6 +251,11 @@ def train_cfg_from_args(
     if compile_train_mode == "off":
         compile_train_mode = "default"
 
+    raw_swa_scale = int(getattr(args, "swa_scale", -1))
+    swa_scale_override = None if raw_swa_scale < 0 else raw_swa_scale
+    pub_swa_mode = str(getattr(args, "publish_swa_actor", "auto"))
+    publish_swa_actor = pub_swa_mode == "on"
+
     return build_xq_cfg(
         spec if spec is not None else XQ_SPECS[args.arm],
         lr_total_rounds=lr_total_rounds,
@@ -259,6 +269,8 @@ def train_cfg_from_args(
         n_parallel_sp=int(args.n_parallel_sp),
         root_buf_cap=eff_buf_cap,
         tau_schedule_evals=int(args.tau_schedule_evals),
+        swa_scale=swa_scale_override,
+        publish_swa_actor=publish_swa_actor,
         continual=bool(args.continual),
         lr_decay_rounds=int(args.lr_decay_rounds),
         migrate_continual=bool(args.migrate_continual) or (args.migrate_from is not None),
@@ -306,6 +318,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--actor-spool-dir", type=Path, default=None)
     ap.add_argument("--max-model-lag", type=int, default=8)
     ap.add_argument("--root-buf-cap", type=int, default=0)
+    ap.add_argument("--swa-scale", type=int, default=-1, help="Override SWA/EMA window scale (-1 keeps recipe/continual default; 0 disables SWA).")
+    ap.add_argument(
+        "--publish-swa-actor",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Publish SWA/EMA weights to Actor/Evaluator spool ('auto' follows preset, currently off).",
+    )
     ap.add_argument("--tau-schedule-evals", type=int, default=0)
     ap.add_argument("--device", default="cuda:0")
     return ap

@@ -207,6 +207,8 @@ _TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
     "n_evals_full": "--n-evals-full",
     "root_buf_cap": "--root-buf-cap",
     "lr_decay_rounds": "--lr-decay-rounds",
+    "swa_scale": "--swa-scale",
+    "publish_swa_actor": "--publish-swa-actor",
     "compile_eval": "--compile-eval",
     "compile_train": "--compile-train",
     "grad_checkpoint": "--grad-checkpoint",
@@ -237,6 +239,22 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
         raise ValueError(
             f"Unsupported config_overrides {unknown}; valid: {sorted({*_TRAIN_OVERRIDE_FLAGS, *_SMOKE_EVAL_OVERRIDES})}"
         )
+    if "swa_scale" in overrides:
+        raw_swa = overrides["swa_scale"]
+        if type(raw_swa) is not int or raw_swa < 0:
+            raise ValueError(f"config_overrides.swa_scale must be a non-negative integer, got {raw_swa!r}")
+    if "publish_swa_actor" in overrides:
+        raw_pub = overrides["publish_swa_actor"]
+        if not isinstance(raw_pub, str) or raw_pub not in ("on", "off"):
+            raise ValueError(f"config_overrides.publish_swa_actor must be 'on' or 'off', got {raw_pub!r}")
+        if raw_pub == "on":
+            if "swa_scale" not in overrides:
+                raise ValueError(
+                    "config_overrides.publish_swa_actor='on' requires an explicit swa_scale override "
+                    "(refusing implicit 128-round continual preset window)"
+                )
+            if overrides["swa_scale"] <= 0:
+                raise ValueError("config_overrides.publish_swa_actor='on' requires swa_scale >= 1")
     argv = ["--mode", "train", "--continual", "--seed", str(seed)]
     if device.type == "cuda":
         argv += ["--compile-train", "default"]
