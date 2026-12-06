@@ -30,7 +30,7 @@ jobs:
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: tag
@@ -46,7 +46,7 @@ jobs:
         run: python3 release/wait_checks.py --workflow test.yml --workflow candidate.yml
       - id: prebuilt
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: official-${{ steps.tag.outputs.version }}
           path: ${{ runner.temp }}/prebuilt
@@ -59,7 +59,7 @@ jobs:
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/prebuilt/official.tar"
           python3 release/check_prebuilt.py "$RUNNER_TEMP/distribution" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
       - if: steps.promote.outcome != 'success'
-        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
           key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
@@ -71,7 +71,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/distribution"
           bash release/build.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/distribution"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: candidate-manifests
           path: ${{ runner.temp }}/candidate
@@ -79,7 +79,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Check the official files against the tested candidate
         run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-distribution
           path: ${{ runner.temp }}/distribution/
@@ -104,14 +104,14 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
             release
             hub_client_version
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned-distribution
           path: distribution

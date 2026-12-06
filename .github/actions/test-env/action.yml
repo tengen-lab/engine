@@ -26,7 +26,7 @@ runs:
         uv pip install --only-binary :all: --require-hashes --index-strategy unsafe-best-match
         --extra-index-url https://download.pytorch.org/whl/cpu -r release/locks/cpu.txt
     - id: ext
-      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: pgrm_core/pgrm_core.so
         key: pgrm-core-${{ runner.os }}-${{ runner.arch }}-py3.12.13-rust1.96.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust_core/**', 'crates/tengen-games/**', 'scripts/test.sh', '.github/actions/test-env/action.yml') }}
@@ -37,7 +37,7 @@ runs:
         rustup toolchain install 1.96.0 --profile minimal --no-self-update
         rustup override set 1.96.0
     - if: inputs.rust == 'true' || steps.ext.outputs.cache-hit != 'true'
-      uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/registry
@@ -49,7 +49,7 @@ runs:
       shell: bash
       run: bash scripts/test.sh ext
     - if: steps.ext.outputs.cache-hit != 'true'
-      uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: pgrm_core/pgrm_core.so
         key: ${{ steps.ext.outputs.cache-primary-key }}

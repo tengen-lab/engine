@@ -37,11 +37,11 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       keys: ${{ steps.plan.outputs.keys }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: github.event_name != 'schedule' && inputs.full != true
-        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}
@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/test-env
@@ -75,7 +75,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/test-env
@@ -91,7 +91,7 @@ jobs:
           TENGEN_TEST_NO_ZYGOTE: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: bash scripts/test.sh python --shard "$SHARD" --modules "$MODULES" --record "$RUNNER_TEMP/durations.json"
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-durations-${{ strategy.job-index }}
           path: ${{ runner.temp }}/durations.json
@@ -125,13 +125,13 @@ jobs:
           fi
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
       - if: steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: scripts/ci_units.py
           sparse-checkout-cone-mode: false
       - if: steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}'
-        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}
@@ -144,7 +144,7 @@ jobs:
         if: steps.verdict.outputs.ok != 'true' && env.FULL == 'true'
         run: mkdir -p .ci && echo '{}' > .ci/ledger.json
       - if: (steps.verdict.outputs.ok == 'true' && needs.plan.outputs.keys != '{}') || (steps.verdict.outputs.ok != 'true' && env.FULL == 'true')
-        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci/ledger.json
           key: test-ledger-${{ github.run_id }}-${{ github.run_attempt }}
