@@ -135,11 +135,12 @@ class ReleaseVersionTest(unittest.TestCase):
                 decode_secret_pem(base64.b64encode(priv_pem)), priv_pem
             )
 
-            # Prepare an isolated source copy whose downloads.json pins our stub cpython archive.
+            # Prepare an isolated legacy Ed25519-only source copy whose downloads.json pins our stub cpython archive.
             src = work / "src"
             shutil.copytree(repo_release, src / "release")
             (src / "hub_client_version").write_text((repo_root / "hub_client_version").read_text())
             (src / "release" / "public-key").write_text(pub_b64 + "\n")
+            (src / "release" / "mldsa65-public-key").unlink(missing_ok=True)
 
             real_bytes = b"cpython-stub-archive"
             stub_sha = hashlib.sha256(real_bytes).hexdigest()
