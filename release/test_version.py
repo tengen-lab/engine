@@ -1,15 +1,20 @@
 """Unit tests for SemVer and legacy numeric release versioning and assembly."""
 
+import base64
 import contextlib
 import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 from release.assemble import assemble
+from release.sign import decode_secret_pem, sign
+from release.verify_published import verify_directory
 from release.version import SEMVER_RELEASE_BASE, main as version_cli, parse_version
 
 
@@ -107,6 +112,92 @@ class ReleaseVersionTest(unittest.TestCase):
                 self.assertIn(f"release={expected_release}\n", install_sh)
                 self.assertNotIn("@VERSION@", install_sh)
                 self.assertNotIn("@RELEASE@", install_sh)
+
+    def test_sign_and_verify_published_roundtrip(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        repo_release = repo_root / "release"
+        cpython = json.loads((repo_release / "locks/downloads.json").read_bytes())["cpython"]
+        commit = "b" * 40
+        raw_ver = "0.21.0"
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            priv_pem = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+            pub_der = subprocess.check_output(
+                ["openssl", "pkey", "-pubout", "-outform", "DER"], input=priv_pem
+            )
+            pub_raw = pub_der[-32:]
+            pub_b64 = base64.b64encode(pub_raw).decode()
+
+            self.assertEqual(decode_secret_pem(priv_pem), priv_pem.strip() + b"\n")
+            self.assertEqual(
+                decode_secret_pem(base64.b64encode(priv_pem)), priv_pem
+            )
+
+            # Prepare an isolated source copy whose downloads.json pins our stub cpython archive.
+            src = work / "src"
+            shutil.copytree(repo_release, src / "release")
+            (src / "hub_client_version").write_text((repo_root / "hub_client_version").read_text())
+            (src / "release" / "public-key").write_text(pub_b64 + "\n")
+
+            real_bytes = b"cpython-stub-archive"
+            stub_sha = hashlib.sha256(real_bytes).hexdigest()
+            (src / "release" / "locks" / "downloads.json").write_text(
+                json.dumps(
+                    {
+                        "cpython": {
+                            "filename": cpython["filename"],
+                            "size": len(real_bytes),
+                            "sha256": stub_sha,
+                        }
+                    }
+                )
+            )
+
+            dist = work / "dist"
+            dist.mkdir()
+            (dist / "tengen-x86_64-unknown-linux-gnu").write_bytes(b"client-bin")
+            (dist / f"engine-{raw_ver}.tar.zst").write_bytes(b"engine-tar")
+            (dist / cpython["filename"]).write_bytes(real_bytes)
+
+            subprocess.run(
+                ["python3", str(src / "release" / "assemble.py"), str(dist), raw_ver, commit],
+                check=True,
+                cwd=src,
+            )
+
+            # Sign via sign.py using raw PEM and Base64 PEM; both must produce identical latest.json.
+            signed_raw = sign(dist / "manifest.json", decode_secret_pem(priv_pem), pub_b64.encode())
+            signed_b64 = sign(
+                dist / "manifest.json",
+                decode_secret_pem(base64.b64encode(priv_pem)),
+                pub_b64.encode(),
+            )
+            self.assertEqual(signed_raw, signed_b64)
+
+            (dist / "latest.json").write_text(json.dumps(signed_raw, separators=(",", ":")))
+            (dist / "manifest.json").unlink()
+            pub_files = [
+                "install.sh",
+                "tengen-x86_64-unknown-linux-gnu",
+                f"engine-{raw_ver}.tar.zst",
+                cpython["filename"],
+                "latest.json",
+            ]
+            (dist / "SHA256SUMS").write_text(
+                "".join(
+                    f"{hashlib.sha256((dist / name).read_bytes()).hexdigest()}  {name}\n"
+                    for name in pub_files
+                )
+            )
+
+            verified = verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
+            self.assertEqual(verified, [*pub_files, "SHA256SUMS"])
+
+            # Tampering with install.sh must fail verification.
+            (dist / "install.sh").write_text((dist / "install.sh").read_text() + "# tampered\n")
+            with self.assertRaises(SystemExit):
+                verify_directory(dist, tag=f"v{raw_ver}", commit=commit, source=src)
 
 
 if __name__ == "__main__":

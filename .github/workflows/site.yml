@@ -1,0 +1,113 @@
+name: Sync release site
+
+# Manual escape hatch to sync an already-published GitHub release to the R2 release site
+# or switch https://tengen.atoma.one's `latest` pointer (for example to roll back to a
+# previous release). Normal releases are synced and promoted automatically by release.yml.
+# Pull requests touching release-site scripts verify the latest published release without upload.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag, e.g. v0.20.2
+        required: true
+        type: string
+      promote:
+        description: Make this the site's current version (nodes start upgrading)
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - "release/verify_published.py"
+      - "release/sync_site.sh"
+      - ".github/workflows/site.yml"
+      - ".github/workflows/release.yml"
+
+concurrency:
+  group: release-site-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: tool
+      - id: tag
+        name: Choose the latest published release
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          [[ $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]]
+          read -r version _release _semver _tag < <(python3 tool/release/version.py --tag "$tag")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ steps.tag.outputs.tag }}
+          path: src
+      - name: Download and verify the published files
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
+          python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
+          cat files.txt
+
+  sync:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release-site
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SITE: https://tengen.atoma.one
+      BUCKET: tengen-releases
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: tool
+      - id: tag
+        name: Validate release tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          [[ $(gh release view "$INPUT_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]]
+          read -r version _release _semver _tag < <(python3 tool/release/version.py --tag "$INPUT_TAG")
+          echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ steps.tag.outputs.tag }}
+          path: src
+      - name: Download and verify the published files
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*'
+          python3 tool/release/verify_published.py dist --tag "$TAG" --commit "$(git -C src rev-parse HEAD)" --source src > files.txt
+          cat files.txt
+      - name: Upload to R2 and optionally promote latest
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          PROMOTE: ${{ inputs.promote }}
+        run: |
+          args=(--dir dist --files files.txt --version "$VERSION")
+          if [[ $PROMOTE == true ]]; then
+            args+=(--promote)
+          fi
+          bash tool/release/sync_site.sh "${args[@]}"

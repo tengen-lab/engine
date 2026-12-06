@@ -37,6 +37,14 @@ def sign(path, secret, public):
     )
 
 
+def decode_secret_pem(raw: bytes) -> bytes:
+    """Accept either a raw PEM private key or a Base64-encoded PEM."""
+    stripped = raw.strip()
+    if stripped.startswith(b"-----BEGIN "):
+        return stripped + b"\n"
+    return base64.b64decode(b"".join(raw.split()), validate=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
@@ -44,7 +52,7 @@ if __name__ == "__main__":
         "--public-key", type=Path, default=Path(__file__).with_name("public-key")
     )
     args = parser.parse_args()
-    pem = base64.b64decode(b"".join(sys.stdin.buffer.read().split()), validate=True)
+    pem = decode_secret_pem(sys.stdin.buffer.read())
     print(
         json.dumps(
             sign(args.manifest, pem, args.public_key.read_bytes()),
