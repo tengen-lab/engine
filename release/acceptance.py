@@ -51,6 +51,8 @@ def container_test(root, official, os_name, image, driver):
         return p.stdout.strip()
 
     try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda img: cmd("docker", "pull", "-q", img), (HUB, image)))
         docker(
             "run",
             "-d",
@@ -260,17 +262,18 @@ def build_fixtures(root):
     public.write_bytes(key)
     mldsa_public = root / "test-mldsa65.pub"
     mldsa_public.write_text(mldsa_key + "\n")
+    batch_specs = [f"{version}:{root / version}" for version in (FIRST_VERSION, SECOND_VERSION)]
+    subprocess.run(
+        ["bash", str(HERE / "build.sh"), "--batch", *batch_specs],
+        env={
+            **os.environ,
+            "TENGEN_BUILD_KEY_FILE": str(public),
+            "TENGEN_BUILD_MLDSA65_KEY_FILE": str(mldsa_public),
+        },
+        check=True,
+    )
     for version in (FIRST_VERSION, SECOND_VERSION):
         out = root / version
-        subprocess.run(
-            ["bash", str(HERE / "build.sh"), version, str(out)],
-            env={
-                **os.environ,
-                "TENGEN_BUILD_KEY_FILE": str(public),
-                "TENGEN_BUILD_MLDSA65_KEY_FILE": str(mldsa_public),
-            },
-            check=True,
-        )
         (out / "latest.json").write_text(
             json.dumps(
                 sign(
