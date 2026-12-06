@@ -837,8 +837,8 @@ def run_distributed(
 
     def active_ckpt_keys() -> set[str]:
         keys: set[str] = set()
-        for pair, _, _ in jobs.values():
-            for pid in pair:
+        for meta in jobs.values():
+            for pid in meta[0]:
                 if pid not in specs:
                     keys.add(checkpoint_key(pid))
         return keys

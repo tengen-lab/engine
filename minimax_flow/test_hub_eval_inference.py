@@ -65,6 +65,39 @@ class LadderInferenceTest(unittest.TestCase):
             empty_cache.assert_called_once()
         self.assertEqual(calls, [(16, False), (16, True)])
 
+    def test_warmup_error_still_synchronizes_caller_stream(self):
+        class FakeStream:
+            def __init__(self):
+                self.waited = []
+
+            def wait_stream(self, other):
+                self.waited.append(other)
+
+        side_stream = FakeStream()
+        caller_stream = FakeStream()
+
+        def failing_model(*args, **kwargs):
+            raise torch.cuda.OutOfMemoryError("warmup")
+
+        with (
+            patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)),
+            patch.object(torch.cuda, "Stream", return_value=side_stream),
+            patch.object(torch.cuda, "current_stream", return_value=caller_stream),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(torch.cuda, "graph_pool_handle", return_value="pool"),
+            patch.object(torch.cuda, "CUDAGraph") as cuda_graph,
+            patch.object(torch.amp, "autocast", return_value=nullcontext()),
+        ):
+            inference = LadderInference("xiangqi", torch.device("cuda"))
+            inference._model = failing_model
+            tokens = torch.zeros((2, 90), dtype=torch.int64)
+            legal = torch.ones((2, 2086), dtype=torch.bool)
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                inference._capture(tokens, legal, bucket=4, kwargs={"tau": 1.0})
+        self.assertEqual(side_stream.waited, [caller_stream])
+        self.assertEqual(caller_stream.waited, [side_stream])
+        cuda_graph.return_value.assert_not_called()
+
     def test_waves_larger_than_the_biggest_graph_are_split(self):
         sizes = []
 

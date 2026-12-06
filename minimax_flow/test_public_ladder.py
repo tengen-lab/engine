@@ -1125,6 +1125,128 @@ class PublicLadderTests(unittest.TestCase):
             assert len(uploaded) == 1
             assert released_ids == ["ll_queue2"]
 
+    def test_distributed_sync_offers_retains_in_flight_checkpoint_without_unpack_error(self):
+        from scripts import public_ladder
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "node-sync"}))
+            hub = Hub(cfg)
+            specs = {"a@n1": spec(["h2e2"])}
+            engine_players = [
+                {"id": "a@n1", "engine": "a", "name": "A", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+            ]
+            ckpt_file = root / "cache" / "checkpoints" / "run_a_r64.pt.zst"
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            ckpt_file.write_bytes(b"ckpt")
+            active_ckpts = {
+                "run_a:r64": {
+                    "run_id": "run_a",
+                    "title": "Run A",
+                    "arm": "XQ_b6c512",
+                    "seed": 17,
+                    "milestone": 64,
+                    "sha256": "deadbeef" * 8,
+                    "file": "checkpoints/run_a_r64.pt.zst",
+                    "evals": [129],
+                }
+            }
+            entered_net_game = threading.Event()
+            seen_second_lease = threading.Event()
+            sync_offers_checked_while_active = False
+
+            class HeldNetPlayer:
+                def __init__(self, inner):
+                    self.inner = inner
+
+                def __enter__(self):
+                    self.inner.__enter__()
+                    entered_net_game.set()
+                    assert seen_second_lease.wait(timeout=2.0)
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self.inner.__exit__(exc_type, exc, tb)
+
+                def __getattr__(self, name):
+                    return getattr(self.inner, name)
+
+            net_leased = False
+
+            def sync_check_call(path, body=None):
+                nonlocal net_leased
+                if path == "checkpoints/xiangqi":
+                    return {"checkpoints": [], "archived": []}
+                if path == "lease":
+                    if body.get("allow_networks"):
+                        if net_leased:
+                            return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
+                        net_leased = True
+                        return {
+                            "game": "xiangqi",
+                            "leases": [
+                                {"lease_id": "ll_net1", "first": "run_a:r64@e129", "second": "a@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                            ],
+                            "checkpoints": [],
+                            "archived": [],
+                        }
+                    # Second call in the same loop iteration (allow_networks=False) triggers sync_offers while ll_net1 is in jobs.
+                    if not seen_second_lease.is_set():
+                        assert entered_net_game.wait(timeout=2.0)
+                        seen_second_lease.set()
+                        return {
+                            "game": "xiangqi",
+                            "leases": [],
+                            "checkpoints": [{"run_id": "run_b", "title": "Run B", "arm": "XQ_b6c512", "seed": 17, "milestone": 32, "sha256": "0" * 64, "download": "http://invalid"}],
+                            "archived": [],
+                        }
+                    return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
+                if path == "results":
+                    return {"ok": True, "added": len(body["games"])}
+                raise AssertionError(f"unexpected path {path}")
+
+            def open_player(pid):
+                if pid == "a@n1":
+                    return EnginePlayer(specs["a@n1"])
+                return HeldNetPlayer(EnginePlayer(spec([])))
+
+            orig_sync = public_ladder.sync_distributed_checkpoints
+
+            def spy_sync(*args, **kwargs):
+                nonlocal sync_offers_checked_while_active
+                if kwargs.get("in_use_keys"):
+                    sync_offers_checked_while_active = "run_a:r64" in kwargs["in_use_keys"]
+                return orig_sync(*args, **kwargs)
+
+            with (
+                mock.patch.object(hub, "call", sync_check_call),
+                mock.patch.object(public_ladder, "sync_distributed_checkpoints", spy_sync),
+                mock.patch("urllib.request.urlopen", side_effect=OSError("offline")),
+            ):
+                finished = run_distributed(
+                    hub,
+                    root / "cache",
+                    specs=specs,
+                    engine_players=engine_players,
+                    openings=[[]],
+                    conditions={"cpu": "test", "gpu": None, "threads": 1, "hash_mb": 64, "openings": 1},
+                    evals=[129],
+                    cpu_workers=1,
+                    gpu_workers=1,
+                    max_games=2,
+                    open_player=open_player,
+                    check_checkpoint=lambda _: None,
+                    active_ckpts=active_ckpts,
+                    idle_poll_seconds=0.0,
+                    exit_on_watchdog=False,
+                    max_lease_batch=1,
+                )
+            assert finished == 1
+            assert sync_offers_checked_while_active is True
+            # Failed replacement offer must not evict run_a:r64 while its job is in `jobs`.
+            assert "run_a:r64" in active_ckpts
+
 
 class LadderOpeningsTests(unittest.TestCase):
     def test_openings_extend_the_evaluation_set_without_touching_training_positions(self):

@@ -104,10 +104,12 @@ class LadderInference:
             self._graph_pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
         with torch.amp.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
-            with torch.cuda.stream(self._stream):
-                for _ in range(3):
-                    self._model(static_tokens, static_legal, **kwargs)
-            current.wait_stream(self._stream)
+            try:
+                with torch.cuda.stream(self._stream):
+                    for _ in range(3):
+                        self._model(static_tokens, static_legal, **kwargs)
+            finally:
+                current.wait_stream(self._stream)
             # Restore the caller's stream even if capture_end raises.
             with torch.cuda.stream(self._stream), torch.cuda.graph(
                 graph, pool=self._graph_pool, stream=self._stream, capture_error_mode="thread_local"
