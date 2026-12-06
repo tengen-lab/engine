@@ -24,8 +24,23 @@ fn forty_rounds_restore_from_local_and_remote() {
 }
 
 #[test]
+fn connected_actor_reuses_session_and_locks_config() {
+    run_storage_flow(Some("connections-actor"));
+}
+
+#[test]
 fn delivery_is_idempotent_across_connection_failures() {
-    run_storage_flow(Some("connections"));
+    run_storage_flow(Some("connections-retry"));
+}
+
+#[test]
+fn lease_conflicts_and_renewal_across_expiry() {
+    run_storage_flow(Some("connections-renew"));
+}
+
+#[test]
+fn heartbeat_cancels_delivery_and_execution_cleanly() {
+    run_storage_flow(Some("connections-cancel"));
 }
 
 #[test]

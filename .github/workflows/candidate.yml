@@ -47,8 +47,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
-          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
-          restore-keys: release-build-${{ runner.os }}-
+          key: release-build-fixtures-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: |
+            release-build-fixtures-${{ runner.os }}-
+            release-build-${{ runner.os }}-
       - name: Build the two test-key releases
         env:
           TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
@@ -143,11 +145,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
-          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
-          restore-keys: release-build-${{ runner.os }}-
+          key: release-build-official-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: |
+            release-build-official-${{ runner.os }}-
+            release-build-${{ runner.os }}-
       - name: Build the official files ahead of the tag
         env:
           TENGEN_BUILD_CACHE: ${{ runner.temp }}/build-cache
@@ -155,6 +160,11 @@ jobs:
         run: |
           bash release/build.sh "$VERSION" "$RUNNER_TEMP/distribution"
           tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/official.tar" distribution
+      - if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && matrix.version == fromJSON(needs.versions.outputs.next)[0]
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/build-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: official-${{ matrix.version }}
@@ -205,11 +215,7 @@ jobs:
           path: ${{ runner.temp }}/candidate
           run-id: ${{ github.run_id }}
           github-token: ${{ github.token }}
-      - run: |
-          if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
-            python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
-          fi
-          python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
+      - run: python3 release/acceptance.py "$RUNNER_TEMP/distribution" --fixtures "$RUNNER_TEMP/candidate" --official-only
 
   cold:
     # The pre-change release path, uncached: fresh-container tests, clean builds, full acceptance.

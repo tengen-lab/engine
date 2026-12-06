@@ -69,8 +69,25 @@ else
   : > "$scratch/build-mldsa65-key"
 fi
 
+client_profile=${TENGEN_BUILD_CLIENT_PROFILE:-release}
+case "$client_profile" in
+  release) ;;
+  release-fast)
+    [[ -n ${TENGEN_BUILD_KEY_FILE:-} ]] || {
+      echo "TENGEN_BUILD_CLIENT_PROFILE=$client_profile is only allowed for test-key builds" >&2
+      exit 2
+    }
+    ;;
+  *)
+    echo "unsupported TENGEN_BUILD_CLIENT_PROFILE: $client_profile" >&2
+    exit 2
+    ;;
+esac
+
+# pack_engine.py already zeroes tar mtimes; pinning SOURCE_DATE_EPOCH=0 keeps builds
+# deterministic without invalidating cc-rs crates (ring, zstd-sys) on every commit.
 manylinux=quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551
-build=(docker run --rm -i --platform linux/amd64 -e COPYFILE_DISABLE=1 -e PYTHONDONTWRITEBYTECODE=1 -e SOURCE_DATE_EPOCH="$(git -C "$repo" show -s --format=%ct HEAD)" -v "$scratch:/src" -w /src)
+build=(docker run --rm -i --platform linux/amd64 -e COPYFILE_DISABLE=1 -e PYTHONDONTWRITEBYTECODE=1 -e SOURCE_DATE_EPOCH=0 -v "$scratch:/src" -w /src)
 batch_list=""
 for i in "${!versions[@]}"; do
   build+=(-v "${outs[$i]}:/out/$i")
@@ -80,7 +97,7 @@ if [[ -n $cache ]]; then
   build+=(-v "$cache/rustup:/root/.rustup" -v "$cache/cargo:/root/.cargo" -v "$cache/target:/tmp/target" -v "$cache/pip:/root/.cache/pip" -v "$cache/downloads:/downloads" -e CACHE_UID="$(id -u)" -e CACHE_GID="$(id -g)")
 fi
 
-"${build[@]}" -e TENGEN_BUILD_KEY_FILE=/src/build-key -e TENGEN_BUILD_MLDSA65_KEY_FILE=/src/build-mldsa65-key -e TENGEN_BUILD_UV=/tmp/uv.zst -e TENGEN_BUILD_NOTICES=/src/notices -e OUT_UID="$(id -u)" -e OUT_GID="$(id -g)" -e COMMIT="$commit" -e BATCH_LIST="$batch_list" "$manylinux" bash -eu <<'MANYLINUX'
+"${build[@]}" -e TENGEN_BUILD_KEY_FILE=/src/build-key -e TENGEN_BUILD_MLDSA65_KEY_FILE=/src/build-mldsa65-key -e TENGEN_BUILD_UV=/tmp/uv.zst -e TENGEN_BUILD_NOTICES=/src/notices -e CLIENT_PROFILE="$client_profile" -e OUT_UID="$(id -u)" -e OUT_GID="$(id -g)" -e COMMIT="$commit" -e BATCH_LIST="$batch_list" "$manylinux" bash -eu <<'MANYLINUX'
   export PATH=/opt/python/cp312-cp312/bin:/root/.cargo/bin:$PATH
   if [[ -n ${CACHE_UID:-} ]]; then trap 'chown -R "$CACHE_UID:$CACHE_GID" /root/.rustup /root/.cargo /tmp/target /root/.cache/pip /downloads' EXIT; fi
   if ! rustc +1.96.0 --version 2>/dev/null | grep -q '^rustc 1\.96\.0 '; then
@@ -130,10 +147,17 @@ fi
   python -c "import tarfile; t=tarfile.open(\"/tmp/engine.tar\"); assert all(not m.pax_headers and not any(p.startswith(\"._\") for p in m.name.split(\"/\")) for m in t)"
   python -c "import zstandard as z; z.ZstdCompressor(level=12, threads=4).copy_stream(open('/tmp/engine.tar','rb'),open('/tmp/engine.tar.zst','wb'))"
 
+  cargo_profile_args=(--release)
+  bin_profile_dir=release
+  if [[ $CLIENT_PROFILE != release ]]; then
+    cargo_profile_args=(--profile "$CLIENT_PROFILE")
+    bin_profile_dir=$CLIENT_PROFILE
+  fi
+
   while IFS=: read -r ver out_dir; do
     [[ -n $ver ]] || continue
-    TENGEN_BUILD_RELEASE="$ver" cargo build --locked --release -p tengen-worker --target "$target"
-    bin="$CARGO_TARGET_DIR/$target/release/tengen"
+    TENGEN_BUILD_RELEASE="$ver" cargo build --locked "${cargo_profile_args[@]}" -p tengen-worker --target "$target"
+    bin="$CARGO_TARGET_DIR/$target/$bin_profile_dir/tengen"
     python release/check_client_abi.py "$bin"
     "$bin" --version
     "$bin" release-info

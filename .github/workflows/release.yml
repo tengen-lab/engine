@@ -62,8 +62,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/build-cache
-          key: release-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
-          restore-keys: release-build-${{ runner.os }}-
+          key: release-build-official-${{ runner.os }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'release/build.sh') }}
+          restore-keys: |
+            release-build-official-${{ runner.os }}-
+            release-build-${{ runner.os }}-
       - if: steps.promote.outcome != 'success'
         name: Build distribution artifacts
         env:
