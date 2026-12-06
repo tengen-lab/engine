@@ -800,37 +800,42 @@ impl P2pNode {
             return None;
         }
 
-        // Probe peers concurrently with a tight HEAD timeout; stream from the first hit.
-        let mut probe_set = tokio::task::JoinSet::new();
-        for peer in peers.into_iter().take(12) {
-            let client = self.peer_client.clone();
-            let sha_c = sha.clone();
-            probe_set.spawn(async move {
-                let url = format!("http://{peer}/blobs/{sha_c}");
-                let resp = tokio::time::timeout(PEER_PROBE_TIMEOUT, client.head(&url).send())
-                    .await
-                    .ok()?
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let cl = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())?;
-                if cl != expected_size {
-                    return None;
-                }
-                Some(peer)
-            });
-        }
-
+        // Probe peers in batches with a tight HEAD timeout; stream from the first hit.
         let mut winner: Option<String> = None;
-        while let Some(res) = probe_set.join_next().await {
-            if let Ok(Some(peer)) = res {
-                winner = Some(peer);
-                probe_set.abort_all();
+        for batch in peers.chunks(STATUS_PROBE_BATCH_SIZE) {
+            let mut probe_set = tokio::task::JoinSet::new();
+            for peer in batch {
+                let peer = peer.clone();
+                let client = self.peer_client.clone();
+                let sha_c = sha.clone();
+                probe_set.spawn(async move {
+                    let url = format!("http://{peer}/blobs/{sha_c}");
+                    let resp = tokio::time::timeout(PEER_PROBE_TIMEOUT, client.head(&url).send())
+                        .await
+                        .ok()?
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let cl = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())?;
+                    if cl != expected_size {
+                        return None;
+                    }
+                    Some(peer)
+                });
+            }
+            while let Some(res) = probe_set.join_next().await {
+                if let Ok(Some(peer)) = res {
+                    winner = Some(peer);
+                    probe_set.abort_all();
+                    break;
+                }
+            }
+            if winner.is_some() {
                 break;
             }
         }
@@ -1798,6 +1803,22 @@ async fn handle_fetch_http_conn(
     .await
 }
 
+struct PartialFileGuard(Option<PathBuf>);
+
+impl PartialFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn run_singleflight_origin_fetch(
     state: FetchServerState,
     guard: OriginFetchGuard,
@@ -1811,24 +1832,23 @@ async fn run_singleflight_origin_fetch(
         guard.complete_ok();
         return;
     }
-    let lock_res = tokio::time::timeout_at(
-        deadline,
-        crate::cache::acquire_download_lock(crate::cache::proxy_lock_path(
-            &state.cache_dir,
-            sha_lc,
-        )),
+    let _lock = match crate::cache::acquire_download_lock_until(
+        crate::cache::proxy_lock_path(&state.cache_dir, sha_lc),
+        Some(deadline),
     )
-    .await;
-    let _lock = match lock_res {
-        Ok(Ok(l)) => l,
-        Ok(Err(e)) => {
-            tracing::warn!(sha256 = %&sha_lc[..12], error = %e, "Failed to acquire proxy lock");
-            guard.complete_failed(false);
-            return;
-        }
-        Err(_) => {
-            tracing::warn!(sha256 = %&sha_lc[..12], "Timed out waiting for proxy lock");
-            guard.complete_failed(true);
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            let timed_out = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut);
+            if timed_out {
+                tracing::warn!(sha256 = %&sha_lc[..12], "Timed out waiting for proxy lock");
+            } else {
+                tracing::warn!(sha256 = %&sha_lc[..12], error = %e, "Failed to acquire proxy lock");
+            }
+            guard.complete_failed(timed_out);
             return;
         }
     };
@@ -1861,8 +1881,10 @@ async fn run_singleflight_origin_fetch(
         guard.complete_failed(false);
         return;
     }
-    // Leading dot keeps in-progress temp files invisible to `prune_cache`.
+    // Leading dot keeps active temp files invisible to `prune_cache`; RAII guard removes
+    // the file on cancel/abort, and `prune_cache` reclaims any orphan once the proxy lock is free.
     let tmp = parent.join(format!(".{sha_lc}.proxy.partial"));
+    let mut partial_guard = PartialFileGuard(Some(tmp.clone()));
     let started = Instant::now();
     let fetch_res = tokio::time::timeout_at(deadline, async {
         let resp = state.upstream.get(origin_url).send().await?;
@@ -1879,11 +1901,12 @@ async fn run_singleflight_origin_fetch(
                 eg.record_success(got_size, started.elapsed());
             }
             if tokio::fs::rename(&tmp, fp).await.is_err() {
-                let _ = tokio::fs::remove_file(&tmp).await;
                 if !fp.is_file() {
                     guard.complete_failed(false);
                     return;
                 }
+            } else {
+                partial_guard.disarm();
             }
             guard.complete_ok();
         }
