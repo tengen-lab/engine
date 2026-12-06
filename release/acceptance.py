@@ -269,6 +269,7 @@ def build_fixtures(root):
             **os.environ,
             "TENGEN_BUILD_KEY_FILE": str(public),
             "TENGEN_BUILD_MLDSA65_KEY_FILE": str(mldsa_public),
+            "TENGEN_BUILD_CLIENT_PROFILE": "release-fast",
         },
         check=True,
     )

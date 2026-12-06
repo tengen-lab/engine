@@ -328,29 +328,19 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
         self.assertAlmostEqual(float(pi[_rc(7, 6)]), 1.0, places=5)
         self.assertEqual(evals, 1)
 
-    def test_04_all_7_opening_rules_and_swap2board(self) -> None:
+    def _make_opening_test_context(self):
         game = GAMES["gomoku15_multirule"]
-        rif = canonical_rif_openings()
-        self.assertEqual(len(rif), 26)
-        s0 = game.initial_state(RULE_RENJU)
-        self.assertEqual(len(game.filter_symmetry_moves(s0, list(range(225)))), 36)
-
         dev = torch.device("cpu")
         model = build_idea30_model(game, ARM_SPECS["GM15_b3c320"], pass_token_mode="legacy", value_bins=3).to(dev).eval()
         agent = GumbelSearchAgent(game, model, dev, budget_evals=1, use_proof_bounds=True)
         ev = GumbelOpeningEvaluator(agent, budget_evals=1)
         ctrl = OpeningController(game)
-        rng = np.random.default_rng(77)
+        return game, ev, ctrl
 
-        for op_rule in (
-            OpeningRule.FREEOPEN,
-            OpeningRule.SWAP1,
-            OpeningRule.SWAP2,
-            OpeningRule.RIF,
-            OpeningRule.YAMAGUCHI,
-            OpeningRule.SOOSORV8,
-            OpeningRule.TARAGUCHI10,
-        ):
+    def _assert_opening_rules_valid(self, op_rules) -> None:
+        game, ev, ctrl = self._make_opening_test_context()
+        rng = np.random.default_rng(77)
+        for op_rule in op_rules:
             st, black_holder, moves, info = ctrl.run_opening(
                 rule=RULE_RENJU,
                 op_rule=op_rule,
@@ -372,6 +362,28 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             # In Renju, ensure no opening step accidentally made a forbidden move
             st_chk = game.state_from_moves(RULE_RENJU, moves)
             self.assertIsNone(game.terminal_value(st_chk))
+
+    def test_04_all_7_opening_rules_core(self) -> None:
+        game = GAMES["gomoku15_multirule"]
+        rif = canonical_rif_openings()
+        self.assertEqual(len(rif), 26)
+        s0 = game.initial_state(RULE_RENJU)
+        self.assertEqual(len(game.filter_symmetry_moves(s0, list(range(225)))), 36)
+        self._assert_opening_rules_valid((
+            OpeningRule.FREEOPEN,
+            OpeningRule.SWAP1,
+            OpeningRule.SWAP2,
+            OpeningRule.RIF,
+            OpeningRule.YAMAGUCHI,
+        ))
+
+    def test_04_all_7_opening_rules_soosorv_taraguchi_and_swap2board(self) -> None:
+        self._assert_opening_rules_valid((
+            OpeningRule.SOOSORV8,
+            OpeningRule.TARAGUCHI10,
+        ))
+        game, ev, ctrl = self._make_opening_test_context()
+        rng = np.random.default_rng(77)
 
         # Also test generalized Soosorv-6 and arbitrary custom OpeningSpec compositions (not hardcoded 7!)
         for custom_spec in (
@@ -1315,6 +1327,15 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
             self.assertGreater(bt["e300"]["elo"], bt["e200"]["elo"] + 140.0)
             self.assertTrue(1400.0 < bt["e400"]["elo"] < 3000.0)
 
+    def test_08_round2_audit_ladder_cli(self) -> None:
+        from minimax_flow.gomoku_multirule import RULE_FREESTYLE, RULE_RENJU
+        from minimax_flow.gomoku_external import play_paired_rapfi_multirule
+        from minimax_flow.idea30_kit import fit_bradley_terry_elo
+
+        game = Gomoku15MultiRuleGame()
+        spec_s = _gm_ladder_spec()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
             lad_dir = td_p / "gm_ladder_cli"
             lad_data = td_p / "gm_ladder_data"
             lad_dir.mkdir()
@@ -1455,7 +1476,7 @@ class TestGomoku15AllRulesVsRapfi(unittest.TestCase):
                             return a
                     return 0
             # Verify external wrapper keys cleanly without needing subprocess binary
-            res_ext = play_paired_rapfi_multirule(_AscZeroEval(lambda s: 0.0) if False else type("_A", (), {"select_action": lambda self, st: int(game.legal_actions(st)[0])})(), _FakeRapfi(), rule=RULE_FREESTYLE, openings_moves=[[112, 97, 82, 10], [112, 97, 82, 11]])
+            res_ext = play_paired_rapfi_multirule(type("_A", (), {"select_action": lambda self, st: int(game.legal_actions(st)[0])})(), _FakeRapfi(), rule=RULE_FREESTYLE, openings_moves=[[112, 97, 82, 10], [112, 97, 82, 11]])
             self.assertEqual(len(res_ext["opening_scores"]), 2)
             self.assertIn("paired_se", res_ext)
             self.assertEqual(res_ext["pairs"], 2)

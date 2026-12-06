@@ -20,13 +20,16 @@ import urllib.error
 import urllib.request
 
 
+USER_AGENT = "tengen-release-sync/1.0"
+
+
 def sha256_file(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def http_head_status(url: str, *, timeout: float = 30.0) -> int:
-    req = urllib.request.Request(url, method="HEAD")
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status
@@ -39,7 +42,8 @@ def http_sha256(url: str, *, retries: int = 3, timeout: float = 120.0) -> str:
     for attempt in range(retries):
         try:
             h = hashlib.sha256()
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"GET {url} returned HTTP {resp.status}")
                 while chunk := resp.read(1024 * 1024):

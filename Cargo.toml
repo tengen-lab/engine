@@ -12,3 +12,11 @@ members = [
 [profile.release]
 lto = "thin"
 strip = true
+
+# Fast build profile used only for throwaway test-key acceptance fixtures.
+# Official releases always build with [profile.release].
+[profile.release-fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16

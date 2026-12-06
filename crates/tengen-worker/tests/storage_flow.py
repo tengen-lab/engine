@@ -375,6 +375,10 @@ def main():
     mode = sys.argv[2] if len(sys.argv) > 2 else "rust-rollout"
     driver = {
         "connections": "rust-rollout",
+        "connections-actor": "rust-rollout",
+        "connections-retry": "rust-rollout",
+        "connections-renew": "rust-rollout",
+        "connections-cancel": "rust-rollout",
         "deferred-resume": "rust-rollout",
         "resume-supersede": "rust-rollout",
         "concurrent-shards": "rust-rollout",
@@ -562,7 +566,7 @@ def main():
             return command(payload, node)
 
         last = None
-        if mode == "connections":
+        if mode in ("connections", "connections-actor", "connections-retry", "connections-renew", "connections-cancel"):
             learn(1, None)
             hub.jobs["a"].put(("idle", 60))
             idle_nodes.add("a")
@@ -570,63 +574,67 @@ def main():
             task = dict(
                 kind="self_play_batch", model_round=1, target_evals=64, model_download=artifact("actor_model")
             )
-            config = base / "a" / "config.json"
-            alias = base / "same-config.json"
-            alias.symlink_to(config)
-            competing = subprocess.run(
-                [binary, "--config", str(alias), "join", "--driver", "rust-rollout", "--once"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            assert competing.returncode != 0 and "Another tengen process is using config" in competing.stderr
-            assert hub.counts["a", "register"] == 1 and hub.counts["a", "lease"] == 1
-            for _ in range(50):
-                result = command(task, "actor50")
-                assert result["evals_spent"] > 64 and result["model_rounds"] == [1], result
-            counts = {k: v for (node, k), v in hub.counts.items() if node == "actor50"}
-            assert counts == dict(register=1, lease=1, uploads=50, complete=50), counts
-            print(f"[connected actor] Hub requests={sum(counts.values())} {counts}; object PUT=50 GET=1")
-            start = time.monotonic()
-            hub.faults = ["drop", "drop", 503, 429, "lost_ack"]
-            uploads_before = len(hub.puts)
-            command(task, "net")
-            assert len(hub.puts) == uploads_before + 1 and hub.repeated == 1 and not hub.failed
-            assert time.monotonic() - hub.responses[-1][1] >= 2
-            print(
-                f"[delivery retry] two disconnects, 503, 429 and lost ack; one contribution and one upload; elapsed={time.monotonic() - start:.2f}s"
-            )
-            assert learn(2, None, "conflict", remote=artifact("resume")) == {"obsolete": True}
-            command(task, "conflict")
-            assert hub.inventory == [] and hub.counts["conflict", "lease"] == 2
-            print("[conflict] same process completed its next task after HTTP 409 with empty session inventory")
-            assert command(task, "fail-conflict") == {"obsolete": True}
-            command(task, "fail-conflict")
-            assert hub.counts["fail-conflict", "fail"] == 1 and hub.counts["fail-conflict", "lease"] == 2
-            command(task, "renew")
-            assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2, hub.counts
-            print("[renewal] delivery succeeded after original expiry; heartbeat renewed during retry")
-            first = learn(1, None, "cancel")
-            following = learn(2, first["session_id"], "cancel")
-            assert following["new_round"] == 2 and following["session_id"] == first["session_id"]
-            assert hub.counts["cancel", "lease"] == 1 and hub.counts["cancel", "complete"] == 2
-            assert hub.counts["cancel", "heartbeat"] >= 1 and hub.counts["cancel", "fail"] == 0
-            print("[delivery] heartbeat cancelled before complete response; chained lease ran with the same learning session")
-            cancelled = command(task, "cancel-execute")
-            assert cancelled == {"cancelled": True}, cancelled
-            assert hub.counts["cancel-execute", "complete"] == 0 and hub.counts["cancel-execute", "fail"] == 0
-            print("[execution] heartbeat cancelled unfinished task")
-            hub.faults = ["stop_next"]
-            hub.after_shutdown = dict(**task, run=run.copy(), config_overrides=overrides)
-            command(task, "net")
-            procs["net"].wait(timeout=15)
-            assert hub.failed == ["not-started"], hub.failed
-            print("[shutdown] acquired next task explicitly failed exactly once")
-            hub.jobs["net"].put(dict(**task, run=run.copy(), config_overrides=overrides))
-            restarted = subprocess.run([*procs["net"].args, "--once"], capture_output=True, text=True, timeout=15)
-            assert restarted.returncode == 0, restarted.stderr
-            assert hub.done["net"].get(timeout=5)["kind"] == "self_play_done"
-            print("[config lock] concurrent alias refused before registration; next process used released config")
+            if mode in ("connections", "connections-actor"):
+                config = base / "a" / "config.json"
+                alias = base / "same-config.json"
+                alias.symlink_to(config)
+                competing = subprocess.run(
+                    [binary, "--config", str(alias), "join", "--driver", "rust-rollout", "--once"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                assert competing.returncode != 0 and "Another tengen process is using config" in competing.stderr
+                assert hub.counts["a", "register"] == 1 and hub.counts["a", "lease"] == 1
+                for _ in range(50):
+                    result = command(task, "actor50")
+                    assert result["evals_spent"] > 64 and result["model_rounds"] == [1], result
+                counts = {k: v for (node, k), v in hub.counts.items() if node == "actor50"}
+                assert counts == dict(register=1, lease=1, uploads=50, complete=50), counts
+                print(f"[connected actor] Hub requests={sum(counts.values())} {counts}; object PUT=50 GET=1")
+            if mode in ("connections", "connections-retry"):
+                start = time.monotonic()
+                hub.faults = ["drop", "drop", 503, 429, "lost_ack"]
+                uploads_before = len(hub.puts)
+                command(task, "net")
+                assert len(hub.puts) == uploads_before + 1 and hub.repeated == 1 and not hub.failed
+                assert time.monotonic() - hub.responses[-1][1] >= 2
+                print(
+                    f"[delivery retry] two disconnects, 503, 429 and lost ack; one contribution and one upload; elapsed={time.monotonic() - start:.2f}s"
+                )
+                hub.faults = ["stop_next"]
+                hub.after_shutdown = dict(**task, run=run.copy(), config_overrides=overrides)
+                command(task, "net")
+                procs["net"].wait(timeout=15)
+                assert hub.failed == ["not-started"], hub.failed
+                print("[shutdown] acquired next task explicitly failed exactly once")
+                hub.jobs["net"].put(dict(**task, run=run.copy(), config_overrides=overrides))
+                restarted = subprocess.run([*procs["net"].args, "--once"], capture_output=True, text=True, timeout=15)
+                assert restarted.returncode == 0, restarted.stderr
+                assert hub.done["net"].get(timeout=5)["kind"] == "self_play_done"
+                print("[config lock] concurrent alias refused before registration; next process used released config")
+            if mode in ("connections", "connections-renew"):
+                assert learn(2, None, "conflict", remote=artifact("resume")) == {"obsolete": True}
+                command(task, "conflict")
+                assert hub.inventory == [] and hub.counts["conflict", "lease"] == 2
+                print("[conflict] same process completed its next task after HTTP 409 with empty session inventory")
+                assert command(task, "fail-conflict") == {"obsolete": True}
+                command(task, "fail-conflict")
+                assert hub.counts["fail-conflict", "fail"] == 1 and hub.counts["fail-conflict", "lease"] == 2
+                command(task, "renew")
+                assert hub.counts["renew", "heartbeat"] >= 1 and hub.counts["renew", "complete"] == 2, hub.counts
+                print("[renewal] delivery succeeded after original expiry; heartbeat renewed during retry")
+            if mode in ("connections", "connections-cancel"):
+                first = learn(1, None, "cancel")
+                following = learn(2, first["session_id"], "cancel")
+                assert following["new_round"] == 2 and following["session_id"] == first["session_id"]
+                assert hub.counts["cancel", "lease"] == 1 and hub.counts["cancel", "complete"] == 2
+                assert hub.counts["cancel", "heartbeat"] >= 1 and hub.counts["cancel", "fail"] == 0
+                print("[delivery] heartbeat cancelled before complete response; chained lease ran with the same learning session")
+                cancelled = command(task, "cancel-execute")
+                assert cancelled == {"cancelled": True}, cancelled
+                assert hub.counts["cancel-execute", "complete"] == 0 and hub.counts["cancel-execute", "fail"] == 0
+                print("[execution] heartbeat cancelled unfinished task")
         elif mode == "deferred-resume":
             # 1. Verify startup cleans stale pending_resumes leftovers.
             stale_dir = base / "async" / "work" / "pending_resumes"

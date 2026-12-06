@@ -379,5 +379,37 @@ class ReleaseVersionTest(unittest.TestCase):
                 )
 
 
+            # HTTP helpers must send a custom User-Agent (Cloudflare blocks default Python-urllib).
+            from release.sync_site import USER_AGENT, http_head_status, http_sha256
+
+            seen_uas: list[str | None] = []
+
+            class _FakeResp:
+                status = 200
+                def __init__(self):
+                    self._done = False
+                def read(self, _n=-1):
+                    if self._done:
+                        return b""
+                    self._done = True
+                    return b"ok"
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def fake_urlopen(req, timeout=30.0):
+                seen_uas.append(req.get_header("User-agent"))
+                return _FakeResp()
+
+            with mock.patch("release.sync_site.urllib.request.urlopen", side_effect=fake_urlopen):
+                self.assertEqual(http_head_status("https://tengen.atoma.one/x"), 200)
+                self.assertEqual(
+                    http_sha256("https://tengen.atoma.one/x", retries=1),
+                    hashlib.sha256(b"ok").hexdigest(),
+                )
+            self.assertEqual(seen_uas, [USER_AGENT, USER_AGENT])
+
+
 if __name__ == "__main__":
     unittest.main()
