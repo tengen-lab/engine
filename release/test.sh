@@ -11,6 +11,9 @@ docker run --rm -i --platform linux/amd64 -e TENGEN_TEST_NO_ZYGOTE -v "$scratch:
   chmod +x /tmp/rustup-init && /tmp/rustup-init -y --profile minimal --default-toolchain 1.96.0
   export PATH=/root/.cargo/bin:$PATH PYO3_PYTHON=$(command -v python) OMP_NUM_THREADS=1
   python -m pip install --only-binary :all: --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r release/locks/cpu.txt
+  if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+    python -m pip install --quiet 'cryptography>=47'
+  fi
   cargo fetch --locked
   CARGO_NET_OFFLINE=true bash scripts/test.sh
 TEST

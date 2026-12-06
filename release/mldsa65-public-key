@@ -1,0 +1,3 @@
+# Optional FIPS 204 ML-DSA-65 release public key (1952-byte raw public key in Base64).
+# Once populated with a real key, release builds and verification enforce hybrid
+# Ed25519 + ML-DSA-65 dual signatures (both must verify).

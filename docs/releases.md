@@ -44,7 +44,7 @@ CUDA 环境随附 Zig 0.13.0 及其 Linux 编译目标所需的头文件和链�
 
 ## 维护者发布
 
-分发版本采用语义化版本 `vMAJOR.MINOR.PATCH`（例如 `v0.17.0`、`v1.0.0`），并向后兼容历史正整数标签（`v1`–`v16`）。清单中的 `release` 字段保持单调递增正整数：历史版本为其数值本身，语义化版本映射为 `1_000_000_000 + MAJOR * 1_000_000 + MINOR * 1_000 + PATCH` 并附带 `version` 字段，用于降级保护与 426 升级比较。训练协议版本由 `hub_client_version` 单独定义。仓库名集中在 `release/repository`，发布公钥在 `release/public-key`。签名覆盖 manifest.json 的原始字节，包括发布版本、协议版本、引擎提交、平台、客户端、引擎及 CPython 附件的名称、大小和 SHA-256。latest.json 包含清单与签名，两者均为标准 Base64。
+分发版本采用语义化版本 `vMAJOR.MINOR.PATCH`（例如 `v0.17.0`、`v1.0.0`），并向后兼容历史正整数标签（`v1`–`v16`）。清单中的 `release` 字段保持单调递增正整数：历史版本为其数值本身，语义化版本映射为 `1_000_000_000 + MAJOR * 1_000_000 + MINOR * 1_000 + PATCH` 并附带 `version` 字段，用于降级保护与 426 升级比较。训练协议版本由 `hub_client_version` 单独定义。仓库名集中在 `release/repository`，Ed25519 发布公钥在 `release/public-key`，FIPS 204 ML-DSA-65 发布公钥在 `release/mldsa65-public-key`。签名覆盖 manifest.json 的原始字节，包括发布版本、协议版本、引擎提交、平台、客户端、引擎及 CPython 附件的名称、大小和 SHA-256。`latest.json` 包含清单（`manifest`）、Ed25519 签名（`signature`），以及在配置 ML-DSA-65 公钥后强制附带的 ML-DSA-65 签名（`mldsa65_signature`），均为标准 Base64；客户端内嵌 ML-DSA-65 公钥后强制要求两把签名同时通过。
 
 发布前的检查分在三个工作流里，打标签时不重复已经通过的工作：
 

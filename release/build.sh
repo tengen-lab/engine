@@ -32,12 +32,19 @@ else
 fi
 (cd "$out" && echo "$py_sha  $py_name" | sha256sum -c -)
 cp "${TENGEN_BUILD_KEY_FILE:-$scratch/release/public-key}" "$scratch/build-key"
+if [[ -n ${TENGEN_BUILD_MLDSA65_KEY_FILE:-} ]]; then
+  cp "$TENGEN_BUILD_MLDSA65_KEY_FILE" "$scratch/build-mldsa65-key"
+elif [[ -f $scratch/release/mldsa65-public-key ]]; then
+  cp "$scratch/release/mldsa65-public-key" "$scratch/build-mldsa65-key"
+else
+  : > "$scratch/build-mldsa65-key"
+fi
 manylinux=quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551
 build=(docker run --rm -i --platform linux/amd64 -e COPYFILE_DISABLE=1 -e PYTHONDONTWRITEBYTECODE=1 -e SOURCE_DATE_EPOCH="$(git -C "$repo" show -s --format=%ct HEAD)" -v "$scratch:/src" -v "$out:/out" -w /src)
 if [[ -n $cache ]]; then
   build+=(-v "$cache/rustup:/root/.rustup" -v "$cache/cargo:/root/.cargo" -v "$cache/target:/tmp/target" -v "$cache/pip:/root/.cache/pip" -v "$cache/downloads:/downloads" -e CACHE_UID="$(id -u)" -e CACHE_GID="$(id -g)")
 fi
-"${build[@]}" -e TENGEN_BUILD_RELEASE="$version" -e TENGEN_BUILD_KEY_FILE=/src/build-key -e TENGEN_BUILD_UV=/tmp/uv.zst -e TENGEN_BUILD_NOTICES=/src/notices -e OUT_UID="$(id -u)" -e OUT_GID="$(id -g)" -e VERSION="$version" -e COMMIT="$commit" "$manylinux" bash -eu <<'MANYLINUX'
+"${build[@]}" -e TENGEN_BUILD_RELEASE="$version" -e TENGEN_BUILD_KEY_FILE=/src/build-key -e TENGEN_BUILD_MLDSA65_KEY_FILE=/src/build-mldsa65-key -e TENGEN_BUILD_UV=/tmp/uv.zst -e TENGEN_BUILD_NOTICES=/src/notices -e OUT_UID="$(id -u)" -e OUT_GID="$(id -g)" -e VERSION="$version" -e COMMIT="$commit" "$manylinux" bash -eu <<'MANYLINUX'
   export PATH=/opt/python/cp312-cp312/bin:/root/.cargo/bin:$PATH
   if [[ -n ${CACHE_UID:-} ]]; then trap 'chown -R "$CACHE_UID:$CACHE_GID" /root/.rustup /root/.cargo /tmp/target /root/.cache/pip /downloads' EXIT; fi
   if ! rustc +1.96.0 --version 2>/dev/null | grep -q '^rustc 1\.96\.0 '; then
