@@ -376,8 +376,8 @@ class HubSelfPlayLearnTests(unittest.TestCase):
                 self.assertGreater(out["loss_policy"], 0.0)
                 self.assertGreater(out["loss_value"], 0.0)
                 self.assertNotAlmostEqual(out["loss_policy"], 0.7 * out["loss_total"], places=6)
-                # total = policy + 0.35 * value + within-tree policy term (>= 0)
-                self.assertGreaterEqual(out["loss_total"], out["loss_policy"] + 0.35 * out["loss_value"] - 1e-4)
+                # total = policy + 1.0 * value + within-tree policy term (>= 0)
+                self.assertGreaterEqual(out["loss_total"], out["loss_policy"] + out["loss_value"] - 1e-4)
             from minimax_flow.actor_weights import load_actor_weights
             ms = load_actor_weights(d / "actor.pt")
             self.assertTrue(all(t.dtype == torch.bfloat16 for t in ms.values() if t.is_floating_point()))
