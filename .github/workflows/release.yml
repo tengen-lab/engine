@@ -122,16 +122,21 @@ jobs:
           [[ -n $AWS_ACCESS_KEY_ID ]] || { echo "R2_ACCESS_KEY_ID secret is missing in release-signing environment" >&2; exit 1; }
           [[ -n $AWS_SECRET_ACCESS_KEY ]] || { echo "R2_SECRET_ACCESS_KEY secret is missing in release-signing environment" >&2; exit 1; }
           [[ -n $R2_ENDPOINT ]] || { echo "R2_ENDPOINT secret is missing in release-signing environment" >&2; exit 1; }
+          SIGN_PYTHON=python3
           if grep -qvE '^\s*(#|$)' release/mldsa65-public-key 2>/dev/null; then
             [[ -n $RELEASE_MLDSA65_SIGNING_KEY ]] || { echo "RELEASE_MLDSA65_SIGNING_KEY secret is missing in release-signing environment" >&2; exit 1; }
-            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
-              python3 -m pip install --quiet --break-system-packages 'cryptography>=47'
+            if ! openssl genpkey -algorithm ML-DSA-65 >/dev/null 2>&1 && ! python3 -I -c 'from cryptography.hazmat.primitives.asymmetric import mldsa' 2>/dev/null; then
+              SIGN_VENV="$RUNNER_TEMP/sign-venv"
+              python3 -m venv "$SIGN_VENV"
+              "$SIGN_VENV/bin/python" -m pip install --quiet 'cryptography>=47'
+              SIGN_PYTHON="$SIGN_VENV/bin/python"
             fi
           fi
+          echo "SIGN_PYTHON=$SIGN_PYTHON" >> "$GITHUB_ENV"
           (cd distribution && sha256sum -c SHA256SUMS)
-          printf '%s' "$RELEASE_SIGNING_KEY" | python3 -I release/sign.py distribution/manifest.json > distribution/latest.json
+          printf '%s' "$RELEASE_SIGNING_KEY" | "$SIGN_PYTHON" -I release/sign.py distribution/manifest.json > distribution/latest.json
           rm distribution/manifest.json
-          python3 -I - distribution <<'PY'
+          "$SIGN_PYTHON" -I - distribution <<'PY'
           import base64
           import hashlib
           import json
@@ -155,7 +160,7 @@ jobs:
               lines.append(f"{digest}  {name}\n")
           (d / "SHA256SUMS").write_text("".join(lines))
           PY
-          python3 release/verify_published.py distribution --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . > files.txt
+          "$SIGN_PYTHON" -I release/verify_published.py distribution --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . > files.txt
           cat files.txt
       - name: Publish GitHub Release and sync R2 site in parallel
         run: |
@@ -174,7 +179,7 @@ jobs:
                 echo "Release $GITHUB_REF_NAME is already published; verifying existing assets"
                 mkdir -p existing
                 gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir existing --pattern '*'
-                python3 release/verify_published.py existing --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . >/dev/null
+                "$SIGN_PYTHON" -I release/verify_published.py existing --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --source . >/dev/null
               fi
             else
               gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$GITHUB_REF_NAME" --notes "Signed Tengen release $GITHUB_REF_NAME." "${files[@]}"
