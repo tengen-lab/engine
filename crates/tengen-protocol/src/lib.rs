@@ -391,15 +391,6 @@ pub struct TaskLeaseRequest {
     pub finalizing_lease_id: Option<String>,
 }
 
-/// `POST /api/v1/tasks/{lease_id}/lookahead`, sent by a learner once its round started training, asking for the
-/// next round on the same resident session. Answered with a `TaskLeaseResponse`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskLookaheadRequest {
-    pub node_id: String,
-    pub accepted_rows: i64,
-    pub planned_samples: i64,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskLeaseResponse {
     pub lease: Option<TaskLease>,
@@ -554,6 +545,10 @@ pub enum CompletionReport {
         loss_value: f64,
         wall_sec: f64,
         shard_verdicts: Vec<ShardVerdict>,
+        /// `deferred`: the round is committed now and its registered actor model published later (`/publish`).
+        /// Absent: the model is already uploaded and is published with the round.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_model: Option<ActorModelDelivery>,
     },
     VerifyShardsDone {
         epoch: i64,
@@ -573,6 +568,20 @@ pub enum CompletionReport {
         wilson_lcb95: f64,
         wall_sec: f64,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorModelDelivery {
+    Deferred,
+}
+
+/// `POST /api/v1/tasks/{lease_id}/publish`, sent once the actor model of a round completed with
+/// `actor_model: deferred` is uploaded. `timings` holds the background `upload`, `upload_regrant` and `background`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskPublishRequest {
+    pub node_id: String,
+    pub timings: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -979,11 +988,22 @@ mod tests {
         req.finalizing_lease_id = Some("lease_b".into());
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["finalizing_lease_id"], json!("lease_b"));
+    }
 
-        let look = TaskLookaheadRequest { node_id: "node_1".into(), accepted_rows: 24500, planned_samples: 65536 };
-        let v = serde_json::to_value(&look).unwrap();
-        assert_eq!(v, json!({"node_id": "node_1", "accepted_rows": 24500, "planned_samples": 65536}));
-        assert_eq!(serde_json::from_value::<TaskLookaheadRequest>(v).unwrap(), look);
+    #[test]
+    fn a_deferred_learn_report_says_so_and_a_synchronous_one_is_unchanged() {
+        let report = |actor_model| CompletionReport::LearnDone {
+            session_id: "s".into(), from_round: 4, new_round: 5, evals_added: 0, games_added: 0, rows_added: 0,
+            samples_trained: 0, flops_added: 0.0, loss_total: 0.0, loss_policy: 0.0, loss_value: 0.0, wall_sec: 0.0,
+            shard_verdicts: vec![], actor_model,
+        };
+        let sync = serde_json::to_value(report(None)).unwrap();
+        assert!(sync.get("actor_model").is_none());
+        assert!(matches!(serde_json::from_value(sync).unwrap(), CompletionReport::LearnDone { actor_model: None, .. }));
+        let deferred = serde_json::to_value(report(Some(ActorModelDelivery::Deferred))).unwrap();
+        assert_eq!(deferred["actor_model"], json!("deferred"));
+        let publish = TaskPublishRequest { node_id: "n".into(), timings: Some(json!({"upload": 8.0, "upload_regrant": 0.5, "background": 8.5})) };
+        assert_eq!(serde_json::to_value(publish).unwrap(), json!({"node_id": "n", "timings": {"upload": 8.0, "upload_regrant": 0.5, "background": 8.5}}));
     }
 
     #[test]

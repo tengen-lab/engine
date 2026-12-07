@@ -12,6 +12,8 @@ root = Path(sys.argv[1])
 declared = {}
 objects = {}
 reports = []
+# A learning round committed with a deferred actor model, until its /publish.
+unpublished = set()
 mirror_bytes = 0
 first_lease = {}
 run = dict(
@@ -132,6 +134,9 @@ class Handler(BaseHTTPRequestHandler):
                     mirror_bytes=mirror_bytes,
                     rx=int(rx.read_text()) if rx.exists() else 0,
                 )
+            if unpublished:
+                # The Hub hands out work on a model only once it is published.
+                return self.payload(dict(lease=None, retry_after_sec=1, reason="waiting_for_work"))
             if (root / "refuse-once").exists():
                 (root / "refuse-once").unlink()
                 (root / "latest").write_text("0.2.0")
@@ -198,9 +203,16 @@ class Handler(BaseHTTPRequestHandler):
                 assert report["from_round"] == run["current_round"]
                 assert report["new_round"] == run["current_round"] + 1
                 run["current_round"] = report["new_round"]
+                if report.get("actor_model") == "deferred":
+                    unpublished.add(self.path.split("/")[-2])
             reports.append(report)
             (root / "results.json").write_text(json.dumps(reports))
             return self.payload(dict(ok=True, next=None, quarantined_shards=[]))
+        if self.path.endswith("/publish"):
+            lease_id = self.path.split("/")[-2]
+            assert lease_id in unpublished and any(v["kind"] == "actor_model" and k in objects for k, v in declared.items())
+            unpublished.discard(lease_id)
+            return self.payload(dict(ok=True))
         if self.path.endswith("/prefetch"):
             return self.payload(dict(ok=True, shards=[], verify_models=[]))
         if self.path.endswith("/fail"):

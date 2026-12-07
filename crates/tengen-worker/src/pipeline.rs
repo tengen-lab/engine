@@ -2,9 +2,8 @@
 //!
 //! A lease whose GPU work is done can be *held*: its heartbeat keeps running in a task of its own while a
 //! background finalizer uploads its artifact and calls `/complete`, and the foreground starts the next lease.
-//! Each finalizer has one slot, and a node fills one of its finalizers only once the other is empty, so at most one
-//! lease is delivered behind the foreground at a time, whatever the roles of the leases. A learner additionally asks
-//! for its next round (`/lookahead`) while the current one trains.
+//! A self-play shard is delivered that way, one at a time. A learning round is committed in the foreground and
+//! its actor model uploaded and published (`/publish`) in the background, also one at a time.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -15,8 +14,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tengen_protocol::{
     CompletionReport, TaskCompleteRequest, TaskCompleteResponse, TaskHeartbeatRequest,
-    TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse, TaskLookaheadRequest,
-    TaskPayload,
+    TaskHeartbeatResponse, TaskLease, TaskLeaseRequest, TaskLeaseResponse, TaskPublishRequest,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -26,10 +24,6 @@ use crate::config::WorkerConfig;
 use crate::connection;
 use crate::driver::ProgressSample;
 
-/// How long a learning round trains before it asks for its successor; shorter rounds stay serial.
-pub(crate) const LOOKAHEAD_DELAY: Duration = Duration::from_secs(10);
-/// Upper bound on the `/lookahead` exchange, retries included. The request is idempotent per parent lease.
-const LOOKAHEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a first Ctrl+C leaves work that talks to the Hub (a delivery, a failure report) to finish.
 pub(crate) const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -162,11 +156,6 @@ impl HeldLease {
         &self.progress
     }
 
-    /// The heartbeat has stopped (the Hub ended the lease, or it expired).
-    pub fn is_ended(&self) -> bool {
-        self.ended.is_some() || self.beat.0.is_finished()
-    }
-
     /// Resolves once the heartbeat stops; cancel-safe, and resolves again with the same reason.
     pub async fn ended(&mut self) -> Result<String> {
         if self.ended.is_none() {
@@ -248,6 +237,16 @@ pub(crate) async fn post_fail(
             return Err(anyhow!("Aborted on second Ctrl+C while reporting task failure"));
         }
     }
+    Ok(())
+}
+
+/// `POST /tasks/{lease_id}/publish` for a round completed with `actor_model: deferred` once its actor model is
+/// uploaded; retried while the Hub is unreachable. A refusal (`stale_round`, `publish_not_allowed`, ...) is
+/// returned as the error.
+pub(crate) async fn post_publish(hub: &HubCtx, lease_id: &str, timings: Value) -> Result<()> {
+    let url = hub.task_url(lease_id, "publish");
+    let request = TaskPublishRequest { node_id: hub.node_id.clone(), timings: Some(timings) };
+    connection::json::<Value, _>(|| hub.client.post(&url).bearer_auth(&hub.api_token).json(&request)).await?;
     Ok(())
 }
 
@@ -362,13 +361,6 @@ impl ActiveLease {
     fn set(&self, id: Option<String>) {
         self.0.send_replace(id);
     }
-
-    /// Resolves once no lease is being delivered.
-    pub async fn idle(&self) {
-        let mut rx = self.0.subscribe();
-        // The sender lives in `self`, so the wait cannot fail; the guard is dropped before returning.
-        let _ = rx.wait_for(Option::is_none).await;
-    }
 }
 
 struct InFlight<V> {
@@ -477,159 +469,6 @@ impl<V: Send + 'static> Finalizer<V> {
     }
 }
 
-/// The stop signal and task of a started lookahead.
-type LookaheadTask = (watch::Sender<bool>, JoinHandle<Option<HeldLease>>);
-
-/// Asks once, `LOOKAHEAD_DELAY` after a round started training, for the next round of the same session.
-///
-/// A node delivers at most one lease behind the foreground, and the parent round goes there once it is trained.
-/// So the request also waits until `finalizing` (the self-play shard delivered in the background, if any) is
-/// done: a child granted while that delivery runs would leave the parent no free slot.
-pub(crate) struct Lookahead {
-    hub: HubCtx,
-    parent: TaskLease,
-    delay: Duration,
-    finalizing: ActiveLease,
-    stop: Stop,
-    task: Mutex<Option<LookaheadTask>>,
-}
-
-impl Lookahead {
-    pub fn new(hub: HubCtx, parent: &TaskLease, delay: Duration, finalizing: ActiveLease, stop: Stop) -> Self {
-        Self { hub, parent: parent.clone(), delay, finalizing, stop, task: Mutex::new(None) }
-    }
-
-    /// Start waiting for the `train_started` event (`accepted_rows`, `planned_samples`); at most once.
-    pub fn start(&self, train_started: watch::Receiver<Option<Value>>) {
-        let mut task = self.task.lock().unwrap();
-        if task.is_some() {
-            return;
-        }
-        let (finish, finished) = watch::channel(false);
-        let job = tokio::spawn(ask_for_successor(
-            self.hub.clone(),
-            self.parent.clone(),
-            self.delay,
-            self.finalizing.clone(),
-            self.stop.clone(),
-            train_started,
-            finished,
-        ));
-        *task = Some((finish, job));
-    }
-
-    /// The parent round has ended: give up if the request was not sent yet, else wait for the Hub's answer
-    /// (it may already have granted the child).
-    pub async fn finish(&self) -> Option<HeldLease> {
-        let (finish, job) = self.task.lock().unwrap().take()?;
-        finish.send_replace(true);
-        job.await.ok().flatten()
-    }
-}
-
-/// Whether `child` is the next round of `parent` on the same resident session.
-fn is_successor(parent: &TaskLease, child: &TaskLease) -> bool {
-    match (&parent.payload, &child.payload) {
-        (
-            TaskPayload::LearnRound { run: p_run, target_round, session_id: p_session, .. },
-            TaskPayload::LearnRound { run, from_round, session_id, .. },
-        ) => {
-            child.run_id == parent.run_id
-                && run.id == p_run.id
-                && run.epoch == p_run.epoch
-                && from_round == target_round
-                && session_id.is_some()
-                && session_id == p_session
-        }
-        _ => false,
-    }
-}
-
-async fn ask_for_successor(
-    hub: HubCtx,
-    parent: TaskLease,
-    delay: Duration,
-    finalizing: ActiveLease,
-    stop: Stop,
-    mut train_started: watch::Receiver<Option<Value>>,
-    mut finished: watch::Receiver<bool>,
-) -> Option<HeldLease> {
-    // No request is started once the parent round ended or the client began stopping.
-    let mut shutdown = stop.shutdown.clone();
-    let info = tokio::select! {
-        started = train_started.wait_for(Option::is_some) => started.ok()?.clone()?,
-        _ = give_up(&mut finished, &mut shutdown) => return None,
-    };
-    let request = TaskLookaheadRequest {
-        node_id: hub.node_id.clone(),
-        accepted_rows: info["accepted_rows"].as_i64()?,
-        planned_samples: info["planned_samples"].as_i64()?,
-    };
-    tokio::select! {
-        _ = tokio::time::sleep(delay) => {}
-        _ = give_up(&mut finished, &mut shutdown) => return None,
-    }
-    tokio::select! {
-        _ = finalizing.idle() => {}
-        _ = give_up(&mut finished, &mut shutdown) => {
-            tracing::info!("A self-play delivery was still running; delivering this round before the next");
-            return None;
-        }
-    }
-    let url = hub.task_url(&parent.lease_id, "lookahead");
-    // A request already sent may still bring a granted child after a first Ctrl+C; a second one drops it.
-    let answer = stop
-        .bound(tokio::time::timeout(
-            LOOKAHEAD_TIMEOUT,
-            connection::json::<TaskLeaseResponse, _>(|| {
-                hub.client.post(&url).bearer_auth(&hub.api_token).json(&request)
-            }),
-        ))
-        .await;
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(why) => {
-            tracing::info!(?why, "Client stopped while asking for the next learning round");
-            return None;
-        }
-    };
-    let child = match answer {
-        Ok(Ok(response)) => match response.lease {
-            Some(child) => child,
-            None => {
-                tracing::debug!(reason = ?response.reason, "No lookahead round");
-                return None;
-            }
-        },
-        Ok(Err(e)) => {
-            tracing::info!(error = %e, "Lookahead request failed; delivering this round before the next");
-            return None;
-        }
-        Err(_) => {
-            tracing::info!("Lookahead request timed out; delivering this round before the next");
-            return None;
-        }
-    };
-    let clock = match LeaseClock::for_lease(&child) {
-        Ok(clock) if is_successor(&parent, &child) => clock,
-        _ => {
-            tracing::warn!(lease_id = %child.lease_id, "Hub answered lookahead with a lease that does not follow this round");
-            let _ = post_fail(&hub, &child.lease_id, "Lookahead lease does not continue the parent round", None, Some(&stop)).await;
-            return None;
-        }
-    };
-    tracing::info!(parent = %parent.lease_id, child = %child.lease_id, "Leased the next learning round while training");
-    Some(HeldLease::hold(&hub, child, clock))
-}
-
-/// Resolves once the parent round ended (or its `Lookahead` is gone) or the client began stopping.
-async fn give_up(finished: &mut watch::Receiver<bool>, shutdown: &mut watch::Receiver<bool>) {
-    tokio::select! {
-        _ = finished.wait_for(|s| *s) => {}
-        _ = wait_true(shutdown) => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,19 +482,6 @@ mod tests {
             api_token: "tok".into(),
             node_id: "node_1".into(),
         }
-    }
-
-    fn lease_reply(lease: Option<&TaskLease>) -> Reply {
-        Reply::json(json!({"lease": lease, "retry_after_sec": 5, "reason": if lease.is_some() { Value::Null } else { json!("no_lookahead") }}))
-    }
-
-    /// Stop signals that never fire.
-    fn no_stop() -> Stop {
-        Stop::new(watch::channel(false).1, watch::channel(false).1)
-    }
-
-    fn started(rows: i64, samples: i64) -> watch::Receiver<Option<Value>> {
-        watch::channel(Some(json!({"parallel": 1, "accepted_rows": rows, "planned_samples": samples}))).1
     }
 
     #[test]
@@ -681,7 +507,7 @@ mod tests {
         clock.renewed(Instant::now() + Duration::from_secs(600));
         let held = HeldLease::hold(&hub, lease, clock.clone());
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!held.is_ended());
+        assert!(!held.beat.0.is_finished());
         assert!(server.requests().is_empty(), "the next renewal is due after the heartbeat interval");
         assert!(clock.deadline() > Instant::now() + Duration::from_secs(500));
     }
@@ -695,7 +521,7 @@ mod tests {
         let clock = LeaseClock::for_lease(&lease).unwrap();
         let mut held = HeldLease::hold(&hub, lease, clock);
         assert_eq!(held.ended().await.unwrap(), "Hub cancelled lease");
-        assert!(held.is_ended());
+        assert!(held.beat.0.is_finished());
     }
 
     #[tokio::test]
@@ -771,122 +597,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookahead_posts_after_the_delay_and_holds_the_child() {
-        let child = learn_lease("L2", 6, Some("sess"), 10);
-        let reply = child.clone();
-        let server = MockHub::start(move |r| {
-            if r.path.ends_with("/L1/lookahead") {
-                lease_reply(Some(&reply))
-            } else {
-                Reply::json(json!({"ok": true, "cancel": false, "expires_at": null}))
-            }
-        })
-        .await;
-        let parent = learn_lease("L1", 5, Some("sess"), 10);
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::from_millis(100), ActiveLease::default(), no_stop());
-        look.start(started(24500, 65536));
-        look.start(started(1, 1));
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let held = look.finish().await.expect("child lease");
-        assert_eq!(held.id(), "L2");
-        assert!(!held.is_ended());
-        let calls = server.calls("/lookahead");
-        assert_eq!(calls.len(), 1, "a round asks for its successor once");
-        assert_eq!(calls[0].json(), json!({"node_id": "node_1", "accepted_rows": 24500, "planned_samples": 65536}));
-        assert!(look.finish().await.is_none(), "finish hands the child over once");
-    }
-
-    #[tokio::test]
-    async fn lookahead_waits_until_no_self_play_delivery_is_running() {
-        let child = learn_lease("L2", 6, Some("sess"), 10);
-        let reply = child.clone();
-        let server = MockHub::start(move |r| {
-            if r.path.ends_with("/L1/lookahead") {
-                lease_reply(Some(&reply))
-            } else {
-                Reply::json(json!({"ok": true, "cancel": false, "expires_at": null}))
-            }
-        })
-        .await;
-        // Self-play shard X is still delivered in the background when round L1 has trained for the delay.
-        let finalizing = ActiveLease::default();
-        finalizing.set(Some("X".into()));
-        let parent = learn_lease("L1", 5, Some("sess"), 10);
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, finalizing.clone(), no_stop());
-        look.start(started(10, 512));
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(server.calls("/lookahead").is_empty(), "no successor is leased while X holds the background slot");
-        finalizing.set(None);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while server.calls("/L1/lookahead").is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("asks once X is delivered");
-        assert_eq!(look.finish().await.expect("child lease").id(), "L2");
-
-        // A round that ends while the delivery still runs never asks.
-        finalizing.set(Some("Y".into()));
-        let parent = learn_lease("L3", 7, Some("sess"), 10);
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, finalizing.clone(), no_stop());
-        look.start(started(10, 512));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let begun = std::time::Instant::now();
-        assert!(look.finish().await.is_none());
-        assert!(begun.elapsed() < Duration::from_secs(1));
-        assert!(server.calls("/L3/lookahead").is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_stopping_client_never_starts_a_lookahead_and_drops_one_in_flight_on_a_second_ctrl_c() {
-        let server = MockHub::start(|r| {
-            if r.path.ends_with("/lookahead") {
-                Reply::status(503)
-            } else {
-                Reply::json(json!({"ok": true, "cancel": false, "expires_at": null}))
-            }
-        })
-        .await;
-        let parent = learn_lease("L1", 5, Some("sess"), 10);
-
-        // Stopping before the delay ran out: nothing is sent, even before the round is finished.
-        let (shutdown_tx, shutdown) = watch::channel(false);
-        let (_abort_tx, force_abort) = watch::channel(false);
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::from_millis(300), ActiveLease::default(), Stop::new(shutdown, force_abort));
-        look.start(started(10, 512));
-        shutdown_tx.send_replace(true);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(look.finish().await.is_none());
-        assert!(server.calls("/lookahead").is_empty(), "a stopping client starts no lookahead");
-
-        // A request the Hub keeps answering with 503: the first Ctrl+C leaves it the grace period, the second ends it.
-        let (shutdown_tx, shutdown) = watch::channel(false);
-        let (abort_tx, force_abort) = watch::channel(false);
-        let stop = Stop { shutdown, force_abort, grace: Duration::from_secs(600) };
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, ActiveLease::default(), stop);
-        look.start(started(10, 512));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while server.calls("/L1/lookahead").is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the request is sent");
-        shutdown_tx.send_replace(true);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            abort_tx.send_replace(true);
-        });
-        let begun = std::time::Instant::now();
-        assert!(look.finish().await.is_none());
-        assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
-        let sent = server.calls("/L1/lookahead").len();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(server.calls("/L1/lookahead").len(), sent, "no retry after the second Ctrl+C");
-    }
-
-    #[tokio::test]
     async fn failure_reports_give_way_to_ctrl_c() {
         let server = MockHub::start(|_| Reply::status(503)).await;
         let hub = hub_for(&server);
@@ -915,81 +625,6 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(5));
         abort.await.unwrap();
         assert!(server.calls("/A/fail").len() >= 3);
-    }
-
-    #[tokio::test]
-    async fn lookahead_is_cancelled_if_the_round_ends_before_the_delay() {
-        let server = MockHub::start(|_| Reply::status(500)).await;
-        let parent = learn_lease("L1", 5, Some("sess"), 10);
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::from_secs(30), ActiveLease::default(), no_stop());
-        look.start(started(10, 512));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let begun = std::time::Instant::now();
-        assert!(look.finish().await.is_none());
-        assert!(begun.elapsed() < Duration::from_secs(1));
-        // Training never started: nothing is sent either.
-        let idle = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, ActiveLease::default(), no_stop());
-        idle.start(watch::channel(None).1);
-        assert!(idle.finish().await.is_none());
-        let never = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, ActiveLease::default(), no_stop());
-        assert!(never.finish().await.is_none());
-        assert!(server.requests().is_empty());
-    }
-
-    #[tokio::test]
-    async fn lookahead_waits_for_an_answer_already_requested() {
-        let child = learn_lease("L2", 6, Some("sess"), 10);
-        let reply = child.clone();
-        let server = MockHub::start(move |r| {
-            if r.path.ends_with("/lookahead") {
-                lease_reply(Some(&reply)).after(Duration::from_millis(300))
-            } else {
-                Reply::json(json!({"ok": true, "cancel": false, "expires_at": null}))
-            }
-        })
-        .await;
-        let parent = learn_lease("L1", 5, Some("sess"), 10);
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, ActiveLease::default(), no_stop());
-        look.start(started(10, 512));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(server.calls("/lookahead").len(), 1);
-        let held = look.finish().await.expect("a granted child is never dropped");
-        assert_eq!(held.id(), "L2");
-    }
-
-    #[tokio::test]
-    async fn lookahead_without_a_grant_or_with_a_wrong_round_yields_no_child() {
-        let parent = learn_lease("L1", 5, Some("sess"), 10);
-        for (case, child) in [
-            ("refused", None),
-            ("wrong round", Some(learn_lease("X1", 9, Some("sess"), 10))),
-            ("other session", Some(learn_lease("X2", 6, Some("other"), 10))),
-        ] {
-            let reply = child.clone();
-            let server = MockHub::start(move |r| {
-                if r.path.ends_with("/lookahead") {
-                    lease_reply(reply.as_ref())
-                } else {
-                    Reply::json(json!({}))
-                }
-            })
-            .await;
-            let look = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, ActiveLease::default(), no_stop());
-            look.start(started(10, 512));
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(server.calls("/L1/lookahead").len(), 1, "{case}");
-            assert!(look.finish().await.is_none(), "{case}");
-            if let Some(child) = child {
-                let fails = server.calls(&format!("/{}/fail", child.lease_id));
-                assert_eq!(fails.len(), 1, "{case}: an unusable grant is returned at once");
-            }
-        }
-        // A missing train_started field means the Python side is too old to report the intake.
-        let server = MockHub::start(|_| Reply::status(500)).await;
-        let look = Lookahead::new(hub_for(&server), &parent, Duration::ZERO, ActiveLease::default(), no_stop());
-        look.start(watch::channel(Some(json!({"parallel": 1}))).1);
-        assert!(look.finish().await.is_none());
-        assert!(server.requests().is_empty());
     }
 
     #[tokio::test]

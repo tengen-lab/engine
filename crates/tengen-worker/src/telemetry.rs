@@ -18,8 +18,8 @@ pub struct Record {
     retry_stage: Option<&'static str>,
     active_timers: Vec<&'static str>,
     active_since: Option<Instant>,
-    /// Set by `delivery`: `Some(None)` for a foreground delivery, `Some(Some(t))` when handed off at `t`.
-    handed_off: Option<Option<Instant>>,
+    /// Set by `delivery`: the record reports `foreground`.
+    learning: bool,
 }
 impl Record {
     fn flush_active(&mut self, now: Instant) {
@@ -56,7 +56,7 @@ pub fn new(wait: Option<f64>) -> Shared {
         retry_stage: None,
         active_timers: Vec::new(),
         active_since: None,
-        handed_off: None,
+        learning: false,
     }))
 }
 
@@ -130,19 +130,12 @@ pub fn retried(seconds: f64) {
         }
     });
 }
-/// How a learning round's delivery ran. `foreground` is the round's own time: from lease receipt until it was handed
-/// to the background delivery, or until `/complete` when it is delivered in the foreground. `background` is the
-/// background delivery's time, from the hand-off until `/complete`. Together they make up `total`.
-pub fn delivery(background: bool) {
+/// A learning round reports `foreground`: its time from lease receipt until `/complete`. A deferred actor model's
+/// upload after that is reported with `/publish`.
+pub fn delivery() {
     let _ = TASK.try_with(|m| {
         if let Ok(mut r) = m.lock() {
-            let now = Instant::now();
-            if background {
-                r.values["foreground"] = json!(now.saturating_duration_since(r.started).as_secs_f64());
-                r.handed_off = Some(Some(now));
-            } else {
-                r.handed_off = Some(None);
-            }
+            r.learning = true;
         }
     });
 }
@@ -197,10 +190,8 @@ pub fn snapshot(m: &Shared) -> Value {
             let now = Instant::now();
             let total = now.saturating_duration_since(r.started).as_secs_f64();
             r.values["total"] = json!(total);
-            match r.handed_off {
-                Some(None) => r.values["foreground"] = json!(total),
-                Some(Some(at)) => r.values["background"] = json!(now.saturating_duration_since(at).as_secs_f64()),
-                None => {}
+            if r.learning {
+                r.values["foreground"] = json!(total);
             }
         }
         return r.values.clone();

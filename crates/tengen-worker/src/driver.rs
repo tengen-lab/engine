@@ -9,16 +9,16 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::{watch, Mutex};
 use tengen_protocol::{DeltaBaseHint, LiveSession, RunSummary, TaskPrefetchRequest, TaskPrefetchResponse, VerifyModel};
 use crate::executor::Executor;
-use crate::pipeline::{HubCtx, Lookahead};
+use crate::pipeline::HubCtx;
 use crate::resume_uploader::{stage_resume_file, ResumeUploadJob, ResumeUploader};
 use tengen_games::{find_game_descriptor, GameKind, GameState};
-use tengen_protocol::{ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
+use tengen_protocol::{ActorModelDelivery, ArtifactKind, CompletionReport, EvalOpponent, SampleGameRecord, EvalOutcome, RejectReason, ShardOutcome, ShardVerdict, ShardInput, TaskLease, TaskPayload};
 
 use crate::artifacts::{
     download_model, download_replay_chunk, download_resume, unpack, Corrupt, MODEL_LIMIT,
     SHARD_WIRE_LIMIT,
 };
-use crate::cache::{ensure_downloaded, upload_actor_model, upload_artifact, ChecksumMismatch, ModelUploadMode};
+use crate::cache::{ensure_downloaded, pack_actor_model, upload_artifact, ChecksumMismatch, PackedModel, RegisteredModel};
 use crate::engines::EnginePaths;
 use tengen_selfplay::npy_npz::{write_npz_file, NpyArray};
 
@@ -653,22 +653,6 @@ async fn download_verify_models_concurrent(
         .await
 }
 
-/// How a round's actor model reached the Hub.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ActorUpload {
-    pub mode: ModelUploadMode,
-    /// The lease offered a delta anchor.
-    pub hinted: bool,
-}
-
-impl ActorUpload {
-    /// A hinted round that still uploaded in full moved the Hub's anchor: a successor leased against the old
-    /// anchor must upload in full too.
-    pub fn moved_anchor(self) -> bool {
-        self.hinted && self.mode == ModelUploadMode::Full
-    }
-}
-
 struct PendingResume {
     work_dir: PathBuf,
     run_id: String,
@@ -693,43 +677,59 @@ pub(crate) struct TrainedRound {
 }
 
 impl TrainedRound {
-    /// Upload the actor model (in full when `force_full`) and stage the resume for after `/complete`.
-    pub async fn deliver(self, force_full: bool) -> Result<(CompletionReport, ActorUpload)> {
-        if force_full && self.delta_base.is_some() {
-            tracing::info!(lease_id = %self.lease_id, "The previous round moved the delta anchor; uploading this actor model in full");
+    /// Pack the actor model: compression overlaps the previous round's upload. Declaring it waits until that round
+    /// is published, because the Hub checks the delta base then.
+    pub async fn pack(self) -> Result<PackedRound> {
+        let model = pack_actor_model(&self.cache_dir, &self.actor_out, self.delta_base.as_ref()).await?;
+        Ok(PackedRound { round: self, model })
+    }
+}
+
+/// A trained round whose actor model is packed.
+pub(crate) struct PackedRound {
+    round: TrainedRound,
+    model: PackedModel,
+}
+
+impl PackedRound {
+    pub fn hub(&self) -> &HubCtx {
+        &self.round.hub
+    }
+
+    /// The round's report; `deferred`: committed now, the model published after `/complete`.
+    pub fn report(&self, deferred: bool) -> CompletionReport {
+        let mut report = self.round.report.clone();
+        if let CompletionReport::LearnDone { actor_model, .. } = &mut report {
+            *actor_model = deferred.then_some(ActorModelDelivery::Deferred);
         }
-        let mode = upload_actor_model(
-            &self.hub.client,
-            &self.hub.hub_url,
-            &self.hub.api_token,
-            &self.cache_dir,
-            &self.hub.node_id,
-            &self.lease_id,
-            &self.actor_out,
-            self.delta_base.as_ref().filter(|_| !force_full),
-        )
-        .await?;
-        if let Some(resume) = self.resume {
-            let staged_path =
-                stage_resume_file(&resume.work_dir, &self.lease_id, resume.target_round, &resume.resume_out).await?;
-            self.uploader
+        report
+    }
+
+    /// Declare the actor model to the Hub and stage the resume, which is uploaded once the model is published.
+    pub async fn declare(&mut self) -> Result<RegisteredModel> {
+        let r = &self.round;
+        let model = self.model.declare(&r.hub.client, &r.hub.hub_url, &r.hub.api_token, &r.cache_dir, &r.hub.node_id, &r.lease_id).await?;
+        if let Some(resume) = self.round.resume.take() {
+            let r = &self.round;
+            let staged_path = stage_resume_file(&resume.work_dir, &r.lease_id, resume.target_round, &resume.resume_out).await?;
+            r.uploader
                 .stage(ResumeUploadJob {
-                    lease_id: self.lease_id.clone(),
+                    lease_id: r.lease_id.clone(),
                     run_id: resume.run_id,
                     epoch: resume.epoch,
                     target_round: resume.target_round,
                     staged_path,
                     replay_chunks_dir: resume.replay_chunks_dir,
                     replay_chunk_ids: resume.replay_chunk_ids,
-                    client: self.hub.client.clone(),
-                    hub_url: self.hub.hub_url.clone(),
-                    api_token: self.hub.api_token.clone(),
-                    cache_dir: self.cache_dir.clone(),
-                    node_id: self.hub.node_id.clone(),
+                    client: r.hub.client.clone(),
+                    hub_url: r.hub.hub_url.clone(),
+                    api_token: r.hub.api_token.clone(),
+                    cache_dir: r.cache_dir.clone(),
+                    node_id: r.hub.node_id.clone(),
                 })
                 .await;
         }
-        Ok((self.report, ActorUpload { mode, hinted: self.delta_base.is_some() }))
+        Ok(model)
     }
 }
 
@@ -761,6 +761,7 @@ impl TrainedRound {
                 loss_value: 0.0,
                 wall_sec: 0.0,
                 shard_verdicts: vec![],
+                actor_model: None,
             },
             hub,
             cache_dir: cache_dir.to_path_buf(),
@@ -879,7 +880,7 @@ pub(crate) trait RuntimeDriver: Send + Sync {
         async { Err(anyhow!("eval_budget_probe requires Python driver")) }
     }
 
-    /// Download and train a learning round; `lookahead` asks for the next round once training started.
+    /// Download and train a learning round.
     #[allow(clippy::too_many_arguments)]
     fn train_learn(
         &self,
@@ -890,7 +891,6 @@ pub(crate) trait RuntimeDriver: Send + Sync {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-        lookahead: Option<&Lookahead>,
     ) -> impl Future<Output = Result<TrainedRound>> + Send;
 
     #[allow(clippy::too_many_arguments)]
@@ -932,9 +932,12 @@ pub(crate) trait RuntimeDriver: Send + Sync {
                 }
                 TaskPayload::LearnRound { .. } => {
                     let trained = self
-                        .train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress, None)
+                        .train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
                         .await?;
-                    Ok(trained.deliver(false).await?.0)
+                    let mut packed = trained.pack().await?;
+                    let hub = packed.hub().clone();
+                    packed.declare().await?.upload(&hub.client, &hub.hub_url, &hub.api_token).await?;
+                    Ok(packed.report(false))
                 }
                 TaskPayload::VerifyShards { .. } => {
                     self.execute_verify_shards(
@@ -1017,12 +1020,14 @@ impl AnyDriver {
         }
     }
     pub async fn discard_learning_session(&self, run: &tengen_protocol::RunSummary) {
-        self.discard_learning_session_by_id(&run.id).await;
+        self.discard_learning_session_by_id(&run.id, None).await;
     }
-    pub async fn discard_learning_session_by_id(&self, run_id: &str) {
+    /// Drop the resident session of `run_id`; with `epoch`, only a session of that epoch.
+    pub async fn discard_learning_session_by_id(&self, run_id: &str, epoch: Option<i64>) {
+        let matches = |s: &LiveSession| s.run_id == run_id && epoch.is_none_or(|e| s.epoch == e);
         match self {
             Self::Network(d) => {
-                if d.executor.sessions().await.iter().any(|s| s.run_id == run_id) {
+                if d.executor.sessions().await.iter().any(matches) {
                     let (progress, _) = watch::channel(ProgressSample::default());
                     let task = json!({"kind":"discard_learning_session", "run":{"id": run_id}, "device":"cpu"});
                     match d.invoke_python_runner(task, &progress).await {
@@ -1044,7 +1049,7 @@ impl AnyDriver {
                     }
                 }
             }
-            Self::RustRollout(d) => { d.sessions.lock().await.remove(run_id); }
+            Self::RustRollout(d) => { d.sessions.lock().await.retain(|_, s| !matches(s)); }
         }
     }
 }
@@ -1144,15 +1149,14 @@ impl RuntimeDriver for AnyDriver {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-        lookahead: Option<&Lookahead>,
     ) -> Result<TrainedRound> {
         match self {
             AnyDriver::Network(d) => {
-                d.train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress, lookahead)
+                d.train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
                     .await
             }
             AnyDriver::RustRollout(d) => {
-                d.train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress, lookahead)
+                d.train_learn(work_dir, client, hub_url, api_token, cache_dir, lease, progress)
                     .await
             }
         }
@@ -1586,7 +1590,6 @@ impl RuntimeDriver for NetworkDriver {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-        lookahead: Option<&Lookahead>,
     ) -> Result<TrainedRound> {
         let TaskPayload::LearnRound {
             run,
@@ -1694,9 +1697,6 @@ impl RuntimeDriver for NetworkDriver {
         });
 
         let (train_tx, train_rx) = watch::channel(None);
-        if let Some(lookahead) = lookahead {
-            lookahead.start(train_rx.clone());
-        }
         let mut prefetch_guard = spawn_learn_prefetch(
             client.clone(),
             hub_url.to_owned(),
@@ -1773,6 +1773,7 @@ impl RuntimeDriver for NetworkDriver {
             loss_value: res["loss_value"].as_f64().unwrap_or(0.0),
             wall_sec: res["wall_sec"].as_f64().unwrap_or(0.0),
             shard_verdicts,
+            actor_model: None,
         };
         Ok(TrainedRound {
             report,
@@ -2222,7 +2223,6 @@ impl RuntimeDriver for RustRolloutDriver {
         cache_dir: &Path,
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
-        _lookahead: Option<&Lookahead>,
     ) -> Result<TrainedRound> {
         let TaskPayload::LearnRound {
             run,
@@ -2345,6 +2345,7 @@ impl RuntimeDriver for RustRolloutDriver {
             loss_value,
             wall_sec: t0.elapsed().as_secs_f64(),
             shard_verdicts,
+            actor_model: None,
         };
         Ok(TrainedRound {
             report,

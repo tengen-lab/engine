@@ -130,6 +130,7 @@ class Hub(BaseHTTPRequestHandler):
             key = "/objects/" + data["sha256"]
             with store.lock:
                 store.declarations[key] = data
+                store.declared.append(dict(data, lease_id=task_id))
                 if data["kind"] == "resume":
                     store.resume_uploads[task_id] = dict(data, lease_id=task_id)
             put_url = f"{store.url}{key}?lease={task_id}&kind={data['kind']}"
@@ -143,6 +144,8 @@ class Hub(BaseHTTPRequestHandler):
                 assert task_id in store.applied, f"POST /resume before /complete for {task_id}"
                 declared = store.resume_uploads.get(task_id)
                 assert declared is not None, f"POST /resume without uploaded resume for {task_id}"
+                if store.applied[task_id].get("actor_model") == "deferred":
+                    assert task_id in store.published, f"POST /resume before /publish for {task_id}"
                 assert ("/objects/" + declared["sha256"]) in store.objects
                 lease_payload = store.lease_payloads.get(task_id, {})
                 tag = lease_payload.get("test_tag")
@@ -264,6 +267,12 @@ class Hub(BaseHTTPRequestHandler):
                     )
                     store.done[node].put(data["report"])
                     return
+            if data["report"]["kind"] == "learn_done" and task_id not in store.applied:
+                with store.lock:
+                    pending = store.unpublished.get(node)
+                    assert pending is None, f"{task_id} completed before {pending} was published"
+                    if data["report"].get("actor_model") == "deferred":
+                        store.unpublished[node] = task_id
             with store.lock:
                 already_applied = task_id in store.applied
                 if already_applied:
@@ -285,6 +294,16 @@ class Hub(BaseHTTPRequestHandler):
             if nxt is None and data["next"] is not None:
                 store.jobs[node].put(None)
             self.send_json(dict(ok=True, quarantined_shards=[], next=nxt))
+        elif self.path.endswith("/publish"):
+            task_id = self.path.split("/")[-2]
+            with store.lock:
+                assert store.applied[task_id].get("actor_model") == "deferred", task_id
+                assert any(p["lease_id"] == task_id and p["kind"] == "actor_model" for p in store.puts), task_id
+                assert set(data["timings"]) == {"upload", "upload_regrant", "background"}, data
+                if store.unpublished.get(node) == task_id:
+                    store.unpublished[node] = None
+                store.published.add(task_id)
+            self.send_json(dict(ok=True))
         elif self.path.endswith("/fail"):
             if node == "fail-conflict":
                 self.send_json({"error": "lease_not_active"}, 409)
@@ -352,6 +371,10 @@ class Hub(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         key = parsed.path
         store = self.server
+        # A deferred actor model is served once it is published, as by the Hub.
+        deadline = time.monotonic() + 10
+        while key not in store.objects and time.monotonic() < deadline:
+            time.sleep(0.02)
         with store.lock:
             store.gets.append(key)
             store.active_gets += 1
@@ -388,6 +411,7 @@ def main():
         hub.url = f"http://127.0.0.1:{hub.server_port}"
         hub.lock = threading.Lock()
         hub.objects, hub.declarations, hub.puts, hub.gets = {}, {}, [], []
+        hub.declared, hub.unpublished, hub.published = [], {}, set()
         hub.lease_payloads, hub.lease_nodes, hub.tag_to_lease = {}, {}, {}
         hub.last_completed_lease = {}
         hub.resume_uploads, hub.committed_resumes, hub.committed_resume_order = {}, {}, []
@@ -507,7 +531,8 @@ def main():
 
         def artifact(kind):
             with hub.lock:
-                declared = next(p for p in reversed(hub.puts) if p["kind"] == kind)
+                # A learning round's actor model is uploaded after /complete; the declaration names it at once.
+                declared = next(p for p in reversed(hub.declared if kind == "actor_model" else hub.puts) if p["kind"] == kind)
             key = "/objects/" + declared["sha256"]
             return dict(
                 url=hub.url + key,
@@ -1021,6 +1046,8 @@ def main():
             counts = Counter(x["kind"] for x in hub.puts)
             assert counts == {"actor_model": 40, "resume": 6}, counts
             assert hub.counts["a", "resume"] == 6, hub.counts
+            # Rounds 1-39 publish after /complete; round 40 of 40 ends the session and uploads before it.
+            assert hub.counts["a", "publish"] == 39 and "a" not in hub.unpublished.values(), hub.counts
             assert pending_resume_files("a") == [], pending_resume_files("a")
             # A fresh process on another machine has no local copy of the rollback point.
             run["epoch"] = 1

@@ -542,28 +542,22 @@ pub async fn upload_artifact(
     Ok(())
 }
 
-/// How an actor model reached the Hub. A `Full` upload of a round that was offered a delta anchor moves the anchor,
-/// so a round leased before that was known must not upload against the old anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelUploadMode {
-    Delta,
-    Full,
+/// An actor model packed for upload: a lossless delta against the lease's anchor when that anchor is cached and the
+/// delta saves >= 10% over the anchor size, else the full model.
+pub(crate) struct PackedModel {
+    local_path: PathBuf,
+    wire: PathBuf,
+    delta_base_sha256: Option<String>,
 }
 
-/// Upload an actor model, using a lossless anchor-relative delta when Hub offered an anchor
-/// that is present in local `cache_dir` and the delta saves >= 10% over the anchor size.
-/// Automatically falls back to full upload if the base is absent, mismatched, not smaller, or rejected.
-#[allow(clippy::too_many_arguments)]
-pub async fn upload_actor_model(
-    client: &Client,
-    hub_url: &str,
-    api_token: &str,
+pub(crate) async fn pack_actor_model(
     cache_dir: &Path,
-    node_id: &str,
-    lease_id: &str,
     local_path: &Path,
     delta_base: Option<&DeltaBaseHint>,
-) -> Result<ModelUploadMode> {
+) -> Result<PackedModel> {
+    if let Ok(m) = local_path.metadata() {
+        crate::telemetry::bytes("upload_raw_bytes", m.len());
+    }
     if let Some(hint) = delta_base {
         let base_blob = cache_blob_path(cache_dir, &hint.sha256);
         if base_blob.is_file() {
@@ -571,37 +565,17 @@ pub async fn upload_actor_model(
                 Ok(Some(delta_wire)) => {
                     let delta_size = tokio::fs::metadata(&delta_wire).await.map(|m| m.len()).unwrap_or(u64::MAX);
                     if delta_size.saturating_mul(10) < hint.size_bytes.saturating_mul(9) {
-                        if let Ok(m) = local_path.metadata() {
-                            crate::telemetry::bytes("upload_raw_bytes", m.len());
-                        }
-                        match upload_wire_with_delta(
-                            client,
-                            hub_url,
-                            api_token,
-                            cache_dir,
-                            node_id,
-                            lease_id,
-                            ArtifactKind::ActorModel,
-                            &delta_wire,
-                            Some(&hint.sha256),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                let _ = tokio::fs::remove_file(&delta_wire).await;
-                                return Ok(ModelUploadMode::Delta);
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "Delta actor_model upload failed; falling back to full model upload");
-                            }
-                        }
-                    } else {
-                        tracing::info!(
-                            delta_bytes = delta_size,
-                            anchor_bytes = hint.size_bytes,
-                            "Delta actor_model did not save >=10%; uploading full anchor"
-                        );
+                        return Ok(PackedModel {
+                            local_path: local_path.to_path_buf(),
+                            wire: delta_wire,
+                            delta_base_sha256: Some(hint.sha256.to_ascii_lowercase()),
+                        });
                     }
+                    tracing::info!(
+                        delta_bytes = delta_size,
+                        anchor_bytes = hint.size_bytes,
+                        "Delta actor_model did not save >=10%; uploading full anchor"
+                    );
                     let _ = tokio::fs::remove_file(&delta_wire).await;
                 }
                 Ok(None) => {
@@ -613,18 +587,102 @@ pub async fn upload_actor_model(
             }
         }
     }
-    upload_artifact(
-        client,
-        hub_url,
-        api_token,
-        cache_dir,
-        node_id,
-        lease_id,
-        ArtifactKind::ActorModel,
-        local_path,
-    )
-    .await?;
-    Ok(ModelUploadMode::Full)
+    let wire = crate::artifacts::pack(local_path, ArtifactKind::ActorModel).await?;
+    Ok(PackedModel { local_path: local_path.to_path_buf(), wire, delta_base_sha256: None })
+}
+
+impl PackedModel {
+    /// Declare the model to the Hub (`/uploads`); a refused delta falls back to the full model. The declared wire
+    /// is cached at once, so the next round can use it as its delta base while it is still being uploaded.
+    pub async fn declare(
+        &self,
+        client: &Client,
+        hub_url: &str,
+        api_token: &str,
+        cache_dir: &Path,
+        node_id: &str,
+        lease_id: &str,
+    ) -> Result<RegisteredModel> {
+        let declare = |wire: PathBuf, base: Option<String>| {
+            declare_actor_model(client, hub_url, api_token, cache_dir, node_id, lease_id, wire, base)
+        };
+        if self.delta_base_sha256.is_none() {
+            return declare(self.wire.clone(), None).await;
+        }
+        match declare(self.wire.clone(), self.delta_base_sha256.clone()).await {
+            Ok(model) => Ok(model),
+            Err(err) => {
+                tracing::warn!(error = %err, "Delta actor_model declaration failed; falling back to full model upload");
+                declare(crate::artifacts::pack(&self.local_path, ArtifactKind::ActorModel).await?, None).await
+            }
+        }
+    }
+}
+
+/// An actor model declared to the Hub and not yet uploaded.
+pub(crate) struct RegisteredModel {
+    request: UploadRequest,
+    grant_url: String,
+    grant: UploadGrant,
+    granted_at: tokio::time::Instant,
+    wire: PathBuf,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn declare_actor_model(
+    client: &Client,
+    hub_url: &str,
+    api_token: &str,
+    cache_dir: &Path,
+    node_id: &str,
+    lease_id: &str,
+    wire: PathBuf,
+    delta_base_sha256: Option<String>,
+) -> Result<RegisteredModel> {
+    let (sha256, size_bytes) = sha256_file(&wire).await?;
+    let grant_url = format!("{}/api/v1/tasks/{lease_id}/uploads", hub_url.trim_end_matches('/'));
+    let request = UploadRequest { node_id: node_id.to_string(), kind: ArtifactKind::ActorModel, size_bytes, sha256, delta_base_sha256 };
+    crate::telemetry::retry_stage(Some("upload_grant"));
+    let grant_clock = crate::telemetry::timer("upload_grant");
+    let grant: UploadGrant =
+        connection::retry(|| connection::json_once(client.post(&grant_url).bearer_auth(api_token).json(&request))).await?;
+    drop(grant_clock);
+    crate::telemetry::retry_stage(None);
+    if let Err(error) = cache_wire(&wire, &cache_blob_path(cache_dir, &request.sha256)).await {
+        tracing::warn!(%error, "Declared actor model could not be cached");
+    }
+    Ok(RegisteredModel { request, grant_url, grant, granted_at: tokio::time::Instant::now(), wire })
+}
+
+impl RegisteredModel {
+    /// PUT the declared wire. The link from the declaration is used while it is valid; otherwise, and on every
+    /// retry, the Hub is first asked for a new link (`upload_regrant`). `false`: the Hub answered that the model
+    /// is already published.
+    pub async fn upload(&self, client: &Client, hub_url: &str, api_token: &str) -> Result<bool> {
+        let mut declared = Some(&self.grant).filter(|g| self.granted_at.elapsed() < Duration::from_secs(g.expires_in));
+        connection::retry(|| {
+            let valid = declared.take().cloned();
+            async move {
+                let grant = match valid {
+                    Some(grant) => grant,
+                    None => {
+                        crate::telemetry::retry_stage(Some("upload_regrant"));
+                        let _clock = crate::telemetry::timer("upload_regrant");
+                        let renewed = connection::json_once(
+                            client.post(&self.grant_url).bearer_auth(api_token).json(&self.request),
+                        )
+                        .await;
+                        match renewed {
+                            Err(Failure::Stop(e)) if connection::refused_with(&e, "already_published") => return Ok(false),
+                            renewed => renewed?,
+                        }
+                    }
+                };
+                put_once(client, hub_url, &grant, self.request.size_bytes, &self.wire).await.map(|()| true)
+            }
+        })
+        .await
+    }
 }
 
 pub async fn upload_wire(
@@ -697,12 +755,22 @@ async fn upload_once(
     req: &UploadRequest,
     local_path: &Path,
 ) -> std::result::Result<(), Failure> {
-    let retry = |e: reqwest::Error| Failure::Retry(e.without_url().into(), Duration::ZERO);
     crate::telemetry::retry_stage(Some("upload_grant"));
     let grant_clock = crate::telemetry::timer("upload_grant");
     let grant: UploadGrant =
         connection::json_once(client.post(grant_url).bearer_auth(api_token).json(req)).await?;
     drop(grant_clock);
+    put_once(client, hub_url, &grant, req.size_bytes, local_path).await
+}
+
+async fn put_once(
+    client: &Client,
+    hub_url: &str,
+    grant: &UploadGrant,
+    size_bytes: u64,
+    local_path: &Path,
+) -> std::result::Result<(), Failure> {
+    let retry = |e: reqwest::Error| Failure::Retry(e.without_url().into(), Duration::ZERO);
     crate::telemetry::retry_stage(Some("upload"));
     let _clock = crate::telemetry::timer("upload");
     let file = tokio::fs::File::open(local_path)
@@ -710,7 +778,7 @@ async fn upload_once(
         .map_err(|e| Failure::Stop(e.into()))?;
     let mut put = client
         .put(resolve_hub_or_signed_url(hub_url, &grant.url))
-        .timeout(STALL_TIMEOUT + Duration::from_secs(req.size_bytes / MIN_BYTES_PER_SEC))
+        .timeout(STALL_TIMEOUT + Duration::from_secs(size_bytes / MIN_BYTES_PER_SEC))
         .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
             file,
             256 * 1024,
@@ -721,7 +789,7 @@ async fn upload_once(
     let resp = put.send().await.map_err(retry)?;
     // 412: the object is already there, i.e. an earlier attempt arrived but its response was lost.
     if resp.status().is_success() || resp.status().as_u16() == 412 {
-        crate::telemetry::bytes("upload_bytes", req.size_bytes);
+        crate::telemetry::bytes("upload_bytes", size_bytes);
         crate::telemetry::retry_stage(None);
         return Ok(());
     }
@@ -1124,7 +1192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actor_upload_reports_whether_it_used_the_delta_anchor() {
+    async fn an_actor_model_is_declared_as_a_delta_only_when_its_cached_anchor_pays() {
         use crate::mock_hub::{cached_anchor, grant_uploads, weights_pair, MockHub, Reply};
         let server = MockHub::start(|r| grant_uploads(r).unwrap_or_else(|| Reply::status(404))).await;
         let dir = tempfile::tempdir().unwrap();
@@ -1136,15 +1204,21 @@ mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let upload = |lease: &'static str, hint: Option<DeltaBaseHint>| {
             let (client, url, cache_dir, actor) = (client.clone(), server.url.clone(), cache_dir.clone(), actor.clone());
-            async move { upload_actor_model(&client, &url, "tok", &cache_dir, "n", lease, &actor, hint.as_ref()).await.unwrap() }
+            async move {
+                let packed = pack_actor_model(&cache_dir, &actor, hint.as_ref()).await.unwrap();
+                let model = packed.declare(&client, &url, "tok", &cache_dir, "n", lease).await.unwrap();
+                // Cached once declared, before it is uploaded: the next round's delta base.
+                assert!(cache_blob_path(&cache_dir, &model.request.sha256).is_file(), "{lease}");
+                assert!(model.upload(&client, &url, "tok").await.unwrap());
+            }
         };
-        assert_eq!(upload("full", None).await, ModelUploadMode::Full);
-        assert_eq!(upload("delta", Some(hint.clone())).await, ModelUploadMode::Delta);
+        upload("full", None).await;
+        upload("delta", Some(hint.clone())).await;
         let missing = DeltaBaseHint { sha256: "ab".repeat(32), ..hint.clone() };
-        assert_eq!(upload("missing", Some(missing)).await, ModelUploadMode::Full, "anchor not cached");
+        upload("missing", Some(missing)).await; // anchor not cached
         let (unrelated, _) = weights_pair(99);
         std::fs::write(&actor, &unrelated).unwrap();
-        assert_eq!(upload("unrelated", Some(hint.clone())).await, ModelUploadMode::Full, "delta saves < 10%");
+        upload("unrelated", Some(hint.clone())).await; // delta saves < 10%
         let declared = |lease: &str| server.calls(&format!("/{lease}/uploads"))[0].json()["delta_base_sha256"].clone();
         assert_eq!(declared("delta"), serde_json::json!(hint.sha256));
         for lease in ["full", "missing", "unrelated"] {
