@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 import weakref
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -1344,25 +1345,31 @@ class PublicLadderTests(unittest.TestCase):
                 {"id": "px0@n32", "engine": "px0", "name": "Px0", "version": "1", "search_limit": "nodes 32", "run_id": None, "milestone": None, "details": {}},
                 {"id": "cpu@n1", "engine": "cpu", "name": "CPU", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
             ]
-            leased_once = False
+            ll_1 = {"lease_id": "ll_1", "first": "px0@n1", "second": "px0@n32", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"}
+            ll_2 = {"lease_id": "ll_2", "first": "px0@n1", "second": "cpu@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"}
+            by_lease_id = {"ll_1": ll_1, "ll_2": ll_2}
+            pending_leases = deque([ll_1, ll_2])
+            released_ids: list[str] = []
             uploaded: list[dict] = []
 
             def fake_call(path, body=None):
-                nonlocal leased_once
                 if path == "lease":
-                    if leased_once:
-                        return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
-                    leased_once = True
                     assert set(body["available_engines"]) == {"cpu", "px0"}
+                    batch = list(pending_leases)
+                    pending_leases.clear()
                     return {
                         "game": "xiangqi",
-                        "leases": [
-                            {"lease_id": "ll_1", "first": "px0@n1", "second": "px0@n32", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
-                            {"lease_id": "ll_2", "first": "px0@n1", "second": "cpu@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
-                        ],
+                        "leases": batch,
                         "checkpoints": [],
                         "archived": [],
                     }
+                if path == "lease/release":
+                    ids = list(body.get("lease_ids", []))
+                    released_ids.extend(ids)
+                    for lid in ids:
+                        if lid in by_lease_id:
+                            pending_leases.append(by_lease_id[lid])
+                    return {"ok": True, "released": len(ids)}
                 if path == "results":
                     uploaded.extend(body["games"])
                     return {"ok": True, "added": len(body["games"])}
@@ -1416,24 +1423,25 @@ class PublicLadderTests(unittest.TestCase):
                 assert finished == 2
                 assert len(uploaded) == 2
                 assert max_concurrent_gpu_games == 1
+                assert "ll_2" in released_ids, f"expected ll_2 to be rejected and re-leased sequentially, got {released_ids}"
             finally:
                 pool.close()
 
-    def test_choose_for_slots_respects_zero_gpu_workers_with_gpu_engine_workers(self):
-        from scripts.public_ladder import choose_for_slots
+    def test_next_scheduled_pair_respects_zero_gpu_workers_with_gpu_engine_workers(self):
+        from scripts.public_ladder import next_scheduled_pair
 
         specs = {
             "px0@n1": EngineSpec(["px0"], "nodes 1", "uci", device="gpu", max_instances=2),
             "cpu@n1": EngineSpec(["cpu"], "nodes 1", "uci", device="cpu"),
         }
         ids = ["px0@n1", "cpu@n1", "run_a:r10@e129", "run_b:r10@e129"]
-        picked = choose_for_slots(
+        picked = next_scheduled_pair(
             ids,
             {},
             {},
             124,
-            set(),
-            set(),
+            blocked=set(),
+            resting=set(),
             active_pairs=[],
             engine_ids=specs,
             cpu_workers=4,
@@ -1482,6 +1490,8 @@ class PublicLadderTests(unittest.TestCase):
                 if path == "lease/release":
                     released.extend(body["lease_ids"])
                     return {"ok": True}
+                if path == "lease/renew":
+                    return {"ok": True, "renewed": list(body.get("lease_ids", []))}
                 if path == "results":
                     uploaded.extend(body["games"])
                     return {"ok": True, "added": len(body["games"])}
@@ -1494,7 +1504,7 @@ class PublicLadderTests(unittest.TestCase):
                 orig_play = play_leased_group
 
                 def delayed_play(open_player, pair, opening_id, opening, sides, *, engine_pool=None):
-                    gate.wait(timeout=2.0)
+                    gate.wait(timeout=5.0)
                     return orig_play(open_player, pair, opening_id, opening, sides, engine_pool=engine_pool)
 
                 with (
@@ -1518,6 +1528,7 @@ class PublicLadderTests(unittest.TestCase):
                         check_checkpoint=lambda _: None,
                         active_ckpts={},
                         idle_poll_seconds=0,
+                        renew_seconds=0.1,
                         exit_on_watchdog=False,
                     )
                 assert finished == 1

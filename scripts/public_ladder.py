@@ -1079,7 +1079,7 @@ def run_distributed(
                             1 for g_pair, *_ in queued_gpu_engine if g_pair[0] not in specs or g_pair[1] not in specs
                         )
                         net_in_flight = active_gpu + queued_net
-                        if gpu_workers <= 0 or not active_ckpts or net_in_flight >= gpu_workers or not lease_engines:
+                        if gpu_workers <= 0 or not active_ckpts or net_in_flight >= gpu_workers:
                             continue
                         want_count = min(max_lease_batch, gpu_workers - net_in_flight, max(1, (remaining + 1) // 2))
                     else:

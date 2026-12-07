@@ -975,6 +975,35 @@ fn select_lease_engines(
     out
 }
 
+fn compute_lease_want_count(
+    allow_net: bool,
+    max_lease_batch: usize,
+    remaining_games: usize,
+    effective_gpu_workers: usize,
+    active_ckpts_empty: bool,
+    net_in_flight: usize,
+    cpu_room: usize,
+    gpu_eng_room: usize,
+    lease_engines_empty: bool,
+) -> Option<usize> {
+    let cap = max_lease_batch.min(remaining_games.div_ceil(2).max(1));
+    if allow_net {
+        if effective_gpu_workers == 0
+            || active_ckpts_empty
+            || net_in_flight >= effective_gpu_workers
+        {
+            return None;
+        }
+        Some(cap.min(effective_gpu_workers - net_in_flight))
+    } else {
+        let ext_room = cpu_room.saturating_add(gpu_eng_room);
+        if ext_room == 0 || lease_engines_empty {
+            return None;
+        }
+        Some(cap.min(ext_room))
+    }
+}
+
 pub fn detect_cpu_name() -> String {
     if let Ok(raw) = fs::read_to_string("/proc/cpuinfo") {
         for line in raw.lines() {
@@ -1307,30 +1336,23 @@ pub async fn run_native_ladder(
                     cpu_room,
                     gpu_eng_room,
                 );
-                let want_count = if allow_net {
-                    let queued_net = queued_gpu_engine
-                        .iter()
-                        .filter(|g| !specs.contains_key(&g.pair.0) || !specs.contains_key(&g.pair.1))
-                        .count();
-                    let net_in_flight = active_gpu + queued_net;
-                    if effective_gpu_workers == 0
-                        || active_ckpts.is_empty()
-                        || net_in_flight >= effective_gpu_workers
-                        || lease_engines.is_empty()
-                    {
-                        continue;
-                    }
-                    cfg.max_lease_batch
-                        .min(effective_gpu_workers - net_in_flight)
-                        .min(remaining.div_ceil(2).max(1))
-                } else {
-                    let ext_room = cpu_room.saturating_add(gpu_eng_room);
-                    if ext_room == 0 || lease_engines.is_empty() {
-                        continue;
-                    }
-                    cfg.max_lease_batch
-                        .min(ext_room)
-                        .min(remaining.div_ceil(2).max(1))
+                let queued_net = queued_gpu_engine
+                    .iter()
+                    .filter(|g| !specs.contains_key(&g.pair.0) || !specs.contains_key(&g.pair.1))
+                    .count();
+                let net_in_flight = active_gpu + queued_net;
+                let Some(want_count) = compute_lease_want_count(
+                    allow_net,
+                    cfg.max_lease_batch,
+                    remaining,
+                    effective_gpu_workers,
+                    active_ckpts.is_empty(),
+                    net_in_flight,
+                    cpu_room,
+                    gpu_eng_room,
+                    lease_engines.is_empty(),
+                ) else {
+                    continue;
                 };
 
                 attempted_lease = true;
@@ -1714,6 +1736,26 @@ mod tests {
         assert_eq!(
             select_lease_engines(&cpu, &gpu, true, 6, 4, 1),
             vec!["pikafish-20260906".to_string(), "px0-295".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_compute_lease_want_count_allows_network_only_leases_with_no_external_engines() {
+        assert_eq!(
+            compute_lease_want_count(true, 4, 10, 8, false, 0, 0, 0, true),
+            Some(4)
+        );
+        assert_eq!(
+            compute_lease_want_count(true, 4, 10, 8, false, 8, 0, 0, false),
+            None
+        );
+        assert_eq!(
+            compute_lease_want_count(false, 4, 10, 8, false, 0, 2, 0, true),
+            None
+        );
+        assert_eq!(
+            compute_lease_want_count(false, 4, 10, 8, false, 0, 0, 1, false),
+            Some(1)
         );
     }
 }
