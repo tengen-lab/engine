@@ -41,6 +41,7 @@ if str(REPO) not in sys.path:
 import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
 from minimax_flow.actor_weights import load_actor_weights, read_actor_config
+from minimax_flow.background_forward import BackgroundNet
 from minimax_flow.distributed import (
     VERIFICATION_EXEMPT,
     ActorSpool,
@@ -78,27 +79,6 @@ MAX_PREFETCHED_SHARDS = 24
 MAX_PREFETCHED_BYTES = 1536 * 1024 * 1024
 
 
-class BackgroundNet:
-    """A CPU network used by exactly one background check thread at a time (see ``HubExecutor.lend_background_net``)."""
-
-    def __init__(self, key, model: torch.nn.Module):
-        self.key = key
-        self.model = model
-        self.digest: str | None = None
-
-    @staticmethod
-    def key_of(game, cfg):
-        return (game.name, cfg.arch, cfg.d_model, cfg.depth, cfg.value_bins)
-
-    def holding(self, path: Path, digest: str) -> torch.nn.Module:
-        """The network with these weights loaded; only the owning thread calls this."""
-        if self.digest != digest:
-            self.digest = None
-            self.model.load_state_dict(load_actor_weights(path), strict=True, assign=False)
-            self.digest = digest
-        return self.model
-
-
 class HubExecutor:
     def __init__(self):
         self.sessions = {}
@@ -110,30 +90,43 @@ class HubExecutor:
         self.prefetched_shards: OrderedDict[tuple[Any, ...], PreparedShard] = OrderedDict()
         self.prefetched_bytes = 0
         self.prefetch_lock = threading.Lock()
-        # The CPU network of background shard checks while no prefetch thread owns it.
+        # Process-isolated CPU network for background shard checks while no prefetch thread owns it.
         self.idle_background_net: BackgroundNet | None = None
         self.background_lock = threading.Lock()
+        self._closed = False
 
-    def lend_background_net(self, game, cfg) -> "BackgroundNet":
-        """Hand a CPU network to one prefetch thread, which owns it until ``return_background_net``.
+    def lend_background_net(self, game, cfg) -> BackgroundNet:
+        """Hand a process-isolated CPU network to one prefetch thread until ``return_background_net``.
 
-        Called on the training thread: building draws initial weights from the process-wide RNG, which ``fork_rng``
-        in another thread would rewind under the trainer. A thread still running from an earlier round keeps its own
-        network, so this one never shares weights with it.
+        Each instance runs its PyTorch forward pass in a dedicated CPU child process so background
+        spot checks never touch the training process's GIL, RNG, CUDA context, or ``torch.compile``
+        autocast cache locks.
         """
         key = BackgroundNet.key_of(game, cfg)
         with self.background_lock:
             net, self.idle_background_net = self.idle_background_net, None
-        if net is not None and net.key == key:
-            return net
-        with torch.random.fork_rng(devices=[]):
-            model = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))[0].eval()
-        return BackgroundNet(key, model)
+        if net is not None:
+            if net.key == key:
+                return net
+            net.close()
+        return BackgroundNet(key, game.name, cfg)
 
-    def return_background_net(self, net: "BackgroundNet") -> None:
-        """Take back a network whose thread has exited; only the latest one is kept."""
+    def return_background_net(self, net: BackgroundNet) -> None:
+        """Take back a network whose thread has exited; only the latest one is kept alive."""
         with self.background_lock:
-            self.idle_background_net = net
+            if self._closed:
+                replaced = net
+            else:
+                replaced, self.idle_background_net = self.idle_background_net, net
+        if replaced is not None and (self._closed or replaced is not net):
+            replaced.close()
+
+    def close(self) -> None:
+        with self.background_lock:
+            self._closed = True
+            net, self.idle_background_net = self.idle_background_net, None
+        if net is not None:
+            net.close()
 
     def store_prefetched_shard(
         self,
@@ -647,7 +640,7 @@ def _background_check_prefetched(
     if BackgroundNet.key_of(game, vcfg) != net.key:
         return prepared
     # Loaded before the check: a weights problem skips the background check, it never rejects the shard.
-    model = net.holding(Path(model_path), str(digest).lower())
+    model = net.holding(Path(model_path), str(digest).lower(), cancel_event=cancel_event)
 
     def load_model(r):
         if r != model_round:
@@ -1400,85 +1393,88 @@ def main():
         inbox.put(None)
 
     threading.Thread(target=read_requests, daemon=True).start()
-    with contextlib.redirect_stdout(sys.stderr):
-        for line in iter(inbox.get, None):
-            request = json.loads(line)
-            task = request["task"]
-            _active_digest.set(task.get("model_digest"))
-            device = None
-            stats={}
-            _measurements.set(stats)
-            state.load_sec = 0.0
-            start = perf_counter()
-            try:
-                if task["kind"] == "discard_learning_session":
-                    result = execute(task)
-                    response = dict(event="result", data=result)
-                else:
-                    # Free disposable GPU models before retrying work that cannot mutate a live learner.
-                    device = _resolve_device(task.get("device", "auto"))
-                    recipe = (task["kind"], task["run"]["game"], task["run"]["arm"])
-                    if device.type == "cuda":
-                        free, _ = torch.cuda.mem_get_info(device)
-                        available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-                        required = state.peak_working_bytes.get(recipe)
-                        if (required is None and task["kind"] == "learn_round") or (
-                            required is not None and available < required
-                        ):
-                            state.release_models()
-                        before = torch.cuda.memory_allocated(device)
-                        torch.cuda.reset_peak_memory_stats(device)
-                    retry = False
-                    try:
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            for line in iter(inbox.get, None):
+                request = json.loads(line)
+                task = request["task"]
+                _active_digest.set(task.get("model_digest"))
+                device = None
+                stats={}
+                _measurements.set(stats)
+                state.load_sec = 0.0
+                start = perf_counter()
+                try:
+                    if task["kind"] == "discard_learning_session":
                         result = execute(task)
-                    except torch.OutOfMemoryError:
-                        if task["kind"] == "learn_round":
+                        response = dict(event="result", data=result)
+                    else:
+                        # Free disposable GPU models before retrying work that cannot mutate a live learner.
+                        device = _resolve_device(task.get("device", "auto"))
+                        recipe = (task["kind"], task["run"]["game"], task["run"]["arm"])
+                        if device.type == "cuda":
+                            free, _ = torch.cuda.mem_get_info(device)
+                            available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                            required = state.peak_working_bytes.get(recipe)
+                            if (required is None and task["kind"] == "learn_round") or (
+                                required is not None and available < required
+                            ):
+                                state.release_models()
+                            before = torch.cuda.memory_allocated(device)
+                            torch.cuda.reset_peak_memory_stats(device)
+                        retry = False
+                        try:
+                            result = execute(task)
+                        except torch.OutOfMemoryError:
+                            if task["kind"] == "learn_round":
+                                state.release_models()
+                                raise
+                            retry = True
+                        if retry:
+                            # The failed search's traceback can retain its model and tensors.
                             state.release_models()
-                            raise
-                        retry = True
-                    if retry:
-                        # The failed search's traceback can retain its model and tensors.
-                        state.release_models()
-                        result = execute(task)
-                    if device.type == "cuda":
-                        state.peak_working_bytes[recipe] = max(
-                            state.peak_working_bytes.get(recipe, 0), torch.cuda.max_memory_allocated(device) - before
-                        )
-                    response = dict(event="result", data=result)
-            except Exception as exc:
-                if isinstance(exc, DeviceCheckFailed) and task.get("diagnostics_dir"):
-                    try:
-                        opponent = getattr(exc, "opponent", None)
-                        evidence_task = task
-                        weights = task.get("model_path") or task["checkpoint_path"]
-                        if opponent is not None:
-                            evidence_task = {
-                                **task, "milestone": opponent["milestone"], "model_digest": opponent["sha256"],
-                            }
-                            weights = opponent["checkpoint_path"]
-                        saved = exc.save(task["diagnostics_dir"], evidence_task, weights)
-                        print(f"[device_check] evidence saved to {saved}",file=sys.stderr,flush=True)
-                    except (OSError,ValueError) as record_error:
-                        print(f"[device_check] could not save evidence: {record_error}",file=sys.stderr,flush=True)
-                traceback.print_exc(file=sys.stderr)
-                response = dict(event="error", error=str(exc))
-            try:
-                import resource
-                unit = 1 if sys.platform == "darwin" else 1024
-                stats["rss_peak_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit)
-                if device is not None and device.type == "cuda":
-                    stats["gpu_peak_bytes"] = torch.cuda.max_memory_allocated(device)
-            except (ImportError, OSError, RuntimeError):
-                pass
-            stats["load_model"] = state.load_sec
-            response.update(
-                timings={k:v for k,v in stats.items() if not isinstance(v,float) or math.isfinite(v)},
-                id=request["id"],
-                live_sessions=state.inventory(),
-                load_sec=state.load_sec,
-                execution_sec=perf_counter() - start,
-            )
-            print(json.dumps(response, allow_nan=False), file=wire, flush=True)
+                            result = execute(task)
+                        if device.type == "cuda":
+                            state.peak_working_bytes[recipe] = max(
+                                state.peak_working_bytes.get(recipe, 0), torch.cuda.max_memory_allocated(device) - before
+                            )
+                        response = dict(event="result", data=result)
+                except Exception as exc:
+                    if isinstance(exc, DeviceCheckFailed) and task.get("diagnostics_dir"):
+                        try:
+                            opponent = getattr(exc, "opponent", None)
+                            evidence_task = task
+                            weights = task.get("model_path") or task["checkpoint_path"]
+                            if opponent is not None:
+                                evidence_task = {
+                                    **task, "milestone": opponent["milestone"], "model_digest": opponent["sha256"],
+                                }
+                                weights = opponent["checkpoint_path"]
+                            saved = exc.save(task["diagnostics_dir"], evidence_task, weights)
+                            print(f"[device_check] evidence saved to {saved}",file=sys.stderr,flush=True)
+                        except (OSError,ValueError) as record_error:
+                            print(f"[device_check] could not save evidence: {record_error}",file=sys.stderr,flush=True)
+                    traceback.print_exc(file=sys.stderr)
+                    response = dict(event="error", error=str(exc))
+                try:
+                    import resource
+                    unit = 1 if sys.platform == "darwin" else 1024
+                    stats["rss_peak_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit)
+                    if device is not None and device.type == "cuda":
+                        stats["gpu_peak_bytes"] = torch.cuda.max_memory_allocated(device)
+                except (ImportError, OSError, RuntimeError):
+                    pass
+                stats["load_model"] = state.load_sec
+                response.update(
+                    timings={k:v for k,v in stats.items() if not isinstance(v,float) or math.isfinite(v)},
+                    id=request["id"],
+                    live_sessions=state.inventory(),
+                    load_sec=state.load_sec,
+                    execution_sec=perf_counter() - start,
+                )
+                print(json.dumps(response, allow_nan=False), file=wire, flush=True)
+    finally:
+        state.close()
 
 
 if __name__ == "__main__":

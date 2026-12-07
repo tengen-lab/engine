@@ -433,22 +433,14 @@ class ExemptShards(unittest.TestCase):
 
 
 class BackgroundNetProbe:
-    """Counts weight loads of a lent network."""
+    """Counts weight loads of a lent process-isolated network."""
 
     def __init__(self, net):
         self.net = net
-        self.loads = 0
-        real = net.model.load_state_dict
-
-        def counting(*args, **kw):
-            self.loads += 1
-            return real(*args, **kw)
-
-        net.model.load_state_dict = counting
+        self.start_loads = net.load_count
 
     def loaded(self):
-        del self.net.model.load_state_dict
-        return self.loads > 0
+        return self.net.load_count > self.start_loads
 
 
 class ExemptLearnRound(unittest.TestCase):
@@ -497,13 +489,13 @@ class ExemptLearnRound(unittest.TestCase):
                 info = dict(verification="exempt", audit="deferred", check_level="normal", model_round=1,
                             model_path=str(actor), model_sha256=DIGEST, config_overrides=self.OPTS, shard_format=4)
                 release, reading = threading.Event(), threading.Event()
-                real_load = hub.load_actor_weights
+                real_rpc = hub.BackgroundNet._rpc
 
-                def slow_for_other(source):
-                    if Path(source) == other:
+                def slow_for_other(net_self, request, cancel_event=None):
+                    if request[0] == "load" and Path(request[3]) == other:
                         reading.set()
                         release.wait(30)
-                    return real_load(source)
+                    return real_rpc(net_self, request, cancel_event=cancel_event)
 
                 def check(net, extra):
                     prepared = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
@@ -512,14 +504,14 @@ class ExemptLearnRound(unittest.TestCase):
                         game=setup.game, device=cpu, unpack_cfg=vcfg, cancel_event=None,
                     ).background
 
-                with mock.patch.object(hub, "load_actor_weights", slow_for_other):
+                with mock.patch.object(hub.BackgroundNet, "_rpc", slow_for_other):
                     late_net = executor.lend_background_net(setup.game, setup.cfg)
                     late = threading.Thread(target=lambda: check(late_net, dict(model_path=str(other), model_sha256="ef" * 32)))
                     late.start()
                     self.assertTrue(reading.wait(30))
                     # The next round starts while the late thread is still reading.
                     net = executor.lend_background_net(setup.game, setup.cfg)
-                    self.assertIsNot(net.model, late_net.model)
+                    self.assertIsNot(net, late_net)
                     self.assertIsNone(check(net, {}).error)
                     release.set()
                     late.join(30)
@@ -532,6 +524,7 @@ class ExemptLearnRound(unittest.TestCase):
                 executor.return_background_net(net)
                 self.assertIs(executor.idle_background_net, net)
             finally:
+                executor.close()
                 hub._active.reset(token)
 
     def test_learn_round_uses_the_background_check_and_reports_its_time_apart(self):
@@ -608,6 +601,97 @@ class ExemptLearnRound(unittest.TestCase):
                 self.assertGreater(metrics["verify_background"], 0.0)
                 self.assertEqual(metrics["verify"]["forward"], 0.0)
             finally:
+                executor.close()
+                hub._active.reset(token)
+
+    def test_background_check_concurrent_with_dynamo_autocast_does_not_deadlock(self):
+        """Process-isolated bfloat16 spot checks never contend with main-thread torch._dynamo + autocast."""
+        from minimax_flow.test_hub_continual_eval import _run_meta
+        from scripts import run_hub_task as hub
+
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        cpu = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = hub.HubExecutor()
+            token = hub._active.set(executor)
+            try:
+                _, actor, _, setup, vcfg, path = self.round_one(hub, run, root)
+                # Build a bfloat16 exempt shard so the background worker actually enters torch.autocast("cpu", bfloat16).
+                with np.load(path, allow_pickle=False) as z:
+                    payload = dict(z)
+                steps = payload["steps"].copy()
+                steps["precision"][:] = 1  # bfloat16
+                payload["steps"] = steps
+                producer = _build_gumbel_model_and_eval(setup.game, vcfg, cpu)[0].eval()
+                producer.load_state_dict(hub.load_actor_weights(actor))
+                bf16_path = root / "exempt_bf16.npz"
+                np.savez(bf16_path, **payload)
+                _, arrays = read_shard(bf16_path, setup.game, vcfg, 1300, complete=True)
+                self.assertIn(1, arrays["steps"]["precision"])
+                np.savez(bf16_path, **with_root_outputs(payload, producer_outputs(arrays, setup.game, vcfg, producer)))
+
+                info = dict(verification="exempt", audit="deferred", check_level="normal", model_round=1,
+                            model_path=str(actor), model_sha256=DIGEST, config_overrides=self.OPTS, shard_format=4)
+                net = executor.lend_background_net(setup.game, setup.cfg)
+                errors = []
+                started = threading.Event()
+                stop = threading.Event()
+                checks_done = 0
+
+                def bg_loop():
+                    nonlocal checks_done
+                    try:
+                        while not stop.is_set() or checks_done < 2:
+                            prepared = prepare_shard(bf16_path, setup.game, vcfg, 1300, complete=True)
+                            res = hub._background_check_prefetched(
+                                net, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=self.OPTS,
+                                game=setup.game, device=cpu, unpack_cfg=vcfg, cancel_event=None,
+                            )
+                            self.assertIsNotNone(res.background)
+                            self.assertIsNone(res.background.error)
+                            checks_done += 1
+                            started.set()
+                            if checks_done >= 8:
+                                break
+                    except BaseException as exc:
+                        errors.append(exc)
+                        started.set()
+
+                bg = threading.Thread(target=bg_loop, daemon=True)
+                bg.start()
+                self.assertTrue(started.wait(30), "background worker failed to start within 30s")
+
+                # Exercise torch._dynamo FakeTensor tracing + autocast concurrently while bg_loop runs bfloat16 checks.
+                mod = torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(), torch.nn.Linear(32, 16))
+                compiled = torch.compile(mod, backend="eager")
+                for _ in range(4):
+                    torch._dynamo.reset()
+                    x = torch.randn(8, 32)
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        y = compiled(x)
+                    self.assertEqual(tuple(y.shape), (8, 16))
+
+                stop.set()
+                bg.join(timeout=30)
+                self.assertFalse(bg.is_alive(), "background check deadlocked during concurrent dynamo + autocast")
+                self.assertEqual(errors, [])
+                self.assertGreaterEqual(checks_done, 2)
+
+                # Verify crash recovery: killing the worker process causes holding() to transparently reload weights.
+                self.assertIsNotNone(net._proc)
+                net._proc.kill()
+                net._proc.wait(timeout=5)
+                prepared = prepare_shard(bf16_path, setup.game, vcfg, 1300, complete=True)
+                recovered = hub._background_check_prefetched(
+                    net, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=self.OPTS,
+                    game=setup.game, device=cpu, unpack_cfg=vcfg, cancel_event=None,
+                )
+                self.assertIsNotNone(recovered.background)
+                self.assertIsNone(recovered.background.error)
+                executor.return_background_net(net)
+            finally:
+                executor.close()
                 hub._active.reset(token)
 
 
