@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::ops::Index;
+use std::sync::{Arc, OnceLock};
 
 pub const ROWS: usize = 10;
 pub const COLS: usize = 9;
@@ -156,6 +157,109 @@ pub struct HistEntry {
     pub in_check: bool,
 }
 
+const ZERO_HIST_ENTRY: HistEntry = HistEntry {
+    key: 0,
+    from_sq: 90,
+    to_sq: 90,
+    in_check: false,
+};
+
+/// Inline-first copy-on-write history storage: cloning inside search trees (<= 16 plies) allocates zero heap memory.
+#[derive(Clone, Debug, Eq)]
+pub struct SmallHist {
+    prefix: Option<Arc<Vec<HistEntry>>>,
+    tail: [HistEntry; 16],
+    tail_len: u8,
+}
+
+impl SmallHist {
+    #[inline]
+    pub fn from_single(entry: HistEntry) -> Self {
+        let mut tail = [ZERO_HIST_ENTRY; 16];
+        tail[0] = entry;
+        Self {
+            prefix: None,
+            tail,
+            tail_len: 1,
+        }
+    }
+
+    pub fn from_vec(v: Vec<HistEntry>) -> Self {
+        if v.len() <= 16 {
+            let mut tail = [ZERO_HIST_ENTRY; 16];
+            tail[..v.len()].copy_from_slice(&v);
+            Self {
+                prefix: None,
+                tail,
+                tail_len: v.len() as u8,
+            }
+        } else {
+            Self {
+                prefix: Some(Arc::new(v)),
+                tail: [ZERO_HIST_ENTRY; 16],
+                tail_len: 0,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.len()) + (self.tail_len as usize)
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.prefix = None;
+        self.tail_len = 0;
+    }
+
+    #[inline]
+    pub fn push(&mut self, entry: HistEntry) {
+        if (self.tail_len as usize) == self.tail.len() {
+            let arc = self.prefix.get_or_insert_with(|| Arc::new(Vec::with_capacity(32)));
+            Arc::make_mut(arc).extend_from_slice(&self.tail);
+            self.tail_len = 0;
+        }
+        self.tail[self.tail_len as usize] = entry;
+        self.tail_len += 1;
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&HistEntry> {
+        if self.tail_len > 0 {
+            Some(&self.tail[self.tail_len as usize - 1])
+        } else {
+            self.prefix.as_ref().and_then(|p| p.last())
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &HistEntry> {
+        self.prefix
+            .iter()
+            .flat_map(|p| p.iter())
+            .chain(self.tail[..self.tail_len as usize].iter())
+    }
+}
+
+impl Index<usize> for SmallHist {
+    type Output = HistEntry;
+    #[inline(always)]
+    fn index(&self, idx: usize) -> &HistEntry {
+        let plen = self.prefix.as_ref().map_or(0, |p| p.len());
+        if idx < plen {
+            &self.prefix.as_ref().unwrap()[idx]
+        } else {
+            &self.tail[idx - plen]
+        }
+    }
+}
+
+impl PartialEq for SmallHist {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct XiangqiState {
     pub board: [u8; N_CELLS],
@@ -167,7 +271,7 @@ pub struct XiangqiState {
     pub key: u64,
     pub in_check: bool,
     pub winner_curr: Option<f32>,
-    pub hist: Vec<HistEntry>,
+    pub hist: SmallHist,
 }
 
 #[inline(always)]
@@ -322,6 +426,285 @@ fn move_is_safe(
     board[to] = saved_to;
     king_sq[mover as usize] = saved_k;
     safe
+}
+
+/// When `!in_check`, compute `(must_check_from, danger_dst)` bitmasks in O(1) rays from `king_sq[stm]`.
+/// Any non-King move `(from, to)` avoiding both masks is guaranteed not to expose the King to check.
+#[inline]
+fn king_safety_masks(board: &[u8; N_CELLS], king_sq: [u8; 2], stm: u8) -> (u128, u128) {
+    let ksq = king_sq[stm as usize] as usize;
+    let kf = (ksq % COLS) as i32;
+    let kr = (ksq / COLS) as i32;
+    let opp = 1 - stm;
+    let enemy_rook = make_pc(opp, PT_ROOK);
+    let enemy_cannon = make_pc(opp, PT_CANNON);
+    let enemy_king = make_pc(opp, PT_KING);
+    let enemy_knight = make_pc(opp, PT_KNIGHT);
+
+    let mut must_check_from = 0u128;
+    let mut danger_dst = 0u128;
+
+    for (df, dr) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+        let mut nf = kf + df;
+        let mut nr = kr + dr;
+        let mut blockers = [0usize; 2];
+        let mut n_blockers = 0usize;
+        let mut empty_mask = 0u128;
+        while (0..9).contains(&nf) && (0..10).contains(&nr) {
+            let sq = (nr as usize) * COLS + (nf as usize);
+            let pc = board[sq];
+            if pc == NO_PIECE {
+                if n_blockers == 0 {
+                    empty_mask |= 1u128 << sq;
+                }
+            } else if n_blockers == 0 {
+                if pc == enemy_cannon {
+                    danger_dst |= empty_mask;
+                }
+                blockers[0] = sq;
+                n_blockers = 1;
+            } else if n_blockers == 1 {
+                if pc == enemy_rook || pc == enemy_king {
+                    must_check_from |= 1u128 << blockers[0];
+                }
+                blockers[1] = sq;
+                n_blockers = 2;
+            } else {
+                if pc == enemy_cannon {
+                    must_check_from |= (1u128 << blockers[0]) | (1u128 << blockers[1]);
+                }
+                break;
+            }
+            nf += df;
+            nr += dr;
+        }
+    }
+
+    for (bf, br, [(af1, ar1), (af2, ar2)]) in [
+        (kf + 1, kr + 1, [(kf + 2, kr + 1), (kf + 1, kr + 2)]),
+        (kf + 1, kr - 1, [(kf + 2, kr - 1), (kf + 1, kr - 2)]),
+        (kf - 1, kr + 1, [(kf - 2, kr + 1), (kf - 1, kr + 2)]),
+        (kf - 1, kr - 1, [(kf - 2, kr - 1), (kf - 1, kr - 2)]),
+    ] {
+        if (0..9).contains(&bf) && (0..10).contains(&br) {
+            let bsq = (br as usize) * COLS + (bf as usize);
+            if board[bsq] != NO_PIECE {
+                for (af, ar) in [(af1, ar1), (af2, ar2)] {
+                    if (0..9).contains(&af)
+                        && (0..10).contains(&ar)
+                        && board[(ar as usize) * COLS + (af as usize)] == enemy_knight
+                    {
+                        must_check_from |= 1u128 << bsq;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (must_check_from, danger_dst)
+}
+
+#[inline]
+fn push_pseudo_attacks_stack(
+    board: &[u8; N_CELLS],
+    sq: usize,
+    out: &mut [usize; 32],
+    out_len: &mut usize,
+) {
+    let pc = board[sq];
+    let c = pc_color(pc);
+    let pt = pc_type(pc);
+    let f = (sq % COLS) as i32;
+    let r = (sq / COLS) as i32;
+    let mut n = 0usize;
+
+    macro_rules! try_sq {
+        ($nf:expr, $nr:expr) => {{
+            let nf = $nf;
+            let nr = $nr;
+            if (0..9).contains(&nf) && (0..10).contains(&nr) {
+                let nsq = (nr as usize) * COLS + (nf as usize);
+                let dst_pc = board[nsq];
+                if dst_pc == NO_PIECE || pc_color(dst_pc) != c {
+                    out[n] = nsq;
+                    n += 1;
+                }
+            }
+        }};
+    }
+
+    match pt {
+        PT_KING => {
+            let (r_lo, r_hi) = if c == WHITE { (0, 2) } else { (7, 9) };
+            for (df, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nf = f + df;
+                let nr = r + dr;
+                if (3..=5).contains(&nf) && (r_lo..=r_hi).contains(&nr) {
+                    try_sq!(nf, nr);
+                }
+            }
+        }
+        PT_ADVISOR => {
+            let (r_lo, r_hi) = if c == WHITE { (0, 2) } else { (7, 9) };
+            for (df, dr) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let nf = f + df;
+                let nr = r + dr;
+                if (3..=5).contains(&nf) && (r_lo..=r_hi).contains(&nr) {
+                    try_sq!(nf, nr);
+                }
+            }
+        }
+        PT_BISHOP => {
+            let (r_lo, r_hi) = if c == WHITE { (0, 4) } else { (5, 9) };
+            for (df, dr) in [(2, 2), (2, -2), (-2, 2), (-2, -2)] {
+                let nf = f + df;
+                let nr = r + dr;
+                if (0..9).contains(&nf) && (r_lo..=r_hi).contains(&nr) {
+                    let ef = f + df / 2;
+                    let er = r + dr / 2;
+                    if board[(er as usize) * COLS + (ef as usize)] == NO_PIECE {
+                        try_sq!(nf, nr);
+                    }
+                }
+            }
+        }
+        PT_KNIGHT => {
+            for ((lf, lr), (df, dr)) in [
+                ((0, 1), (-1, 2)),
+                ((0, 1), (1, 2)),
+                ((0, -1), (-1, -2)),
+                ((0, -1), (1, -2)),
+                ((1, 0), (2, 1)),
+                ((1, 0), (2, -1)),
+                ((-1, 0), (-2, 1)),
+                ((-1, 0), (-2, -1)),
+            ] {
+                let nf = f + df;
+                let nr = r + dr;
+                if (0..9).contains(&nf) && (0..10).contains(&nr) {
+                    let bf = f + lf;
+                    let br = r + lr;
+                    if board[(br as usize) * COLS + (bf as usize)] == NO_PIECE {
+                        try_sq!(nf, nr);
+                    }
+                }
+            }
+        }
+        PT_ROOK => {
+            for (df, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let mut nf = f + df;
+                let mut nr = r + dr;
+                while (0..9).contains(&nf) && (0..10).contains(&nr) {
+                    let nsq = (nr as usize) * COLS + (nf as usize);
+                    let dst_pc = board[nsq];
+                    if dst_pc == NO_PIECE {
+                        out[n] = nsq;
+                        n += 1;
+                    } else {
+                        if pc_color(dst_pc) != c {
+                            out[n] = nsq;
+                            n += 1;
+                        }
+                        break;
+                    }
+                    nf += df;
+                    nr += dr;
+                }
+            }
+        }
+        PT_CANNON => {
+            for (df, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let mut nf = f + df;
+                let mut nr = r + dr;
+                let mut hurdle = false;
+                while (0..9).contains(&nf) && (0..10).contains(&nr) {
+                    let nsq = (nr as usize) * COLS + (nf as usize);
+                    let dst_pc = board[nsq];
+                    if !hurdle {
+                        if dst_pc == NO_PIECE {
+                            out[n] = nsq;
+                            n += 1;
+                        } else {
+                            hurdle = true;
+                        }
+                    } else if dst_pc != NO_PIECE {
+                        if pc_color(dst_pc) != c {
+                            out[n] = nsq;
+                            n += 1;
+                        }
+                        break;
+                    }
+                    nf += df;
+                    nr += dr;
+                }
+            }
+        }
+        PT_PAWN => {
+            let fwd = if c == WHITE { 1 } else { -1 };
+            try_sq!(f, r + fwd);
+            let crossed = if c == WHITE { r >= 5 } else { r <= 4 };
+            if crossed {
+                try_sq!(f - 1, r);
+                try_sq!(f + 1, r);
+            }
+        }
+        _ => {}
+    }
+    *out_len = n;
+}
+
+#[inline]
+fn visit_legal_moves(
+    board: &mut [u8; N_CELLS],
+    king_sq: &mut [u8; 2],
+    stm: u8,
+    in_check: bool,
+    mut f: impl FnMut(usize, usize),
+) {
+    let mut targets = [0usize; 32];
+    let mut n_targets = 0usize;
+    if !in_check {
+        let (must_check_from, danger_dst) = king_safety_masks(board, *king_sq, stm);
+        for from in 0..N_CELLS {
+            let pc = board[from];
+            if pc == NO_PIECE || pc_color(pc) != stm {
+                continue;
+            }
+            push_pseudo_attacks_stack(board, from, &mut targets, &mut n_targets);
+            let is_king_or_pinned =
+                pc_type(pc) == PT_KING || ((must_check_from >> from) & 1) != 0;
+            if is_king_or_pinned {
+                for i in 0..n_targets {
+                    let to = targets[i];
+                    if move_is_safe(board, king_sq, stm, from, to) {
+                        f(from, to);
+                    }
+                }
+            } else {
+                for i in 0..n_targets {
+                    let to = targets[i];
+                    if ((danger_dst >> to) & 1) == 0 || move_is_safe(board, king_sq, stm, from, to) {
+                        f(from, to);
+                    }
+                }
+            }
+        }
+    } else {
+        for from in 0..N_CELLS {
+            let pc = board[from];
+            if pc == NO_PIECE || pc_color(pc) != stm {
+                continue;
+            }
+            push_pseudo_attacks_stack(board, from, &mut targets, &mut n_targets);
+            for i in 0..n_targets {
+                let to = targets[i];
+                if move_is_safe(board, king_sq, stm, from, to) {
+                    f(from, to);
+                }
+            }
+        }
+    }
 }
 
 fn push_pseudo_attacks_from(
@@ -493,17 +876,40 @@ fn generate_legal_pairs(board: &mut [u8; N_CELLS], king_sq: &mut [u8; 2], stm: u
 }
 
 fn has_any_legal_move(board: &mut [u8; N_CELLS], king_sq: &mut [u8; 2], stm: u8) -> bool {
-    let mut targets = Vec::with_capacity(32);
-    for from in 0..N_CELLS {
-        let pc = board[from];
-        if pc == NO_PIECE || pc_color(pc) != stm {
-            continue;
+    let mut targets = [0usize; 32];
+    let mut n_targets = 0usize;
+    let in_check = is_in_check(board, *king_sq, stm);
+    if !in_check {
+        let (must_check_from, danger_dst) = king_safety_masks(board, *king_sq, stm);
+        for from in 0..N_CELLS {
+            let pc = board[from];
+            if pc == NO_PIECE || pc_color(pc) != stm {
+                continue;
+            }
+            push_pseudo_attacks_stack(board, from, &mut targets, &mut n_targets);
+            let is_king_or_pinned =
+                pc_type(pc) == PT_KING || ((must_check_from >> from) & 1) != 0;
+            for i in 0..n_targets {
+                let to = targets[i];
+                if !is_king_or_pinned && ((danger_dst >> to) & 1) == 0 {
+                    return true;
+                }
+                if move_is_safe(board, king_sq, stm, from, to) {
+                    return true;
+                }
+            }
         }
-        targets.clear();
-        push_pseudo_attacks_from(board, from, &mut targets, false);
-        for &to in &targets {
-            if move_is_safe(board, king_sq, stm, from, to) {
-                return true;
+    } else {
+        for from in 0..N_CELLS {
+            let pc = board[from];
+            if pc == NO_PIECE || pc_color(pc) != stm {
+                continue;
+            }
+            push_pseudo_attacks_stack(board, from, &mut targets, &mut n_targets);
+            for i in 0..n_targets {
+                if move_is_safe(board, king_sq, stm, from, targets[i]) {
+                    return true;
+                }
             }
         }
     }
@@ -836,12 +1242,12 @@ impl XiangqiState {
             key,
             in_check,
             winner_curr: None,
-            hist: vec![HistEntry {
+            hist: SmallHist::from_single(HistEntry {
                 key,
                 from_sq: 90,
                 to_sq: 90,
                 in_check,
-            }],
+            }),
         };
         st.winner_curr = st.compute_initial_terminal();
         Ok(st)
@@ -1086,11 +1492,11 @@ impl XiangqiState {
         let mt = get_move_table();
         let mut b = self.board;
         let mut ks = self.king_sq;
-        let pairs = generate_legal_pairs(&mut b, &mut ks, self.stm);
+        let stm = self.stm;
         let mut cnt = 0usize;
-        for (from, to) in pairs {
-            let cf = canon_sq(from, self.stm);
-            let ct = canon_sq(to, self.stm);
+        visit_legal_moves(&mut b, &mut ks, stm, self.in_check, |from, to| {
+            let cf = canon_sq(from, stm);
+            let ct = canon_sq(to, stm);
             let act = mt.pair_to_act[cf * N_CELLS + ct];
             if act >= 0 {
                 let idx = act as usize;
@@ -1099,7 +1505,7 @@ impl XiangqiState {
                     cnt += 1;
                 }
             }
-        }
+        });
         cnt
     }
 
@@ -1110,18 +1516,52 @@ impl XiangqiState {
         let mt = get_move_table();
         let mut b = self.board;
         let mut ks = self.king_sq;
-        let pairs = generate_legal_pairs(&mut b, &mut ks, self.stm);
-        let mut acts = Vec::with_capacity(pairs.len());
-        for (from, to) in pairs {
-            let cf = canon_sq(from, self.stm);
-            let ct = canon_sq(to, self.stm);
+        let stm = self.stm;
+        let mut acts = Vec::with_capacity(64);
+        visit_legal_moves(&mut b, &mut ks, stm, self.in_check, |from, to| {
+            let cf = canon_sq(from, stm);
+            let ct = canon_sq(to, stm);
             let act = mt.pair_to_act[cf * N_CELLS + ct];
             if act >= 0 {
                 acts.push(act as usize);
             }
-        }
+        });
         acts.sort_unstable();
         acts
+    }
+
+    pub fn encode_and_legal_into(
+        &self,
+        max_moves: u16,
+        out_tokens: &mut [u8],
+        out_mask: &mut [u8],
+        out_acts: &mut Vec<usize>,
+    ) -> usize {
+        self.encode_tokens_into(out_tokens);
+        debug_assert_eq!(out_mask.len(), N_ACTIONS);
+        out_mask.fill(0);
+        out_acts.clear();
+        if self.terminal_value(max_moves).is_some() {
+            return 0;
+        }
+        let mt = get_move_table();
+        let mut b = self.board;
+        let mut ks = self.king_sq;
+        let stm = self.stm;
+        visit_legal_moves(&mut b, &mut ks, stm, self.in_check, |from, to| {
+            let cf = canon_sq(from, stm);
+            let ct = canon_sq(to, stm);
+            let act = mt.pair_to_act[cf * N_CELLS + ct];
+            if act >= 0 {
+                let idx = act as usize;
+                if out_mask[idx] == 0 {
+                    out_mask[idx] = 1;
+                    out_acts.push(idx);
+                }
+            }
+        });
+        out_acts.sort_unstable();
+        out_acts.len()
     }
 
     pub fn is_legal_action(&self, action: usize) -> bool {
@@ -1131,10 +1571,19 @@ impl XiangqiState {
         let mt = get_move_table();
         let from = canon_sq(mt.src[action] as usize, self.stm);
         let to = canon_sq(mt.dst[action] as usize, self.stm);
+        let pc = self.board[from];
+        if pc == NO_PIECE || pc_color(pc) != self.stm {
+            return false;
+        }
+        let mut targets = [0usize; 32];
+        let mut n_targets = 0usize;
+        push_pseudo_attacks_stack(&self.board, from, &mut targets, &mut n_targets);
+        if !targets[..n_targets].contains(&to) {
+            return false;
+        }
         let mut b = self.board;
         let mut ks = self.king_sq;
-        let legal = generate_legal_pairs(&mut b, &mut ks, self.stm);
-        legal.iter().any(|&(f, t)| f == from && t == to)
+        move_is_safe(&mut b, &mut ks, self.stm, from, to)
     }
 
     pub fn encode_tokens_into(&self, out: &mut [u8]) {
@@ -1265,7 +1714,7 @@ impl XiangqiState {
         }
         let hlen = self.hist.len() as u16;
         out.extend_from_slice(&hlen.to_le_bytes());
-        for h in &self.hist {
+        for h in self.hist.iter() {
             out.extend_from_slice(&h.key.to_le_bytes());
             out.push(h.from_sq);
             out.push(h.to_sq);
@@ -1335,7 +1784,7 @@ impl XiangqiState {
             key,
             in_check,
             winner_curr,
-            hist,
+            hist: SmallHist::from_vec(hist),
         };
         if let Some(wv) = winner_curr {
             if !wv.is_finite() || (wv != -1.0 && wv != 0.0 && wv != 1.0) {
@@ -1445,5 +1894,71 @@ mod tests {
             "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 32769",
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_fast_movegen_matches_reference_20k() {
+        let mt = get_move_table();
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        // Start with tricky canonical pins: double cannon batteries, knight saddle pins, flying general.
+        let tricky_fens = [
+            "4k4/9/4c4/9/4R4/9/9/4C4/9/4K4 w - - 0 1",
+            "3k5/4c4/4R4/9/4c4/9/9/3nN4/4A4/4K4 w - - 0 1",
+            "4k4/9/9/4C4/4P4/9/9/9/8p/4K4 w - - 0 1",
+            "4k4/9/9/4c4/9/P8/9/9/4K4/9 w - - 0 1",
+            "4k4/9/4c4/4c4/9/4P4/9/9/9/4K4 w - - 0 1",
+        ];
+        for fen in tricky_fens {
+            let s = XiangqiState::from_fen(fen).unwrap();
+            let mut b = s.board;
+            let mut ks = s.king_sq;
+            let mut expected: Vec<usize> = generate_legal_pairs(&mut b, &mut ks, s.stm)
+                .into_iter()
+                .map(|(f, t)| mt.pair_to_act[canon_sq(f, s.stm) * N_CELLS + canon_sq(t, s.stm)] as usize)
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(s.legal_actions(0), expected, "tricky fen mismatch: {fen}");
+        }
+
+        let mut tested = 0usize;
+        let mut s = XiangqiState::initial();
+        let mut msk = [0u8; N_ACTIONS];
+        let mut tok = [0u8; N_CELLS];
+        let mut single_acts = Vec::new();
+        while tested < 20_000 {
+            if s.terminal_value(400).is_some() || s.ply > 120 {
+                s = XiangqiState::initial();
+            }
+            let mut b = s.board;
+            let mut ks = s.king_sq;
+            let mut expected: Vec<usize> = generate_legal_pairs(&mut b, &mut ks, s.stm)
+                .into_iter()
+                .map(|(f, t)| mt.pair_to_act[canon_sq(f, s.stm) * N_CELLS + canon_sq(t, s.stm)] as usize)
+                .collect();
+            expected.sort_unstable();
+
+            let fast_acts = s.legal_actions(400);
+            assert_eq!(fast_acts, expected, "legal_actions mismatch at tested={tested}");
+
+            let n_m = s.legal_mask_into(400, &mut msk);
+            assert_eq!(n_m, expected.len());
+            for (i, &v) in msk.iter().enumerate() {
+                assert_eq!(v != 0, expected.binary_search(&i).is_ok());
+            }
+
+            let n_e = s.encode_and_legal_into(400, &mut tok, &mut msk, &mut single_acts);
+            assert_eq!(n_e, expected.len());
+            assert_eq!(single_acts, expected);
+
+            tested += 1;
+            if fast_acts.is_empty() {
+                s = XiangqiState::initial();
+                continue;
+            }
+            let r = splitmix64(&mut rng) as usize;
+            let act = fast_acts[r % fast_acts.len()];
+            assert!(s.is_legal_action(act));
+            s.step_in_place(act);
+        }
     }
 }

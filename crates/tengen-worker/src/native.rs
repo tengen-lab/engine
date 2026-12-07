@@ -542,11 +542,14 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
 
 impl Native {
     pub fn new(backend: Backend, index: usize) -> Result<Self> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).clamp(2, 8))
+            .unwrap_or(4);
         Ok(Self {
             backend,
             index,
             session: Default::default(),
-            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build()?),
+            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?),
             checker: SelfChecker::new(SELF_CHECK_THREADS, Arc::new(tengen_infer::reference))?,
         })
     }
