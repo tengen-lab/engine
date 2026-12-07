@@ -4,14 +4,17 @@ use std::{collections::HashMap, ffi::c_void, path::Path, sync::Arc};
 use tengen_games::xiangqi::{get_move_table, N_ACTIONS, N_CELLS};
 
 use crate::{
-    cuda_driver::{Buffer, ContextHandle},
-    model::{finish, validate, Model, Op},
+    cuda_driver::{Buffer, ContextHandle, GraphExec, PinnedBuffer, Stream},
+    model::{validate, Model, Op},
     Batch, DeviceInfo, Inference, Output, Precision,
 };
+
+const MAX_CHUNK: usize = 256;
 
 struct DeviceWeights {
     float: Buffer,
     half: Buffer,
+    len: usize,
 }
 impl DeviceWeights {
     fn new(ctx: &Arc<ContextHandle>, weights: &[f32]) -> Result<Self> {
@@ -20,43 +23,122 @@ impl DeviceWeights {
         ctx.upload(float.ptr, weights)?;
         let packed: Vec<_> = weights.iter().copied().map(f16::from_f32).collect();
         ctx.upload(half.ptr, &packed)?;
-        Ok(Self { float, half })
+        Ok(Self {
+            float,
+            half,
+            len: weights.len(),
+        })
+    }
+
+    fn overwrite(&self, ctx: &ContextHandle, weights: &[f32]) -> Result<()> {
+        ensure!(weights.len() == self.len, crate::NetworkChanged);
+        ctx.upload(self.float.ptr, weights)?;
+        let packed: Vec<_> = weights.iter().copied().map(f16::from_f32).collect();
+        ctx.upload(self.half.ptr, &packed)?;
+        Ok(())
     }
 }
 
 struct Scratch {
     // Nonoverlapping activation lifetimes reuse the same device storage.
     _buffer: Buffer,
-    capacity: usize,
     slots: Vec<u64>,
     tokens: u64,
     legal: u64,
+    tau: u64,
+    out_value: u64,
+    out_draw: u64,
 }
 impl Scratch {
     fn new(ctx: &Arc<ContextHandle>, m: &Model, half: &[bool], capacity: usize) -> Result<Self> {
         let mut bytes = 0;
-        let mut reserve = |size: usize| {
+        let mut reserve_per_row = |size: usize| {
             let start = bytes;
             bytes += (size * capacity).next_multiple_of(256);
             start as u64
         };
         let mut sizes = vec![0; m.sizes.len()];
         for (i, node) in m.nodes.iter().enumerate() {
-            let bytes = node.rows * node.cols * if half[i] { 2 } else { 4 };
-            sizes[m.slots[i]] = sizes[m.slots[i]].max(bytes);
+            let elem_bytes = if i == m.logits || i == m.wdl {
+                4
+            } else if half[i] {
+                2
+            } else {
+                4
+            };
+            let node_bytes = node.rows * node.cols * elem_bytes;
+            sizes[m.slots[i]] = sizes[m.slots[i]].max(node_bytes);
         }
-        let offsets: Vec<_> = sizes.into_iter().map(&mut reserve).collect();
-        let tokens = reserve(N_CELLS);
-        let legal = reserve(N_ACTIONS);
+        let offsets: Vec<_> = sizes.into_iter().map(&mut reserve_per_row).collect();
+        let tokens_off = reserve_per_row(N_CELLS);
+        let legal_off = reserve_per_row(N_ACTIONS);
+        let out_value_off = reserve_per_row(4);
+        let out_draw_off = reserve_per_row(4);
+        let tau_off = {
+            let start = bytes;
+            bytes += 256;
+            start as u64
+        };
         let buffer = ctx.allocate(bytes)?;
         let base = buffer.ptr;
+        // Pre-zero tokens & legal once so padded bucket rows always hold legal token=0 / empty legal mask.
+        ctx.upload(base + tokens_off, &vec![0u8; capacity * N_CELLS])?;
+        ctx.upload(base + legal_off, &vec![0u8; capacity * N_ACTIONS])?;
         Ok(Self {
             _buffer: buffer,
-            capacity,
             slots: offsets.into_iter().map(|o| base + o).collect(),
-            tokens: base + tokens,
-            legal: base + legal,
+            tokens: base + tokens_off,
+            legal: base + legal_off,
+            tau: base + tau_off,
+            out_value: base + out_value_off,
+            out_draw: base + out_draw_off,
         })
+    }
+}
+
+struct PinnedIo {
+    buf: PinnedBuffer,
+    tokens_off: usize,
+    legal_off: usize,
+    tau_off: usize,
+    log_pi_off: usize,
+    value_off: usize,
+    draw_off: usize,
+}
+impl PinnedIo {
+    fn new(ctx: &Arc<ContextHandle>, capacity: usize) -> Result<Self> {
+        let mut off = 0usize;
+        let mut alloc = |bytes: usize| {
+            let start = off;
+            off += bytes.next_multiple_of(64);
+            start
+        };
+        let tokens_off = alloc(capacity * N_CELLS);
+        let legal_off = alloc(capacity * N_ACTIONS);
+        let tau_off = alloc(4);
+        let log_pi_off = alloc(capacity * N_ACTIONS * 4);
+        let value_off = alloc(capacity * 4);
+        let draw_off = alloc(capacity * 4);
+        let buf = ctx.alloc_pinned(off)?;
+        Ok(Self {
+            buf,
+            tokens_off,
+            legal_off,
+            tau_off,
+            log_pi_off,
+            value_off,
+            draw_off,
+        })
+    }
+}
+
+fn bucket_n(n: usize) -> usize {
+    if n <= 16 {
+        n
+    } else if n <= 64 {
+        n.next_multiple_of(4)
+    } else {
+        n.next_multiple_of(16)
     }
 }
 
@@ -68,7 +150,10 @@ pub(crate) struct Cuda {
     half: Vec<bool>,
     moves: Buffer,
     kernels: HashMap<&'static str, *mut c_void>,
+    stream: Stream,
+    io: PinnedIo,
     scratch: Option<Scratch>,
+    graphs: HashMap<(usize, usize), GraphExec>,
 }
 // Module function handles belong to our private context and are used only with that context current.
 unsafe impl Send for Cuda {}
@@ -93,20 +178,33 @@ fn load_kernels(ctx: &ContextHandle) -> Result<HashMap<&'static str, *mut c_void
         "depthwise",
         "ray",
         "pool",
-        "policy",
+        "policy_log_softmax",
+        "wdl_finish",
     ] {
         kernels.insert(name, ctx.kernel(common, name)?);
     }
-    let (name, code) = if ctx.sm >= 75 {
-        ("gemm", include_str!("../kernels/gemm.ptx"))
+    if ctx.sm >= 80 {
+        let m80 = ctx.module("gemm_sm80", include_str!("../kernels/gemm_sm80.ptx"))?;
+        for name in [
+            "sm80_small_gemm",
+            "sm80_gemm",
+            "sm80_wide_gemm",
+            "sm80_tall_gemm",
+            "sm80_large_gemm",
+        ] {
+            kernels.insert(name, ctx.kernel(m80, name)?);
+        }
+        let m75 = ctx.module("gemm", include_str!("../kernels/gemm.ptx"))?;
+        kernels.insert("tiled_attention", ctx.kernel(m75, "tiled_attention")?);
+        kernels.insert("tiled_attention_full", ctx.kernel(m75, "tiled_attention_full")?);
+    } else if ctx.sm >= 75 {
+        let m75 = ctx.module("gemm", include_str!("../kernels/gemm.ptx"))?;
+        for name in ["gemm", "wide_gemm", "tiled_attention", "tiled_attention_full"] {
+            kernels.insert(name, ctx.kernel(m75, name)?);
+        }
     } else {
-        ("simt", include_str!("../kernels/simt.ptx"))
-    };
-    let module = ctx.module(name, code)?;
-    kernels.insert(name, ctx.kernel(module, name)?);
-    if ctx.sm >= 75 {
-        kernels.insert("wide_gemm", ctx.kernel(module, "wide_gemm")?);
-        kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
+        let m60 = ctx.module("simt", include_str!("../kernels/simt.ptx"))?;
+        kernels.insert("simt", ctx.kernel(m60, "simt")?);
     }
     Ok(kernels)
 }
@@ -156,6 +254,9 @@ impl Cuda {
                 _ => i != model.wdl,
             });
         }
+        let stream = ctx.stream()?;
+        let io = PinnedIo::new(&ctx, MAX_CHUNK)?;
+        let scratch = Some(Scratch::new(&ctx, &model, &half, MAX_CHUNK)?);
         drop(bound);
         Ok(Self {
             ctx,
@@ -165,53 +266,62 @@ impl Cuda {
             half,
             moves,
             kernels,
-            scratch: None,
+            stream,
+            io,
+            scratch,
+            graphs: HashMap::new(),
         })
     }
 
-    fn forward(
-        &self,
-        s: &Scratch,
-        n: usize,
-        tokens: &[u8],
-        legal: &[u8],
-        tau: f32,
-    ) -> Result<Output> {
+    fn record_graph(&self, s: &Scratch, slot: usize, b_n: usize) -> Result<GraphExec> {
         let ctx = &self.ctx;
         let model = &self.model;
-        ctx.upload(s.tokens, tokens)?;
-        ctx.upload(s.legal, legal)?;
-        let active = &self.weights[self.active];
+        let active = &self.weights[slot];
         let f = |idx: usize| active.float.ptr + 4 * idx as u64;
         let h = |idx: usize| active.half.ptr + 2 * idx as u64;
         const THREADS: [u32; 3] = [256, 1, 1];
         const WARPS: [u32; 3] = [32, 4, 1];
-        macro_rules! launch {
-            ($name:expr,$grid:expr,$block:expr,$shared:expr; $($x:expr),*)=>{
-                ctx.launch($name,self.kernels[$name],$grid,$block,$shared,[$(($x) as u64),*])?
-            };
-        }
-        for (i, node) in model.nodes.iter().enumerate() {
-            let out = s.slots[model.slots[i]];
-            let inp = |j: usize| s.slots[model.slots[node.inputs[j]]];
-            let src = |j: usize| &model.nodes[node.inputs[j]];
-            let (r, c) = (node.rows, node.cols);
-            let rows = n * r;
-            let len = rows * c;
-            let g = grid(len, 256);
-            match node.op {
-                Op::Embed { token, pos } => {
-                    launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),n,r,c)
-                }
-                Op::Norm { gain, low } => {
-                    launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low,self.half[i])
-                }
-                Op::Linear { w, bias } => {
-                    let k = src(0).cols;
-                    if c % 8 != 0 || k % 8 != 0 {
-                        launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k,self.half[i]);
-                    } else {
-                        if ctx.sm >= 75 && c >= 512 {
+        let stream_h = self.stream.handle;
+        ctx.begin_capture(&self.stream)?;
+        let capture_body = (|| -> Result<()> {
+            macro_rules! launch {
+                ($name:expr,$grid:expr,$block:expr,$shared:expr; $($x:expr),*)=>{
+                    ctx.launch_on(stream_h,$name,self.kernels[$name],$grid,$block,$shared,[$(($x) as u64),*])?
+                };
+            }
+            for (i, node) in model.nodes.iter().enumerate() {
+                let out = s.slots[model.slots[i]];
+                let inp = |j: usize| s.slots[model.slots[node.inputs[j]]];
+                let src = |j: usize| &model.nodes[node.inputs[j]];
+                let (r, c) = (node.rows, node.cols);
+                let rows = b_n * r;
+                let len = rows * c;
+                let g = grid(len, 256);
+                match node.op {
+                    Op::Embed { token, pos } => {
+                        launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),b_n,r,c)
+                    }
+                    Op::Norm { gain, low } => {
+                        launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low,self.half[i])
+                    }
+                    Op::Linear { w, bias } => {
+                        let k = src(0).cols;
+                        if c % 8 != 0 || k % 8 != 0 {
+                            launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k,self.half[i]);
+                        } else if ctx.sm >= 80 {
+                            let b_u64 = bias.map_or(0, h);
+                            if rows <= 192 {
+                                launch!("sm80_small_gemm",[rows.div_ceil(32) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else if rows < 512 && c < 512 {
+                                launch!("sm80_gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else if rows < 512 {
+                                launch!("sm80_wide_gemm",[rows.div_ceil(64) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else if c < 512 {
+                                launch!("sm80_tall_gemm",[rows.div_ceil(128) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else {
+                                launch!("sm80_large_gemm",[rows.div_ceil(128) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            }
+                        } else if ctx.sm >= 75 && c >= 512 {
                             launch!("wide_gemm",[rows.div_ceil(64) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         } else if ctx.sm >= 75 {
                             launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
@@ -219,54 +329,157 @@ impl Cuda {
                             launch!("simt",[rows.div_ceil(128) as u32,c.div_ceil(128) as u32,1],[256,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         }
                     }
-                }
-                Op::Slice { start } => {
-                    launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start,self.half[node.inputs[0]],self.half[i])
-                }
-                Op::Residual {
-                    start,
-                    low,
-                    modulated,
-                } => {
-                    launch!("residual",g,THREADS,0;out,inp(0),inp(1),if modulated{inp(2)}else{0},len,r,c,start,src(1).rows,low)
-                }
-                Op::Modulate { gain } => {
-                    launch!("modulate",grid(rows,4),WARPS,0;out,inp(0),inp(1),f(gain),rows,r,c)
-                }
-                Op::Silu | Op::SwiGlu => {
-                    launch!("activation",[c.div_ceil(256) as u32,rows as u32,1],[128,1,1],0;out,inp(0),rows,c,matches!(node.op,Op::SwiGlu))
-                }
-                Op::Rope {
-                    q,
-                    k,
-                    angles,
-                    heads,
-                } => {
-                    launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads)
-                }
-                Op::Attention { heads } if ctx.sm >= 75 => {
-                    launch!("tiled_attention",[n as u32,heads as u32,r.div_ceil(32) as u32],[256,1,1],0;out,inp(0),n,r,c,heads)
-                }
-                Op::Attention { heads } => {
-                    launch!("attention",[n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),n,r,c,heads)
-                }
-                Op::Depthwise { w } => {
-                    launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c)
-                }
-                Op::Ray { groups } => {
-                    launch!("ray",g,THREADS,0;out,inp(0),inp(1),inp(2),len,c,groups)
-                }
-                Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2),
-                Op::Policy => {
-                    launch!("policy",grid(len,4),WARPS,0;out,inp(0),inp(1),s.legal,self.moves.ptr,n,c,src(0).cols)
+                    Op::Slice { start } => {
+                        launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start,self.half[node.inputs[0]],self.half[i])
+                    }
+                    Op::Residual {
+                        start,
+                        low,
+                        modulated,
+                    } => {
+                        launch!("residual",g,THREADS,0;out,inp(0),inp(1),if modulated{inp(2)}else{0},len,r,c,start,src(1).rows,low)
+                    }
+                    Op::Modulate { gain } => {
+                        launch!("modulate",grid(rows,4),WARPS,0;out,inp(0),inp(1),f(gain),rows,r,c)
+                    }
+                    Op::Silu | Op::SwiGlu => {
+                        launch!("activation",[c.div_ceil(256) as u32,rows as u32,1],[128,1,1],0;out,inp(0),rows,c,matches!(node.op,Op::SwiGlu))
+                    }
+                    Op::Rope {
+                        q,
+                        k,
+                        angles,
+                        heads,
+                    } => {
+                        launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads)
+                    }
+                    Op::Attention { heads } if ctx.sm >= 75 && b_n >= 8 && r <= 96 => {
+                        launch!("tiled_attention_full",[b_n as u32,heads as u32,1],[256,1,1],0;out,inp(0),b_n,r,c,heads)
+                    }
+                    Op::Attention { heads } if ctx.sm >= 75 => {
+                        launch!("tiled_attention",[b_n as u32,heads as u32,r.div_ceil(32) as u32],[256,1,1],0;out,inp(0),b_n,r,c,heads)
+                    }
+                    Op::Attention { heads } => {
+                        launch!("attention",[b_n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),b_n,r,c,heads)
+                    }
+                    Op::Depthwise { w } => {
+                        launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c)
+                    }
+                    Op::Ray { groups } => {
+                        launch!("ray",grid(b_n*18*c,256),THREADS,0;out,inp(0),b_n*18*c,c,groups)
+                    }
+                    Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2),
+                    Op::Policy => {
+                        let d_head = src(0).cols / 2;
+                        launch!("policy_log_softmax",[b_n as u32,1,1],THREADS,0;out,inp(0),s.legal,self.moves.ptr,s.tau,c,d_head)
+                    }
                 }
             }
+            launch!("wdl_finish",grid(b_n,64),[64,1,1],0;s.out_value,s.out_draw,s.slots[model.slots[model.wdl]],b_n);
+            Ok(())
+        })();
+        if let Err(err) = capture_body {
+            let _ = ctx.end_capture_and_instantiate(&self.stream);
+            return Err(err);
         }
-        let mut logits = vec![0.; n * N_ACTIONS];
-        let mut wdl = vec![0.; n * 3];
-        ctx.download(s.slots[model.slots[model.logits]], &mut logits)?;
-        ctx.download(s.slots[model.slots[model.wdl]], &mut wdl)?;
-        Ok(finish(logits, &wdl, legal, tau))
+        ctx.end_capture_and_instantiate(&self.stream)
+    }
+
+    fn forward(
+        &mut self,
+        n: usize,
+        tokens: &[u8],
+        legal: &[u8],
+        tau: f32,
+    ) -> Result<Output> {
+        let b_n = bucket_n(n);
+        debug_assert!(b_n <= MAX_CHUNK);
+        let ctx = self.ctx.clone();
+        let s = self.scratch.as_ref().expect("scratch initialized");
+        let active_slot = self.active;
+
+        // Ensure CUDA graph exists before queuing work on the stream.
+        if !self.graphs.contains_key(&(active_slot, b_n)) {
+            let exec = self.record_graph(s, active_slot, b_n)?;
+            self.graphs.insert((active_slot, b_n), exec);
+        }
+
+        let tok_bytes = n * N_CELLS;
+        let leg_bytes = n * N_ACTIONS;
+        let leg_padded = b_n * N_ACTIONS;
+        let log_pi_bytes = n * N_ACTIONS * 4;
+        let val_bytes = n * 4;
+
+        let base_ptr = self.io.buf.ptr;
+        unsafe {
+            let buf = self.io.buf.as_slice_mut();
+            buf[self.io.tokens_off..self.io.tokens_off + tok_bytes].copy_from_slice(tokens);
+            buf[self.io.legal_off..self.io.legal_off + leg_bytes].copy_from_slice(legal);
+            if b_n > n {
+                buf[self.io.legal_off + leg_bytes..self.io.legal_off + leg_padded].fill(0);
+            }
+            buf[self.io.tau_off..self.io.tau_off + 4].copy_from_slice(&tau.to_ne_bytes());
+
+            ctx.upload_async_raw(
+                &self.stream,
+                s.tokens,
+                base_ptr.add(self.io.tokens_off),
+                tok_bytes,
+            )?;
+            ctx.upload_async_raw(
+                &self.stream,
+                s.legal,
+                base_ptr.add(self.io.legal_off),
+                leg_padded,
+            )?;
+            ctx.upload_async_raw(&self.stream, s.tau, base_ptr.add(self.io.tau_off), 4)?;
+
+            let graph = self.graphs.get(&(active_slot, b_n)).unwrap();
+            ctx.launch_graph(&self.stream, graph)?;
+
+            ctx.download_async_raw(
+                &self.stream,
+                base_ptr.add(self.io.log_pi_off),
+                s.slots[self.model.slots[self.model.logits]],
+                log_pi_bytes,
+            )?;
+            ctx.download_async_raw(
+                &self.stream,
+                base_ptr.add(self.io.value_off),
+                s.out_value,
+                val_bytes,
+            )?;
+            ctx.download_async_raw(
+                &self.stream,
+                base_ptr.add(self.io.draw_off),
+                s.out_draw,
+                val_bytes,
+            )?;
+        }
+        self.stream.sync()?;
+
+        let mut log_pi = vec![0f32; n * N_ACTIONS];
+        let mut value = vec![0f32; n];
+        let mut draw = vec![0f32; n];
+        unsafe {
+            let src = self.io.buf.ptr;
+            std::ptr::copy_nonoverlapping(
+                src.add(self.io.log_pi_off) as *const f32,
+                log_pi.as_mut_ptr(),
+                n * N_ACTIONS,
+            );
+            std::ptr::copy_nonoverlapping(
+                src.add(self.io.value_off) as *const f32,
+                value.as_mut_ptr(),
+                n,
+            );
+            std::ptr::copy_nonoverlapping(
+                src.add(self.io.draw_off) as *const f32,
+                draw.as_mut_ptr(),
+                n,
+            );
+        }
+        Ok(Output { log_pi, value, draw })
     }
 }
 fn require_supported(m: &Model) -> Result<()> {
@@ -283,18 +496,21 @@ fn require_supported(m: &Model) -> Result<()> {
 impl Inference for Cuda {
     fn load(&mut self, weights: &Path) -> Result<()> {
         let next = self.model.replacement_weights(weights)?;
-        let _bound = self.ctx.enter()?;
-        let packed = DeviceWeights::new(&self.ctx, &next)?;
+        let ctx = self.ctx.clone();
+        let _bound = ctx.enter()?;
+        // Synchronize stream and drop extra slots/graphs before updating slot 0 in place.
+        self.stream.sync()?;
+        self.graphs.retain(|&(slot, _), _| slot == 0);
         self.weights.truncate(1);
-        self.weights[0] = packed;
+        self.weights[0].overwrite(&ctx, &next)?;
         self.active = 0;
-        // The same graph and modules can serve every round of a network specification.
         Ok(())
     }
     fn load_slot(&mut self, weights: &Path) -> Result<usize> {
         let next = self.model.replacement_weights(weights)?;
-        let _bound = self.ctx.enter()?;
-        let packed = DeviceWeights::new(&self.ctx, &next)?;
+        let ctx = self.ctx.clone();
+        let _bound = ctx.enter()?;
+        let packed = DeviceWeights::new(&ctx, &next)?;
         self.weights.push(packed);
         Ok(self.weights.len() - 1)
     }
@@ -309,29 +525,23 @@ impl Inference for Cuda {
     }
     fn clear_slots(&mut self) {
         if self.weights.len() > 1 {
-            let _bound = self.ctx.enter();
+            let ctx = self.ctx.clone();
+            let _bound = ctx.enter();
+            let _ = self.stream.sync();
+            self.graphs.retain(|&(slot, _), _| slot == 0);
             self.weights.truncate(1);
         }
         self.active = 0;
     }
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
         validate(batch, tau)?;
-        let _bound = self.ctx.enter()?;
+        let ctx = self.ctx.clone();
+        let _bound = ctx.enter()?;
         let mut all = Output::default();
-        for start in (0..batch.n).step_by(256) {
-            let n = (batch.n - start).min(256);
-            if self.scratch.as_ref().is_none_or(|s| s.capacity < n) {
-                drop(self.scratch.take());
-                self.scratch = Some(Scratch::new(
-                    &self.ctx,
-                    &self.model,
-                    &self.half,
-                    n.next_power_of_two(),
-                )?);
-            }
+        for start in (0..batch.n).step_by(MAX_CHUNK) {
+            let n = (batch.n - start).min(MAX_CHUNK);
             let end = start + n;
             let out = self.forward(
-                self.scratch.as_ref().unwrap(),
                 n,
                 &batch.tokens[start * N_CELLS..end * N_CELLS],
                 &batch.legal[start * N_ACTIONS..end * N_ACTIONS],

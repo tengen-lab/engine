@@ -28,7 +28,7 @@ def compile_kernel(lib, name, capability, include_dirs):
         if lib.nvrtcGetPTX(program, result):
             raise RuntimeError("cannot read compiled PTX")
         notice = b""
-        if name == "gemm":
+        if name in ("gemm", "gemm_sm80"):
             notice = b"".join((b"// " + line).rstrip() + b"\n" for line in (folder / "CUTLASS-LICENSE").read_bytes().splitlines())
         (folder / f"{name}.ptx").write_bytes(notice + result.value.rstrip() + b"\n")
     finally:
@@ -44,5 +44,5 @@ if __name__ == "__main__":
     major, minor = ct.c_int(), ct.c_int()
     if lib.nvrtcVersion(ct.byref(major), ct.byref(minor)) or (major.value, minor.value) != (11, 8):
         raise RuntimeError("use CUDA 11.8 to preserve the client driver minimum")
-    for module, arch in [("actor", 60), ("simt", 60), ("gemm", 75)]:
+    for module, arch in [("actor", 60), ("simt", 60), ("gemm", 75), ("gemm_sm80", 80)]:
         compile_kernel(lib, module, arch, args.includes)

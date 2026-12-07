@@ -35,6 +35,39 @@ KERNEL void rms(void *y, const void *x, const float *w, int rows, int d, int hal
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= rows)
         return;
+    if ((d & 1) == 0) {
+        int base = row * d;
+        float sum = 0;
+        for (int j = threadIdx.x * 2; j < d; j += 64) {
+            if (half_input) {
+                float2 v = __half22float2(*reinterpret_cast<const half2 *>(
+                    static_cast<const half *>(x) + base + j));
+                sum += v.x * v.x + v.y * v.y;
+            } else {
+                float2 v = *reinterpret_cast<const float2 *>(
+                    static_cast<const float *>(x) + base + j);
+                sum += v.x * v.x + v.y * v.y;
+            }
+        }
+        float inv = rsqrtf(warp_sum(sum) / d + 1.e-6f);
+        for (int j = threadIdx.x * 2; j < d; j += 64) {
+            float2 v = half_input
+                           ? __half22float2(*reinterpret_cast<const half2 *>(
+                                 static_cast<const half *>(x) + base + j))
+                           : *reinterpret_cast<const float2 *>(
+                                 static_cast<const float *>(x) + base + j);
+            float2 g = *reinterpret_cast<const float2 *>(w + j);
+            float ox = v.x * inv * g.x, oy = v.y * inv * g.y;
+            if (half_output) {
+                *reinterpret_cast<half2 *>(static_cast<half *>(y) + base + j) =
+                    __floats2half2_rn(ox, oy);
+            } else {
+                *reinterpret_cast<float2 *>(static_cast<float *>(y) + base + j) =
+                    make_float2(ox, oy);
+            }
+        }
+        return;
+    }
     float sum = 0;
     for (int j = threadIdx.x; j < d; j += 32) {
         float v = read_value(x, row * d + j, half_input);
@@ -88,13 +121,33 @@ KERNEL void modulate(half *y, const float *x, const half *ctl, const float *gain
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= rows)
         return;
+    int b = row / seq;
+    if ((c & 1) == 0) {
+        int base = row * c;
+        float sum = 0;
+        for (int j = threadIdx.x * 2; j < c; j += 64) {
+            float2 v = *reinterpret_cast<const float2 *>(x + base + j);
+            sum += v.x * v.x + v.y * v.y;
+        }
+        float inv = rsqrtf(warp_sum(sum) / c + 1.e-6f);
+        for (int j = threadIdx.x * 2; j < c; j += 64) {
+            float2 v = *reinterpret_cast<const float2 *>(x + base + j);
+            float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(ctl + b * 3 * c + j));
+            float2 s0 =
+                __half22float2(*reinterpret_cast<const half2 *>(ctl + (b * 3 + 1) * c + j));
+            float2 gn = *reinterpret_cast<const float2 *>(gain + j);
+            float ox = fmaf(v.x * inv * gn.x, 1.f + g0.x, s0.x);
+            float oy = fmaf(v.y * inv * gn.y, 1.f + g0.y, s0.y);
+            *reinterpret_cast<half2 *>(y + base + j) = __floats2half2_rn(ox, oy);
+        }
+        return;
+    }
     float sum = 0;
     for (int j = threadIdx.x; j < c; j += 32) {
         float v = x[row * c + j];
         sum += v * v;
     }
     float inv = rsqrtf(warp_sum(sum) / c + 1.e-6f);
-    int b = row / seq;
     for (int j = threadIdx.x; j < c; j += 32) {
         float g = 1.f + __half2float(ctl[b * 3 * c + j]);
         float v = x[row * c + j] * inv * gain[j];
@@ -189,24 +242,64 @@ KERNEL void depthwise(half *y, const half *att, const half *qkv, const float *w,
     }
     y[i] = v;
 }
-KERNEL void ray(half *y, const half *v, const half *gate, const half *decay, int len, int d,
-                int groups) {
+KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups) {
     int i = index1();
-    if (i >= len)
+    if (i >= scan_len)
         return;
-    int cell = i / d % 90, ch = i % d, b = i / d / 90;
-    int group = ch / (d / (8 * groups)), dir = group / groups;
+    int ch = i % d;
+    int line = (i / d) % 18;
+    int b = (i / d) / 18;
+    int width = 8 * groups;
+    int stride = 2 * d + width;
+    int group = ch / (d / width);
+    int dir = group / groups;
     const int dr[8] = {0, 0, 1, -1, 1, -1, 1, -1}, dc[8] = {1, -1, 0, 0, 1, -1, -1, 1};
-    int r = cell / 9 - dr[dir], c = cell % 9 - dc[dir];
-    float sum = 0, factor = 1;
-    while (unsigned(r) < 10 && unsigned(c) < 9) {
-        int prev = (b * 90 + r * 9 + c);
-        sum = fmaf(factor, v[prev * d + ch], sum);
-        factor *= 1.f / (1.f + __expf(-__half2float(decay[prev * 8 * groups + group])));
-        r -= dr[dir];
-        c -= dc[dir];
+    int r = 0, c = 0;
+    if (dir == 0) {
+        if (line >= 10)
+            return;
+        r = line;
+        c = 0;
+    } else if (dir == 1) {
+        if (line >= 10)
+            return;
+        r = line;
+        c = 8;
+    } else if (dir == 2) {
+        if (line >= 9)
+            return;
+        r = 0;
+        c = line;
+    } else if (dir == 3) {
+        if (line >= 9)
+            return;
+        r = 9;
+        c = line;
+    } else if (dir == 4) {
+        r = line < 9 ? 0 : line - 8;
+        c = line < 9 ? line : 0;
+    } else if (dir == 5) {
+        r = line < 9 ? 9 : 17 - line;
+        c = line < 9 ? line : 8;
+    } else if (dir == 6) {
+        r = line < 9 ? 0 : line - 8;
+        c = line < 9 ? line : 8;
+    } else {
+        r = line < 9 ? 9 : 17 - line;
+        c = line < 9 ? line : 0;
     }
-    y[i] = __float2half_rn(sum * siluf(gate[i]));
+    float running = 0.f;
+    while (unsigned(r) < 10 && unsigned(c) < 9) {
+        int cell = r * 9 + c;
+        int idx = b * 90 + cell;
+        int cur = idx * stride;
+        y[idx * d + ch] =
+            __float2half_rn(running * siluf(__half2float(vgd[cur + d + ch])));
+        float dec = 1.f / (1.f + __expf(-__half2float(vgd[cur + 2 * d + group])));
+        running = fmaf(running, dec, __half2float(vgd[cur + ch]));
+        r += dr[dir];
+        c += dc[dir];
+    }
 }
 KERNEL void pool(float *y, const float *cells, int len, int d) {
     int i = index1();
@@ -221,22 +314,115 @@ KERNEL void pool(float *y, const float *cells, int len, int d) {
     }
     y[i] = i / d % 2 ? mx : sum / 90.f;
 }
-KERNEL void policy(float *y, const half *q, const half *k, const unsigned char *legal,
-                   const unsigned short *moves, int n, int actions, int d) {
-    int i = blockIdx.x * blockDim.y + threadIdx.y;
-    if (i >= n * actions)
-        return;
-    if (!legal[i]) {
-        if (threadIdx.x == 0)
-            y[i] = -CUDART_INF_F;
-        return;
+KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *legal,
+                               const unsigned short *moves, const float *tau_ptr, int actions,
+                               int d) {
+    __shared__ unsigned short s_acts[2062];
+    __shared__ float s_logits[2062];
+    __shared__ int s_n_legal;
+    __shared__ float s_warp[8];
+
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (tid == 0)
+        s_n_legal = 0;
+    __syncthreads();
+
+    int row_off = b * actions;
+    for (int a = tid; a < actions; a += 256) {
+        if (legal[row_off + a]) {
+            int idx = atomicAdd(&s_n_legal, 1);
+            s_acts[idx] = static_cast<unsigned short>(a);
+        } else {
+            y[row_off + a] = -CUDART_INF_F;
+        }
     }
-    int j = i % actions, b = i / actions;
-    int src = (b * 90 + moves[j * 2]) * d, dst = (b * 90 + moves[j * 2 + 1]) * d;
-    float sum = 0;
-    for (int ch = threadIdx.x; ch < d; ch += 32)
-        sum = fmaf(q[src + ch], k[dst + ch], sum);
-    sum = warp_sum(sum);
-    if (threadIdx.x == 0)
-        y[i] = sum * rsqrtf(float(d));
+    __syncthreads();
+
+    int nl = s_n_legal;
+    if (nl == 0)
+        return;
+
+    int stride = 2 * d;
+    float scale = rsqrtf(float(d));
+    for (int idx = warp; idx < nl; idx += 8) {
+        int a = s_acts[idx];
+        const half *q = qk + (b * 90 + moves[a * 2]) * stride;
+        const half *k = qk + (b * 90 + moves[a * 2 + 1]) * stride + d;
+        float sum = 0.f;
+        if ((d & 1) == 0) {
+            for (int ch = lane * 2; ch < d; ch += 64) {
+                float2 qf = __half22float2(*reinterpret_cast<const half2 *>(q + ch));
+                float2 kf = __half22float2(*reinterpret_cast<const half2 *>(k + ch));
+                sum = fmaf(qf.x, kf.x, sum);
+                sum = fmaf(qf.y, kf.y, sum);
+            }
+        } else {
+            for (int ch = lane; ch < d; ch += 32)
+                sum = fmaf(__half2float(q[ch]), __half2float(k[ch]), sum);
+        }
+        sum = warp_sum(sum);
+        if (lane == 0)
+            s_logits[idx] = sum * scale;
+    }
+    __syncthreads();
+
+    float tau = *tau_ptr;
+    float tmax = -CUDART_INF_F;
+    for (int idx = tid; idx < nl; idx += 256)
+        tmax = fmaxf(tmax, s_logits[idx] / tau);
+    for (int s = 16; s; s >>= 1)
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, s));
+    if (lane == 0)
+        s_warp[warp] = tmax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? s_warp[lane] : -CUDART_INF_F;
+        for (int s = 16; s; s >>= 1)
+            v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, s));
+        if (lane == 0)
+            s_warp[0] = v;
+    }
+    __syncthreads();
+
+    float max_scaled = s_warp[0];
+    float tsum = 0.f;
+    for (int idx = tid; idx < nl; idx += 256)
+        tsum += expf(s_logits[idx] / tau - max_scaled);
+    for (int s = 16; s; s >>= 1)
+        tsum += __shfl_xor_sync(0xffffffff, tsum, s);
+    if (lane == 0)
+        s_warp[warp] = tsum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? s_warp[lane] : 0.f;
+        for (int s = 16; s; s >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, s);
+        if (lane == 0)
+            s_warp[0] = tau * (max_scaled + logf(v));
+    }
+    __syncthreads();
+
+    float lse = s_warp[0];
+    for (int idx = tid; idx < nl; idx += 256) {
+        int a = s_acts[idx];
+        y[row_off + a] = (s_logits[idx] - lse) / tau;
+    }
+}
+KERNEL void wdl_finish(float *value, float *draw, const float *wdl, int n) {
+    int i = index1();
+    if (i >= n)
+        return;
+    float l0 = wdl[3 * i];
+    float l1 = wdl[3 * i + 1];
+    float l2 = wdl[3 * i + 2];
+    float mx = fmaxf(l0, fmaxf(l1, l2));
+    float loss = expf(l0 - mx);
+    float tie = expf(l1 - mx);
+    float win = expf(l2 - mx);
+    float sum = loss + tie + win;
+    value[i] = (win - loss) / sum;
+    draw[i] = tie / sum;
 }

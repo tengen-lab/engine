@@ -104,10 +104,20 @@ struct Builder<'a> {
     model: Model,
 }
 
+#[derive(Clone)]
+enum ConcatPart {
+    Tensor { key: String, shape: Vec<usize> },
+    Zeros(usize),
+}
+
 enum Parameter {
     Tensor {
         key: String,
         shape: Vec<usize>,
+        linear: bool,
+    },
+    Concat {
+        parts: Vec<ConcatPart>,
         linear: bool,
     },
     Position {
@@ -151,6 +161,25 @@ impl Parameter {
                     for v in &mut data {
                         *v = rounded(*v, linear_precision);
                         ensure!(v.is_finite(), "weight {key} overflows float16");
+                    }
+                }
+                data
+            }
+            Self::Concat { parts, linear } => {
+                let mut data = Vec::new();
+                for part in parts {
+                    match part {
+                        ConcatPart::Tensor { key, shape } => {
+                            let mut chunk = read(tensors, key, shape)?;
+                            if *linear && linear_precision == Precision::Float16 {
+                                for v in &mut chunk {
+                                    *v = rounded(*v, linear_precision);
+                                    ensure!(v.is_finite(), "weight {key} overflows float16");
+                                }
+                            }
+                            data.extend(chunk);
+                        }
+                        ConcatPart::Zeros(len) => data.resize(data.len() + len, 0.0),
                     }
                 }
                 data
@@ -310,10 +339,9 @@ impl Builder<'_> {
     }
 
     fn ray(&mut self, x: usize, key: &str) -> Result<usize> {
-        let d = self.shape(x).1;
+        let (rows, d) = self.shape(x);
         let cells = self.slice(x, 1, N_CELLS);
-        let v = self.linear(cells, &format!("{key}.v_proj"), d, false)?;
-        let gate = self.linear(cells, &format!("{key}.out_gate"), d, false)?;
+        let _ = rows;
         let width = self
             .tensors
             .tensor(&format!("{key}.w_a.bias"))?
@@ -324,8 +352,49 @@ impl Builder<'_> {
             width > 0 && width % 8 == 0 && d % width == 0,
             "invalid ray gate width {width}"
         );
-        let decay = self.linear(cells, &format!("{key}.w_a"), width, true)?;
-        let mixed = self.op(Op::Ray { groups: width / 8 }, &[v, gate, decay], N_CELLS, d);
+        // Fuse v_proj [d, d], out_gate [d, d], and w_a [width, d] into one TensorCore GEMM.
+        let w = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Tensor {
+                    key: format!("{key}.v_proj.weight"),
+                    shape: vec![d, d],
+                },
+                ConcatPart::Tensor {
+                    key: format!("{key}.out_gate.weight"),
+                    shape: vec![d, d],
+                },
+                ConcatPart::Tensor {
+                    key: format!("{key}.w_a.weight"),
+                    shape: vec![width, d],
+                },
+            ],
+            linear: true,
+        })?;
+        let bias = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Zeros(2 * d),
+                ConcatPart::Tensor {
+                    key: format!("{key}.w_a.bias"),
+                    shape: vec![width],
+                },
+            ],
+            linear: true,
+        })?;
+        let vgd = self.op(
+            Op::Linear {
+                w,
+                bias: Some(bias),
+            },
+            &[cells],
+            N_CELLS,
+            2 * d + width,
+        );
+        let mixed = self.op(
+            Op::Ray { groups: width / 8 },
+            &[vgd],
+            N_CELLS,
+            d,
+        );
         self.linear(mixed, &format!("{key}.o_proj"), d, false)
     }
 
@@ -420,9 +489,43 @@ impl Builder<'_> {
         let cls = self.norm(cls, "final_norm", false)?;
         self.model.wdl = self.linear(cls, "v_head", 3, true)?;
         let cells = self.norm(cells, "final_norm", false)?;
-        let q = self.linear(cells, "move_q", d, true)?;
-        let k = self.linear(cells, "move_k", d, true)?;
-        self.model.logits = self.op(Op::Policy, &[q, k], 1, N_ACTIONS);
+        // Fuse move_q [d, d] and move_k [d, d] into one [2*d, d] TensorCore GEMM.
+        let qk_w = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Tensor {
+                    key: "move_q.weight".into(),
+                    shape: vec![d, d],
+                },
+                ConcatPart::Tensor {
+                    key: "move_k.weight".into(),
+                    shape: vec![d, d],
+                },
+            ],
+            linear: true,
+        })?;
+        let qk_b = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Tensor {
+                    key: "move_q.bias".into(),
+                    shape: vec![d],
+                },
+                ConcatPart::Tensor {
+                    key: "move_k.bias".into(),
+                    shape: vec![d],
+                },
+            ],
+            linear: true,
+        })?;
+        let qk = self.op(
+            Op::Linear {
+                w: qk_w,
+                bias: Some(qk_b),
+            },
+            &[cells],
+            N_CELLS,
+            2 * d,
+        );
+        self.model.logits = self.op(Op::Policy, &[qk], 1, N_ACTIONS);
         Ok(())
     }
 }
