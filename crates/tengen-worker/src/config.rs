@@ -242,6 +242,8 @@ pub struct TorchDevice {
     pub internal_eval: bool,
     #[serde(default)]
     pub eval_opponent_pairs: bool,
+    #[serde(default)]
+    pub budget_probe: bool,
     pub name: Option<String>,
     pub vram_mib: Option<u64>,
     pub uuid: Option<String>,
@@ -257,6 +259,7 @@ result = {"version": torch.__version__}
 if len(sys.argv) > 2:
     result["internal_eval"] = getattr(run_hub_task, "INTERNAL_EVAL", False)
     result["eval_opponent_pairs"] = getattr(run_hub_task, "EVAL_OPPONENT_PAIRS", False)
+    result["budget_probe"] = getattr(run_hub_task, "BUDGET_PROBE", False)
 if device == "auto":
     device = "cuda" if torch.cuda.is_available() else "cpu"
 if torch.device(device).type == "cuda" and torch.cuda.is_available():
@@ -337,6 +340,7 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         external_engines,
         internal_eval: probe.internal_eval,
         eval_opponent_pairs: probe.eval_opponent_pairs,
+        budget_probe: probe.budget_probe,
         p2p_addrs: Vec::new(),
         shard_formats: tengen_protocol::SHARD_FORMATS.to_vec(),
     }, gpu_uuid)

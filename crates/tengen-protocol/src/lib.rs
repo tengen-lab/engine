@@ -62,6 +62,8 @@ pub struct NodeCapabilities {
     pub internal_eval: bool,
     #[serde(default)]
     pub eval_opponent_pairs: bool,
+    #[serde(default)]
+    pub budget_probe: bool,
     /// Optional LAN/Tailscale `host:port` endpoints where this worker serves verified cache blobs to same-account peers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub p2p_addrs: Vec<String>,
@@ -343,6 +345,17 @@ pub enum TaskPayload {
         verify_models: Vec<VerifyModel>,
         config_overrides: Value,
     },
+    /// Same-model horizontal search-elasticity probe (`to_evals` vs `from_evals`) for idea-0044.
+    EvalBudgetProbe {
+        run: RunSummary,
+        probe_id: i64,
+        milestone: i64,
+        from_evals: u32,
+        to_evals: u32,
+        pairs: u32,
+        checkpoint_download: ArtifactDownload,
+        config_overrides: Value,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -547,6 +560,18 @@ pub enum CompletionReport {
         self_check_sec: f64,
         wall_sec: f64,
         shard_verdicts: Vec<ShardVerdict>,
+    },
+    BudgetProbeDone {
+        games: u32,
+        pairs: u32,
+        wins: u32,
+        draws: u32,
+        losses: u32,
+        score: f64,
+        paired_se: Option<f64>,
+        paired_lcb95: Option<f64>,
+        wilson_lcb95: f64,
+        wall_sec: f64,
     },
 }
 
@@ -959,5 +984,68 @@ mod tests {
         let v = serde_json::to_value(&look).unwrap();
         assert_eq!(v, json!({"node_id": "node_1", "accepted_rows": 24500, "planned_samples": 65536}));
         assert_eq!(serde_json::from_value::<TaskLookaheadRequest>(v).unwrap(), look);
+    }
+
+    #[test]
+    fn budget_probe_payload_and_report_roundtrip() {
+        let payload = TaskPayload::EvalBudgetProbe {
+            run: RunSummary {
+                id: "run_xq".into(),
+                title: "XQ".into(),
+                game: "xiangqi".into(),
+                arm: "XQ_b6c512".into(),
+                seed: 17,
+                status: "active".into(),
+                current_round: 4032,
+                target_rounds: 0,
+                epoch: 0,
+                samples_per_round: 65536,
+                reuse: 4,
+                sample_credit: 0,
+                milestone_interval: 48,
+                max_model_lag_rounds: 32,
+                total_evals: 0,
+                total_games: 0,
+                total_rows: 0,
+            },
+            probe_id: 7,
+            milestone: 4032,
+            from_evals: 32,
+            to_evals: 49,
+            pairs: 64,
+            checkpoint_download: ArtifactDownload {
+                url: "/blobs/r4032.pt".into(),
+                sha256: Some("abc".into()),
+                size_bytes: Some(1234),
+                filename: "model_r4032.pt".into(),
+                delta_base: None,
+            },
+            config_overrides: json!({"swa_scale": 0}),
+        };
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v["kind"], json!("eval_budget_probe"));
+        assert_eq!(v["from_evals"], json!(32));
+        assert_eq!(v["to_evals"], json!(49));
+        let back: TaskPayload = serde_json::from_value(v).unwrap();
+        assert!(matches!(back, TaskPayload::EvalBudgetProbe { probe_id: 7, from_evals: 32, to_evals: 49, pairs: 64, .. }));
+
+        let rep = CompletionReport::BudgetProbeDone {
+            games: 128,
+            pairs: 64,
+            wins: 82,
+            draws: 6,
+            losses: 40,
+            score: 85.0 / 128.0,
+            paired_se: Some(0.036),
+            paired_lcb95: Some(0.605),
+            wilson_lcb95: 0.591,
+            wall_sec: 42.5,
+        };
+        let rv = serde_json::to_value(&rep).unwrap();
+        assert_eq!(rv["kind"], json!("budget_probe_done"));
+        assert_eq!(rv["games"], json!(128));
+        assert_eq!(rv["pairs"], json!(64));
+        let back_rep: CompletionReport = serde_json::from_value(rv).unwrap();
+        assert!(matches!(back_rep, CompletionReport::BudgetProbeDone { games: 128, pairs: 64, wins: 82, .. }));
     }
 }

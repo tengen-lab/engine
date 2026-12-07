@@ -61,12 +61,16 @@ from minimax_flow.pb_bvw import (
     compute_continual_evals_full,
     train_gumbel_rounds,
 )
+from minimax_flow.auto_budget import run_budget_probe
+from scripts.hub_eval_inference import LadderInference
 from scripts.hub_external_eval import (
-    load_ladder, plays_external, resolve_engine, run_external_ladder, run_internal_ladder, sample_internal_games,
+    INTERNAL_BATCH_SIZE, load_ladder, opening_setup, plays_external, resolve_engine,
+    run_external_ladder, run_internal_ladder, sample_internal_games,
 )
 
 INTERNAL_EVAL = True
 EVAL_OPPONENT_PAIRS = True
+BUDGET_PROBE = True
 
 
 # Matches MAX_PREFETCH_SHARDS_PER_ROUND in crates/tengen-worker/src/driver.rs.
@@ -1100,6 +1104,75 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     return {"wall_sec": perf_counter() - t0, "self_check_sec": self_check_sec}
 
 
+def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    t0 = perf_counter()
+    run = task["run"]
+    overrides = dict(task.get("config_overrides") or {})
+    from_evals = int(task["from_evals"])
+    to_evals = int(task["to_evals"])
+    pairs = int(task["pairs"])
+    setup = resolve_run_setup(run, overrides, device)
+    ckpt_path = Path(task["checkpoint_path"])
+    model = _load_eval_model(setup, ckpt_path, device)
+
+    game_name = setup.game.name
+    if game_name == "gomoku15_multirule":
+        rules = ("freestyle", "standard", "renju")
+        per_rule = max(1, pairs // len(rules))
+        openings_by_rule = []
+        game = setup.game
+        for idx, rule in enumerate(rules):
+            game, initial, ops = opening_setup(game_name, rule)
+            take = (pairs - per_rule * (len(rules) - 1)) if idx == len(rules) - 1 else per_rule
+            openings_by_rule.append((rule, initial, ops[:take]))
+    elif game_name == "xiangqi":
+        from minimax_flow.xiangqi import XiangqiGame
+        from minimax_flow.xiangqi_recipe import load_xq_eval_openings
+
+        game = XiangqiGame(max_moves=0)
+        fp = REPO / "data" / ("xiangqi_ladder_openings_124.json" if pairs > 50 else "xiangqi_balanced_eval_50.json")
+        _, texts = load_xq_eval_openings(fp)
+        ops = []
+        for moves in texts[:pairs]:
+            st, acts = game.initial_state(), []
+            for m in moves:
+                acts.append(game.uci_to_action(st, m))
+                st = game.step(st, acts[-1])
+            ops.append(acts)
+        openings_by_rule = [("standard", game.initial_state(), ops)]
+    elif game_name == "go9":
+        game, initial, ops = opening_setup(game_name, "tromp_taylor")
+        openings_by_rule = [("tromp_taylor", initial, ops[:pairs])]
+    else:
+        raise ValueError(f"Unsupported game for eval_budget_probe: {game_name!r}")
+
+    inference = LadderInference(game_name, device, enabled=(device.type == "cuda"))
+    res = run_budget_probe(
+        game,
+        model,
+        device,
+        from_evals=from_evals,
+        to_evals=to_evals,
+        openings_by_rule=openings_by_rule,
+        min_pairs=min(16, pairs),
+        max_batch=INTERNAL_BATCH_SIZE,
+        select_actions_fn=lambda agent, states, max_batch: inference.select_actions(agent, states, max_batch=max_batch),
+        on_batch_done=lambda done, total: _print_progress(done * (from_evals + to_evals), done, perf_counter() - t0),
+    )
+    return {
+        "games": int(res["games"]),
+        "pairs": int(res["pairs"]),
+        "wins": int(res["wins"]),
+        "draws": int(res["draws"]),
+        "losses": int(res["losses"]),
+        "score": float(res["score"]),
+        "paired_se": res["paired_se"],
+        "paired_lcb95": res["paired_lcb95"],
+        "wilson_lcb95": float(res["wilson_lcb95"]),
+        "wall_sec": perf_counter() - t0,
+    }
+
+
 def _eval_vs_untrained(
     setup: RunSetup,
     ckpt_path: Path,
@@ -1262,6 +1335,8 @@ def execute(task):
         )
     elif kind == "eval_milestone":
         res = _handle_eval(task, device)
+    elif kind == "eval_budget_probe":
+        res = _handle_budget_probe(task, device)
     else:
         raise ValueError(f"Unsupported task kind {kind!r}")
 

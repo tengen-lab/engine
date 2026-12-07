@@ -865,6 +865,20 @@ pub(crate) trait RuntimeDriver: Send + Sync {
         progress: &watch::Sender<ProgressSample>,
     ) -> impl Future<Output = Result<CompletionReport>> + Send;
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_budget_probe(
+        &self,
+        _work_dir: &Path,
+        _client: &Client,
+        _hub_url: &str,
+        _api_token: &str,
+        _cache_dir: &Path,
+        _lease: &TaskLease,
+        _progress: &watch::Sender<ProgressSample>,
+    ) -> impl Future<Output = Result<CompletionReport>> + Send {
+        async { Err(anyhow!("eval_budget_probe requires Python driver")) }
+    }
+
     /// Download and train a learning round; `lookahead` asks for the next round once training started.
     #[allow(clippy::too_many_arguments)]
     fn train_learn(
@@ -924,6 +938,12 @@ pub(crate) trait RuntimeDriver: Send + Sync {
                 }
                 TaskPayload::VerifyShards { .. } => {
                     self.execute_verify_shards(
+                        work_dir, client, hub_url, api_token, cache_dir, lease, progress,
+                    )
+                    .await
+                }
+                TaskPayload::EvalBudgetProbe { .. } => {
+                    self.execute_budget_probe(
                         work_dir, client, hub_url, api_token, cache_dir, lease, progress,
                     )
                     .await
@@ -1467,6 +1487,66 @@ impl RuntimeDriver for NetworkDriver {
         Ok(CompletionReport::EvalDone {
             self_check_sec: serde_json::from_value(res["self_check_sec"].clone())?,
             milestone: *milestone,
+            wall_sec: serde_json::from_value(res["wall_sec"].clone())?,
+        })
+    }
+
+    async fn execute_budget_probe(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        _api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+    ) -> Result<CompletionReport> {
+        let TaskPayload::EvalBudgetProbe {
+            run,
+            probe_id,
+            milestone,
+            from_evals,
+            to_evals,
+            pairs,
+            checkpoint_download,
+            config_overrides,
+        } = &lease.payload
+        else {
+            return Err(anyhow!("Expected EvalBudgetProbe payload"));
+        };
+
+        let lease_dir = work_dir.join("leases").join(&lease.lease_id);
+        let input_dir = lease_dir.join("inputs");
+        tokio::fs::create_dir_all(&input_dir).await?;
+        let ckpt_path = input_dir.join(&checkpoint_download.filename);
+        download_model(client, hub_url, cache_dir, checkpoint_download, &ckpt_path).await?;
+
+        let spec = json!({
+            "kind": "eval_budget_probe",
+            "lease_id": lease.lease_id,
+            "run": run,
+            "node_id": self.node_id,
+            "device": self.device,
+            "probe_id": probe_id,
+            "milestone": milestone,
+            "from_evals": from_evals,
+            "to_evals": to_evals,
+            "pairs": pairs,
+            "checkpoint_path": ckpt_path,
+            "model_digest": checkpoint_download.sha256,
+            "config_overrides": config_overrides,
+        });
+        let res = self.invoke_python_runner(spec, progress).await?;
+        Ok(CompletionReport::BudgetProbeDone {
+            games: serde_json::from_value(res["games"].clone())?,
+            pairs: serde_json::from_value(res["pairs"].clone())?,
+            wins: serde_json::from_value(res["wins"].clone())?,
+            draws: serde_json::from_value(res["draws"].clone())?,
+            losses: serde_json::from_value(res["losses"].clone())?,
+            score: serde_json::from_value(res["score"].clone())?,
+            paired_se: serde_json::from_value(res["paired_se"].clone())?,
+            paired_lcb95: serde_json::from_value(res["paired_lcb95"].clone())?,
+            wilson_lcb95: serde_json::from_value(res["wilson_lcb95"].clone())?,
             wall_sec: serde_json::from_value(res["wall_sec"].clone())?,
         })
     }
