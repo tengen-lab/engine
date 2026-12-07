@@ -643,10 +643,12 @@ async fn declare_actor_model(
     let grant_url = format!("{}/api/v1/tasks/{lease_id}/uploads", hub_url.trim_end_matches('/'));
     let request = UploadRequest { node_id: node_id.to_string(), kind: ArtifactKind::ActorModel, size_bytes, sha256, delta_base_sha256 };
     crate::telemetry::retry_stage(Some("upload_grant"));
-    let grant_clock = crate::telemetry::timer("upload_grant");
-    let grant: UploadGrant =
-        connection::retry(|| connection::json_once(client.post(&grant_url).bearer_auth(api_token).json(&request))).await?;
-    drop(grant_clock);
+    // Timed per attempt: the waits between attempts are added by `connection::retry`.
+    let grant: UploadGrant = connection::retry(|| async {
+        let _clock = crate::telemetry::timer("upload_grant");
+        connection::json_once(client.post(&grant_url).bearer_auth(api_token).json(&request)).await
+    })
+    .await?;
     crate::telemetry::retry_stage(None);
     if let Err(error) = cache_wire(&wire, &cache_blob_path(cache_dir, &request.sha256)).await {
         tracing::warn!(%error, "Declared actor model could not be cached");
