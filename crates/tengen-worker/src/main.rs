@@ -147,9 +147,6 @@ enum Commands {
         /// Enable horizontal-mirror canonicalization cache (opt-in)
         #[arg(long, default_value_t = false)]
         symmetry_cache: bool,
-        /// Enable cross-move PB-Gumbel subtree reuse in the native runner (opt-in)
-        #[arg(long, default_value_t = false)]
-        tree_reuse: bool,
     },
     /// Register & authorize this machine with a Tengen Hub server
     Login {
@@ -358,7 +355,6 @@ async fn main() -> Result<()> {
             games,
             no_cuda_graphs,
             symmetry_cache,
-            tree_reuse,
         } => {
             let use_native = ladder::should_use_native_driver(
                 &driver,
@@ -366,7 +362,6 @@ async fn main() -> Result<()> {
                 gpu_workers,
                 &precision,
                 symmetry_cache,
-                tree_reuse,
             )?;
             let installed =
                 !use_native && managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
@@ -409,7 +404,6 @@ async fn main() -> Result<()> {
                 games,
                 no_cuda_graphs,
                 symmetry_cache,
-                tree_reuse,
             })
             .await
         }

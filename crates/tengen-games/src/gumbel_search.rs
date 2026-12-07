@@ -159,6 +159,193 @@ impl ExtractedSubtree {
         }
         best_a
     }
+
+    /// Runtime structural and minimax bound consistency check (fail-closed safety guard).
+    pub fn validate_invariants(&self) -> bool {
+        if self.nodes.is_empty() || self.nodes[0].is_terminal || self.nodes[0].acts.is_empty() {
+            return false;
+        }
+        if collect_postorder_acyclic(&self.nodes).is_none() {
+            return false;
+        }
+        const EPS: f64 = 1e-6;
+        for nd in &self.nodes {
+            if !nd.v_raw.is_finite()
+                || !nd.node_v_sum.is_finite()
+                || !nd.l.is_finite()
+                || !nd.u.is_finite()
+            {
+                return false;
+            }
+            if nd.is_terminal {
+                if !nd.acts.is_empty() || !nd.children.is_empty() {
+                    return false;
+                }
+                if self.use_proof_bounds && (nd.l - nd.u).abs() > EPS {
+                    return false;
+                }
+                continue;
+            }
+            let k = nd.acts.len();
+            if nd.logits.len() != k
+                || nd.pi_prior.len() != k
+                || nd.q_sum.len() != k
+                || nd.visits.len() != k
+                || nd.l_child.len() != k
+                || nd.u_child.len() != k
+                || nd.children.len() != k
+            {
+                return false;
+            }
+            if self.use_proof_bounds && (nd.l < -1.0 - EPS || nd.u > 1.0 + EPS || nd.l > nd.u + EPS)
+            {
+                return false;
+            }
+            for e in 0..k {
+                if !nd.logits[e].is_finite()
+                    || !nd.pi_prior[e].is_finite()
+                    || !nd.q_sum[e].is_finite()
+                    || !nd.l_child[e].is_finite()
+                    || !nd.u_child[e].is_finite()
+                {
+                    return false;
+                }
+                if self.use_proof_bounds && nd.l_child[e] > nd.u_child[e] + EPS {
+                    return false;
+                }
+                if let Some(c_idx) = nd.children[e] {
+                    if nd.visits[e] == 0 {
+                        return false;
+                    }
+                    if self.use_proof_bounds {
+                        let child = &self.nodes[c_idx];
+                        let exp_lo = (-child.u).clamp(-1.0, 1.0);
+                        let exp_hi = (-child.l).clamp(-1.0, 1.0);
+                        if (nd.l_child[e] - exp_lo).abs() > EPS
+                            || (nd.u_child[e] - exp_hi).abs() > EPS
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn collect_postorder_acyclic(nodes: &[GNode]) -> Option<Vec<usize>> {
+    let n = nodes.len();
+    if n == 0 {
+        return None;
+    }
+    let mut color = vec![0u8; n];
+    let mut post = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((u, exit)) = stack.pop() {
+        if exit {
+            if color[u] == 1 {
+                color[u] = 2;
+                post.push(u);
+            }
+            continue;
+        }
+        match color[u] {
+            0 => {
+                color[u] = 1;
+                stack.push((u, true));
+                for &c_opt in &nodes[u].children {
+                    if let Some(c) = c_opt {
+                        if c == 0 || c >= n || color[c] == 1 {
+                            return None;
+                        }
+                        if color[c] == 0 {
+                            stack.push((c, false));
+                        }
+                    }
+                }
+            }
+            1 => return None,
+            _ => {}
+        }
+    }
+    if post.len() != n {
+        return None;
+    }
+    Some(post)
+}
+
+fn refresh_subtree_bounds_postorder(nodes: &mut [GNode], use_proof_bounds: bool) -> Option<()> {
+    let post = collect_postorder_acyclic(nodes)?;
+    if !use_proof_bounds {
+        return Some(());
+    }
+    for &u in &post {
+        if nodes[u].is_terminal || nodes[u].acts.is_empty() {
+            continue;
+        }
+        for e in 0..nodes[u].children.len() {
+            if let Some(c_idx) = nodes[u].children[e] {
+                let lo_edge = (-nodes[c_idx].u).clamp(-1.0, 1.0);
+                let hi_edge = (-nodes[c_idx].l).clamp(-1.0, 1.0);
+                nodes[u].l_child[e] = nodes[u].l_child[e].max(lo_edge);
+                nodes[u].u_child[e] = nodes[u].u_child[e].min(hi_edge);
+            }
+        }
+        let best_l = nodes[u]
+            .l_child
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            .clamp(-1.0, 1.0);
+        let best_u = nodes[u]
+            .u_child
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            .clamp(-1.0, 1.0);
+        nodes[u].l = nodes[u].l.max(best_l);
+        nodes[u].u = nodes[u].u.min(best_u);
+    }
+    Some(())
+}
+
+fn maybe_resolve_single_move_terminal_root(nodes: &mut Vec<GNode>, max_moves: u16, komi: f64) {
+    if !nodes[0].is_terminal && nodes[0].acts.len() == 1 && nodes[0].children[0].is_none() {
+        let child_st = nodes[0].state.step_tree(nodes[0].acts[0]);
+        if let Some(tv_f32) = child_st.terminal_value(max_moves, komi) {
+            let child_tv = tv_f32 as f64;
+            let parent_v = -child_tv;
+            let c_idx = nodes.len();
+            nodes.push(GNode {
+                state: child_st,
+                is_terminal: true,
+                v_raw: child_tv,
+                node_v_sum: child_tv,
+                node_n: 1,
+                l: child_tv,
+                u: child_tv,
+                acts: Vec::new(),
+                logits: Vec::new(),
+                pi_prior: Vec::new(),
+                q_sum: Vec::new(),
+                visits: Vec::new(),
+                l_child: Vec::new(),
+                u_child: Vec::new(),
+                children: Vec::new(),
+            });
+            nodes[0].children[0] = Some(c_idx);
+            nodes[0].v_raw = parent_v;
+            nodes[0].node_v_sum = parent_v;
+            nodes[0].node_n = 1;
+            nodes[0].l_child[0] = parent_v;
+            nodes[0].u_child[0] = parent_v;
+            nodes[0].q_sum[0] = parent_v;
+            nodes[0].visits[0] = 1;
+            nodes[0].l = parent_v;
+            nodes[0].u = parent_v;
+        }
+    }
 }
 
 pub enum RootInit<'a> {
@@ -1027,14 +1214,14 @@ impl RustGumbelForest {
             let mut rng_state =
                 seed ^ ((i as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             match init {
-                RootInit::Warm(sub) => {
+                RootInit::Warm(mut sub) => {
                     assert_eq!(sub.kind, kind, "ExtractedSubtree game kind mismatch");
                     assert_eq!(
                         sub.max_moves, max_moves,
                         "ExtractedSubtree max_moves mismatch"
                     );
                     assert!(
-                        (sub.komi - komi).abs() <= 1e-9,
+                        sub.komi == komi,
                         "ExtractedSubtree komi mismatch"
                     );
                     assert_eq!(
@@ -1046,6 +1233,7 @@ impl RustGumbelForest {
                         !sub.nodes.is_empty(),
                         "ExtractedSubtree must contain at least a root node"
                     );
+                    maybe_resolve_single_move_terminal_root(&mut sub.nodes, max_moves, komi);
                     let n_a = sub.nodes[0].acts.len();
                     let gumbels: Vec<f64> = if add_gumbel {
                         (0..n_a).map(|_| sample_gumbel(&mut rng_state)).collect()
@@ -1192,44 +1380,7 @@ impl RustGumbelForest {
                             }
                         }
                     }
-                    if !nodes[0].is_terminal
-                        && nodes[0].acts.len() == 1
-                        && nodes[0].children[0].is_none()
-                    {
-                        let child_st = nodes[0].state.step_tree(nodes[0].acts[0]);
-                        if let Some(tv_f32) = child_st.terminal_value(max_moves, komi) {
-                            let child_tv = tv_f32 as f64;
-                            let parent_v = -child_tv;
-                            let c_idx = nodes.len();
-                            nodes.push(GNode {
-                                state: child_st,
-                                is_terminal: true,
-                                v_raw: child_tv,
-                                node_v_sum: child_tv,
-                                node_n: 1,
-                                l: child_tv,
-                                u: child_tv,
-                                acts: Vec::new(),
-                                logits: Vec::new(),
-                                pi_prior: Vec::new(),
-                                q_sum: Vec::new(),
-                                visits: Vec::new(),
-                                l_child: Vec::new(),
-                                u_child: Vec::new(),
-                                children: Vec::new(),
-                            });
-                            nodes[0].children[0] = Some(c_idx);
-                            nodes[0].v_raw = parent_v;
-                            nodes[0].node_v_sum = parent_v;
-                            nodes[0].node_n = 1;
-                            nodes[0].l_child[0] = parent_v;
-                            nodes[0].u_child[0] = parent_v;
-                            nodes[0].q_sum[0] = parent_v;
-                            nodes[0].visits[0] = 1;
-                            nodes[0].l = parent_v;
-                            nodes[0].u = parent_v;
-                        }
-                    }
+                    maybe_resolve_single_move_terminal_root(&mut nodes, max_moves, komi);
                     let mut tt: HashMap<u64, Vec<usize>> = HashMap::new();
                     if use_dag {
                         tt.insert(state_hash(&nodes[0].state), vec![0]);
@@ -1330,14 +1481,23 @@ impl RustGumbelForest {
         if let GameState::Go9(ref mut gs) = new_nodes[0].state {
             gs.consolidate_history_in_place();
         }
-        Some(ExtractedSubtree {
+        refresh_subtree_bounds_postorder(&mut new_nodes, tree.use_proof_bounds)?;
+        let sub = ExtractedSubtree {
             kind: self.kind,
             max_moves: self.max_moves,
             komi: self.komi,
             use_proof_bounds: tree.use_proof_bounds,
             use_dag: tree.use_dag,
             nodes: new_nodes,
-        })
+        };
+        debug_assert!(
+            sub.validate_invariants(),
+            "ExtractedSubtree invariant violation"
+        );
+        if !sub.validate_invariants() {
+            return None;
+        }
+        Some(sub)
     }
 
     pub fn next_pending_batch(&mut self) -> Option<(usize, Vec<u8>, Vec<u8>)> {
@@ -3283,7 +3443,7 @@ mod tests {
         visits[0] = 200;
         q_sum[0] = -0.6 * 200.0;
         let root = GNode {
-            state: st,
+            state: st.clone(),
             is_terminal: false,
             v_raw: 0.0,
             node_v_sum: 0.0,
@@ -3292,9 +3452,9 @@ mod tests {
             u: 1.0,
             acts: acts.clone(),
             pi_prior: softmax_slice(&logits),
-            logits,
-            q_sum,
-            visits,
+            logits: logits.clone(),
+            q_sum: q_sum.clone(),
+            visits: visits.clone(),
             l_child: vec![-1.0; k_len],
             u_child: vec![1.0; k_len],
             children: vec![None; k_len],
@@ -3327,15 +3487,11 @@ mod tests {
             let mut leaf_lp = vec![0.0f32; n * 225];
             let mut leaf_v = vec![0.6f32; n];
             for r in 0..n {
-                // Check which move just happened? Inspect picked child from stone presence in st
-                // Wait: check pick directly by reading tokens? Better: dark_act puts stone at acts[1]!
-                // On white turn (ply=1), stone 2 at acts[1] => msks[dark_act] == 0 and it was chosen!
-                // Wait: ANY first move puts a stone at some acts[k]; only msks[acts[1]] == 0 if acts[1] was played!
-                if msks[dark_act] == 0 {
+                if msks[r * 225 + dark_act] == 0 {
                     leaf_v[r] = -0.6;
                 }
                 for a in 0..225 {
-                    if msks[a] == 0 {
+                    if msks[r * 225 + a] == 0 {
                         leaf_lp[r * 225 + a] = -1e9;
                     }
                 }
@@ -3344,6 +3500,63 @@ mod tests {
         }
         let (best, _, _, _) = forest.finish();
         assert_eq!(best[0], dark_act);
+
+        // Flip dark_act evaluation to bad (+0.6 for child = -0.6 for parent) -> must lose to acts[0].
+        let sub_bad_dark = ExtractedSubtree {
+            kind: GameKind::Gomoku15,
+            max_moves: 225,
+            komi: 0.0,
+            use_proof_bounds: true,
+            use_dag: false,
+            nodes: vec![GNode {
+                state: st.clone(),
+                is_terminal: false,
+                v_raw: 0.0,
+                node_v_sum: 0.0,
+                node_n: 1,
+                l: -1.0,
+                u: 1.0,
+                acts: acts.clone(),
+                logits: logits.clone(),
+                pi_prior: softmax_slice(&logits),
+                q_sum: q_sum.clone(),
+                visits: visits.clone(),
+                l_child: vec![-1.0; k_len],
+                u_child: vec![1.0; k_len],
+                children: vec![None; k_len],
+            }],
+        };
+        let mut forest_bad = RustGumbelForest::new_with_subtrees(
+            GameKind::Gomoku15,
+            vec![RootInit::Warm(sub_bad_dark)],
+            225,
+            0.0,
+            24,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        while let Some((n, _, msks)) = forest_bad.next_pending_batch() {
+            let mut leaf_lp = vec![0.0f32; n * 225];
+            let mut leaf_v = vec![-0.6f32; n];
+            for r in 0..n {
+                if msks[r * 225 + dark_act] == 0 {
+                    leaf_v[r] = 0.6;
+                }
+                for a in 0..225 {
+                    if msks[r * 225 + a] == 0 {
+                        leaf_lp[r * 225 + a] = -1e9;
+                    }
+                }
+            }
+            forest_bad.apply_evals(&leaf_lp, &leaf_v);
+        }
+        let (best_bad, _, _, _) = forest_bad.finish();
+        assert_ne!(best_bad[0], dark_act);
 
         // Part B (Codex #5): Solved draw (l=u=0) alongside single unsolved bad move (Q=-0.5)
         let st2 = GameState::initial(GameKind::Gomoku15);
@@ -3613,5 +3826,302 @@ mod tests {
             .unwrap();
         assert!(hit4, "must hit 4-ply subtree across forced single-move ply");
         assert_eq!(searcher.stats().saved_root_evals, 1);
+    }
+
+    #[test]
+    fn test_codex_repro_othello_dag_bound_refresh_and_warm_single_move_terminal() {
+        // Repro 1 (Codex P1 #1): Othello8 with use_dag=true where a child node is proven via another
+        // transposition path before extracting along [20, 47]. Post-order refresh must tighten
+        // parent edge [l_child, u_child] so warm budget=2 picks winning action 4, never losing 60.
+        let st_dag = GameState::Othello8(crate::othello8::Othello8State {
+            me: 0x8001_21b5_efca_3320,
+            opp: 0x0efe_5e4a_1024_cccf,
+        });
+        let n_acts = GameKind::Othello8.n_actions();
+        let lp_zero = vec![0.0f32; n_acts];
+        let mut f_dag = RustGumbelForest::new(
+            GameKind::Othello8,
+            vec![st_dag.clone()],
+            &lp_zero,
+            &[0.0],
+            64,
+            0.0,
+            256,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            true,
+            0,
+        );
+        while let Some((n, _, _)) = f_dag.next_pending_batch() {
+            f_dag.apply_evals(&vec![0.0f32; n * n_acts], &vec![0.0f32; n]);
+        }
+        let s_after = st_dag.step_tree(20).step_tree(47);
+        if let Some(sub) = f_dag.extract_subtree(0, &[20, 47], Some(&s_after)) {
+            assert!(sub.validate_invariants());
+            let root = &sub.nodes[0];
+            if let Some(e4) = root.acts.iter().position(|&a| a == 4) {
+                if let Some(c4) = root.children[e4] {
+                    assert!(
+                        (root.l_child[e4] - (-sub.nodes[c4].u).clamp(-1.0, 1.0)).abs() <= 1e-6,
+                        "parent edge 4 lower bound must reflect refreshed child upper bound"
+                    );
+                    assert!(
+                        (root.u_child[e4] - (-sub.nodes[c4].l).clamp(-1.0, 1.0)).abs() <= 1e-6,
+                        "parent edge 4 upper bound must reflect refreshed child lower bound"
+                    );
+                }
+            }
+            let mut f_warm = RustGumbelForest::new_with_subtrees(
+                GameKind::Othello8,
+                vec![RootInit::Warm(sub)],
+                64,
+                0.0,
+                2,
+                16,
+                50.0,
+                1.0,
+                false,
+                true,
+                true,
+                0,
+            );
+            while let Some((n, _, _)) = f_warm.next_pending_batch() {
+                f_warm.apply_evals(&vec![0.0f32; n * n_acts], &vec![0.0f32; n]);
+            }
+            let (acts_w, _, v_w, _) = f_warm.finish();
+            assert_ne!(acts_w[0], 60, "must never pick proven-losing action 60");
+            assert_eq!(acts_w[0], 4, "must pick proven winning action 4");
+            assert!(
+                v_w[0] >= 0.0,
+                "expected non-losing value after DAG bound refresh, got {}",
+                v_w[0]
+            );
+        }
+
+        // Repro 2 (Codex P2 #2): Warm single-legal-move root leading directly to terminal node
+        // must perform single-move terminal lookahead identically to Cold.
+        let w = (1u64 << 1) | (1u64 << 57) | (1u64 << 40);
+        let st_t = GameState::Othello8(crate::othello8::Othello8State {
+            me: !(w | 1 | (1u64 << 56)),
+            opp: w,
+        });
+        let s_t = st_t.step_tree(0);
+        let mut f_parent = RustGumbelForest::new(
+            GameKind::Othello8,
+            vec![st_t],
+            &lp_zero,
+            &[0.0],
+            64,
+            0.0,
+            2,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        while let Some((n, _, _)) = f_parent.next_pending_batch() {
+            f_parent.apply_evals(&vec![0.0f32; n * n_acts], &vec![0.75f32; n]);
+        }
+        let sub_t = f_parent.extract_subtree(0, &[0], Some(&s_t)).unwrap();
+        let mut warm_t = RustGumbelForest::new_with_subtrees(
+            GameKind::Othello8,
+            vec![RootInit::Warm(sub_t)],
+            64,
+            0.0,
+            32,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        let mut cold_t = RustGumbelForest::new(
+            GameKind::Othello8,
+            vec![s_t],
+            &lp_zero,
+            &[0.75],
+            64,
+            0.0,
+            32,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        assert!(warm_t.next_pending_batch().is_none() && cold_t.next_pending_batch().is_none());
+        let (_, _, vw, _) = warm_t.finish();
+        let (_, _, vc, _) = cold_t.finish();
+        assert_eq!(vw, vec![-1.0]);
+        assert_eq!(vw, vc);
+    }
+
+    #[test]
+    fn test_validate_invariants_rejects_corrupted_bounds_and_cycles() {
+        let st = GameState::initial(GameKind::Othello8);
+        let n_acts = GameKind::Othello8.n_actions();
+        let mut f = RustGumbelForest::new(
+            GameKind::Othello8,
+            vec![st],
+            &vec![0.0f32; n_acts],
+            &[0.0],
+            64,
+            0.0,
+            16,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        while let Some((n, _, _)) = f.next_pending_batch() {
+            f.apply_evals(&vec![0.0f32; n * n_acts], &vec![0.0f32; n]);
+        }
+        let a0 = f.trees[0].nodes[0].acts[0];
+        let base = f.extract_subtree(0, &[a0], None).unwrap();
+        assert!(base.validate_invariants());
+
+        let mut bad_bounds = base.clone();
+        bad_bounds.nodes[0].l = 0.8;
+        bad_bounds.nodes[0].u = -0.2;
+        assert!(!bad_bounds.validate_invariants());
+
+        let mut bad_cycle = base.clone();
+        let e_with_child = bad_cycle.nodes[0]
+            .children
+            .iter()
+            .position(|c| c.is_some())
+            .unwrap();
+        bad_cycle.nodes[0].children[e_with_child] = Some(0);
+        assert!(!bad_cycle.validate_invariants());
+    }
+
+    #[test]
+    fn test_stateful_searcher_all_four_games_fuzz_invariants() {
+        let configs = [
+            (GameKind::Othello8, 64u16, 0.0f64, true, false),
+            (GameKind::Othello8, 64u16, 0.0f64, true, true),
+            (GameKind::Go9, 80u16, 7.0f64, true, false),
+            (GameKind::Gomoku15, 225u16, 0.0f64, true, false),
+            (GameKind::Xiangqi, 120u16, 0.0f64, true, false),
+            (GameKind::Othello8, 64u16, 0.0f64, false, false),
+        ];
+        let budgets = [1usize, 2, 9, 32, 65];
+        for (cfg_idx, &(kind, max_moves, komi, use_pb, use_dag)) in configs.iter().enumerate() {
+            let n_acts = kind.n_actions();
+            let mut rng = 0x517c_c1b7_2722_0a95u64
+                ^ (cfg_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for game_seed in 0..2u64 {
+                let mut searcher = StatefulGumbelSearcher::new(
+                    kind,
+                    max_moves,
+                    komi,
+                    16,
+                    50.0,
+                    1.0,
+                    use_pb,
+                    use_dag,
+                );
+                let mut st = GameState::initial(kind);
+                let mut pending_since_last: Vec<usize> = Vec::new();
+                for ply in 0..30usize {
+                    if st.terminal_value(max_moves, komi).is_some() {
+                        break;
+                    }
+                    let legal = st.legal_actions(max_moves);
+                    if legal.is_empty() {
+                        break;
+                    }
+                    if ply % 2 == 0 {
+                        let b = budgets[(cfg_idx + ply / 2 + game_seed as usize) % budgets.len()];
+                        let add_gumbel = (ply / 2) % 2 == 1;
+                        let before_evals = searcher.stats().actual_nn_evals;
+                        let (act, _hit) = searcher
+                            .search_turn(
+                                &st,
+                                &pending_since_last,
+                                b,
+                                add_gumbel,
+                                game_seed * 100 + ply as u64,
+                                |n, _, msks| {
+                                    let mut lp = vec![-2.0f32; n * n_acts];
+                                    let mut val = vec![0.0f32; n];
+                                    for r in 0..n {
+                                        let mut h = splitmix64(&mut rng);
+                                        val[r] = (((h & 0xffff) as f32) / 32768.0) - 1.0;
+                                        for a in 0..n_acts {
+                                            if msks[r * n_acts + a] != 0 {
+                                                h = h.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                                lp[r * n_acts + a] = ((h >> 48) as f32) / 65536.0;
+                                            }
+                                        }
+                                    }
+                                    Ok::<_, ()>((lp, val))
+                                },
+                            )
+                            .unwrap();
+                        let used = searcher.stats().actual_nn_evals - before_evals;
+                        assert!(
+                            used <= b,
+                            "cfg={cfg_idx} ply={ply} spent {used} > budget {b}"
+                        );
+                        assert!(
+                            legal.contains(&act),
+                            "illegal move {act} returned on {kind:?}"
+                        );
+                        if let Some(ref f) = searcher.last_forest {
+                            for &c_act in f.trees[0].nodes[0].acts.iter().take(3) {
+                                let child_st = st.step_tree(c_act);
+                                if let Some(sub) = f.extract_subtree(0, &[c_act], Some(&child_st)) {
+                                    assert!(sub.validate_invariants());
+                                }
+                            }
+                        }
+                        st.step_in_place(act);
+                        pending_since_last.clear();
+                        pending_since_last.push(act);
+                    } else {
+                        // Mix expanded tree reply with occasional random unexpanded reply.
+                        let pick = splitmix64(&mut rng) as usize;
+                        let opp_act = if pick % 4 != 0 {
+                            if let Some(ref f) = searcher.last_forest {
+                                let root = &f.trees[0].nodes[0];
+                                let prev_act = pending_since_last[0];
+                                root.acts
+                                    .iter()
+                                    .position(|&a| a == prev_act)
+                                    .and_then(|e| root.children[e])
+                                    .and_then(|c_idx| {
+                                        let cn = &f.trees[0].nodes[c_idx];
+                                        cn.children
+                                            .iter()
+                                            .enumerate()
+                                            .find_map(|(ok, oc)| oc.map(|_| cn.acts[ok]))
+                                    })
+                                    .unwrap_or(legal[pick % legal.len()])
+                            } else {
+                                legal[pick % legal.len()]
+                            }
+                        } else {
+                            legal[pick % legal.len()]
+                        };
+                        st.step_in_place(opp_act);
+                        pending_since_last.push(opp_act);
+                    }
+                }
+            }
+        }
     }
 }

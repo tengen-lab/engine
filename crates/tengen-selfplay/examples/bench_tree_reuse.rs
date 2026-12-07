@@ -99,6 +99,10 @@ fn parse_args() -> Result<CliArgs> {
     let weights = weights.context("--weights is required")?;
     ensure!(pairs > 0, "--pairs must be > 0");
     ensure!(!evals.is_empty(), "--evals must not be empty");
+    ensure!(
+        evals.iter().all(|&e| e >= 1),
+        "--evals budgets must be >= 1"
+    );
     Ok(CliArgs {
         weights,
         openings,
@@ -485,19 +489,20 @@ fn run_budget(
     }
 
     let mean = pair_scores.iter().sum::<f64>() / (pairs as f64);
-    let paired_se = if pairs >= 2 {
+    let elo = elo_diff(mean);
+    let elo_ci95 = if pairs >= 2 {
         let var = pair_scores
             .iter()
             .map(|&x| (x - mean) * (x - mean))
             .sum::<f64>()
             / ((pairs - 1) as f64);
-        (var / (pairs as f64)).sqrt()
+        let paired_se = (var / (pairs as f64)).sqrt();
+        let elo_low = elo_diff((mean - 1.96 * paired_se).clamp(1e-6, 1.0 - 1e-6));
+        let elo_high = elo_diff((mean + 1.96 * paired_se).clamp(1e-6, 1.0 - 1e-6));
+        json!([(elo_low * 10.0).round() / 10.0, (elo_high * 10.0).round() / 10.0])
     } else {
-        0.0
+        serde_json::Value::Null
     };
-    let elo = elo_diff(mean);
-    let elo_low = elo_diff((mean - 1.96 * paired_se).clamp(1e-6, 1.0 - 1e-6));
-    let elo_high = elo_diff((mean + 1.96 * paired_se).clamp(1e-6, 1.0 - 1e-6));
 
     let hit_rate = if total_warm_turns > 0 {
         (total_hits as f64) / (total_warm_turns as f64)
@@ -535,7 +540,7 @@ fn run_budget(
         "max_ply_draws": max_ply_draws,
         "score_pct": (mean * 10000.0).round() / 100.0,
         "elo_diff": (elo * 10.0).round() / 10.0,
-        "elo_ci95": [(elo_low * 10.0).round() / 10.0, (elo_high * 10.0).round() / 10.0],
+        "elo_ci95": elo_ci95,
         "warm_turns": total_warm_turns,
         "cold_turns": total_cold_turns,
         "hits": total_hits,
@@ -561,15 +566,17 @@ fn main() -> Result<()> {
     let mut results = Vec::with_capacity(args.evals.len());
     for &budget in &args.evals {
         let row = run_budget(&mut *infer, &openings, budget, args.max_plies)?;
+        let ci_str = match (row["elo_ci95"][0].as_f64(), row["elo_ci95"][1].as_f64()) {
+            (Some(lo), Some(hi)) => format!("[{lo:+.1}, {hi:+.1}]"),
+            _ => "[n/a]".to_string(),
+        };
         eprintln!(
-            "evals={budget:>4} | {}/{}/{} | score={:.2}% | elo={:+.1} [{:+.1}, {:+.1}] | hit={:.2}% | inh_v={:.2} | warm_evals={:.2} cold_evals={:.2} | {:.1}s",
+            "evals={budget:>4} | {}/{}/{} | score={:.2}% | elo={:+.1} {ci_str} | hit={:.2}% | inh_v={:.2} | warm_evals={:.2} cold_evals={:.2} | {:.1}s",
             row["wins"],
             row["draws"],
             row["losses"],
             row["score_pct"].as_f64().unwrap_or(0.0),
             row["elo_diff"].as_f64().unwrap_or(0.0),
-            row["elo_ci95"][0].as_f64().unwrap_or(0.0),
-            row["elo_ci95"][1].as_f64().unwrap_or(0.0),
             row["hit_rate_pct"].as_f64().unwrap_or(0.0),
             row["avg_inherited_visits_on_hit"].as_f64().unwrap_or(0.0),
             row["warm_avg_new_evals_per_turn"].as_f64().unwrap_or(0.0),

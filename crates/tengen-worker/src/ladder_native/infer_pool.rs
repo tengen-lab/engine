@@ -734,11 +734,11 @@ fn derive_delta_actions(
 }
 
 impl NativeNetworkPlayer {
-    #[allow(dead_code)]
     pub fn new(pool: Arc<InferPool>, ckpt_key: String, evals: usize) -> Self {
         Self::with_tree_reuse(pool, ckpt_key, evals, false)
     }
 
+    #[allow(dead_code)]
     pub fn with_tree_reuse(
         pool: Arc<InferPool>,
         ckpt_key: String,

@@ -45,7 +45,6 @@ pub struct NativeLadderConfig {
     pub idle_poll_seconds: u64,
     pub idle_fill: bool,
     pub symmetry_cache: bool,
-    pub tree_reuse: bool,
 }
 
 #[derive(Debug)]
@@ -865,7 +864,6 @@ fn open_player(
     specs: &HashMap<String, EngineSpec>,
     pool: Option<&Arc<InferPool>>,
     abort: &Arc<AtomicBool>,
-    tree_reuse: bool,
 ) -> Result<Box<dyn LadderPlayer>> {
     if let Some(spec) = specs.get(player_id) {
         return Ok(Box::new(EnginePlayer::spawn(
@@ -876,11 +874,10 @@ fn open_player(
     let pool = pool.ok_or_else(|| anyhow!("No GPU pool available for network player {player_id}"))?;
     let ckpt = checkpoint_key(player_id).to_string();
     let evals = checkpoint_evals(player_id)?;
-    Ok(Box::new(NativeNetworkPlayer::with_tree_reuse(
+    Ok(Box::new(NativeNetworkPlayer::new(
         Arc::clone(pool),
         ckpt,
         evals,
-        tree_reuse,
     )))
 }
 
@@ -890,12 +887,11 @@ fn play_leased_group_blocking(
     specs: Arc<HashMap<String, EngineSpec>>,
     pool: Option<Arc<InferPool>>,
     abort: Arc<AtomicBool>,
-    tree_reuse: bool,
 ) -> (LeasedGroup, Vec<GameRecord>, Option<String>) {
     let mut out = Vec::with_capacity(group.sides.len());
     let run_res: Result<()> = (|| {
-        let mut a = open_player(&group.pair.0, &specs, pool.as_ref(), &abort, tree_reuse)?;
-        let mut b = open_player(&group.pair.1, &specs, pool.as_ref(), &abort, tree_reuse)?;
+        let mut a = open_player(&group.pair.0, &specs, pool.as_ref(), &abort)?;
+        let mut b = open_player(&group.pair.1, &specs, pool.as_ref(), &abort)?;
         for (red_name, black_name) in &group.sides {
             if abort.load(Ordering::Relaxed) {
                 return Err(anyhow!("Ladder game aborted"));
@@ -1017,7 +1013,6 @@ pub async fn run_native_ladder(
             "openings": openings.len(),
             "precision": prec,
             "symmetry_cache": cfg.symmetry_cache,
-            "tree_reuse": cfg.tree_reuse,
         })
     };
 
@@ -1028,7 +1023,6 @@ pub async fn run_native_ladder(
         cpu_workers = cfg.cpu_workers,
         engines = available_engines.len(),
         idle_fill = cfg.idle_fill,
-        tree_reuse = cfg.tree_reuse,
         "Starting native-cuda public ladder runner"
     );
 
@@ -1176,10 +1170,9 @@ pub async fn run_native_ladder(
             let sp = Arc::clone(&specs);
             let pl = pool.clone();
             let ab = Arc::clone(&abort);
-            let tr = cfg.tree_reuse;
             job_meta.insert(jid, group.clone());
             active_jobs.spawn_blocking(move || {
-                let (g, recs, err) = play_leased_group_blocking(group, op, sp, pl, ab, tr);
+                let (g, recs, err) = play_leased_group_blocking(group, op, sp, pl, ab);
                 (jid, g, recs, err)
             });
         }
@@ -1333,10 +1326,9 @@ pub async fn run_native_ladder(
                         let sp = Arc::clone(&specs);
                         let pl = pool.clone();
                         let ab = Arc::clone(&abort);
-                        let tr = cfg.tree_reuse;
                         job_meta.insert(jid, g.clone());
                         active_jobs.spawn_blocking(move || {
-                            let (grp, recs, err) = play_leased_group_blocking(g, op, sp, pl, ab, tr);
+                            let (grp, recs, err) = play_leased_group_blocking(g, op, sp, pl, ab);
                             (jid, grp, recs, err)
                         });
                     }
