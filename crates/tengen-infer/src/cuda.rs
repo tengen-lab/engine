@@ -216,7 +216,7 @@ impl Cuda {
                         } else if ctx.sm >= 75 {
                             launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         } else {
-                            launch!("simt",[rows.div_ceil(16) as u32,c.div_ceil(16) as u32,1],[16,16,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
+                            launch!("simt",[rows.div_ceil(128) as u32,c.div_ceil(128) as u32,1],[256,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         }
                     }
                 }
