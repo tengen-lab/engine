@@ -220,6 +220,16 @@ class ExemptShards(unittest.TestCase):
                 some[starts[:bad_roots] + 1] = np.where(some[starts[:bad_roots] + 1] > 0.5, 0.0, 1.0)
                 error = verify(some)["numeric_error"]
                 self.assertEqual(error is not None, rejected, (bad_roots, error))
+        # Cross-device rounding (here up to 1e-3 on every output of every root) stays inside the tolerance.
+        noise = np.random.default_rng(11).uniform(-1e-3, 1e-3, len(arrays[ROOT_OUTPUTS])).astype(np.float32)
+        noisy = arrays[ROOT_OUTPUTS] + noise
+        noisy[starts] = np.clip(noisy[starts], -1, 1)
+        noisy[starts + 1] = np.clip(noisy[starts + 1], 0, 1)
+        lp_mask = np.ones(len(noisy), dtype=bool)
+        lp_mask[starts] = lp_mask[starts + 1] = False
+        noisy[lp_mask] = np.minimum(noisy[lp_mask], 0)
+        with mock.patch.object(shard_verification, "SPOT_ROOTS", 10**6):
+            self.assertIsNone(verify(noisy)["numeric_error"])
         # Values feed the root formula as well, so they cannot drift unnoticed either.
         values = arrays[ROOT_OUTPUTS].copy()
         values[starts] = np.clip(values[starts] + 0.5, -1, 1)
@@ -360,10 +370,27 @@ class ExemptLearnRound(unittest.TestCase):
                 path = root / "exempt.npz"
                 np.savez(path, **payload)
 
-                # What the prefetch thread does while the previous round trains.
+                # A lease of a later round carries newer run counters; the verification config must not change with
+                # them, or no background result could ever be reused.
+                later = {**run, "current_round": run.get("current_round", 0) + 7, "total_rows": run.get("total_rows", 0) + 50_000,
+                         "total_evals": run.get("total_evals", 0) + 10**7, "total_games": run.get("total_games", 0) + 900,
+                         "sample_credit": 4321}
+                later_setup = hub.resolve_run_setup(later, opts, cpu)
+                self.assertEqual(later_setup.cfg, setup.cfg)
+                self.assertEqual(hub._resolve_shard_cfg(later, later_setup.cfg, opts, opts, model_path=actor, device=cpu), vcfg)
+
+                # What the prefetch thread does while the previous round trains: the network is built on the
+                # training thread first, leaving the process RNG where it was.
                 info = dict(verification="exempt", audit="deferred", check_level="normal", model_round=1,
                             model_path=str(actor), model_sha256=DIGEST, config_overrides=opts)
                 prepared = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
+                self.assertIs(hub._background_check_prefetched(
+                    executor, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
+                    device=cpu, unpack_cfg=vcfg, cancel_event=None,
+                ), prepared, "no background network prepared yet: leave the shard to the foreground")
+                rng_state = torch.random.get_rng_state()
+                executor.prepare_background_model(setup.game, setup.cfg)
+                self.assertTrue(torch.equal(rng_state, torch.random.get_rng_state()))
                 prepared = hub._background_check_prefetched(
                     executor, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
                     device=cpu, unpack_cfg=vcfg, cancel_event=None,

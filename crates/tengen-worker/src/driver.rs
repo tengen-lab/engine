@@ -214,7 +214,7 @@ fn spawn_learn_prefetch(
             let background_rounds: HashSet<i64> = payload
                 .shards
                 .iter()
-                .filter(|s| s.verification_exempt() && s.audit_deferred())
+                .filter(|s| s.verification_exempt())
                 .map(|s| s.model_round)
                 .collect();
             let mut round_models: HashMap<i64, (String, PathBuf)> = HashMap::new();

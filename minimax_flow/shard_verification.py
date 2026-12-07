@@ -5,6 +5,7 @@ from contextvars import ContextVar
 import copy
 from dataclasses import dataclass
 import math
+import secrets
 from time import perf_counter
 from typing import Any
 
@@ -130,9 +131,13 @@ class PreparedShard:
     background: BackgroundCheck | None = None
 
 
+# Per-process secret: the background check and its foreground re-run draw the same spot roots, a producer cannot.
+_SPOT_SALT = secrets.randbits(64)
+
+
 def shard_rng(sha256):
     """The verification stream of one shard, so a background run and its foreground re-run draw the same roots."""
-    return np.random.default_rng(int(str(sha256)[:16], 16))
+    return np.random.default_rng([int(str(sha256)[:16], 16), _SPOT_SALT])
 
 
 def prepare_shard(path, game, cfg, target_evals, *, complete=False, cancel_event=None) -> PreparedShard:

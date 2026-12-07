@@ -42,7 +42,6 @@ import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
 from minimax_flow.actor_weights import load_actor_weights, read_actor_config
 from minimax_flow.distributed import (
-    AUDIT_DEFERRED,
     VERIFICATION_EXEMPT,
     ActorSpool,
     SelfPlayActorWorker,
@@ -87,23 +86,33 @@ class HubExecutor:
         self.prefetched_bytes = 0
         self.prefetch_lock = threading.Lock()
         # CPU copy of the weights a background shard check spot-forwards: (structure key, digest, model).
-        self.background_model_entry: tuple[Any, str, torch.nn.Module] | None = None
+        self.background_model_entry: tuple[Any, str | None, torch.nn.Module] | None = None
 
-    def background_model(self, game, cfg, path, digest) -> torch.nn.Module:
-        """Weights for the prefetch thread's spot forward. A CPU model shares nothing with the training GPU."""
-        key = (game.name, cfg.arch, cfg.d_model, cfg.depth, cfg.value_bins)
-        entry = self.background_model_entry
-        if entry is not None and entry[0] == key and entry[1] == digest:
-            return entry[2]
-        cpu = torch.device("cpu")
-        if entry is not None and entry[0] == key:
-            model = entry[2]
-        else:
+    @staticmethod
+    def _background_key(game, cfg):
+        return (game.name, cfg.arch, cfg.d_model, cfg.depth, cfg.value_bins)
+
+    def prepare_background_model(self, game, cfg) -> None:
+        """Build the CPU network of background shard checks on the training thread, before the prefetch thread runs.
+
+        Building draws initial weights from the process-wide RNG; doing that in the prefetch thread would rewind the
+        training thread's generator when ``fork_rng`` restores it.
+        """
+        key = self._background_key(game, cfg)
+        if self.background_model_entry is None or self.background_model_entry[0] != key:
             with torch.random.fork_rng(devices=[]):
-                model = _build_gumbel_model_and_eval(game, cfg, cpu)[0].eval()
-        model.load_state_dict(load_actor_weights(path), strict=True, assign=False)
-        self.background_model_entry = (key, digest, model)
-        return model
+                model = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))[0].eval()
+            self.background_model_entry = (key, None, model)
+
+    def background_model(self, game, cfg, path, digest) -> torch.nn.Module | None:
+        """The prepared CPU network holding these weights, for the prefetch thread's spot forward; None if not built."""
+        entry = self.background_model_entry
+        if entry is None or entry[0] != self._background_key(game, cfg):
+            return None
+        if entry[1] != digest:
+            entry[2].load_state_dict(load_actor_weights(path), strict=True, assign=False)
+            self.background_model_entry = entry = (entry[0], digest, entry[2])
+        return entry[2]
 
     def store_prefetched_shard(
         self,
@@ -575,14 +584,14 @@ def _background_check_prefetched(
     """Check a prefetched exempt shard against its producer's root outputs while the GPU trains.
 
     ``info`` is the prefetch record the client wrote next to the shard: the Hub's per-shard policy (same fields as a
-    lease) and the weights it was played with. The learner reuses the result only if its lease agrees (see
+    lease) and the weights it was played with. The check runs without the sampled tree audit (the learner part of a
+    deferred or exempt shard); the learner reuses the result only if its lease agrees (see
     ``distributed.background_check``); shards of other policies, or whose weights are missing, are verified in the
     foreground as before.
     """
     model_path, digest, model_round = info.get("model_path"), info.get("model_sha256"), info.get("model_round")
     if (
         info.get("verification") != VERIFICATION_EXEMPT
-        or info.get("audit") != AUDIT_DEFERRED
         or not model_path
         or not Path(model_path).is_file()
         or not digest
@@ -595,6 +604,8 @@ def _background_check_prefetched(
         return prepared
     # Loaded before the check: a weights problem skips the background check, it never rejects the shard.
     model = executor.background_model(game, vcfg, Path(model_path), str(digest).lower())
+    if model is None:
+        return prepared
 
     def load_model(r):
         if r != model_round:
@@ -804,6 +815,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         if _protocol.get() is not None:
             print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
         if prefetch_ready_dir is not None and prefetch_thread is None:
+            executor.prepare_background_model(game, cfg)
             prefetch_thread = threading.Thread(
                 target=_pre_unpack_worker,
                 name="shard-preunpack",

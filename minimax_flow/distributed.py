@@ -403,15 +403,20 @@ def background_check(
     )
 
 
-def _reusable(background: BackgroundCheck | None, *, cfg, model_digest, audit, check_level, recent) -> bool:
-    if background is None or model_digest is None:
-        return False
-    if (background.cfg, background.model_digest, background.audit, background.check_level) != (
-        cfg, model_digest, audit, check_level
+def _stale_reason(background: BackgroundCheck, *, cfg, model_digest, audit, check_level, recent) -> str | None:
+    """Why a background check cannot stand in for this lease's check, or None when it can."""
+    for name, theirs, ours in (
+        ("weights", background.model_digest, model_digest),
+        ("audit", background.audit, audit),
+        ("check level", background.check_level, check_level),
+        ("verification config", background.cfg, cfg),
     ):
-        return False
+        if theirs != ours:
+            return f"{name} differ"
     # Without a duplicate history the background kept every game; one now in the history must be skipped.
-    return background.result is None or not any(d in recent for d in background.result[1])
+    if background.result is not None and any(d in recent for d in background.result[1]):
+        return "a game is already in the replay history"
+    return None
 
 
 def _new_verdict(shard_id: str) -> dict[str, Any]:
@@ -512,10 +517,14 @@ def _verify_leased_shard(
         check_level = lease.get("check_level", "normal")
         outputs = _producer_outputs(arrays, ver_cfg, exempt)
         background = prepared.background if prepared is not None and outputs is not None else None
-        if collect_outputs and background is not None and _reusable(
+        stale = background is not None and _stale_reason(
             background, cfg=ver_cfg, model_digest=(model_digests or {}).get(r), audit=audit, check_level=check_level,
             recent=recent,
-        ):
+        )
+        if stale:
+            print(f"[background_check] {lease.get('shard_id', path.name)} checked again in the foreground: {stale}",
+                  flush=True)
+        if collect_outputs and background is not None and not stale:
             costs["verify_background_sec"] += background.seconds
             if background.error is not None:
                 raise ValueError(background.error)
