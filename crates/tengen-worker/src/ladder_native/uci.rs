@@ -1,0 +1,625 @@
+//! Third-party Xiangqi engines (UCI and UCCI) behind one move interface, refereed by `XiangqiState`.
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tengen_games::xiangqi::XiangqiState;
+
+pub const START_FEN: &str = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Translate between rank numbering 0-9 (UCCI, Pikafish) and 1-10 (Fairy-Stockfish).
+pub fn shift_ranks(mv: &str, delta: i32) -> Result<String> {
+    let (a, b, c, d) = parse_uci_parts(mv).ok_or_else(|| anyhow!("Malformed Xiangqi move {mv:?}"))?;
+    let nb = b + delta;
+    let nd = d + delta;
+    ensure!(
+        nb >= 0 && nd >= 0,
+        "Shifted rank out of bounds for move {mv:?} with delta {delta}"
+    );
+    Ok(format!("{a}{nb}{c}{nd}"))
+}
+
+fn parse_uci_parts(mv: &str) -> Option<(char, i32, char, i32)> {
+    let bytes = mv.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 6 {
+        return None;
+    }
+    let a = bytes[0] as char;
+    if !('a'..='i').contains(&a) {
+        return None;
+    }
+    let mut i = 1;
+    let b_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == b_start || i - b_start > 2 || i >= bytes.len() {
+        return None;
+    }
+    let b: i32 = mv[b_start..i].parse().ok()?;
+    let c = bytes[i] as char;
+    if !('a'..='i').contains(&c) {
+        return None;
+    }
+    i += 1;
+    let d_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == d_start || i - d_start > 2 || i != bytes.len() {
+        return None;
+    }
+    let d: i32 = mv[d_start..i].parse().ok()?;
+    Some((a, b, c, d))
+}
+
+fn is_valid_move_token(tok: &str) -> bool {
+    parse_uci_parts(tok).is_some()
+}
+
+/// FEN after `moves` from the start position, with move/halfmove counters reset.
+/// Used for EleEye UCCI fallback when it stops moving (`nobestmove`) on its own repetition rule.
+pub fn board_fen(moves: &[String]) -> Result<String> {
+    let mut rows = [[b'.'; 9]; 10];
+    let board_part = START_FEN.split_whitespace().next().unwrap();
+    for (r, row_str) in board_part.split('/').enumerate() {
+        let mut c = 0usize;
+        for ch in row_str.bytes() {
+            if ch.is_ascii_digit() {
+                c += (ch - b'0') as usize;
+            } else {
+                rows[r][c] = ch;
+                c += 1;
+            }
+        }
+    }
+    for mv in moves {
+        let (x0, y0, x1, y1) =
+            parse_uci_parts(mv).ok_or_else(|| anyhow!("Malformed move in history: {mv:?}"))?;
+        ensure!(
+            (0..=9).contains(&y0) && (0..=9).contains(&y1),
+            "Rank out of 0..=9 in board_fen move {mv:?}"
+        );
+        let sr = (9 - y0) as usize;
+        let sc = (x0 as u8 - b'a') as usize;
+        let tr = (9 - y1) as usize;
+        let tc = (x1 as u8 - b'a') as usize;
+        rows[tr][tc] = rows[sr][sc];
+        rows[sr][sc] = b'.';
+    }
+    let mut fen_rows = Vec::with_capacity(10);
+    for row in &rows {
+        let mut s = String::with_capacity(9);
+        let mut empties = 0u8;
+        for &ch in row {
+            if ch == b'.' {
+                empties += 1;
+            } else {
+                if empties > 0 {
+                    s.push((b'0' + empties) as char);
+                    empties = 0;
+                }
+                s.push(ch as char);
+            }
+        }
+        if empties > 0 {
+            s.push((b'0' + empties) as char);
+        }
+        fen_rows.push(s);
+    }
+    let stm = if moves.len().is_multiple_of(2) { 'w' } else { 'b' };
+    Ok(format!("{} {stm} - - 0 1", fen_rows.join("/")))
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineSpec {
+    pub command: Vec<String>,
+    pub limit: String,
+    pub protocol: String,
+    pub options: BTreeMap<String, String>,
+    pub first_rank: i32,
+    pub cwd: Option<PathBuf>,
+}
+
+pub trait LadderPlayer: Send {
+    fn new_game(&mut self) -> Result<()>;
+    fn best_move(&mut self, state: &XiangqiState, moves: &[String]) -> Result<Option<String>>;
+}
+
+pub struct EnginePlayer {
+    spec: EngineSpec,
+    cmd_timeout: Duration,
+    abort: Arc<AtomicBool>,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    rx_buf: Vec<u8>,
+    stderr_log: Option<tempfile::NamedTempFile>,
+}
+
+impl EnginePlayer {
+    pub fn spawn(spec: EngineSpec, abort: Arc<AtomicBool>) -> Result<Self> {
+        Self::spawn_with_timeout(spec, DEFAULT_CMD_TIMEOUT, abort)
+    }
+
+    pub fn spawn_with_timeout(
+        spec: EngineSpec,
+        cmd_timeout: Duration,
+        abort: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        ensure!(
+            spec.protocol == "uci" || spec.protocol == "ucci",
+            "Unsupported protocol {:?}",
+            spec.protocol
+        );
+        ensure!(!spec.command.is_empty(), "Engine command cannot be empty");
+
+        let stderr_log = tempfile::Builder::new()
+            .prefix("xq_engine_")
+            .suffix(".log")
+            .tempfile()
+            .ok();
+        let stderr_stdio = match &stderr_log {
+            Some(f) => Stdio::from(f.reopen().context("reopen engine stderr log")?),
+            None => Stdio::null(),
+        };
+
+        let mut cmd = Command::new(&spec.command[0]);
+        cmd.args(&spec.command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr_stdio);
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Isolate engine child into its own process group so Ctrl-C on `tengen ladder`
+            // lets the runner gracefully drain active games instead of killing engines mid-game.
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn engine {:?}", spec.command))?;
+        let stdin = child.stdin.take().context("engine stdin missing")?;
+        let stdout = child.stdout.take().context("engine stdout missing")?;
+
+        let mut player = Self {
+            spec,
+            cmd_timeout,
+            abort,
+            child,
+            stdin: Some(stdin),
+            stdout,
+            rx_buf: Vec::with_capacity(4096),
+            stderr_log,
+        };
+
+        let proto = player.spec.protocol.clone();
+        player.send(&proto)?;
+        player.read_until_prefix(&[&format!("{proto}ok")], &proto)?;
+        let options: Vec<(String, String)> = player
+            .spec
+            .options
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (name, value) in options {
+            if proto == "uci" {
+                player.send(&format!("setoption name {name} value {value}"))?;
+            } else {
+                player.send(&format!("setoption {name} {value}"))?;
+            }
+        }
+        player.send("isready")?;
+        player.read_until_prefix(&["readyok"], "isready")?;
+        Ok(player)
+    }
+
+    fn send(&mut self, line: &str) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("Engine stdin closed"))?;
+        writeln!(stdin, "{line}").with_context(|| format!("write to engine: {line}"))?;
+        stdin.flush().with_context(|| format!("flush engine stdin: {line}"))?;
+        Ok(())
+    }
+
+    fn stderr_snippet(&self) -> String {
+        let Some(f) = &self.stderr_log else {
+            return String::new();
+        };
+        let Ok(bytes) = std::fs::read(f.path()) else {
+            return String::new();
+        };
+        let tail = if bytes.len() > 512 {
+            &bytes[bytes.len() - 512..]
+        } else {
+            &bytes[..]
+        };
+        String::from_utf8_lossy(tail).trim().to_string()
+    }
+
+    #[cfg(unix)]
+    fn wait_readable(&self, deadline: Instant, cmd: &str) -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.stdout.as_raw_fd();
+        loop {
+            if self.abort.load(Ordering::Relaxed) {
+                bail!("Engine aborted while waiting for {cmd:?}");
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let err = self.stderr_snippet();
+                bail!(
+                    "Engine timed out after {:.1}s waiting for {cmd:?} (stderr: {err})",
+                    self.cmd_timeout.as_secs_f64()
+                );
+            }
+            let rem_ms = (deadline - now).as_millis().min(200) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid pollfd pointing to open child stdout fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc > 0 {
+                return Ok(());
+            }
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e).context("poll engine stdout");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wait_readable(&self, _deadline: Instant, cmd: &str) -> Result<()> {
+        if self.abort.load(Ordering::Relaxed) {
+            bail!("Engine aborted while waiting for {cmd:?}");
+        }
+        Ok(())
+    }
+
+    fn read_until_prefix(&mut self, prefixes: &[&str], cmd: &str) -> Result<String> {
+        let deadline = Instant::now() + self.cmd_timeout;
+        let mut chunk = [0u8; 4096];
+        loop {
+            while let Some(nl) = self.rx_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.rx_buf.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                let trimmed = line.trim();
+                for p in prefixes {
+                    if trimmed == *p || trimmed.starts_with(&format!("{p} ")) {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+            }
+            self.wait_readable(deadline, cmd)?;
+            let n = self.stdout.read(&mut chunk).context("read engine stdout")?;
+            if n == 0 {
+                // Check any trailing partial line without newline before reporting EOF.
+                if !self.rx_buf.is_empty() {
+                    let tail = String::from_utf8_lossy(&self.rx_buf);
+                    let trimmed = tail.trim();
+                    for p in prefixes {
+                        if trimmed == *p || trimmed.starts_with(&format!("{p} ")) {
+                            let matched = trimmed.to_string();
+                            self.rx_buf.clear();
+                            return Ok(matched);
+                        }
+                    }
+                }
+                let status = self.child.try_wait().ok().flatten();
+                let err = self.stderr_snippet();
+                bail!(
+                    "Engine EOF while waiting for {prefixes:?} on {cmd:?} (status={status:?}, stderr={err:?})"
+                );
+            }
+            self.rx_buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn search(&mut self, position: &str) -> Result<Option<String>> {
+        self.send(position)?;
+        let go_cmd = format!("go {}", self.spec.limit);
+        self.send(&go_cmd)?;
+        let reply = self.read_until_prefix(&["bestmove", "nobestmove"], &go_cmd)?;
+        let mut parts = reply.split_whitespace();
+        let head = parts.next().unwrap_or("");
+        let mv = parts.next();
+        if head == "bestmove" {
+            if let Some(tok) = mv {
+                if is_valid_move_token(tok) {
+                    return Ok(Some(tok.to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl LadderPlayer for EnginePlayer {
+    fn new_game(&mut self) -> Result<()> {
+        if self.spec.protocol == "uci" {
+            self.send("ucinewgame")?;
+        } else {
+            self.send("setoption newgame")?;
+        }
+        self.send("isready")?;
+        self.read_until_prefix(&["readyok"], "isready")?;
+        Ok(())
+    }
+
+    fn best_move(&mut self, _state: &XiangqiState, moves: &[String]) -> Result<Option<String>> {
+        if self.spec.protocol == "uci" {
+            let shift = self.spec.first_rank;
+            let pos = if moves.is_empty() {
+                "position startpos".to_string()
+            } else if shift != 0 {
+                let shifted: Vec<String> = moves
+                    .iter()
+                    .map(|m| shift_ranks(m, shift))
+                    .collect::<Result<_>>()?;
+                format!("position startpos moves {}", shifted.join(" "))
+            } else {
+                format!("position startpos moves {}", moves.join(" "))
+            };
+            let mv = self.search(&pos)?;
+            return match (mv, shift) {
+                (Some(m), s) if s != 0 => Ok(Some(shift_ranks(&m, -s)?)),
+                (m, _) => Ok(m),
+            };
+        }
+
+        // UCCI protocol (ElephantEye): retry without move history when it calls its own draw.
+        let pos = if moves.is_empty() {
+            format!("position fen {START_FEN}")
+        } else {
+            format!("position fen {START_FEN} moves {}", moves.join(" "))
+        };
+        if let Some(mv) = self.search(&pos)? {
+            return Ok(Some(mv));
+        }
+        let fen = board_fen(moves)?;
+        self.search(&format!("position fen {fen}"))
+    }
+}
+
+impl Drop for EnginePlayer {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "quit");
+            let _ = stdin.flush();
+        }
+        #[cfg(unix)]
+        {
+            // Kill the entire isolated process group in case the engine spawned helpers (e.g. node/python).
+            let pid = self.child.id();
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GameOutcome {
+    pub red_score: f64,
+    pub end: String,
+    pub moves: Vec<String>,
+    pub actions: Vec<u16>,
+    pub red_ms: f64,
+    pub black_ms: f64,
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// Play one Xiangqi game from `opening`, refereed by `XiangqiState` with `max_moves = 0`.
+pub fn play_game(
+    red: &mut dyn LadderPlayer,
+    black: &mut dyn LadderPlayer,
+    opening: &[String],
+) -> Result<GameOutcome> {
+    let mut state = XiangqiState::initial();
+    let mut moves = Vec::with_capacity(opening.len() + 64);
+    let mut actions = Vec::with_capacity(opening.len() + 64);
+
+    for uci in opening {
+        let act = state
+            .uci_to_action(uci)
+            .map_err(|e| anyhow!("Invalid opening move {uci:?}: {e}"))?;
+        state.step_in_place(act);
+        moves.push(uci.clone());
+        actions.push(act as u16);
+    }
+
+    red.new_game()?;
+    black.new_game()?;
+
+    let mut secs = [0.0f64; 2];
+    let mut turns = [0u64; 2];
+    let mut end = "rules";
+
+    let value: f64 = loop {
+        if let Some(v) = state.terminal_value(0) {
+            break v as f64;
+        }
+        let side = moves.len() % 2;
+        let started = Instant::now();
+        let mv = if side == 0 {
+            red.best_move(&state, &moves)?
+        } else {
+            black.best_move(&state, &moves)?
+        };
+        secs[side] += started.elapsed().as_secs_f64();
+        turns[side] += 1;
+
+        let Some(mv) = mv else {
+            end = "resign";
+            break -1.0;
+        };
+        match state.uci_to_action(&mv) {
+            Ok(act) if state.legal_actions(0).contains(&act) => {
+                state.step_in_place(act);
+                moves.push(mv);
+                actions.push(act as u16);
+            }
+            _ => {
+                end = "illegal_move";
+                break -1.0;
+            }
+        }
+    };
+
+    let mover_score = 0.5 + 0.5 * value;
+    let red_score = if moves.len().is_multiple_of(2) {
+        mover_score
+    } else {
+        1.0 - mover_score
+    };
+    Ok(GameOutcome {
+        red_score,
+        end: end.to_string(),
+        moves,
+        actions,
+        red_ms: round1(1000.0 * secs[0] / (turns[0].max(1) as f64)),
+        black_ms: round1(1000.0 * secs[1] / (turns[1].max(1) as f64)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shift_ranks_and_board_fen() {
+        assert_eq!(shift_ranks("h2e2", 1).unwrap(), "h3e3");
+        assert_eq!(shift_ranks("b10c8", -1).unwrap(), "b9c7");
+        assert_eq!(shift_ranks("h3e3", -1).unwrap(), "h2e2");
+        assert!(shift_ranks("bad", 1).is_err());
+
+        assert_eq!(board_fen(&[]).unwrap(), START_FEN);
+        let after_one = board_fen(&["h2e2".to_string()]).unwrap();
+        assert_eq!(
+            after_one,
+            "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C2C4/9/RNBAKABNR b - - 0 1"
+        );
+    }
+
+    struct ScriptedPlayer {
+        moves: Vec<Option<String>>,
+        idx: usize,
+    }
+
+    impl LadderPlayer for ScriptedPlayer {
+        fn new_game(&mut self) -> Result<()> {
+            self.idx = 0;
+            Ok(())
+        }
+        fn best_move(&mut self, _state: &XiangqiState, _moves: &[String]) -> Result<Option<String>> {
+            let out = self.moves.get(self.idx).cloned().unwrap_or(None);
+            self.idx += 1;
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn test_play_game_resign_and_illegal_forfeit() {
+        let mut red = ScriptedPlayer {
+            moves: vec![Some("h2e2".to_string()), None],
+            idx: 0,
+        };
+        let mut black = ScriptedPlayer {
+            moves: vec![Some("h9g7".to_string())],
+            idx: 0,
+        };
+        let res = play_game(&mut red, &mut black, &[]).unwrap();
+        assert_eq!(res.end, "resign");
+        assert_eq!(res.red_score, 0.0);
+        assert_eq!(res.moves, vec!["h2e2", "h9g7"]);
+        assert_eq!(res.actions.len(), 2);
+
+        let mut red2 = ScriptedPlayer {
+            moves: vec![Some("a0a9".to_string())], // illegal jump over pawn/rook
+            idx: 0,
+        };
+        let mut black2 = ScriptedPlayer {
+            moves: vec![],
+            idx: 0,
+        };
+        let res2 = play_game(&mut red2, &mut black2, &[]).unwrap();
+        assert_eq!(res2.end, "illegal_move");
+        assert_eq!(res2.red_score, 0.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_engine_partial_line_times_out_and_respects_abort() {
+        // Fake UCI engine that replies to handshake, then prints a partial line without newline and sleeps.
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    uci) printf 'uciok\n' ;;
+    isready) printf 'readyok\n' ;;
+    go*) printf 'bestmove '; sleep 5 ;;
+  esac
+done
+"#;
+        let spec = EngineSpec {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            limit: "nodes 1".into(),
+            protocol: "uci".into(),
+            options: BTreeMap::new(),
+            first_rank: 0,
+            cwd: None,
+        };
+        let abort = Arc::new(AtomicBool::new(false));
+        let mut p =
+            EnginePlayer::spawn_with_timeout(spec.clone(), Duration::from_millis(350), abort)
+                .unwrap();
+        let state = XiangqiState::initial();
+        let started = Instant::now();
+        let err = p.best_move(&state, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout, got {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Now verify abort flag cancels promptly without waiting for timeout.
+        let abort2 = Arc::new(AtomicBool::new(false));
+        let mut p2 = EnginePlayer::spawn_with_timeout(
+            spec,
+            Duration::from_secs(30),
+            Arc::clone(&abort2),
+        )
+        .unwrap();
+        let flag = Arc::clone(&abort2);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Release);
+        });
+        let started2 = Instant::now();
+        let err2 = p2.best_move(&state, &[]).unwrap_err();
+        assert!(err2.to_string().contains("aborted"), "got {err2}");
+        assert!(started2.elapsed() < Duration::from_secs(2));
+    }
+}

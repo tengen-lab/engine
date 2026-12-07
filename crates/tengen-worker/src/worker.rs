@@ -706,11 +706,19 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         live_sessions: vec![],
         finalizing_lease_id: None,
     };
+    let idle_ladder_has_backend = (python && checkout.is_some())
+        || opts.driver_kind == "native"
+        || (opts.driver_kind == "auto"
+            && (opts.idle_ladder_gpu_workers == 0
+                || device.eq_ignore_ascii_case("cpu")
+                || crate::ladder_native::probe_native_cuda_index(device)
+                    .ok()
+                    .flatten()
+                    .is_some()));
     let mut idle_ladder = if !opts.no_idle_ladder
         && !opts.once
         && !opts.once_if_available
-        && python
-        && checkout.is_some()
+        && idle_ladder_has_backend
         && request.roles.contains(&WorkerRole::Evaluator)
         && request.games.iter().any(|g| g == "xiangqi")
     {
@@ -720,6 +728,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             config_path: opts.config_path,
             cache_dir: &cfg.cache_dir,
             work_dir: &cfg.work_dir,
+            driver_kind: opts.driver_kind,
             device,
             workers: opts.idle_ladder_workers,
             gpu_workers: opts.idle_ladder_gpu_workers,
