@@ -205,11 +205,13 @@ fn sparse<T: Copy>(values: &[T], legal: &[u8], i: usize) -> Vec<T> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn turns(
     model: &mut Evaluator,
     states: &[&GameState],
     full: bool,
     full_evals: usize,
+    root_outputs: bool,
     samples: &mut Reservoir,
     rng: &mut Rng,
     tick: &mut impl FnMut(usize) -> Result<()>,
@@ -310,8 +312,9 @@ fn turns(
                     value: values[i] as f32,
                     weight,
                     raw: output.value[i],
-                    draw: output.draw[i],
-                    log_pi: sparse(&output.log_pi, &legal, i),
+                    // Copied only for a format-4 shard, the one place they are written.
+                    draw: if root_outputs { output.draw[i] } else { 0. },
+                    log_pi: if root_outputs { sparse(&output.log_pi, &legal, i) } else { Vec::new() },
                 },
             },
         )
@@ -374,6 +377,7 @@ pub fn play(
                     &states,
                     is_full,
                     task.full_evals,
+                    task.root_outputs,
                     &mut reservoir,
                     &mut rng,
                     &mut |n| {

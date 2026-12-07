@@ -49,7 +49,7 @@ from minimax_flow.distributed import (
     background_check,
     publish_actor_model_file,
 )
-from minimax_flow.shard_records import max_game_plies
+from minimax_flow.shard_records import ROOT_OUTPUTS, max_game_plies
 from minimax_flow.shard_verification import PrefetchCancelled, PreparedShard, prepare_shard, verifier_self_test
 from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
 from minimax_flow.games import GAMES, Game
@@ -74,6 +74,27 @@ MAX_PREFETCHED_SHARDS = 24
 MAX_PREFETCHED_BYTES = 1536 * 1024 * 1024
 
 
+class BackgroundNet:
+    """A CPU network used by exactly one background check thread at a time (see ``HubExecutor.lend_background_net``)."""
+
+    def __init__(self, key, model: torch.nn.Module):
+        self.key = key
+        self.model = model
+        self.digest: str | None = None
+
+    @staticmethod
+    def key_of(game, cfg):
+        return (game.name, cfg.arch, cfg.d_model, cfg.depth, cfg.value_bins)
+
+    def holding(self, path: Path, digest: str) -> torch.nn.Module:
+        """The network with these weights loaded; only the owning thread calls this."""
+        if self.digest != digest:
+            self.digest = None
+            self.model.load_state_dict(load_actor_weights(path), strict=True, assign=False)
+            self.digest = digest
+        return self.model
+
+
 class HubExecutor:
     def __init__(self):
         self.sessions = {}
@@ -85,34 +106,31 @@ class HubExecutor:
         self.prefetched_shards: OrderedDict[tuple[Any, ...], PreparedShard] = OrderedDict()
         self.prefetched_bytes = 0
         self.prefetch_lock = threading.Lock()
-        # CPU copy of the weights a background shard check spot-forwards: (structure key, digest, model).
-        self.background_model_entry: tuple[Any, str | None, torch.nn.Module] | None = None
+        # CPU networks for background shard checks that no prefetch thread currently owns.
+        self.idle_background_nets: list[BackgroundNet] = []
+        self.background_lock = threading.Lock()
 
-    @staticmethod
-    def _background_key(game, cfg):
-        return (game.name, cfg.arch, cfg.d_model, cfg.depth, cfg.value_bins)
+    def lend_background_net(self, game, cfg) -> "BackgroundNet":
+        """Hand a CPU network to one prefetch thread, which owns it until ``return_background_net``.
 
-    def prepare_background_model(self, game, cfg) -> None:
-        """Build the CPU network of background shard checks on the training thread, before the prefetch thread runs.
-
-        Building draws initial weights from the process-wide RNG; doing that in the prefetch thread would rewind the
-        training thread's generator when ``fork_rng`` restores it.
+        Called on the training thread: building draws initial weights from the process-wide RNG, which ``fork_rng``
+        in another thread would rewind under the trainer. A thread still running from an earlier round keeps its own
+        network, so this one never shares weights with it.
         """
-        key = self._background_key(game, cfg)
-        if self.background_model_entry is None or self.background_model_entry[0] != key:
-            with torch.random.fork_rng(devices=[]):
-                model = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))[0].eval()
-            self.background_model_entry = (key, None, model)
+        key = BackgroundNet.key_of(game, cfg)
+        with self.background_lock:
+            for i, net in enumerate(self.idle_background_nets):
+                if net.key == key:
+                    return self.idle_background_nets.pop(i)
+        with torch.random.fork_rng(devices=[]):
+            model = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))[0].eval()
+        return BackgroundNet(key, model)
 
-    def background_model(self, game, cfg, path, digest) -> torch.nn.Module | None:
-        """The prepared CPU network holding these weights, for the prefetch thread's spot forward; None if not built."""
-        entry = self.background_model_entry
-        if entry is None or entry[0] != self._background_key(game, cfg):
-            return None
-        if entry[1] != digest:
-            entry[2].load_state_dict(load_actor_weights(path), strict=True, assign=False)
-            self.background_model_entry = entry = (entry[0], digest, entry[2])
-        return entry[2]
+    def return_background_net(self, net: "BackgroundNet") -> None:
+        """Take back a network whose thread has exited; one idle network per structure is kept."""
+        with self.background_lock:
+            if all(idle.key != net.key for idle in self.idle_background_nets):
+                self.idle_background_nets.append(net)
 
     def store_prefetched_shard(
         self,
@@ -157,7 +175,8 @@ class HubExecutor:
     def release_models(self):
         self.actors.clear()
         self.models.clear()
-        self.background_model_entry = None
+        with self.background_lock:
+            self.idle_background_nets.clear()
         with self.prefetch_lock:
             self.prefetched_shards.clear()
             self.prefetched_bytes = 0
@@ -568,7 +587,7 @@ def _handle_verify_shards(task: dict[str, Any], device: torch.device) -> dict[st
 
 
 def _background_check_prefetched(
-    executor: "HubExecutor",
+    net: BackgroundNet,
     prepared: PreparedShard,
     info: dict[str, Any],
     sha: str,
@@ -592,6 +611,9 @@ def _background_check_prefetched(
     model_path, digest, model_round = info.get("model_path"), info.get("model_sha256"), info.get("model_round")
     if (
         info.get("verification") != VERIFICATION_EXEMPT
+        # Only a format-4 shard carries the producer outputs a background check uses; others need no weights here.
+        or info.get("shard_format") != 4
+        or ROOT_OUTPUTS not in prepared.arrays
         or not model_path
         or not Path(model_path).is_file()
         or not digest
@@ -602,10 +624,10 @@ def _background_check_prefetched(
     if vcfg.n_evals_full > unpack_cfg.n_evals_full:
         # The trees were unpacked under a smaller search bound than these weights played with.
         return prepared
-    # Loaded before the check: a weights problem skips the background check, it never rejects the shard.
-    model = executor.background_model(game, vcfg, Path(model_path), str(digest).lower())
-    if model is None:
+    if BackgroundNet.key_of(game, vcfg) != net.key:
         return prepared
+    # Loaded before the check: a weights problem skips the background check, it never rejects the shard.
+    model = net.holding(Path(model_path), str(digest).lower())
 
     def load_model(r):
         if r != model_round:
@@ -620,9 +642,9 @@ def _background_check_prefetched(
         return prepared
     rows = sum(
         v.nbytes
-        for batch in (check.result[0] if check.result else ())
-        if batch
-        for v in batch.values()
+        for game_rows in (check.check.games if check.check else ())
+        if game_rows.batch
+        for v in game_rows.batch.values()
         if isinstance(v, np.ndarray)
     )
     return replace(prepared, background=check, est_bytes=prepared.est_bytes + rows)
@@ -726,7 +748,13 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     stop_prefetch = threading.Event()
     prefetch_thread: threading.Thread | None = None
 
-    def _pre_unpack_worker() -> None:
+    def _pre_unpack_worker(net: BackgroundNet) -> None:
+        try:
+            _pre_unpack(net)
+        finally:
+            executor.return_background_net(net)
+
+    def _pre_unpack(net: BackgroundNet) -> None:
         assert prefetch_ready_dir is not None
         seen_bad: set[str] = set()
         while not stop_prefetch.is_set():
@@ -772,7 +800,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                             cancel_event=stop_prefetch,
                         )
                         prepared = _background_check_prefetched(
-                            executor, prepared, info, stem, run=run, cfg=cfg, overrides=overrides, game=game,
+                            net, prepared, info, stem, run=run, cfg=cfg, overrides=overrides, game=game,
                             device=device, unpack_cfg=scfg, cancel_event=stop_prefetch,
                         )
                         executor.store_prefetched_shard(key, prepared, cancel_event=stop_prefetch)
@@ -815,9 +843,9 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         if _protocol.get() is not None:
             print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
         if prefetch_ready_dir is not None and prefetch_thread is None:
-            executor.prepare_background_model(game, cfg)
             prefetch_thread = threading.Thread(
                 target=_pre_unpack_worker,
+                args=(executor.lend_background_net(game, cfg),),
                 name="shard-preunpack",
                 daemon=True,
             )

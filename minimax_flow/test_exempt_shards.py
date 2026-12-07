@@ -310,7 +310,7 @@ class ExemptShards(unittest.TestCase):
         self.assertEqual((out["verify_forward_sec"], ref_out["verify_background_sec"]), (0.0, 0.0))
         self.assertGreater(ref_out["verify_forward_sec"], 0)
 
-        # Other weights, another policy or a game already in the history: the foreground checks it again.
+        # Other weights, another policy or check level: the verdict's inputs differ, so the foreground checks again.
         for name, kwargs, lease_extra in (
             ("weights", dict(digests={1: "ef" * 32}), exempt),
             ("policy", dict(digests={1: DIGEST}), {"audit": "deferred"}),
@@ -322,12 +322,15 @@ class ExemptShards(unittest.TestCase):
                 self.assertEqual(v["outcome"], "ingested", v)
                 self.assertGreater(len(calls), 0)
                 self.assertEqual(o["verify_background_sec"], 0.0)
-        duplicate = {prepared.background.result[1][0]: None}
+        # A game already in the history changes only what is admitted: the background verdict stands.
+        duplicate = {prepared.background.check.games[0].digest: None}
         v, o, b, calls = self.ingest(with_outputs, lease, actor.model, prepared=prepared, digests={1: DIGEST},
                                      recent=dict(duplicate))
         self.assertEqual((v["outcome"], v["games_skipped"]), ("ingested", 1), v)
-        self.assertGreater(len(calls), 0)
+        self.assertEqual(calls, [])
+        self.assertGreater(o["verify_background_sec"], 0)
         self.assertLess(b.total_rows_added, ref_buf.total_rows_added)
+        self.assertEqual(v["games_verified"], reference["games_verified"] - 1)
 
         # A shard that fails its background check is rejected with the same verdict and quarantine as in the
         # foreground, although its round never forwarded it.
@@ -349,6 +352,50 @@ class ExemptShards(unittest.TestCase):
         self.assertEqual((got_out["shards_consumed"], got_buf.total_rows_added), (0, 0))
         self.assertEqual(list(self.spool.incoming_dir.glob("*.npz")), [])
         self.assertEqual(len(list(self.spool.rejected_dir.glob("*.npz"))), rejected_before + 1)
+        # Duplicates arriving after the background check cannot turn its numeric rejection into an ingest.
+        dups = {g.digest: None for g in bad_prepared.background.check.games[:4]}
+        again, again_out, again_buf, calls = self.ingest(bad, self.lease(bad, 400, **exempt), actor.model,
+                                                         prepared=bad_prepared, digests={1: DIGEST}, recent=dups)
+        self.assertEqual((again["outcome"], again["reason_code"], again["reason"]),
+                         (got["outcome"], got["reason_code"], got["reason"]))
+        self.assertEqual((again_out["shards_consumed"], again_buf.total_rows_added, calls), (0, 0, []))
+
+    def test_dedup_never_changes_the_sample_or_the_verdict(self):
+        actor, _, with_outputs = self.shard()
+        _, arrays = read_shard(self.write(with_outputs, "s.npz"), self.game, self.cfg, 400)
+        full = arrays["steps"]["mode"] != 0
+        sizes = arrays["steps"]["pi_size"][full].astype(int) + 2
+        starts = np.cumsum(sizes) - sizes
+        # Some roots wrong: whether the spot sample hits two of them decides the verdict.
+        partly = arrays[ROOT_OUTPUTS].copy()
+        wrong = starts[::5] + 1
+        partly[wrong] = np.where(partly[wrong] > 0.5, 0.0, 1.0)
+        tampered = {**arrays, ROOT_OUTPUTS: partly}
+        digests = [g.digest for g in shard_verification.check_games(
+            tampered, self.game, self.cfg, lambda _: actor.model, check_level="normal", tau_play=actor.resolve_tau_play(),
+            rng=shard_verification.shard_rng(SHA), audit=False, root_outputs=root_outputs_by_step(tampered),
+        ).games]
+        runs = []
+        for recent in ({}, dict.fromkeys(digests[:4])):
+            calls, patch = counting_forward()
+            states = []
+            real = shard_verification.forward
+
+            def recording(*args, **kw):
+                states.append([s for s in args[3]])
+                return real(*args, **kw)
+
+            with mock.patch.object(shard_verification, "forward", recording):
+                batches, kept, verified, stats = verify_games(
+                    tampered, self.game, self.cfg, lambda _: actor.model, recent, check_level="normal",
+                    tau_play=actor.resolve_tau_play(), rng=shard_verification.shard_rng(SHA), audit=False,
+                    root_outputs=root_outputs_by_step(tampered),
+                )
+            runs.append((states, stats["numeric_error"], stats["max_numeric_ratio"], kept))
+        (states_all, error_all, ratio_all, kept_all), (states_dup, error_dup, ratio_dup, kept_dup) = runs
+        self.assertEqual(states_all, states_dup, "the spot roots are drawn from the shard, not from its new games")
+        self.assertEqual((error_all, ratio_all), (error_dup, ratio_dup))
+        self.assertEqual(kept_dup, [d for d in kept_all if d not in digests[:4]])
 
     def test_background_check_is_cancellable_and_skips_shards_without_outputs(self):
         actor, payload, with_outputs = self.shard()
@@ -363,34 +410,121 @@ class ExemptShards(unittest.TestCase):
                                            load_model=lambda _: actor.model, audit=False, check_level="normal"))
 
 
+class BackgroundNetProbe:
+    """Counts weight loads of a lent network."""
+
+    def __init__(self, net):
+        self.net = net
+        self.loads = 0
+        real = net.model.load_state_dict
+
+        def counting(*args, **kw):
+            self.loads += 1
+            return real(*args, **kw)
+
+        net.model.load_state_dict = counting
+
+    def loaded(self):
+        del self.net.model.load_state_dict
+        return self.loads > 0
+
+
 class ExemptLearnRound(unittest.TestCase):
-    def test_learn_round_uses_the_background_check_and_reports_its_time_apart(self):
+    OPTS = {"n_parallel_sp": 2, "n_evals_full": 4, "root_buf_cap": 320}
+
+    def round_one(self, hub, run, root):
+        """Learn round 1, play a shard with its weights and add the producer's root outputs (format 4)."""
         from minimax_flow.actor_weights import load_actor_weights
-        from minimax_flow.test_hub_continual_eval import _learn_task, _run_meta, _selfplay_task
+        from minimax_flow.test_hub_continual_eval import _learn_task, _selfplay_task
+
+        cpu, opts = torch.device("cpu"), self.OPTS
+        first = hub._handle_learn(_learn_task(root / "1", run, config_overrides=opts, upload_resume=False), cpu)
+        actor = root / "1" / "actor.pt"
+        play = _selfplay_task(root, run, actor, "sample", model_round=1, target_evals=1300, config_overrides=opts)
+        res = hub._handle_selfplay(play, cpu)
+        setup = hub.resolve_run_setup(run, opts, cpu)
+        vcfg = hub._resolve_shard_cfg(run, setup.cfg, opts, opts, model_path=actor, device=cpu)
+        producer = _build_gumbel_model_and_eval(setup.game, vcfg, cpu)[0].eval()
+        producer.load_state_dict(load_actor_weights(actor))
+        with np.load(play["output_shard_path"], allow_pickle=False) as z:
+            payload = dict(z)
+        _, arrays = read_shard(play["output_shard_path"], setup.game, vcfg, 1300, complete=True)
+        payload = with_root_outputs(payload, producer_outputs(arrays, setup.game, vcfg, producer))
+        path = root / "exempt.npz"
+        np.savez(path, **payload)
+        return first, actor, res, setup, vcfg, path
+
+    def test_a_late_thread_never_writes_into_the_next_rounds_network(self):
+        """Codex's race: an earlier round's prefetch thread, slow to read its weights, outlives the 5 s join."""
+        from minimax_flow.test_hub_continual_eval import _run_meta
         from scripts import run_hub_task as hub
 
         run = _run_meta("othello4", "mini", samples_per_round=512)
-        opts = {"n_parallel_sp": 2, "n_evals_full": 4, "root_buf_cap": 320}
         cpu = torch.device("cpu")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             executor = hub.HubExecutor()
             token = hub._active.set(executor)
             try:
-                first = hub._handle_learn(_learn_task(root / "1", run, config_overrides=opts, upload_resume=False), cpu)
-                actor = root / "1" / "actor.pt"
-                play = _selfplay_task(root, run, actor, "sample", model_round=1, target_evals=1300, config_overrides=opts)
-                res = hub._handle_selfplay(play, cpu)
-                setup = hub.resolve_run_setup(run, opts, cpu)
-                vcfg = hub._resolve_shard_cfg(run, setup.cfg, opts, opts, model_path=actor, device=cpu)
-                producer = _build_gumbel_model_and_eval(setup.game, vcfg, cpu)[0].eval()
-                producer.load_state_dict(load_actor_weights(actor))
-                with np.load(play["output_shard_path"], allow_pickle=False) as z:
-                    payload = dict(z)
-                _, arrays = read_shard(play["output_shard_path"], setup.game, vcfg, 1300, complete=True)
-                payload = with_root_outputs(payload, producer_outputs(arrays, setup.game, vcfg, producer))
-                path = root / "exempt.npz"
-                np.savez(path, **payload)
+                _, actor, _, setup, vcfg, path = self.round_one(hub, run, root)
+                # Other weights for the late thread: had it shared the network, the shard would fail its spot check.
+                other = root / "other.pt"
+                weights = {k: v + 0.05 * torch.randn_like(v) if v.is_floating_point() else v
+                           for k, v in hub.load_actor_weights(actor).items()}
+                torch.save(weights, other)
+                info = dict(verification="exempt", audit="deferred", check_level="normal", model_round=1,
+                            model_path=str(actor), model_sha256=DIGEST, config_overrides=self.OPTS, shard_format=4)
+                release, reading = threading.Event(), threading.Event()
+                real_load = hub.load_actor_weights
+
+                def slow_for_other(source):
+                    if Path(source) == other:
+                        reading.set()
+                        release.wait(30)
+                    return real_load(source)
+
+                def check(net, extra):
+                    prepared = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
+                    return hub._background_check_prefetched(
+                        net, prepared, {**info, **extra}, SHA, run=run, cfg=setup.cfg, overrides=self.OPTS,
+                        game=setup.game, device=cpu, unpack_cfg=vcfg, cancel_event=None,
+                    ).background
+
+                with mock.patch.object(hub, "load_actor_weights", slow_for_other):
+                    late_net = executor.lend_background_net(setup.game, setup.cfg)
+                    late = threading.Thread(target=lambda: check(late_net, dict(model_path=str(other), model_sha256="ef" * 32)))
+                    late.start()
+                    self.assertTrue(reading.wait(30))
+                    # The next round starts while the late thread is still reading.
+                    net = executor.lend_background_net(setup.game, setup.cfg)
+                    self.assertIsNot(net.model, late_net.model)
+                    self.assertIsNone(check(net, {}).error)
+                    release.set()
+                    late.join(30)
+                    self.assertFalse(late.is_alive())
+                    executor.return_background_net(late_net)
+                    # The late read has completed: this round's network still holds this round's weights.
+                    again = check(net, {})
+                self.assertIsNone(again.error)
+                self.assertIsNone(again.check.numeric_error)
+                executor.return_background_net(net)
+                self.assertEqual(len(executor.idle_background_nets), 1)
+            finally:
+                hub._active.reset(token)
+
+    def test_learn_round_uses_the_background_check_and_reports_its_time_apart(self):
+        from minimax_flow.test_hub_continual_eval import _learn_task, _run_meta
+        from scripts import run_hub_task as hub
+
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = self.OPTS
+        cpu = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = hub.HubExecutor()
+            token = hub._active.set(executor)
+            try:
+                first, actor, res, setup, vcfg, path = self.round_one(hub, run, root)
 
                 # A lease of a later round carries newer run counters; the verification config must not change with
                 # them, or no background result could ever be reused.
@@ -401,30 +535,30 @@ class ExemptLearnRound(unittest.TestCase):
                 self.assertEqual(later_setup.cfg, setup.cfg)
                 self.assertEqual(hub._resolve_shard_cfg(later, later_setup.cfg, opts, opts, model_path=actor, device=cpu), vcfg)
 
-                # What the prefetch thread does while the previous round trains: the network is built on the
-                # training thread first, leaving the process RNG where it was.
+                # What the prefetch thread does while the previous round trains: it owns a network lent on the
+                # training thread, built without moving the process RNG.
                 info = dict(verification="exempt", audit="deferred", check_level="normal", model_round=1,
-                            model_path=str(actor), model_sha256=DIGEST, config_overrides=opts)
-                prepared = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
-                self.assertIs(hub._background_check_prefetched(
-                    executor, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
-                    device=cpu, unpack_cfg=vcfg, cancel_event=None,
-                ), prepared, "no background network prepared yet: leave the shard to the foreground")
+                            model_path=str(actor), model_sha256=DIGEST, config_overrides=opts, shard_format=4)
                 rng_state = torch.random.get_rng_state()
-                executor.prepare_background_model(setup.game, setup.cfg)
+                net = executor.lend_background_net(setup.game, setup.cfg)
                 self.assertTrue(torch.equal(rng_state, torch.random.get_rng_state()))
+                prepared = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
                 prepared = hub._background_check_prefetched(
-                    executor, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
+                    net, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
                     device=cpu, unpack_cfg=vcfg, cancel_event=None,
                 )
                 self.assertIsNotNone(prepared.background)
                 self.assertIsNone(prepared.background.error)
-                for skipped in ({**info, "verification": "full"}, {**info, "model_path": str(root / "missing.pt")}):
+                fresh = BackgroundNetProbe(net)
+                for skipped in ({**info, "verification": "full"}, {**info, "model_path": str(root / "missing.pt")},
+                                {**info, "shard_format": 3}):
                     untouched = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
                     self.assertIs(hub._background_check_prefetched(
-                        executor, untouched, skipped, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
+                        fresh.net, untouched, skipped, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
                         device=cpu, unpack_cfg=vcfg, cancel_event=None,
                     ), untouched)
+                self.assertFalse(fresh.loaded(), "no weights are loaded for a shard the background will not check")
+                executor.return_background_net(net)
                 executor.store_prefetched_shard((run["id"], int(run["epoch"]), SHA, 1300, setup.game.name), prepared)
 
                 shard = dict(shard_id="s1", path=str(path), sha256=SHA, model_round=1, producer_epoch=0,

@@ -45,7 +45,7 @@ const ARRAYS: [(&str, &str, usize); 7] = [
 /// log_pi[pi_size]`.
 const ROOT_OUTPUTS: (&str, &str, usize) = ("root_outputs", "'<f4'", 4);
 
-fn pack(game: Game, precision: Precision) -> [Vec<u8>; 8] {
+fn pack(game: Game, precision: Precision, root_outputs: bool) -> [Vec<u8>; 8] {
     let [mut header, mut moves, mut rounds, mut steps, mut edges, mut q, mut policies, mut outputs] =
         [const { Vec::new() }; 8];
     header.extend([0, game.source]);
@@ -68,7 +68,7 @@ fn pack(game: Game, precision: Precision) -> [Vec<u8>; 8] {
             edges.extend((visits as u32).to_le_bytes());
         }
         q.extend(s.root_q.into_iter().flat_map(f32::to_le_bytes));
-        if s.full {
+        if root_outputs && s.full {
             debug_assert_eq!(s.log_pi.len(), s.policy.len());
             outputs.extend(
                 [s.raw, s.draw]
@@ -96,7 +96,7 @@ pub(crate) fn write(
     root_outputs: bool,
 ) -> Result<()> {
     let meta = serde_json::to_vec(meta)?;
-    let packed: Vec<_> = games.into_par_iter().map(|g| pack(g, precision)).collect();
+    let packed: Vec<_> = games.into_par_iter().map(|g| pack(g, precision, root_outputs)).collect();
     let mut arrays = vec![("meta_json", NpyArray::U8(&meta, vec![meta.len()]))];
     let members = ARRAYS.into_iter().chain(root_outputs.then_some(ROOT_OUTPUTS));
     for (i, (name, descr, size)) in members.enumerate() {

@@ -54,7 +54,7 @@ root_q 按每棵树的根边顺序，为每条已访问根边记录一个 float3
 
 使用生产者输出时，根公式、证明区间、访问数和训练行都照常由学习机重算。另随机抽 16 个完整根（种子取分片 SHA-256），用学习机自己的 PyTorch 前向独立核对生产者的策略、价值和和棋概率，并以这些根测得的精度差作为本份容差。与设备自查的规则相同：单个根超限只记作舍入，不计入 max_numeric_ratio；达到 `data/device_check.json` 的 `outliers_to_fail` 个根超限即以 numeric 拒收。原生自查只能比较同一套原生实现的 GPU 与 CPU，抽检根是唯一独立于原生实现的核对，也覆盖和棋头。
 
-上一轮训练期间，客户端从 Hub 预取下一批分片和所用权重。预取记录同时写入每份分片的 `verification`、`audit`、`check_level` 及本地权重路径。对 `exempt`、旁路抽检的分片，学习进程的预取线程在 CPU 上载入该权重，完成全部检查并生成训练行。领到下一轮租约后，只有分片指纹、免检策略、抽检方式、检查强度、校验配置和权重 SHA-256 全部一致，且分片中没有已收录的棋局时，才直接采用后台结果；否则在前台重做同样的检查。后台未通过的分片，在前台以相同的 verdict 拒收并隔离，计功和节点证据与前台检查一致。后台用时单列为 `verify_background`，不计入本轮的 `verify` 各项。
+上一轮训练期间，客户端从 Hub 预取下一批分片和所用权重。预取记录同时写入每份分片的 `verification`、`audit`、`check_level` 及本地权重路径。对 `exempt`、旁路抽检的分片，学习进程的预取线程在 CPU 上载入该权重，完成全部检查并生成训练行。领到下一轮租约后，只要分片指纹、免检策略、抽检方式、检查强度、校验配置和权重 SHA-256 全部一致，就直接采用后台结论；否则在前台重做同样的检查。免检分片的抽样用分片自己的随机流（种子取分片 SHA-256 与本进程密钥），前后台抽到的根相同。结论只取决于分片文件、权重和检查策略：之后才到的重复棋局只决定哪些已通过检查的棋局进入训练和计功，不改变结论。后台未通过的分片，在前台以相同的 verdict 拒收并隔离，计功和节点证据与前台检查一致。后台用时单列为 `verify_background`，不计入本轮的 `verify` 各项。
 
 ### 哪些情况影响机器
 
@@ -71,9 +71,9 @@ root_q 按每棵树的根边顺序，为每条已访问根边记录一个 float3
 | 本轮预算已满 | deferred | 无。保留给后续学习任务 |
 | 机器间胜平负分布异常 | 提高抽查量到四倍 | 分层比较只作提示，短局可能先到，不加入累积量 |
 
-学习节点在收件后独立选择局面。独立重搜和快速棋各抽一手，高强度各抽四手。整树重算单独抽取新增完整手数的 1/16（向上取整），至少四手、最多 64 手，且不超过该份完整手数；高强度将手数乘四，最多 256 手。整树样本包含独立重搜手。完整手用相同权重和预算重新搜 15 次，将提交结果放进同一组按对称统计量排名。快速手按温度和合法动作概率作 255 次抽样，做单步双侧秩检验；非完整手的条件分布剔除会提升为完整搜索的自愿结束着法。e 校准函数为 `0.75 * p^(-1/4)`，对均匀 p 的期望恰为 1。Hub 对同一节点累加 `M = log_e + max(0,M)`，阈值为 ln(1,000,000)。同一分片内取算术平均，不假设各检验独立。局面事后按完局进入分片，因此从单步可交换性外推的长期误报保证是近似的。
+学习节点在收件后独立选择局面，抽样范围是分片内去重后的全部棋局，与学习机已收录的历史无关。独立重搜和快速棋各抽一手，高强度各抽四手。整树重算单独抽取这些完整手数的 1/16（向上取整），至少四手、最多 64 手，且不超过该份完整手数；高强度将手数乘四，最多 256 手。整树样本包含独立重搜手。完整手用相同权重和预算重新搜 15 次，将提交结果放进同一组按对称统计量排名。快速手按温度和合法动作概率作 255 次抽样，做单步双侧秩检验；非完整手的条件分布剔除会提升为完整搜索的自愿结束着法。e 校准函数为 `0.75 * p^(-1/4)`，对均匀 p 的期望恰为 1。Hub 对同一节点累加 `M = log_e + max(0,M)`，阈值为 ln(1,000,000)。同一分片内取算术平均，不假设各检验独立。局面事后按完局进入分片，因此从单步可交换性外推的长期误报保证是近似的。
 
-Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点不补棋。scale 本机补棋遇到已收的棋局时跳过训练行和 games_added，前向次数仍计入物理计算量。纯单机 scale 保持原有取样。重复棋仍经过规则、格式与树结构校验。指纹为规则、棋种初始局面、全部着法和自对弈起始手数的 SHA-256。历史随续训存档保存和回退，保留数量跟随回放缓冲中轨迹编号的跨度，原始指纹每盘 32 字节。全部重复的合格分片返回 ingested、零贡献和空 log_e。其他数据同时给出游戏数、计功评估数、可选的原因和 log_e。规则矛盾报告给 Hub，是否暂停整条线由 Hub 的总闸决定。24 小时内被停用的节点来自多台机器并超过有提交节点半数时，Hub 暂停自动停用并暂停受影响的训练线，供管理员复核。
+Hub 与 scale 的 actor–learner 路径共用同一组指纹。Hub 学习节点不补棋。scale 本机补棋遇到已收的棋局时跳过训练行和 games_added，前向次数仍计入物理计算量。纯单机 scale 保持原有取样。重复棋仍经过规则、格式与树结构校验。指纹为规则、棋种初始局面、全部着法和自对弈起始手数的 SHA-256。历史随续训存档保存和回退，保留数量跟随回放缓冲中轨迹编号的跨度，原始指纹每盘 32 字节。全部重复的合格分片返回 ingested、零贡献和空 log_e；数值拒收的分片无论是否重复都带 log_e。其他数据同时给出游戏数、计功评估数、可选的原因和 log_e。规则矛盾报告给 Hub，是否暂停整条线由 Hub 的总闸决定。24 小时内被停用的节点来自多台机器并超过有提交节点半数时，Hub 暂停自动停用并暂停受影响的训练线，供管理员复核。
 
 ## 二、评测
 
@@ -103,7 +103,7 @@ Hub 按训练线选最近十份可下载的里程碑权重。每个对手至少�
 - Rust 启动时核对编译进二进制的 hub_client_version 与代码库版本。Python 运行时读取同一文件。注册上报 client_version，Hub 要求的最低版本默认 2，注册或领任务返回 HTTP 426 时应升级并重新编译。升级前已经领到的任务可以交回。
 - self_play_done 含 model_round、仅有生产轮次的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。每份至少有一盘完局。
 - learn_round 每个分片含 node_id、target_evals、model_rounds、check_level，可选 audit 与 verification（`exempt` 或 `full`，缺省为 `full`）；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。学习预取（`/tasks/{lease_id}/prefetch`）的分片带同样的字段。Hub 至少保留最大权重滞后范围内的对弈权重。
-- 注册的 capabilities 带 `shard_formats`（客户端 17 为 [3, 4]，缺省视为 [3]），Hub 只把节点能读的格式派给它。self_play_batch 可带 `shard_format: 4`，要求原生客户端写 schema 4 分片；缺省为 3。PyTorch actor 始终写 3。self_play_done 报告实际写入的 `shard_format`（缺省 3）；学习、复核和预取的每个分片带 `shard_format`，文件声明的 schema_version 与之不符即以 violation 拒收。
+- 注册的 capabilities 带 `shard_formats`（客户端 17 为 [3, 4]，缺省视为 [3]），Hub 只把节点能读的格式派给它。self_play_batch 的 `shard_format` 是 Hub 请求的格式（缺省 3），self_play_done 的 `shard_format` 是 actor 实际写入的格式（缺省 3），之后一律以报告的格式为准：Hub 按它登记和派发分片，学习、复核和预取的每个分片带上它，文件声明的 schema_version 与之不符即以 violation 拒收。原生客户端按请求写 4；PyTorch actor 只写 3 并如实报告 3，学习机对这样的分片照常做完整根前向，训练数据不受影响。
 - learn_done 返回每个输入的 shard_verdicts。每项含 shard_id、outcome、reason_code、reason、log_e、evals_verified、games_verified、games_skipped、outcomes。outcomes 按最后一手的 model_round 和 rule 汇总 first_wins、draws、second_wins。reason 最长 500 字。
 - 支持内战评测和复核的节点注册时上报 `internal_eval=true`。支持 v3 配额的节点同时上报 `eval_opponent_pairs=true`。Hub 在评测节点支持配额且有合资格的在线学习节点可复核时派发 v3 配额。`eval_milestone` 和 `verify_eval` 可带 `opponents`，缺省为空。每项含 `milestone`、`checkpoint_download` 和可选的 `pairs`。缺省 `pairs` 时每位对手使用 v2 的 20 组开局，Hub 选第 1 和第 4 份可用的历史权重。客户端检查下载指纹和大小并缓存文件。Hub 为评测和复核保留同一组权重和开局配额。
 - eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 还带 report_download。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。

@@ -106,16 +106,16 @@ def _needs_fast_predictions(cfg) -> bool:
 class BackgroundCheck:
     """``verify_games`` of an exempt shard, run in the prefetch stage before its learning round was leased.
 
-    It ran with an empty duplicate history; the learner reuses it only while its lease agrees on every input
-    (exempt policy, audit, check level, verification config and weights) and no game is already in the history.
-    ``result`` is what ``verify_games`` returned, ``error`` the message of the check it failed.
+    The learner reuses it only while its lease agrees on every input of the verdict (exempt policy, audit, check
+    level, verification config and weights); its duplicate history then only selects the games to admit.
+    ``check`` is the ``ShardCheck``, ``error`` the message of the check the shard failed.
     """
 
     cfg: Any
     model_digest: str
     audit: bool
     check_level: str
-    result: tuple | None
+    check: "ShardCheck | None"
     error: str | None
     seconds: float
 
@@ -840,6 +840,128 @@ def verify_games(
     training target uses them, and only ``SPOT_ROOTS`` random roots are forwarded to check them against this model;
     ``DEVICE_CHECK_RULE["outliers_to_fail"]`` roots beyond tolerance reject the shard as numeric.
     ``cancel_event`` stops a background run between games with ``PrefetchCancelled``.
+
+    Equivalent to ``admit(check_games(...), recent)``: the verdict never depends on ``recent``.
+    """
+    check = check_games(
+        arrays,
+        game,
+        cfg,
+        load_model,
+        check_level=check_level,
+        tau_play=tau_play,
+        rng=rng,
+        stage_batch=stage_batch,
+        pre_unpacked=pre_unpacked,
+        audit=audit,
+        collect_outputs=collect_outputs,
+        root_outputs=root_outputs,
+        cancel_event=cancel_event,
+    )
+    return admit(check, recent)
+
+
+@dataclass(frozen=True)
+class CheckedGame:
+    """One game of a checked shard, first of its kind in the shard."""
+
+    digest: bytes
+    evals: int
+    roots: int
+    fast_steps: int
+    steps: int
+    length: int
+    end_pieces: int
+    # (model_round, rule name, first player's result); None for an RGSC restart, which is not compared.
+    outcome: tuple | None
+    # Training rows (``finished_game_rows``, possibly None) and ``(length, first result)`` when rows were built.
+    batch: Any = None
+    replay: tuple | None = None
+
+
+@dataclass(frozen=True)
+class ShardCheck:
+    """The verdict on one shard file, a function of the file, the weights and the check policy only.
+
+    The shard's checks and samples never look at the learner's duplicate history; ``admit`` applies it afterwards and
+    only decides which of the checked games enter training and earn credit.
+    """
+
+    games: tuple
+    duplicates: int
+    log_e: float | None
+    numeric_error: str | None
+    max_numeric_ratio: float
+    rows_submitted: int
+    rows_built: bool
+    costs: dict
+
+
+def admit(check: ShardCheck, recent):
+    """Training rows, digests, credit and stats of a checked shard, skipping games already in ``recent``.
+
+    A shard with no new game keeps no evidence unless it failed a numeric check: duplicates earn nothing, but a
+    numeric failure is a property of the file.
+    """
+    games = [g for g in check.games if g.digest not in recent]
+    outcomes = Counter(g.outcome for g in games if g.outcome is not None)
+    keys = sorted({(r, rule) for r, rule, _ in outcomes})
+    distribution = [
+        dict(
+            model_round=r,
+            rule=rule,
+            first_wins=outcomes[r, rule, 1],
+            draws=outcomes[r, rule, 0],
+            second_wins=outcomes[r, rule, -1],
+        )
+        for r, rule in keys
+    ]
+    evals = sum(g.evals for g in games)
+    roots = sum(g.roots for g in games)
+    lengths = [g.length for g in games]
+    log_e = check.log_e if games or check.numeric_error else None
+    return (
+        [g.batch for g in games] if check.rows_built else [],
+        [g.digest for g in games],
+        dict(evals_verified=evals, games_verified=len(games), log_e=log_e, outcomes=distribution),
+        dict(
+            **check.costs,
+            root_evals=roots,
+            leaf_evals=evals - roots,
+            sp_steps=sum(g.steps for g in games),
+            sp_fast_steps=sum(g.fast_steps for g in games),
+            rows_submitted=check.rows_submitted,
+            duplicates=check.duplicates + len(check.games) - len(games),
+            numeric_error=check.numeric_error,
+            max_numeric_ratio=check.max_numeric_ratio,
+            sp_lengths=lengths,
+            replay_games=[g.replay for g in games if g.replay is not None],
+            sp_end_pieces=[g.end_pieces for g in games],
+            sp_lt60=sum(n < 60 for n in lengths),
+        ),
+    )
+
+
+def check_games(
+    arrays,
+    game,
+    cfg,
+    load_model,
+    *,
+    check_level,
+    tau_play,
+    rng,
+    stage_batch=None,
+    pre_unpacked=None,
+    audit=True,
+    collect_outputs=True,
+    root_outputs=None,
+    cancel_event=None,
+) -> ShardCheck:
+    """Replay, root-check and (with ``audit``) statistically audit one shard; see ``verify_games``.
+
+    Samples are drawn from the shard's own games (a repeat inside the shard counts once), so the same file, weights,
+    policy and ``rng`` state give the same verdict whatever the learner has already ingested.
     """
     errors = {"max_ratio": 0.0, "reason": None}
     token = _numeric.set(errors)
@@ -849,7 +971,6 @@ def verify_games(
             game,
             cfg,
             load_model,
-            recent,
             check_level,
             tau_play,
             rng,
@@ -870,7 +991,6 @@ def _verify_games(
     game,
     cfg,
     load_model,
-    recent,
     check_level,
     tau_play,
     rng,
@@ -898,7 +1018,7 @@ def _verify_games(
         unpacked, token_cache, mask_cache = pre_unpacked
         for steps, *_, digest in unpacked:
             n = len(steps)
-            if digest not in recent and digest not in seen:
+            if digest not in seen:
                 new_steps[offset : offset + n] = True
                 seen.add(digest)
             offset += n
@@ -910,7 +1030,7 @@ def _verify_games(
             digest = game_fingerprint(game, rule, start, moves)
             precomputed_digests.append(digest)
             n = length - start
-            if digest not in recent and digest not in seen:
+            if digest not in seen:
                 new_steps[offset : offset + n] = True
                 seen.add(digest)
             offset += n
@@ -1215,8 +1335,9 @@ def _verify_games(
         flush_fb()
 
     check_rng_state = copy.deepcopy(rng.bit_generator.state)
-    batches, replay_games = [], []
-    outcomes, digests, lengths, ends = Counter(), [], [], []
+    # Rows are built once, on the first pass, for every game first of its kind in the shard.
+    game_rows = []
+    game_records = []
     verified = roots = rows_submitted = fast_steps = skips = 0
     zero_tokens = np.zeros(game.n_cells, np.uint8)
     zero_mask = np.zeros(game.n_actions, bool)
@@ -1234,10 +1355,9 @@ def _verify_games(
     def run_check_pass(*, emit_rows):
         # Every pass recounts what it checks; only a pass with ``emit_rows`` builds training rows.
         nonlocal tree_seconds, research_seconds
-        nonlocal verified, roots, rows_submitted, fast_steps, skips
-        nonlocal outcomes, digests, lengths, ends
+        nonlocal verified, roots, rows_submitted, fast_steps, skips, game_records
         verified = roots = rows_submitted = fast_steps = skips = 0
-        outcomes, digests, lengths, ends = Counter(), [], [], []
+        game_records = []
         errors["max_ratio"] = 0.0
         errors["reason"] = None
         pass_p_values = []
@@ -1438,6 +1558,7 @@ def _verify_games(
             include = bool(new_steps[index])
             emit_game = emit_rows and include
             game_full_steps = 0
+            before = (verified, roots, fast_steps)
             if emit_game:
                 sl = _new_sp_slot(steps[0][1], steps[0][3])
                 ap_tok = sl["tokens"].append
@@ -1717,22 +1838,35 @@ def _verify_games(
                 skips += 1
                 continue
             length = steps[-1][3] + 1
-            lengths.append(length)
-            ends.append(int(game.piece_count(terminal)))
-            digests.append(digest)
             first_result = -result if length % 2 else result
             if emit_rows:
                 batch = finished_game_rows(game, cfg, sl, terminal)
-                batches.append(stage_batch(batch) if stage_batch is not None else batch)
-                if batch is not None:
-                    replay_games.append((length, first_result))
+                game_rows.append(
+                    (
+                        stage_batch(batch) if stage_batch is not None else batch,
+                        (length, first_result) if batch is not None else None,
+                    )
+                )
+            outcome = None
             if source != "rgsc":
                 rule_name = (
                     ("freestyle", "standard", "renju")[rule]
                     if game.name == "gomoku15_multirule"
                     else "standard"
                 )
-                outcomes[steps[-1][0], rule_name, first_result] += 1
+                outcome = (steps[-1][0], rule_name, first_result)
+            game_records.append(
+                dict(
+                    digest=digest,
+                    evals=verified - before[0],
+                    roots=roots - before[1],
+                    fast_steps=fast_steps - before[2],
+                    steps=len(steps),
+                    length=length,
+                    end_pieces=int(game.piece_count(terminal)),
+                    outcome=outcome,
+                )
+            )
         return pass_p_values, pass_trees
 
     p_values, n_trees = run_check_pass(emit_rows=collect_outputs)
@@ -1740,40 +1874,24 @@ def _verify_games(
         measure_remaining_deltas()
         rng.bit_generator.state = copy.deepcopy(check_rng_state)
         p_values, n_trees = run_check_pass(emit_rows=False)
-    distribution = [
-        dict(
-            model_round=r,
-            rule=rule,
-            first_wins=outcomes[r, rule, 1],
-            draws=outcomes[r, rule, 0],
-            second_wins=outcomes[r, rule, -1],
-        )
-        for r, rule in sorted({(r, rule) for r, rule, _ in outcomes})
-    ]
     evidence = [p_to_e(p) for p in p_values]
     if new_steps.any():
         evidence.append(50.0 if errors["reason"] else 0.5 / 0.99)
-    log_e = math.log(sum(evidence) / len(evidence)) if evidence else None
-    return (
-        batches,
-        digests,
-        dict(evals_verified=verified, games_verified=len(digests), log_e=log_e, outcomes=distribution),
-        dict(
+    rows = game_rows if collect_outputs else [(None, None)] * len(game_records)
+    return ShardCheck(
+        games=tuple(
+            CheckedGame(**record, batch=batch, replay=replay) for record, (batch, replay) in zip(game_records, rows, strict=True)
+        ),
+        duplicates=skips,
+        log_e=math.log(sum(evidence) / len(evidence)) if evidence else None,
+        numeric_error=errors["reason"],
+        max_numeric_ratio=errors["max_ratio"],
+        rows_submitted=rows_submitted,
+        rows_built=bool(collect_outputs),
+        costs=dict(
             verify_forward_sec=root_seconds, verify_tree_sec=tree_seconds, verify_research_sec=research_seconds,
             spotcheck_moves=len(tree_audit), trees_recomputed=n_trees,
             verify_root_positions=root_positions, verify_leaf_positions=leaf_positions,
-            root_evals=roots,
-            leaf_evals=verified - roots,
-            sp_steps=int(new_steps.sum()),
-            sp_fast_steps=fast_steps,
-            rows_submitted=rows_submitted,
-            duplicates=skips,
-            numeric_error=errors["reason"],
-            max_numeric_ratio=errors["max_ratio"],
-            sp_lengths=lengths,
-            replay_games=replay_games,
-            sp_end_pieces=ends,
-            sp_lt60=sum(n < 60 for n in lengths),
         ),
     )
 

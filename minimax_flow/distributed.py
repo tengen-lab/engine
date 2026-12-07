@@ -48,8 +48,9 @@ from minimax_flow.shard_verification import (
     BackgroundCheck,
     PreparedShard,
     _needs_fast_predictions,
+    admit,
+    check_games,
     shard_rng,
-    verify_games,
 )
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
@@ -350,11 +351,9 @@ VERIFY_TIME_KEYS = ("verify_forward_sec", "verify_tree_sec", "verify_research_se
 _CHECK_ERRORS = (ValueError, KeyError, TypeError, IndexError, OverflowError)
 
 
-def _producer_outputs(arrays, cfg, exempt: bool):
-    """The producer's root outputs when the lease exempts the shard and they cover every root the recipe needs."""
-    if not exempt or ROOT_OUTPUTS not in arrays or _needs_fast_predictions(cfg):
-        return None
-    return root_outputs_by_step(arrays)
+def _uses_producer_outputs(arrays, cfg, exempt: bool) -> bool:
+    """The lease exempts the shard, it carries its producer's root outputs and they cover every root the recipe needs."""
+    return exempt and ROOT_OUTPUTS in arrays and not _needs_fast_predictions(cfg)
 
 
 def background_check(
@@ -369,42 +368,44 @@ def background_check(
     check_level: str,
     cancel_event=None,
 ) -> BackgroundCheck | None:
-    """Run ``verify_games`` on a prefetched exempt shard during the previous round's training.
+    """Check a prefetched exempt shard during the previous round's training.
 
     Returns None when the shard carries no producer outputs (it needs the learner's full root forward, which stays
-    in the foreground). Raises ``PrefetchCancelled`` when ``cancel_event`` is set.
+    in the foreground). Raises ``PrefetchCancelled`` when ``cancel_event`` is set. The check uses the shard's own
+    random stream, so the foreground draws the same sample when it has to check the shard itself.
     """
-    outputs = _producer_outputs(prepared.arrays, cfg, True)
-    if outputs is None:
+    if not _uses_producer_outputs(prepared.arrays, cfg, True):
         return None
     started = perf_counter()
-    result = error = None
+    check = error = None
     try:
-        result = verify_games(
+        check = check_games(
             prepared.arrays,
             game,
             cfg,
             load_model,
-            {},
             check_level=check_level,
             tau_play=cfg.tau_play_start,
             rng=shard_rng(sha256),
             pre_unpacked=(prepared.unpacked, prepared.token_cache, prepared.mask_cache),
             audit=audit,
             collect_outputs=True,
-            root_outputs=outputs,
+            root_outputs=root_outputs_by_step(prepared.arrays),
             cancel_event=cancel_event,
         )
     except _CHECK_ERRORS as exc:
         error = str(exc)
     return BackgroundCheck(
-        cfg=cfg, model_digest=model_digest, audit=audit, check_level=check_level, result=result, error=error,
+        cfg=cfg, model_digest=model_digest, audit=audit, check_level=check_level, check=check, error=error,
         seconds=perf_counter() - started,
     )
 
 
-def _stale_reason(background: BackgroundCheck, *, cfg, model_digest, audit, check_level, recent) -> str | None:
-    """Why a background check cannot stand in for this lease's check, or None when it can."""
+def _stale_reason(background: BackgroundCheck, *, cfg, model_digest, audit, check_level) -> str | None:
+    """Why a background check cannot stand in for this lease's check, or None when it can.
+
+    Only the inputs of the verdict matter; the duplicate history only decides which checked games are admitted.
+    """
     for name, theirs, ours in (
         ("weights", background.model_digest, model_digest),
         ("audit", background.audit, audit),
@@ -413,9 +414,6 @@ def _stale_reason(background: BackgroundCheck, *, cfg, model_digest, audit, chec
     ):
         if theirs != ours:
             return f"{name} differ"
-    # Without a duplicate history the background kept every game; one now in the history must be skipped.
-    if background.result is not None and any(d in recent for d in background.result[1]):
-        return "a game is already in the replay history"
     return None
 
 
@@ -518,42 +516,43 @@ def _verify_leased_shard(
             raise ValueError(f"weights outside accepted rounds: produced={r}, used={rounds}")
         ver_cfg = cfg_for_shard(path, lease, r)
         check_level = lease.get("check_level", "normal")
-        outputs = _producer_outputs(arrays, ver_cfg, exempt)
-        background = prepared.background if prepared is not None and outputs is not None else None
+        producer = _uses_producer_outputs(arrays, ver_cfg, exempt)
+        background = prepared.background if prepared is not None and producer else None
         stale = background is not None and _stale_reason(
             background, cfg=ver_cfg, model_digest=(model_digests or {}).get(r), audit=audit, check_level=check_level,
-            recent=recent,
         )
         if stale:
             print(f"[background_check] {lease.get('shard_id', path.name)} checked again in the foreground: {stale}",
                   flush=True)
         if collect_outputs and background is not None and not stale:
+            # The verdict was settled in the background; the history below only picks the games to admit.
             costs["verify_background_sec"] += background.seconds
             if background.error is not None:
                 raise ValueError(background.error)
-            batches, digests, verified, stats = background.result
-            stats = dict(stats)
+            check = background.check
             for k in VERIFY_COST_KEYS:
-                value = stats.pop(k)
                 if k not in VERIFY_TIME_KEYS:
-                    costs[k] += value
+                    costs[k] += check.costs[k]
         else:
-            batches, digests, verified, stats = verify_games(
+            check = check_games(
                 arrays,
                 game,
                 ver_cfg,
                 load_model,
-                recent,
                 check_level=check_level,
                 tau_play=ver_cfg.tau_play_start if lease else meta["tau_play"],
-                rng=shard_rng(lease["sha256"]) if outputs is not None and lease.get("sha256") else rng,
+                # An exempt shard's sample comes from its own stream: the same one a background check drew.
+                rng=shard_rng(lease["sha256"]) if producer and lease.get("sha256") else rng,
                 pre_unpacked=pre_unpacked,
                 audit=audit,
                 collect_outputs=collect_outputs,
-                root_outputs=outputs,
+                root_outputs=root_outputs_by_step(arrays) if producer else None,
             )
             for k in VERIFY_COST_KEYS:
-                costs[k] += stats.pop(k)
+                costs[k] += check.costs[k]
+        batches, digests, verified, stats = admit(check, recent)
+        for k in VERIFY_COST_KEYS:
+            stats.pop(k)
         verdict["max_numeric_ratio"] = stats.pop("max_numeric_ratio")
         skips = stats.pop("duplicates")
         numeric_error = stats.pop("numeric_error")

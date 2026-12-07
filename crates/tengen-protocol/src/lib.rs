@@ -289,8 +289,9 @@ pub enum TaskPayload {
         target_evals: i64,
         model_download: ArtifactDownload,
         config_overrides: Value,
-        /// Shard format to write: 3 (default) or 4, which adds the producer's root network outputs (member
-        /// `root_outputs`). The Hub only asks for a format every node that may receive the shard can read.
+        /// The shard format the Hub asks for: 3 (default) or 4, which adds the producer's root network outputs
+        /// (member `root_outputs`). The actor reports the format it actually wrote in `self_play_done.shard_format`
+        /// (the PyTorch actor always writes 3), and everything downstream follows the reported format.
         #[serde(default = "default_shard_format", skip_serializing_if = "is_default_shard_format")]
         shard_format: u32,
     },
@@ -509,7 +510,7 @@ pub enum CompletionReport {
         rows_count: i64,
         wall_sec: f64,
         signature_json: String,
-        /// The format of the uploaded shard (`meta_json.schema_version`).
+        /// The format of the uploaded shard (`meta_json.schema_version`), which may differ from the one the lease asked.
         #[serde(default = "default_shard_format")]
         shard_format: u32,
     },

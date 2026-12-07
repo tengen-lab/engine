@@ -214,7 +214,8 @@ fn spawn_learn_prefetch(
             let background_rounds: HashSet<i64> = payload
                 .shards
                 .iter()
-                .filter(|s| s.verification_exempt())
+                // Only a format-4 shard carries the producer outputs a background check needs weights for.
+                .filter(|s| s.verification_exempt() && s.shard_format == Some(4))
                 .map(|s| s.model_round)
                 .collect();
             let mut round_models: HashMap<i64, (String, PathBuf)> = HashMap::new();
@@ -314,7 +315,9 @@ fn spawn_learn_prefetch(
                     let wire_dir = wire_dir.as_path();
                     let staging_dir = staging_dir.as_path();
                     let ready_dir = ready_dir.as_path();
-                    let model = round_models.get(&sh.model_round).filter(|_| sh.verification_exempt());
+                    let model = round_models
+                        .get(&sh.model_round)
+                        .filter(|_| sh.verification_exempt() && sh.shard_format == Some(4));
                     async move {
                         let wire_fp = wire_dir.join(format!("{sha}.zst"));
                         let dl = ensure_downloaded(
@@ -2772,12 +2775,19 @@ mod tests {
         let mut exempt = prefetch_shard("e", &exempt_sha, exempt_wire.len());
         exempt["verification"] = json!("exempt");
         exempt["audit"] = json!("deferred");
+        exempt["shard_format"] = json!(4);
+        // Exempt but format 3: no producer outputs to check, so its weights are not fetched for it.
         let mut full = prefetch_shard("f", &full_sha, full_wire.len());
-        full["verification"] = json!("full");
+        full["verification"] = json!("exempt");
+        full["model_round"] = json!(2);
+        full["model_rounds"] = json!([2]);
         let model = json!({"round": 1, "url": "/blob/model", "sha256": model_sha, "size_bytes": model_wire.len(),
             "filename": "model_r1.pt"});
+        let (model2_wire, model2_sha) = compress_bytes(b"round-two-weights", ArtifactKind::ActorModel);
+        let model2 = json!({"round": 2, "url": "/blob/model2", "sha256": model2_sha, "size_bytes": model2_wire.len(),
+            "filename": "model_r2.pt"});
         let server = MockHub::start(move |r| match r.path.as_str() {
-            "/api/v1/tasks/L/prefetch" => Reply::json(json!({"shards": [exempt, full], "verify_models": [model]})),
+            "/api/v1/tasks/L/prefetch" => Reply::json(json!({"shards": [exempt, full], "verify_models": [model, model2]})),
             "/blob/e" => Reply { status: 200, body: exempt_wire.clone(), delay: Duration::ZERO },
             "/blob/f" => Reply { status: 200, body: full_wire.clone(), delay: Duration::ZERO },
             "/blob/model" => Reply { status: 200, body: model_wire.clone(), delay: Duration::ZERO },
@@ -2818,9 +2828,11 @@ mod tests {
         assert_eq!((e["model_round"].clone(), e["model_sha256"].clone()), (json!(1), json!(model_sha)));
         let path = PathBuf::from(e["model_path"].as_str().unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"round-one-weights", "unpacked weights for the background check");
+        assert_eq!(e["shard_format"], json!(4));
         let f = read(&full_sha);
-        assert_eq!(f["verification"], json!("full"));
+        assert_eq!(f["verification"], json!("exempt"));
         assert_eq!((f["model_path"].clone(), f["model_sha256"].clone()), (Value::Null, Value::Null));
+        assert!(!prefetch_dir.join("models").join(format!("model_{model2_sha}.pt")).exists());
         assert_eq!(server.calls("/blob/model").len(), 1);
     }
 
