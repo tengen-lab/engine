@@ -213,6 +213,7 @@ impl TaskRecord {
             TaskPayload::EvalMilestone { milestone, .. } => ("eval_milestone", *milestone),
             TaskPayload::VerifyEval { milestone, .. } => ("verify_eval", *milestone),
             TaskPayload::VerifyShards { run, .. } => ("verify_shards", run.current_round),
+            TaskPayload::EvalBudgetProbe { milestone, .. } => ("eval_budget_probe", *milestone),
         };
         Self {
             lease_id: lease.lease_id.clone(),
@@ -557,6 +558,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
         caps.internal_eval &= python && !rollout;
         caps.eval_opponent_pairs &= caps.internal_eval;
+        caps.budget_probe &= caps.internal_eval;
         if let Some(p2p) = &p2p_node {
             caps.p2p_addrs = p2p.advertise_addrs();
         }
