@@ -170,33 +170,28 @@ def prepare_shard(path, game, cfg, target_evals, *, complete=False, cancel_event
 
 
 @torch.no_grad()
-def forward(
-    game,
-    cfg,
+def forward_arrays(
     model,
-    states,
+    tok_np,
+    legal_np,
     precision,
     *,
-    leaf=False,
+    iters,
     fixed_batch=False,
     measure_delta=True,
-    token_cache=None,
-    mask_cache=None,
+    value_bins=3,
 ):
     device = next(model.parameters()).device
-    iters = cfg.adaptive_loop_leaf_iters if leaf else cfg.adaptive_loop_root_iters
-    tok = torch.from_numpy(
-        np.stack([_cached_array(token_cache, s, game.encode_tokens) for s in states])
-    ).to(device)
-    legal = np.stack([_cached_array(mask_cache, s, game.legal_mask) for s in states])
-    mask = torch.from_numpy(legal).to(device)
+    n_states = len(tok_np)
+    tok = torch.from_numpy(tok_np).to(device)
+    mask = torch.from_numpy(legal_np).to(device)
     if (
         fixed_batch
         and device.type == "cuda"
         and getattr(model, "_use_buckets", False)
-        and len(states) < 256
+        and n_states < 256
     ):
-        pad = 256 - len(states)
+        pad = 256 - n_states
         tok = torch.cat((tok, tok[:1].expand(pad, -1)))
         mask = torch.cat((mask, mask[:1].expand(pad, -1)))
     dtype = getattr(torch, precision)
@@ -224,21 +219,21 @@ def forward(
             torch.backends.cudnn.allow_tf32 = prev_c
 
     def values(out):
-        lp = out["log_pi"][: len(states)].float().cpu().numpy()
-        v = out["v"][: len(states)].float().flatten().cpu().numpy()
+        lp = out["log_pi"][:n_states].float().cpu().numpy()
+        v = out["v"][:n_states].float().flatten().cpu().numpy()
         draw = (
-            torch.softmax(out["v_logits"][: len(states)].float(), -1)[:, 1]
+            torch.softmax(out["v_logits"][:n_states].float(), -1)[:, 1]
             .cpu()
             .numpy()
-            if cfg.value_bins == 3
-            else np.zeros(len(states))
+            if value_bins == 3
+            else np.zeros(n_states)
         )
         return lp, v, draw
 
     lo = values(low)
     hi = lo if high is low else values(high)
     result = []
-    for i, support in enumerate(legal):
+    for i, support in enumerate(legal_np):
         lp = lo[0][i, support].astype(np.float64)
         delta = (
             0.0
@@ -251,6 +246,46 @@ def forward(
         )
         result.append((lp, float(lo[1][i]), float(lo[2][i]), float(delta)))
     return result
+
+
+def forward(
+    game,
+    cfg,
+    model,
+    states,
+    precision,
+    *,
+    leaf=False,
+    fixed_batch=False,
+    measure_delta=True,
+    token_cache=None,
+    mask_cache=None,
+    cancel_event=None,
+):
+    iters = cfg.adaptive_loop_leaf_iters if leaf else cfg.adaptive_loop_root_iters
+    tok_np = np.stack([_cached_array(token_cache, s, game.encode_tokens) for s in states])
+    legal_np = np.stack([_cached_array(mask_cache, s, game.legal_mask) for s in states])
+    remote = getattr(model, "forward_verification_batch", None)
+    if remote is not None:
+        return remote(
+            tok_np,
+            legal_np,
+            precision,
+            iters=iters,
+            measure_delta=measure_delta,
+            value_bins=cfg.value_bins,
+            cancel_event=cancel_event,
+        )
+    return forward_arrays(
+        model,
+        tok_np,
+        legal_np,
+        precision,
+        iters=iters,
+        fixed_batch=fixed_batch,
+        measure_delta=measure_delta,
+        value_bins=cfg.value_bins,
+    )
 
 
 def rank_p(scores, rng, *, two_sided=False):
@@ -1252,6 +1287,7 @@ def _verify_games(
             measure_delta=True,
             token_cache=token_cache,
             mask_cache=mask_cache,
+            cancel_event=cancel_event,
         )
         for (i, _), out in zip(items, outputs):
             spot_outputs[i] = (precision, out)
