@@ -342,7 +342,11 @@ async fn ensure_downloaded_inner(
 
     // Cross-process singleflight: if two workers share `cache_dir` on the same machine,
     // only one downloads from P2P/R2 while the sibling waits and reuses the cached blob.
-    let _lock = acquire_download_lock(cache_lock_path(cache_dir, digest)).await?;
+    let _lock = {
+        // Another task of this machine may be fetching the same blob; the wait is fetch time too.
+        let _wait = crate::telemetry::timer("p2p");
+        acquire_download_lock(cache_lock_path(cache_dir, digest)).await?
+    };
     if let Some(hit) = try_serve_from_cache(&blob, digest, size_limit, dest_path).await? {
         return Ok(hit);
     }
@@ -360,6 +364,8 @@ async fn ensure_downloaded_inner(
 
         let mut origin_guard = None;
         if !private {
+            // LAN peers, the blob mirror and joining a peer's origin fetch; the origin download below is `download`.
+            let _lan_clock = crate::telemetry::timer("p2p");
             let configured_mirror = crate::p2p::blob_mirror();
             // 1) Fast LAN P2P cached hit (skip UDP broadcast wait when a dedicated mirror is set).
             if let Some(peer_node) = p2p {

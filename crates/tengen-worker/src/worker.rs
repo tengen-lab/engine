@@ -293,6 +293,18 @@ async fn release_held(hub: &HubCtx, held: HeldLease, reason: &str, stop: &Stop) 
     post_fail(hub, &id, reason, None, Some(stop)).await
 }
 
+/// Settle a background slot (`delivering` is its active lease), adding the time spent waiting for a delivery still running to this task's `wait_predecessor`.
+/// A slot that is empty or already finished adds nothing, so only rounds that really waited report the field.
+async fn wait_predecessor<T>(delivering: crate::pipeline::ActiveLease, settle: impl std::future::Future<Output = T>) -> T {
+    let busy = delivering.get().is_some();
+    let started = std::time::Instant::now();
+    let settled = settle.await;
+    if busy {
+        crate::telemetry::add("wait_predecessor", started.elapsed().as_secs_f64());
+    }
+    settled
+}
+
 /// The learner's overlap of two rounds: the round delivered in the background and the next round, held from its
 /// lookahead grant until the foreground runs it.
 struct LearnerPipeline {
@@ -352,7 +364,11 @@ impl LearnerPipeline {
         stop: &Stop,
     ) -> Result<LearnRoute> {
         let StagedLearn { held, trained, child } = staged;
-        let force_full = match self.slot.settle_or_abort(stop).await? {
+        // The node has one background delivery slot. A round that finished training while its predecessor (the
+        // previous round, or a self-play shard) is still being delivered waits for it here, and that wait is reported
+        // as this round's `wait_predecessor`.
+        let settled = wait_predecessor(self.slot.active(), self.slot.settle_or_abort(stop)).await?;
+        let force_full = match settled {
             Some((previous, Err(e))) => {
                 self.run_id = None;
                 if let Some(c) = child {
@@ -378,7 +394,8 @@ impl LearnerPipeline {
                 None
             }
             (Some(c), None) => {
-                actor_delivery_result(actor.settle_or_abort(stop).await?)?;
+                let previous = wait_predecessor(actor.active(), actor.settle_or_abort(stop)).await?;
+                actor_delivery_result(previous)?;
                 Some(c).filter(|c| !c.is_ended())
             }
             (None, _) => None,
@@ -915,7 +932,11 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     // Read the flag first: a `borrow()` guard kept across the awaits below would block the
                     // signal task's next `send`.
                     let stopping = *shutdown_rx.borrow();
-                    match learner.route(&hub, *staged, stopping, uploader, record.clone(), &mut actor, &stop).await? {
+                    let routed = crate::telemetry::TASK.scope(
+                        metrics.clone(),
+                        learner.route(&hub, *staged, stopping, uploader, record.clone(), &mut actor, &stop),
+                    );
+                    match routed.await? {
                         LearnRoute::Background => None,
                         LearnRoute::PredecessorFailed(e) => Some(Ok(TaskEnd::Failed(e))),
                         LearnRoute::Foreground { held, trained, force_full } => {
@@ -1433,8 +1454,12 @@ mod tests {
         assert!(matches!(route, LearnRoute::Background));
         assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("B"));
         assert!(pipeline.failure().is_some());
-        // B waits for A, then goes behind C.
-        let route = pipeline.route(&f.hub, f.staged("B", 11, &next, Some(anchor.clone()), Some("C")), false, f.uploader.clone(), f.record("B"), &mut actor, &f.stop).await.unwrap();
+        // B waits for A, then goes behind C. The wait is B's own time, reported as B's `wait_predecessor`.
+        let record_b = f.record("B");
+        let route = crate::telemetry::TASK
+            .scope(record_b.metrics.clone(), pipeline.route(&f.hub, f.staged("B", 11, &next, Some(anchor.clone()), Some("C")), false, f.uploader.clone(), record_b, &mut actor, &f.stop))
+            .await
+            .unwrap();
         assert!(matches!(route, LearnRoute::Background));
         assert!(!f.dir.path().join("leases/A").exists(), "A's files go once it is delivered");
         assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("C"));
@@ -1454,6 +1479,9 @@ mod tests {
             assert_eq!(body["report"]["kind"], "learn_done");
             assert!(body["timings"]["upload"].as_f64().is_some(), "{lease} records its own upload timings");
         }
+        let waited = |lease: &str| f.server.calls(&format!("/{lease}/complete"))[0].json()["timings"]["wait_predecessor"].clone();
+        assert!(waited("A").is_null(), "A had no delivery to wait for");
+        assert!(waited("B").as_f64().is_some_and(|s| s > 0.0), "B waited for A: {}", waited("B"));
         assert!(f.server.calls("/fail").is_empty());
     }
 

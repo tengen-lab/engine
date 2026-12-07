@@ -791,6 +791,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         rounds.close()
         raise
     else:
+        returned = perf_counter()
         _stop_prefetch_worker()
     executor.sessions[run["id"]] = dict(
         rounds=rounds,
@@ -819,6 +820,9 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
 
     verify_load = executor.load_sec
     executor.load_sec += inputs.get("load_session_sec", 0.0)
+    # Before the round's ingest: session lookup or reopen, resume copy, shard links (session load and self-check are
+    # reported separately). After the round: stopping the shard pre-unpack thread and releasing cached CUDA memory.
+    setup = inputs["ingest_started_at"] - t0 - inputs.get("load_session_sec", 0.0) - (inputs.get("self_check_sec") or 0.0)
     games_added = int(_added("n_trajs"))
     training_metrics = {"games": games_added, **res["training_metrics"]}
     measure(
@@ -827,6 +831,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         avg_batch_size=cfg.node_batch_size + cfg.td_batch_size if last["samples_trained"] else None,
         verify=_verify_timings(last, verify_load),
         train=last["train_seconds"],publish=last["publish_seconds"]+perf_counter()-copying,
+        setup=max(0.0, setup), metrics=inputs["metrics_sec"], diag=inputs["diag_sec"], cleanup=copying - returned,
         steps=last["samples_trained"]//(cfg.node_batch_size+cfg.td_batch_size), lr=last["lr"],
         loss_total=last["train_loss"],loss_policy=last["train_policy_loss"],loss_value=last["train_value_loss"],
         grad_norm=last["grad_norm"],weight_norm=last["wnorm"],replay_window=last["replay_window"],buffer_rows=last["root_buf_size"],

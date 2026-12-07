@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes p2p_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes p2p_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload p2p wait_predecessor setup metrics diag cleanup total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
 /// Verification time split: CPU replay, root forward (needed for training targets), audited tree recompute, re-search.
 const VERIFY_FIELDS: [&str; 4] = ["replay", "forward", "recompute", "research"];
 const LEARNER_FIELDS: &str = "first_wins draws first_losses game_length_p10 game_length_p50 game_length_p90 fresh_loss_policy fresh_loss_value fresh_policy_top1 fresh_value_accuracy fresh_positions policy_top1";
@@ -480,6 +480,29 @@ mod tests {
             assert_eq!(reported["fresh_positions"].as_u64(), Some(512));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn learner_step_timings_reach_the_report() {
+        let data = new(None);
+        TASK.scope(data.clone(), async {
+            let before = snapshot(&data);
+            for key in ["p2p", "wait_predecessor", "setup", "metrics", "diag", "cleanup"] {
+                assert!(before.get(key).is_some_and(Value::is_null), "{key} starts unreported");
+            }
+            // The Python learner reports these through `measurements`; an unknown key would be dropped silently.
+            measurements(&json!({"setup": 0.25, "metrics": 0.5, "diag": 12.0, "cleanup": 0.75}));
+            add("wait_predecessor", 1.5);
+            drop(timer("p2p"));
+        })
+        .await;
+        let snap = snapshot(&data);
+        assert_eq!(snap["setup"], 0.25);
+        assert_eq!(snap["metrics"], 0.5);
+        assert_eq!(snap["diag"], 12.0);
+        assert_eq!(snap["cleanup"], 0.75);
+        assert_eq!(snap["wait_predecessor"], 1.5);
+        assert!(snap["p2p"].as_f64().is_some_and(|s| s >= 0.0));
     }
 
     #[tokio::test]
