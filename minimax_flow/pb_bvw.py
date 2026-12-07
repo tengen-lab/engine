@@ -1124,9 +1124,20 @@ class CompiledEvalWrapper:
         self.mode = str(mode)
         self._use_buckets = self.mode in ("reduce-overhead", "max-autotune")
         self._compiled_map: dict[int | None, object] = {}
+        self._raw_fns: list[Any] = []
         self.bucket_calls: dict[tuple[int | None, int], int] = {}
         self.eager_fallback_calls: int = 0
         self._compiled = self._get_compiled(None)
+
+    def close(self) -> None:
+        """Drop compiled callables and reset their Dynamo code entries."""
+        reset_code = getattr(getattr(torch, "_dynamo", None), "reset_code", None)
+        if callable(reset_code):
+            for fn in self._raw_fns:
+                reset_code(fn.__code__)
+        self._raw_fns.clear()
+        self._compiled_map.clear()
+        self._compiled = None
 
     def telemetry_summary(self) -> dict:
         return {
@@ -1152,6 +1163,7 @@ class CompiledEvalWrapper:
             mode=self.mode,
             dynamic=(self.mode == "default"),
         )
+        self._raw_fns.append(_eval_fwd)
         self._compiled_map[key] = compiled
         return compiled
 
