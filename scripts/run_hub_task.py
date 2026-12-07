@@ -845,6 +845,11 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         }
         if _protocol.get() is not None:
             print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
+        if device.type == "cuda" and executor.models:
+            # Release cached GPU verification wrappers (and their reduce-overhead CUDA Graph pools) before training.
+            executor.models.clear()
+            gc.collect()
+            torch.cuda.empty_cache()
         if prefetch_ready_dir is not None and prefetch_thread is None:
             prefetch_thread = threading.Thread(
                 target=_pre_unpack_worker,

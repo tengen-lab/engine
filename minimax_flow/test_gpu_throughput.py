@@ -2450,6 +2450,184 @@ class AdaptiveGPUTierAndCUDAGraphTests(unittest.TestCase):
                 self.assertAlmostEqual(l_c, l_e, delta=3e-2)
                 self.assertAlmostEqual(r_cmp.last_grad_norm, r_eag.last_grad_norm, delta=0.15)
 
+    def test_cudagraph_single_intra_bucket_headroom_guard_and_checkpoint_diag(self) -> None:
+        self.assertEqual(pb_bvw_mod._FullStepCUDAGraphRunner._select_intra_bucket(512, 0), 0)
+        for k_val in (1, 64, 384, 512):
+            self.assertEqual(pb_bvw_mod._FullStepCUDAGraphRunner._select_intra_bucket(512, k_val), 512)
+
+        # Headroom guard clears private pool & triggers fallback when capture leaves < max(2GiB, 1/8) free VRAM.
+        runner_stub = object.__new__(pb_bvw_mod._FullStepCUDAGraphRunner)
+        runner_stub.device = torch.device("cpu")
+        runner_stub.model = mock.Mock()
+        runner_stub._cap_stream = mock.Mock()
+        runner_stub._pool = "pool_initial"
+        runner_stub._pool_reserved_bytes = 0
+        runner_stub._graphs = {}
+        runner_stub._active_pairs = [("p", "g")]
+        runner_stub._grad_buffers = ["g"]
+        events: list[str] = []
+        runner_stub.ensure_grad_buffers = lambda: events.append("ensure")
+        runner_stub._run_body = lambda *args, **kwargs: events.append("capture" if "inside_graph" in events else "warmup")
+        fake_stream = mock.Mock()
+
+        @contextlib.contextmanager
+        def _fake_graph_ctx(*_args, **_kwargs):
+            events.append("inside_graph")
+            try:
+                yield
+            finally:
+                events.remove("inside_graph")
+
+        with (
+            mock.patch.object(torch.cuda, "current_stream", return_value=fake_stream),
+            mock.patch.object(torch.cuda, "stream", return_value=contextlib.nullcontext()),
+            mock.patch.object(torch.cuda, "graph_pool_handle", return_value="pool_reset"),
+            mock.patch.object(torch.cuda, "CUDAGraph", return_value="graph_obj"),
+            mock.patch.object(torch.cuda, "graph", side_effect=_fake_graph_ctx),
+            mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: events.append("empty_cache")),
+            mock.patch.object(torch.cuda, "memory_reserved", side_effect=[1 * 1024**3, 9 * 1024**3]),
+            mock.patch.object(torch.cuda, "mem_get_info", return_value=(1 * 1024**3, 22 * 1024**3)),
+        ):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                runner_stub._capture_graph(512, 0)
+        self.assertEqual(events[:6], ["ensure", "warmup", "warmup", "warmup", "empty_cache", "capture"])
+        self.assertEqual(runner_stub._graphs, {})
+        self.assertEqual(runner_stub._pool, "pool_reset")
+        self.assertEqual(runner_stub._pool_reserved_bytes, 0)
+
+        # Model forward & forward_v2_trunk must skip _compiled_train_outer when use_grad_checkpoint is True,
+        # and eval_grad_ratios must diagnose with checkpointing enabled, restore it, and handle OOM cleanly.
+        g = GAMES["othello4"]
+        cfg = _mini_cfg(n_parallel_sp=1)
+        cfg.arch = "u_dw_ray"
+        cfg.d_model = 32
+        cfg.n_heads = 2
+        cfg.depth = 2
+        cfg.intra_tree_policy = True
+        cfg.use_grad_checkpoint = False
+        torch.manual_seed(2401)
+        m_diag = _build_gumbel_model_and_eval(g, cfg, torch.device("cpu"))[0].train()
+        m_ref = deepcopy(m_diag).train()
+
+        def _forbid_compiled_outer(_x: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("_compiled_train_outer must not be invoked when use_grad_checkpoint=True")
+
+        m_diag._compiled_train_outer = _forbid_compiled_outer
+
+        rng = np.random.default_rng(2401)
+        buf = RootReplayBuffer(32, g.n_cells, g.n_actions, store_intra=True)
+        st = g.initial_state()
+        states = []
+        for _ in range(16):
+            if g.terminal_value(st) is not None:
+                st = g.initial_state()
+            states.append(st)
+            acts = g.legal_actions(st)
+            st = g.step(st, int(rng.choice(acts)))
+        bsz = len(states)
+        toks = np.stack([g.encode_tokens(s).astype(np.int64) for s in states], axis=0)
+        msks = np.stack([g.legal_mask(s) for s in states], axis=0)
+        pis = msks.astype(np.float32)
+        pis /= pis.sum(axis=-1, keepdims=True)
+        iw = np.zeros((bsz,), dtype=np.float32)
+        iw[:6] = 1.0
+        buf.add_batch(
+            tokens=toks,
+            masks=msks,
+            pis=pis,
+            vs=rng.uniform(-1.0, 1.0, size=bsz).astype(np.float32),
+            fields=rng.integers(0, 3, size=(bsz, g.n_cells), dtype=np.int64),
+            has_pi=np.ones((bsz,), dtype=bool),
+            draw_probs=np.zeros((bsz,), dtype=np.float32),
+            intra_tokens=toks.copy(),
+            intra_masks=msks.copy(),
+            intra_pis=pis.copy(),
+            intra_ws=iw,
+        )
+
+        # Direct forward() and forward_v2_trunk() check with use_grad_checkpoint=True
+        m_diag.use_grad_checkpoint = True
+        with torch.no_grad():
+            _ = m_diag.forward_v2_trunk(torch.from_numpy(toks))
+            _ = m_diag(torch.from_numpy(toks), torch.from_numpy(msks), tau=1.0)
+        m_diag.use_grad_checkpoint = False
+
+        r_diag = IntraBucketPaddingAndZeroSyncTests()._make_runner(m_diag, cfg, is_iface_mode=True, use_field=True)
+        r_ref = IntraBucketPaddingAndZeroSyncTests()._make_runner(m_ref, cfg, is_iface_mode=True, use_field=True)
+        seen_ckpt_flags: list[bool] = []
+        h_hook = m_diag.outer_blocks[0].register_forward_hook(lambda *_: seen_ckpt_flags.append(bool(m_diag.use_grad_checkpoint)))
+        try:
+            fv_d, fm_d, ir_d = r_diag.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
+        finally:
+            h_hook.remove()
+        self.assertEqual(seen_ckpt_flags, [True, True])
+        self.assertFalse(m_diag.use_grad_checkpoint)
+
+        # Also verify non-interface use_field=True (retain_graph=True) under activation checkpointing.
+        r_fld_diag = IntraBucketPaddingAndZeroSyncTests()._make_runner(m_diag, cfg, is_iface_mode=False, use_field=True)
+        r_fld_ref = IntraBucketPaddingAndZeroSyncTests()._make_runner(deepcopy(m_ref).train(), cfg, is_iface_mode=False, use_field=True)
+        fv_f, fm_f, ir_f = r_fld_diag.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
+        self.assertFalse(m_diag.use_grad_checkpoint)
+        self.assertIsNotNone(fv_f)
+        self.assertIsNotNone(fm_f)
+        fv_r, fm_r, ir_fr = r_fld_ref.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
+        assert fv_f is not None and fv_r is not None and fm_f is not None and fm_r is not None
+        self.assertAlmostEqual(fv_f, fv_r, places=5)
+        self.assertAlmostEqual(fm_f, fm_r, places=5)
+        if ir_f is not None and ir_fr is not None:
+            self.assertAlmostEqual(ir_f, ir_fr, places=5)
+
+        # Reference eager (non-checkpointed) gradient norm calculation on the same sampled batch.
+        bp_ref = buf.sample(8, np.random.default_rng(77), d4=None, surprise_frac=0.0, two_fold_disjoint=True)
+        pout_r = pb_bvw_mod._forward_model(m_ref, torch.from_numpy(bp_ref["tokens"]), torch.from_numpy(bp_ref["masks"]), tau=0.9, amp_dtype=None)
+        ploss_r, _, _, _ = compute_root_losses(pout_r, bp_ref, cfg, torch.device("cpu"))
+        gm_r = pb_bvw_mod._trunk_grad_norm_scoped(ploss_r, r_ref.trunk_params, retain_graph=False)
+        piw_r = torch.from_numpy(bp_ref["intra_w"])
+        pvalid_r = piw_r > 0.0
+        if bool(pvalid_r.any().item()):
+            pimsk_r = torch.from_numpy(bp_ref["intra_masks"])[pvalid_r]
+            pout_i = pb_bvw_mod._forward_model(m_ref, torch.from_numpy(bp_ref["intra_tokens"])[pvalid_r], pimsk_r, tau=0.9, amp_dtype=None)
+            pce_i = -(torch.from_numpy(bp_ref["intra_pi_tgt"])[pvalid_r] * pout_i["log_pi"].masked_fill(~pimsk_r, 0.0)).sum(dim=-1)
+            gi_r = pb_bvw_mod._trunk_grad_norm_scoped((piw_r[pvalid_r] * pce_i).sum() / 8.0, r_ref.trunk_params, retain_graph=False)
+            ir_ref = gi_r / max(1e-12, gm_r)
+            self.assertIsNotNone(ir_d)
+            assert ir_d is not None
+            self.assertAlmostEqual(ir_d, ir_ref, places=5)
+        self.assertIsNone(fv_d)
+        self.assertIsNone(fm_d)
+
+        # OOM during eval_grad_ratios drops _cg_runner, clears cache, retries with checkpointing, and restores flag.
+        r_diag._cg_runner = mock.Mock()
+        r_diag._cg_disabled = False
+        orig_fwd = pb_bvw_mod._forward_model
+        fwd_calls = 0
+
+        def _oom_once(*args, **kwargs):
+            nonlocal fwd_calls
+            fwd_calls += 1
+            if fwd_calls == 1:
+                raise torch.cuda.OutOfMemoryError("mocked pool exhaustion during diag")
+            return orig_fwd(*args, **kwargs)
+
+        with (
+            mock.patch.object(pb_bvw_mod, "_forward_model", side_effect=_oom_once),
+            mock.patch.object(torch.cuda, "empty_cache") as empty_cache_mock,
+        ):
+            _, _, ir_retry = r_diag.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
+        self.assertGreaterEqual(fwd_calls, 2)
+        empty_cache_mock.assert_called_once()
+        self.assertIsNone(r_diag._cg_runner)
+        self.assertTrue(r_diag._cg_disabled)
+        self.assertFalse(m_diag.use_grad_checkpoint)
+        if ir_d is not None:
+            self.assertAlmostEqual(ir_retry, ir_d, places=5)
+
+        # Second OOM when _cg_runner is already None propagates and still restores use_grad_checkpoint.
+        with mock.patch.object(pb_bvw_mod, "_forward_model", side_effect=torch.cuda.OutOfMemoryError("fatal oom")):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                r_diag.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
+        self.assertFalse(m_diag.use_grad_checkpoint)
+
 
 class ShardPrefetchAndBatchVerifyEquivalenceTests(unittest.TestCase):
     def test_encode_and_mask_batch_xiangqi_and_gomoku_exact_parity(self) -> None:

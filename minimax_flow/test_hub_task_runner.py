@@ -63,6 +63,121 @@ class HubTaskRunnerTests(unittest.TestCase):
         self.assertEqual(ready["event"], "ready")
         self.assertEqual((result["event"], result["data"]), ("result", {"outcome": "accepted"}))
 
+    def test_learn_round_clears_cached_verification_models_before_training(self) -> None:
+        from time import perf_counter
+        import torch
+        from scripts import run_hub_task as hub
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = hub.HubExecutor()
+            executor.models[("othello4", "dummy", "cuda:0")] = ("sha", object(), object())
+            executor.prefetched_shards[("keep",)] = object()
+
+            run_meta = {
+                "id": "run_ot4_cache",
+                "title": "Othello4 Cache Clear",
+                "game": "othello4",
+                "arm": "mini",
+                "seed": 17,
+                "status": "active",
+                "current_round": 0,
+                "epoch": 0,
+                "target_rounds": 0,
+                "samples_per_round": 512,
+                "reuse": 4,
+                "sample_credit": 0,
+                "milestone_interval": 1,
+                "max_model_lag_rounds": 4,
+                "total_evals": 0,
+                "total_games": 0,
+                "total_rows": 0,
+            }
+            out_actor = root / "out" / "actor_r1.pt"
+            task = {
+                "kind": "learn_round",
+                "run": run_meta,
+                "node_id": "node_learner",
+                "device": "cuda:0",
+                "from_round": 0,
+                "target_round": 1,
+                "shards": [],
+                "verify_models": [],
+                "resume_path": None,
+                "session_id": None,
+                "upload_resume": False,
+                "output_actor_model_path": str(out_actor),
+                "output_resume_path": str(root / "out" / "resume_r1.pt"),
+                "config_overrides": {"n_parallel_sp": 4, "n_evals_full": 8},
+            }
+
+            observed: dict[str, object] = {}
+
+            def _fake_train_rounds(*_args, **kwargs):
+                live_round = kwargs["live_round"]
+                spool = hub.ActorSpool(kwargs["actor_spool_dir"])
+
+                def _gen():
+                    live_round["ingest_started_at"] = perf_counter()
+                    live_round["on_train_start"](8, 512)
+                    observed["models_after_hook"] = dict(executor.models)
+                    observed["prefetched_after_hook"] = dict(executor.prefetched_shards)
+                    spool.model_path.parent.mkdir(parents=True, exist_ok=True)
+                    spool.model_path.write_bytes(b"actor-weights")
+                    live_round["metrics_sec"] = 0.0
+                    live_round["diag_sec"] = 0.0
+                    live_round["load_session_sec"] = 0.0
+                    yield {
+                        "completed_rounds": 1,
+                        "shard_verdicts": [],
+                        "training_metrics": {},
+                        "history": [
+                            {
+                                "sp_len_mean": 0.0,
+                                "verify_forward_sec": 0.0,
+                                "verify_tree_sec": 0.0,
+                                "verify_research_sec": 0.0,
+                                "verification_sec": 0.0,
+                                "samples_trained": 0,
+                                "train_seconds": 0.0,
+                                "publish_seconds": 0.0,
+                                "lr": 1e-4,
+                                "train_loss": 0.0,
+                                "train_policy_loss": 0.0,
+                                "train_value_loss": 0.0,
+                                "grad_norm": 0.0,
+                                "wnorm": 1.0,
+                                "replay_window": 0,
+                                "root_buf_size": 0,
+                                "spotcheck_moves": 0,
+                                "ingested_evals": 0,
+                                "local_sp_evals": 0,
+                                "rows_added": 0,
+                                "n_trajs": 0,
+                                "total_petaflops": 0.0,
+                                "sample_credit_after": 0,
+                            }
+                        ],
+                    }
+
+                return _gen()
+
+            tok = hub._active.set(executor)
+            try:
+                with (
+                    mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+                    mock.patch.object(torch.cuda, "empty_cache") as empty_cache_mock,
+                    mock.patch.object(hub, "train_gumbel_rounds", side_effect=_fake_train_rounds),
+                ):
+                    res = hub._handle_learn(task, torch.device("cuda", 0))
+            finally:
+                hub._active.reset(tok)
+
+            self.assertEqual(observed["models_after_hook"], {})
+            self.assertIn(("keep",), observed["prefetched_after_hook"])
+            self.assertGreaterEqual(empty_cache_mock.call_count, 1)
+            self.assertEqual(res["new_round"], 1)
+
     def test_end_to_end_learn_selfplay_eval_othello4(self) -> None:
         script = REPO / "scripts" / "run_hub_task.py"
         with tempfile.TemporaryDirectory() as td:
