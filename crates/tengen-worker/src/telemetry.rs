@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes p2p_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
+const FIELDS: &str = "actor_backend self_check_outliers inference avg_inference_batch wait_before download cache_read cache_hit_bytes p2p_hit_bytes decompress load_model compile run train self_check publish compress upload_grant upload p2p wait_predecessor setup metrics diag cleanup total evals rows games avg_game_length avg_batch_size download_bytes download_raw_bytes upload_bytes upload_raw_bytes gpu_model gpu_util_pct gpu_power_w gpu_peak_bytes rss_peak_bytes steps lr loss_total loss_policy loss_value grad_norm weight_norm replay_window buffer_rows shards_accepted shards_rejected max_deviation_ratio spotcheck_moves";
 /// Verification time split: CPU replay, root forward (needed for training targets), audited tree recompute, re-search.
 const VERIFY_FIELDS: [&str; 4] = ["replay", "forward", "recompute", "research"];
 const LEARNER_FIELDS: &str = "first_wins draws first_losses game_length_p10 game_length_p50 game_length_p90 fresh_loss_policy fresh_loss_value fresh_policy_top1 fresh_value_accuracy fresh_positions policy_top1";
@@ -18,6 +18,8 @@ pub struct Record {
     retry_stage: Option<&'static str>,
     active_timers: Vec<&'static str>,
     active_since: Option<Instant>,
+    /// Set by `delivery`: `Some(None)` for a foreground delivery, `Some(Some(t))` when handed off at `t`.
+    handed_off: Option<Option<Instant>>,
 }
 impl Record {
     fn flush_active(&mut self, now: Instant) {
@@ -54,6 +56,7 @@ pub fn new(wait: Option<f64>) -> Shared {
         retry_stage: None,
         active_timers: Vec::new(),
         active_since: None,
+        handed_off: None,
     }))
 }
 
@@ -127,6 +130,22 @@ pub fn retried(seconds: f64) {
         }
     });
 }
+/// How a learning round's delivery ran. `foreground` is the round's own time: from lease receipt until it was handed
+/// to the background delivery, or until `/complete` when it is delivered in the foreground. `background` is the
+/// background delivery's time, from the hand-off until `/complete`. Together they make up `total`.
+pub fn delivery(background: bool) {
+    let _ = TASK.try_with(|m| {
+        if let Ok(mut r) = m.lock() {
+            let now = Instant::now();
+            if background {
+                r.values["foreground"] = json!(now.saturating_duration_since(r.started).as_secs_f64());
+                r.handed_off = Some(Some(now));
+            } else {
+                r.handed_off = Some(None);
+            }
+        }
+    });
+}
 pub fn actor_backend(backend: &str) {
     let _ = TASK.try_with(|m| m.lock().unwrap().values["actor_backend"] = json!(backend));
 }
@@ -175,7 +194,14 @@ pub fn snapshot(m: &Shared) -> Value {
                         .max(peak * unit));
                 }
             }
-            r.values["total"] = json!(r.started.elapsed().as_secs_f64());
+            let now = Instant::now();
+            let total = now.saturating_duration_since(r.started).as_secs_f64();
+            r.values["total"] = json!(total);
+            match r.handed_off {
+                Some(None) => r.values["foreground"] = json!(total),
+                Some(Some(at)) => r.values["background"] = json!(now.saturating_duration_since(at).as_secs_f64()),
+                None => {}
+            }
         }
         return r.values.clone();
     }
@@ -480,6 +506,29 @@ mod tests {
             assert_eq!(reported["fresh_positions"].as_u64(), Some(512));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn learner_step_timings_reach_the_report() {
+        let data = new(None);
+        TASK.scope(data.clone(), async {
+            let before = snapshot(&data);
+            for key in ["p2p", "wait_predecessor", "setup", "metrics", "diag", "cleanup"] {
+                assert!(before.get(key).is_some_and(Value::is_null), "{key} starts unreported");
+            }
+            // The Python learner reports these through `measurements`; an unknown key would be dropped silently.
+            measurements(&json!({"setup": 0.25, "metrics": 0.5, "diag": 12.0, "cleanup": 0.75}));
+            add("wait_predecessor", 1.5);
+            drop(timer("p2p"));
+        })
+        .await;
+        let snap = snapshot(&data);
+        assert_eq!(snap["setup"], 0.25);
+        assert_eq!(snap["metrics"], 0.5);
+        assert_eq!(snap["diag"], 12.0);
+        assert_eq!(snap["cleanup"], 0.75);
+        assert_eq!(snap["wait_predecessor"], 1.5);
+        assert!(snap["p2p"].as_f64().is_some_and(|s| s >= 0.0));
     }
 
     #[tokio::test]

@@ -107,6 +107,15 @@ class HubSessions(unittest.TestCase):
                             result = hub._handle_learn(task, torch.device("cpu"))
                         finally:
                             hub._measurements.reset(measurement_token)
+                        if report:
+                            # Every learner step has its own timer, and no two of them count the same seconds.
+                            steps = ("setup", "metrics", "diag", "cleanup")
+                            for k in steps:
+                                self.assertGreaterEqual(metrics[k], 0., k)
+                            accounted = sum(metrics.get(k) or 0. for k in (*steps, "train", "publish", "self_check"))
+                            self.assertLessEqual(accounted + sum(metrics["verify"].values()), result["wall_sec"])
+                            if r > 1:
+                                self.assertGreater(metrics["metrics"], 0.)
                         if report and r == 1:
                             self.assertNotIn("first_wins", metrics)
                             self.assertNotIn("fresh_positions", metrics)

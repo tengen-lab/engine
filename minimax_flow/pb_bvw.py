@@ -7626,6 +7626,9 @@ def train_gumbel_rounds(
         pending_init_evals = 0
         use_unc = str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2")
         t_sp_loop0 = perf_counter()
+        if live_round is not None:
+            # Everything the Hub task did before this point (beyond session load and self-check) is reported as setup.
+            live_round["ingest_started_at"] = t_sp_loop0
 
         rows_before = buf.total_rows_added
         if spool_path is not None:
@@ -7745,6 +7748,9 @@ def train_gumbel_rounds(
         if live_round is None and float(cfg.target_reuse) > 0.0:
             local_sample_credit += float(rows_added) * float(cfg.target_reuse)
         training_metrics: dict[str, float | int] = {}
+        # Seconds spent on the fresh and old replay-sample metrics, which are not part of train_seconds.
+        metrics_sec = 0.0
+        diag_sec = 0.0
         metrics_rng = None
         report_metrics = live_round is not None and live_round.get("report_training_metrics", False)
         fresh_rows = min(rows_added, buf.size) if report_metrics else 0
@@ -7775,7 +7781,9 @@ def train_gumbel_rounds(
                 training_metrics.update(_measure_replay_sample(
                     model, cfg, buf, idx, device, amp_dtype, tau_m, fresh=True,
                 ))
-                train_started += perf_counter() - sampling
+                sampled = perf_counter() - sampling
+                train_started += sampled
+                metrics_sec += sampled
             with buf.frozen_sampling_window():
                 if device.type == "cuda" and eff_train_steps > 1:
                     batch_iter = _iter_prefetched_train_batches(
@@ -7832,11 +7840,13 @@ def train_gumbel_rounds(
         if metrics_rng is not None and round_steps_applied and old_rows and sample_size:
             # Keep the compiled training step unchanged. After the updates, measure policy top-1
             # on an equally sized uniform sample of replay rows that predate this round's intake.
+            sampling = perf_counter()
             old_offsets = metrics_rng.choice(old_rows, sample_size, replace=old_rows < sample_size)
             idx = (buf.cursor - buf.size + old_offsets) % buf.maxlen
             training_metrics.update(_measure_replay_sample(
                 model, cfg, buf, idx, device, amp_dtype, tau_m, fresh=False,
             ))
+            metrics_sec += perf_counter() - sampling
         if losses:
             latest_loss = float(np.mean(losses))
             latest_policy_loss = float(np.mean(policy_losses))
@@ -7980,6 +7990,8 @@ def train_gumbel_rounds(
 
         round_entry: dict | None = None
         if (r + 1) % eval_every == 0:
+            # Diagnostics: the trunk gradient-ratio probe (an extra eager forward/backward) and the weight norm.
+            diagnosing = perf_counter()
             if buf.size >= 16 and ((use_field and not is_iface_mode) or cfg.intra_tree_policy):
                 gf_v, gf_m, gi_r = runner.eval_grad_ratios(
                     buf, diag_rng, gumbel_batch_size, d4, use_two_fold, tau_m,
@@ -7994,6 +8006,7 @@ def train_gumbel_rounds(
             elapsed = wall_offset + (perf_counter() - wall_start)
             petaflops = flop_ledger.total_petaflops()
             wnorm = float(sum(float((p.detach().float() ** 2).sum().item()) for p in model.parameters()) ** 0.5)
+            diag_sec = perf_counter() - diagnosing
             intra_w_mean = (intra_w_sum / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0
             intra_valid_frac = (intra_valid_trees / max(1, intra_trees_seen)) if intra_trees_seen > 0 else 0.0
             intra_n1_frac = (intra_n1_trees / max(1, intra_valid_trees)) if intra_valid_trees > 0 else 0.0
@@ -8042,6 +8055,9 @@ def train_gumbel_rounds(
                 flush=True,
             )
 
+        if live_round is not None:
+            live_round["metrics_sec"] = metrics_sec
+            live_round["diag_sec"] = diag_sec
         publishing = perf_counter()
         if spool_path is not None:
             publish_actor_model(
