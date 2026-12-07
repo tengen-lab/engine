@@ -99,6 +99,39 @@ class BackgroundNet:
         return self.model
 
 
+def _extract_cached_wrapper(entry: Any) -> Any:
+    """Return the underlying compiled wrapper from a `HubExecutor.models` or `actors` entry."""
+    if isinstance(entry, tuple) and len(entry) >= 3:
+        return entry[2]
+    return getattr(entry, "model", entry)
+
+
+def _release_inductor_cudagraphs(wrappers: list[Any], *, full_dynamo_reset: bool) -> None:
+    """Tear down PyTorch Inductor CUDAGraphTreeManager pools held by dropped eval/actor wrappers."""
+    had_cudagraph_wrapper = False
+    for w in wrappers:
+        compiled_map = getattr(w, "_compiled_map", None)
+        if isinstance(compiled_map, dict):
+            if getattr(w, "_use_buckets", False):
+                had_cudagraph_wrapper = True
+            for fn in compiled_map.values():
+                orig = getattr(fn, "_orig_mod", fn)
+                code = getattr(orig, "__code__", None)
+                if code is not None and hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "reset_code"):
+                    torch._dynamo.reset_code(code)
+            compiled_map.clear()
+        if hasattr(w, "_compiled"):
+            w._compiled = None
+    if full_dynamo_reset and hasattr(torch, "_dynamo"):
+        torch._dynamo.reset()
+        had_cudagraph_wrapper = True
+    if had_cudagraph_wrapper:
+        with contextlib.suppress(ImportError, AttributeError):
+            from torch._inductor import cudagraph_trees
+
+            cudagraph_trees.reset_cudagraph_trees()
+
+
 class HubExecutor:
     def __init__(self):
         self.sessions = {}
@@ -176,6 +209,8 @@ class HubExecutor:
         return [s["descriptor"] for s in self.sessions.values()]
 
     def release_models(self):
+        dropped = [_extract_cached_wrapper(actor) for actor in self.actors.values()]
+        dropped.extend(_extract_cached_wrapper(entry) for entry in self.models.values())
         self.actors.clear()
         self.models.clear()
         with self.background_lock:
@@ -183,6 +218,8 @@ class HubExecutor:
         with self.prefetch_lock:
             self.prefetched_shards.clear()
             self.prefetched_bytes = 0
+        _release_inductor_cudagraphs(dropped, full_dynamo_reset=not self.sessions)
+        dropped.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -195,8 +232,12 @@ class HubExecutor:
             return compiled
         if model is None:
             # Keep at most one reconstructible model of each device type.
+            evicted = []
             for old in [k for k in self.models if k[-1] == str(device)]:
-                del self.models[old]
+                evicted.append(_extract_cached_wrapper(self.models.pop(old)))
+            if evicted:
+                _release_inductor_cudagraphs(evicted, full_dynamo_reset=False)
+                evicted.clear()
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                 model, compiled, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)
                 model.eval()
@@ -845,9 +886,14 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         }
         if _protocol.get() is not None:
             print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
-        if device.type == "cuda" and executor.models:
-            # Release cached GPU verification wrappers (and their reduce-overhead CUDA Graph pools) before training.
+        if device.type == "cuda" and (executor.models or executor.actors):
+            # Release cached GPU wrappers and tear down any Inductor CUDA Graph tree pools before training.
+            dropped = [_extract_cached_wrapper(actor) for actor in executor.actors.values()]
+            dropped.extend(_extract_cached_wrapper(entry) for entry in executor.models.values())
+            executor.actors.clear()
             executor.models.clear()
+            _release_inductor_cudagraphs(dropped, full_dynamo_reset=False)
+            dropped.clear()
             gc.collect()
             torch.cuda.empty_cache()
         if prefetch_ready_dir is not None and prefetch_thread is None:
@@ -862,9 +908,15 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
         _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
 
+    verify_setup = (
+        replace(setup, cfg=replace(setup.cfg, compile_eval_mode="default"))
+        if getattr(setup.cfg, "compile_eval_mode", "default") in ("reduce-overhead", "max-autotune")
+        else setup
+    )
+
     def verification_model(r):
         item = verification_weights[r]
-        return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
+        return executor.model(verify_setup, Path(item["path"]), device, item.get("sha256") or item["path"])
 
     def shard_cfg_resolver(lease: dict[str, Any], model_round: int | None) -> PBBVWConfig:
         sh_ov = lease.get("config_overrides") if isinstance(lease, dict) else None

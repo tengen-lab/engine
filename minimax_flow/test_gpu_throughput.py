@@ -2563,19 +2563,60 @@ class AdaptiveGPUTierAndCUDAGraphTests(unittest.TestCase):
         self.assertEqual(seen_ckpt_flags, [True, True])
         self.assertFalse(m_diag.use_grad_checkpoint)
 
-        # Also verify non-interface use_field=True (retain_graph=True) under activation checkpointing.
+        # Also verify non-interface use_field=True (retain_graph=True) against an independent un-checkpointed forward.
+        m_fld_ref = deepcopy(m_ref).train()
+        m_fld_ref.use_grad_checkpoint = False
         r_fld_diag = IntraBucketPaddingAndZeroSyncTests()._make_runner(m_diag, cfg, is_iface_mode=False, use_field=True)
-        r_fld_ref = IntraBucketPaddingAndZeroSyncTests()._make_runner(deepcopy(m_ref).train(), cfg, is_iface_mode=False, use_field=True)
+        r_fld_ref = IntraBucketPaddingAndZeroSyncTests()._make_runner(m_fld_ref, cfg, is_iface_mode=False, use_field=True)
         fv_f, fm_f, ir_f = r_fld_diag.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
         self.assertFalse(m_diag.use_grad_checkpoint)
         self.assertIsNotNone(fv_f)
         self.assertIsNotNone(fm_f)
-        fv_r, fm_r, ir_fr = r_fld_ref.eval_grad_ratios(buf, np.random.default_rng(77), 8, None, True, 0.9)
-        assert fv_f is not None and fv_r is not None and fm_f is not None and fm_r is not None
-        self.assertAlmostEqual(fv_f, fv_r, places=5)
-        self.assertAlmostEqual(fm_f, fm_r, places=5)
-        if ir_f is not None and ir_fr is not None:
-            self.assertAlmostEqual(ir_f, ir_fr, places=5)
+        bp_fld = buf.sample(8, np.random.default_rng(77), d4=None, surprise_frac=0.0, two_fold_disjoint=True)
+        pout_f = pb_bvw_mod._forward_model(
+            m_fld_ref, torch.from_numpy(bp_fld["tokens"]), torch.from_numpy(bp_fld["masks"]), tau=0.9, amp_dtype=None,
+        )
+        proot_f, pv_f, _, _ = compute_root_losses(pout_f, bp_fld, cfg, torch.device("cpu"))
+        gm_f = pb_bvw_mod._trunk_grad_norm_scoped(proot_f, r_fld_ref.trunk_params, retain_graph=True)
+        pfld_t = torch.from_numpy(bp_fld["field_tgt"])
+        pce_f = torch.nn.functional.cross_entropy(
+            pout_f["field_logits"].reshape(-1, 3), pfld_t.reshape(-1), reduction="none",
+        ).reshape(int(bp_fld["tokens"].shape[0]), -1)
+        active_fw = (
+            float(r_fld_ref.field_eff_weight or 0.0)
+            if cfg.field_balance_mode == "grad_norm"
+            else float(cfg.field_weight)
+        )
+        pf_raw = (
+            pce_f.mean()
+            if (cfg.field_balance_mode == "grad_norm" or cfg.field_reduction != "sum")
+            else pce_f.sum(dim=-1).mean()
+        )
+        gv_f = pb_bvw_mod._trunk_grad_norm_scoped(cfg.value_loss_weight * pv_f, r_fld_ref.trunk_params, retain_graph=True)
+        gf_f = pb_bvw_mod._trunk_grad_norm_scoped(active_fw * pf_raw, r_fld_ref.trunk_params, retain_graph=False)
+        fv_ref = gf_f / max(1e-12, gv_f) if gv_f > 0.0 else 0.0
+        fm_ref = gf_f / max(1e-12, gm_f) if gm_f > 0.0 else 0.0
+        assert fv_f is not None and fm_f is not None
+        self.assertGreater(fv_f, 0.0)
+        self.assertGreater(fm_f, 0.0)
+        self.assertAlmostEqual(fv_f, fv_ref, places=5)
+        self.assertAlmostEqual(fm_f, fm_ref, places=5)
+        piw_f = torch.from_numpy(bp_fld["intra_w"])
+        pvalid_f = piw_f > 0.0
+        if bool(pvalid_f.any().item()):
+            pimsk_f = torch.from_numpy(bp_fld["intra_masks"])[pvalid_f]
+            pout_fi = pb_bvw_mod._forward_model(
+                m_fld_ref, torch.from_numpy(bp_fld["intra_tokens"])[pvalid_f], pimsk_f, tau=0.9, amp_dtype=None,
+            )
+            pce_fi = -(torch.from_numpy(bp_fld["intra_pi_tgt"])[pvalid_f] * pout_fi["log_pi"].masked_fill(~pimsk_f, 0.0)).sum(dim=-1)
+            gi_f = pb_bvw_mod._trunk_grad_norm_scoped(
+                (piw_f[pvalid_f] * pce_fi).sum() / float(bp_fld["tokens"].shape[0]),
+                r_fld_ref.trunk_params,
+                retain_graph=False,
+            )
+            self.assertIsNotNone(ir_f)
+            assert ir_f is not None
+            self.assertAlmostEqual(ir_f, gi_f / max(1e-12, gm_f), places=5)
 
         # Reference eager (non-checkpointed) gradient norm calculation on the same sampled batch.
         bp_ref = buf.sample(8, np.random.default_rng(77), d4=None, surprise_frac=0.0, two_fold_disjoint=True)
