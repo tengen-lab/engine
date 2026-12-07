@@ -205,6 +205,7 @@ class TestHorizontalElasticityGate0(unittest.TestCase):
                     stack.append((ns, path + [a]))
 
         self.assertEqual(len(openings), 16)
+        progress_events: list[tuple[int, int, int]] = []
         res = run_budget_probe(
             game,
             model,
@@ -215,10 +216,16 @@ class TestHorizontalElasticityGate0(unittest.TestCase):
             min_pairs=16,
             max_batch=32,
             use_proof_bounds=True,
+            on_batch_done=lambda done, total, nn_evals: progress_events.append((done, total, nn_evals)),
         )
         self.assertEqual(res["pairs"], 16)
         self.assertFalse(res["promote"])
         self.assertLessEqual(res["paired_lcb95"], 0.50 + 1e-9)
+        self.assertGreater(res["nn_evals"], 0)
+        self.assertTrue(progress_events)
+        self.assertEqual(progress_events[-1][0], 32)
+        self.assertEqual(progress_events[-1][1], 32)
+        self.assertEqual(progress_events[-1][2], res["nn_evals"])
 
 
 if __name__ == "__main__":

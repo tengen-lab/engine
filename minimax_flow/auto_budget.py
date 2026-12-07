@@ -248,7 +248,7 @@ def run_budget_probe(
     max_batch: int = 128,
     use_proof_bounds: bool | None = None,
     select_actions_fn: Callable[[GumbelSearchAgent, list[Any], int], list[int]] | None = None,
-    on_batch_done: Callable[[int, int], None] | None = None,
+    on_batch_done: Callable[[int, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Run a same-model horizontal paired match (`to_evals` vs `from_evals`).
 
@@ -316,7 +316,7 @@ def run_budget_probe(
                     slot.result = float(term if black_to_move == slot.next_is_black else -term)
                     done += 1
         if done != prev_done and on_batch_done is not None:
-            on_batch_done(done, total_games)
+            on_batch_done(done, total_games, int(agent_next.stats_nn_rows + agent_curr.stats_nn_rows))
 
     points: list[float] = []
     lengths: list[int] = []
@@ -366,6 +366,7 @@ def run_budget_probe(
         "paired_lcb95_conservative": check.paired_lcb95_conservative,
         "wilson_lcb95": check.wilson_lcb95,
         "mean_plies": (sum(lengths) / len(lengths)) if lengths else 0.0,
+        "nn_evals": int(agent_next.stats_nn_rows + agent_curr.stats_nn_rows),
         "promote": check.promote,
         "reason": check.reason,
         "seconds": perf_counter() - started,

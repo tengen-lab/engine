@@ -1109,6 +1109,32 @@ impl RuntimeDriver for AnyDriver {
         }
     }
 
+    async fn execute_budget_probe(
+        &self,
+        work_dir: &Path,
+        client: &Client,
+        hub_url: &str,
+        api_token: &str,
+        cache_dir: &Path,
+        lease: &TaskLease,
+        progress: &watch::Sender<ProgressSample>,
+    ) -> Result<CompletionReport> {
+        match self {
+            AnyDriver::Network(d) => {
+                d.execute_budget_probe(
+                    work_dir, client, hub_url, api_token, cache_dir, lease, progress,
+                )
+                .await
+            }
+            AnyDriver::RustRollout(d) => {
+                d.execute_budget_probe(
+                    work_dir, client, hub_url, api_token, cache_dir, lease, progress,
+                )
+                .await
+            }
+        }
+    }
+
     async fn train_learn(
         &self,
         work_dir: &Path,
@@ -2978,6 +3004,71 @@ mod tests {
                 .join(&fresh_sha)
                 .exists(),
             "aborted prefetch must not populate cache after drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_driver_forwards_execute_budget_probe_to_network_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let driver = AnyDriver::Network(NetworkDriver {
+            native: None,
+            auto: false,
+            executor: Executor::default(),
+            python_bin: "python3".to_string(),
+            engines: EnginePaths::default(),
+            engine_dir: Some(dir.path().to_path_buf()),
+            device: "cpu".to_string(),
+            node_id: "node_probe_test".to_string(),
+            resume_uploader: ResumeUploader::new(),
+        });
+        let lease = TaskLease {
+            lease_id: "lease_probe_fwd".to_string(),
+            run_id: "r1".to_string(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            heartbeat_interval_sec: 30,
+            payload: TaskPayload::VerifyShards {
+                run: tengen_protocol::RunSummary {
+                    epoch: 0,
+                    id: "r1".to_string(),
+                    title: "r1".to_string(),
+                    game: "xiangqi".to_string(),
+                    arm: "b3c320".to_string(),
+                    seed: 17,
+                    status: "active".to_string(),
+                    current_round: 32,
+                    target_rounds: 0,
+                    samples_per_round: 65536,
+                    reuse: 4,
+                    sample_credit: 0,
+                    milestone_interval: 16,
+                    max_model_lag_rounds: 8,
+                    total_evals: 0,
+                    total_games: 0,
+                    total_rows: 0,
+                },
+                shards: vec![],
+                verify_models: vec![],
+                config_overrides: serde_json::json!({}),
+            },
+        };
+        let (tx, _rx) = watch::channel(ProgressSample::default());
+        let err = driver
+            .execute_budget_probe(
+                dir.path(),
+                &client,
+                "http://127.0.0.1:1",
+                "tok",
+                dir.path(),
+                &lease,
+                &tx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Expected EvalBudgetProbe payload"),
+            "AnyDriver::Network must forward execute_budget_probe instead of hitting trait default, got: {err}"
         );
     }
 }

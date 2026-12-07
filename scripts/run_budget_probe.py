@@ -12,23 +12,27 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from minimax_flow.actor_weights import load_actor_weights
 from minimax_flow.auto_budget import run_budget_probe
 from minimax_flow.games import GAMES
 from minimax_flow.go9 import Go9Game
-from minimax_flow.gomoku_recipe import SPECS as GM_SPECS, load_rule_eval_moves
+from minimax_flow.gomoku_recipe import load_rule_eval_moves
 from minimax_flow.gomoku_multirule import RULE_FREESTYLE, RULE_RENJU, RULE_STANDARD
-from minimax_flow.idea30_kit import build_idea30_model, save_json_atomic
+from minimax_flow.idea30_kit import save_json_atomic
 from minimax_flow.xiangqi import XiangqiGame
-from minimax_flow.xiangqi_recipe import XQ_SPECS, load_xq_eval_openings
+from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 from scripts.hub_eval_inference import LadderInference
+from scripts.run_hub_task import _load_eval_model, resolve_run_setup
 
 
 def _load_openings(game_name: str, pairs: int, opening_file: str | None = None):
+    if pairs < 1:
+        raise ValueError(f"pairs must be >= 1, got {pairs}")
     if game_name == "xiangqi":
         game = XiangqiGame(max_moves=0)
         fp = Path(opening_file) if opening_file else (REPO / "data" / "xiangqi_ladder_openings_124.json")
         _, texts = load_xq_eval_openings(fp)
+        if pairs > len(texts):
+            raise ValueError(f"Requested {pairs} pairs for {game_name}, only {len(texts)} available in {fp.name}")
         openings = []
         for moves in texts[:pairs]:
             st, acts = game.initial_state(), []
@@ -39,32 +43,34 @@ def _load_openings(game_name: str, pairs: int, opening_file: str | None = None):
         return game, [("standard", game.initial_state(), openings)]
     if game_name == "gomoku15_multirule":
         game = GAMES["gomoku15_multirule"]
-        per_rule = max(1, pairs // 3)
+        rules = (("freestyle", RULE_FREESTYLE), ("standard", RULE_STANDARD), ("renju", RULE_RENJU))
+        base, rem = divmod(pairs, len(rules))
         out = []
-        for rname, rid in (("freestyle", RULE_FREESTYLE), ("standard", RULE_STANDARD), ("renju", RULE_RENJU)):
-            ops = load_rule_eval_moves(REPO / "data" / f"gomoku15_eval_{rname}_50.json", rid)[:per_rule]
-            out.append((rname, game.initial_state(rid), ops))
+        for idx, (rname, rid) in enumerate(rules):
+            take = base + (1 if idx < rem else 0)
+            if take == 0:
+                continue
+            ops = load_rule_eval_moves(REPO / "data" / f"gomoku15_eval_{rname}_50.json", rid)
+            if take > len(ops):
+                raise ValueError(f"Requested {take} openings for {game_name}/{rname}, only {len(ops)} available")
+            out.append((rname, game.initial_state(rid), ops[:take]))
         return game, out
     if game_name == "go9":
         game = Go9Game(max_moves=200)
-        ops = [r["moves"] for r in json.loads((REPO / "data" / "go9_eval_50.json").read_text())["openings"]][:pairs]
-        return game, [("tromp_taylor", game.initial_state(), ops)]
+        ops = [r["moves"] for r in json.loads((REPO / "data" / "go9_eval_50.json").read_text())["openings"]]
+        if pairs > len(ops):
+            raise ValueError(f"Requested {pairs} pairs for {game_name}, only {len(ops)} available")
+        return game, [("tromp_taylor", game.initial_state(), ops[:pairs])]
     raise ValueError(f"Unsupported game: {game_name!r}")
 
 
-def _load_model(game, arm: str, ckpt_path: Path, device: torch.device) -> torch.nn.Module:
-    specs = XQ_SPECS if game.name == "xiangqi" else GM_SPECS
-    if arm not in specs:
-        raise ValueError(f"Unknown arm {arm!r} for game {game.name!r}; expected one of {sorted(specs)}")
-    model = build_idea30_model(game, specs[arm], pass_token_mode="legacy", value_bins=3).to(device).eval()
-    if ckpt_path.suffix == ".safetensors":
-        sd = load_actor_weights(ckpt_path)
-    else:
-        sd = torch.load(ckpt_path, map_location=device, weights_only=True)
-        if isinstance(sd, dict) and "model" in sd:
-            sd = sd["model"]
-    model.load_state_dict(sd, strict=True)
-    return model
+def _load_model(game_name: str, arm: str, ckpt_path: Path, device: torch.device) -> torch.nn.Module:
+    setup = resolve_run_setup(
+        {"game": game_name, "arm": arm, "seed": 17, "samples_per_round": 65536},
+        {},
+        device,
+    )
+    return _load_eval_model(setup, ckpt_path, device)
 
 
 def main() -> int:
@@ -75,6 +81,7 @@ def main() -> int:
     ap.add_argument("--from-evals", type=int, required=True)
     ap.add_argument("--to-evals", type=int, required=True)
     ap.add_argument("--pairs", type=int, default=64)
+    ap.add_argument("--min-pairs", type=int, default=16)
     ap.add_argument("--opening-file", default=None)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--device", default="cuda:0")
@@ -84,7 +91,7 @@ def main() -> int:
 
     device = torch.device(args.device)
     game, openings_by_rule = _load_openings(args.game, args.pairs, args.opening_file)
-    model = _load_model(game, args.arm, args.checkpoint, device)
+    model = _load_model(args.game, args.arm, args.checkpoint, device)
     inference = LadderInference(args.game, device, enabled=(device.type == "cuda" and not args.no_cuda_graphs))
 
     def _select(agent, states, max_batch):
@@ -97,7 +104,7 @@ def main() -> int:
         from_evals=args.from_evals,
         to_evals=args.to_evals,
         openings_by_rule=openings_by_rule,
-        min_pairs=min(16, args.pairs),
+        min_pairs=args.min_pairs,
         max_batch=args.batch_size,
         select_actions_fn=_select,
     )

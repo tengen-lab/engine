@@ -1111,6 +1111,8 @@ def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str
     from_evals = int(task["from_evals"])
     to_evals = int(task["to_evals"])
     pairs = int(task["pairs"])
+    if pairs < 1:
+        raise ValueError(f"eval_budget_probe pairs must be >= 1, got {pairs}")
     setup = resolve_run_setup(run, overrides, device)
     ckpt_path = Path(task["checkpoint_path"])
     model = _load_eval_model(setup, ckpt_path, device)
@@ -1118,13 +1120,21 @@ def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str
     game_name = setup.game.name
     if game_name == "gomoku15_multirule":
         rules = ("freestyle", "standard", "renju")
-        per_rule = max(1, pairs // len(rules))
+        base, rem = divmod(pairs, len(rules))
         openings_by_rule = []
         game = setup.game
+        total_avail = 0
         for idx, rule in enumerate(rules):
             game, initial, ops = opening_setup(game_name, rule)
-            take = (pairs - per_rule * (len(rules) - 1)) if idx == len(rules) - 1 else per_rule
+            total_avail += len(ops)
+            take = base + (1 if idx < rem else 0)
+            if take == 0:
+                continue
+            if take > len(ops):
+                raise ValueError(f"Requested {take} openings for {game_name}/{rule}, only {len(ops)} available")
             openings_by_rule.append((rule, initial, ops[:take]))
+        if pairs > total_avail:
+            raise ValueError(f"Requested {pairs} pairs for {game_name}, only {total_avail} available")
     elif game_name == "xiangqi":
         from minimax_flow.xiangqi import XiangqiGame
         from minimax_flow.xiangqi_recipe import load_xq_eval_openings
@@ -1132,6 +1142,8 @@ def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str
         game = XiangqiGame(max_moves=0)
         fp = REPO / "data" / ("xiangqi_ladder_openings_124.json" if pairs > 50 else "xiangqi_balanced_eval_50.json")
         _, texts = load_xq_eval_openings(fp)
+        if pairs > len(texts):
+            raise ValueError(f"Requested {pairs} pairs for {game_name}, only {len(texts)} available in {fp.name}")
         ops = []
         for moves in texts[:pairs]:
             st, acts = game.initial_state(), []
@@ -1142,6 +1154,8 @@ def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str
         openings_by_rule = [("standard", game.initial_state(), ops)]
     elif game_name == "go9":
         game, initial, ops = opening_setup(game_name, "tromp_taylor")
+        if pairs > len(ops):
+            raise ValueError(f"Requested {pairs} pairs for {game_name}, only {len(ops)} available")
         openings_by_rule = [("tromp_taylor", initial, ops[:pairs])]
     else:
         raise ValueError(f"Unsupported game for eval_budget_probe: {game_name!r}")
@@ -1154,10 +1168,10 @@ def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str
         from_evals=from_evals,
         to_evals=to_evals,
         openings_by_rule=openings_by_rule,
-        min_pairs=min(16, pairs),
+        min_pairs=16,
         max_batch=INTERNAL_BATCH_SIZE,
         select_actions_fn=lambda agent, states, max_batch: inference.select_actions(agent, states, max_batch=max_batch),
-        on_batch_done=lambda done, total: _print_progress(done * (from_evals + to_evals), done, perf_counter() - t0),
+        on_batch_done=lambda done, _total, nn_evals: _print_progress(nn_evals, done, perf_counter() - t0),
     )
     return {
         "games": int(res["games"]),
