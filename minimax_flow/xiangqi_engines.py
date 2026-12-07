@@ -4,9 +4,12 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
+from typing import Iterator
 
 from minimax_flow.xiangqi import XiangqiGame
 from minimax_flow.xiangqi_external import PikafishUCIPlayer
@@ -44,6 +47,24 @@ class EngineSpec:
     options: dict[str, str] = field(default_factory=dict)
     first_rank: int = 0
     cwd: str | None = None
+    device: str = "cpu"
+    max_instances: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.device not in ("cpu", "gpu"):
+            raise ValueError(f"Unsupported engine device {self.device!r}")
+        if self.max_instances is not None and self.max_instances < 1:
+            raise ValueError(f"max_instances must be >= 1 (got {self.max_instances})")
+
+    def process_key(self) -> tuple[object, ...]:
+        return (
+            tuple(self.command),
+            self.protocol,
+            tuple(sorted(self.options.items())),
+            self.first_rank,
+            self.cwd,
+            self.device,
+        )
 
 
 class EnginePlayer(PikafishUCIPlayer):
@@ -73,27 +94,213 @@ class EnginePlayer(PikafishUCIPlayer):
             self.close()
             raise
 
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
     def new_game(self) -> None:
         self._send("ucinewgame" if self.spec.protocol == "uci" else "setoption newgame")
         self._send("isready")
         self._read_until_prefix("readyok", cmd="isready")
 
-    def best_move(self, moves: list[str]) -> str | None:
+    def best_move(self, moves: list[str], *, limit: str | None = None) -> str | None:
         """Best move after `moves` from the start position, or None when the engine resigns."""
         if self.spec.protocol == "uci":
             shift = self.spec.first_rank
             history = " ".join(shift_ranks(m, shift) if shift else m for m in moves)
-            move = self._search(f"position startpos moves {history}" if moves else "position startpos")
+            move = self._search(f"position startpos moves {history}" if moves else "position startpos", limit=limit)
             return shift_ranks(move, -shift) if move and shift else move
-        move = self._search(f"position fen {START_FEN}" + (" moves " + " ".join(moves) if moves else ""))
+        move = self._search(f"position fen {START_FEN}" + (" moves " + " ".join(moves) if moves else ""), limit=limit)
         # ElephantEye stops moving when its own rules call a draw. The referee decides draws, so ask again without history.
-        return move or self._search(f"position fen {board_fen(moves)}")
+        return move or self._search(f"position fen {board_fen(moves)}", limit=limit)
 
-    def _search(self, position: str) -> str | None:
+    def _search(self, position: str, *, limit: str | None = None) -> str | None:
+        active_limit = self.spec.limit if limit is None else limit
         self._send(position)
-        self._send(f"go {self.spec.limit}")
-        words = self._read_until_prefix(("bestmove", "nobestmove"), cmd=f"go {self.spec.limit}")[-1].split()
+        self._send(f"go {active_limit}")
+        words = self._read_until_prefix(("bestmove", "nobestmove"), cmd=f"go {active_limit}")[-1].split()
         return words[1] if words[0] == "bestmove" and len(words) > 1 and _MOVE.fullmatch(words[1]) else None
+
+
+class _EngineBucket:
+    def __init__(self, key: tuple[object, ...], template: EngineSpec, max_instances: int | None) -> None:
+        self.key = key
+        self.template = template
+        self.max_instances = max_instances
+        self.cond = threading.Condition()
+        self.idle: list[EnginePlayer] = []
+        self.in_use = 0
+        self.closed = False
+
+
+class _PooledPlayer:
+    def __init__(self, bucket: _EngineBucket, player: EnginePlayer, spec: EngineSpec) -> None:
+        self._bucket = bucket
+        self._player = player
+        self.spec = spec
+        self.tainted = False
+
+    def new_game(self) -> None:
+        try:
+            self._player.new_game()
+        except BaseException:
+            self.tainted = True
+            raise
+
+    def best_move(self, moves: list[str]) -> str | None:
+        try:
+            return self._player.best_move(moves, limit=self.spec.limit)
+        except BaseException:
+            self.tainted = True
+            raise
+
+
+class EnginePool:
+    """Thread-safe, deadlock-free warm subprocess pool for UCI/UCCI external engines."""
+
+    def __init__(self, specs: dict[str, EngineSpec], *, cmd_timeout: float = 120.0) -> None:
+        self._cmd_timeout = float(cmd_timeout)
+        grouped: dict[tuple[object, ...], tuple[EngineSpec, int | None]] = {}
+        for spec in specs.values():
+            key = spec.process_key()
+            if key not in grouped:
+                grouped[key] = (spec, spec.max_instances)
+            else:
+                tmpl, prev_max = grouped[key]
+                merged_max = (
+                    min(prev_max, spec.max_instances)
+                    if prev_max is not None and spec.max_instances is not None
+                    else (prev_max if prev_max is not None else spec.max_instances)
+                )
+                grouped[key] = (tmpl, merged_max)
+
+        buckets_by_key: dict[tuple[object, ...], _EngineBucket] = {}
+        for key, (tmpl, explicit_max) in grouped.items():
+            eff_max = explicit_max if explicit_max is not None else (2 if tmpl.device == "gpu" else None)
+            buckets_by_key[key] = _EngineBucket(key, tmpl, eff_max)
+
+        self._buckets = list(buckets_by_key.values())
+        self._by_id: dict[str, tuple[_EngineBucket, EngineSpec]] = {
+            pid: (buckets_by_key[spec.process_key()], spec)
+            for pid, spec in specs.items()
+        }
+
+    def __contains__(self, player_id: object) -> bool:
+        return player_id in self._by_id
+
+    def _reserve(self, bucket: _EngineBucket, needed: int) -> list[EnginePlayer]:
+        if bucket.max_instances is not None and needed > bucket.max_instances:
+            raise ValueError(
+                f"Cannot check out {needed} concurrent instances of engine with max_instances={bucket.max_instances}"
+            )
+        stale: list[EnginePlayer] = []
+        popped: list[EnginePlayer] = []
+        with bucket.cond:
+            while not bucket.closed and bucket.max_instances is not None and bucket.in_use + needed > bucket.max_instances:
+                bucket.cond.wait(timeout=0.5)
+            if bucket.closed:
+                raise RuntimeError("EnginePool is closed")
+            bucket.in_use += needed
+            while len(popped) < needed and bucket.idle:
+                proc = bucket.idle.pop()
+                if proc.is_alive():
+                    popped.append(proc)
+                else:
+                    stale.append(proc)
+        for proc in stale:
+            proc.close()
+        return popped
+
+    def _release_slots(self, bucket: _EngineBucket, count: int) -> None:
+        if count <= 0:
+            return
+        with bucket.cond:
+            bucket.in_use = max(0, bucket.in_use - count)
+            bucket.cond.notify_all()
+
+    def _release_player(self, bucket: _EngineBucket, proc: EnginePlayer, *, tainted: bool) -> None:
+        reusable = (not tainted) and proc.is_alive()
+        discard: EnginePlayer | None = None
+        with bucket.cond:
+            bucket.in_use = max(0, bucket.in_use - 1)
+            if reusable and not bucket.closed:
+                bucket.idle.append(proc)
+            else:
+                discard = proc
+            bucket.cond.notify_all()
+        if discard is not None:
+            discard.close()
+
+    def _spawn_one(self, bucket: _EngineBucket) -> EnginePlayer:
+        return EnginePlayer(bucket.template, cmd_timeout=self._cmd_timeout)
+
+    @contextmanager
+    def player(self, player_id: str) -> Iterator[_PooledPlayer]:
+        bucket, spec = self._by_id[player_id]
+        idle = self._reserve(bucket, 1)
+        proc: EnginePlayer | None = idle.pop() if idle else None
+        if proc is None:
+            try:
+                proc = self._spawn_one(bucket)
+            except BaseException:
+                self._release_slots(bucket, 1)
+                raise
+        handle = _PooledPlayer(bucket, proc, spec)
+        try:
+            yield handle
+        except BaseException:
+            handle.tainted = True
+            raise
+        finally:
+            self._release_player(bucket, proc, tainted=handle.tainted)
+
+    @contextmanager
+    def pair(self, first: str, second: str) -> Iterator[tuple[_PooledPlayer, _PooledPlayer]]:
+        bucket_a, spec_a = self._by_id[first]
+        bucket_b, spec_b = self._by_id[second]
+        if bucket_a is bucket_b:
+            idle = self._reserve(bucket_a, 2)
+            proc_a: EnginePlayer | None = None
+            proc_b: EnginePlayer | None = None
+            reserved = 2
+            try:
+                proc_a = idle.pop() if idle else self._spawn_one(bucket_a)
+                proc_b = idle.pop() if idle else self._spawn_one(bucket_a)
+            except BaseException:
+                for leftover in idle:
+                    leftover.close()
+                if proc_a is not None:
+                    self._release_player(bucket_a, proc_a, tainted=False)
+                    reserved -= 1
+                self._release_slots(bucket_a, reserved)
+                raise
+            ha = _PooledPlayer(bucket_a, proc_a, spec_a)
+            hb = _PooledPlayer(bucket_a, proc_b, spec_b)
+            try:
+                yield ha, hb
+            except BaseException:
+                ha.tainted = True
+                hb.tainted = True
+                raise
+            finally:
+                self._release_player(bucket_a, proc_a, tainted=ha.tainted)
+                self._release_player(bucket_a, proc_b, tainted=hb.tainted)
+        elif bucket_a.key <= bucket_b.key:
+            with self.player(first) as ha, self.player(second) as hb:
+                yield ha, hb
+        else:
+            with self.player(second) as hb, self.player(first) as ha:
+                yield ha, hb
+
+    def close(self) -> None:
+        to_close: list[EnginePlayer] = []
+        for bucket in self._buckets:
+            with bucket.cond:
+                bucket.closed = True
+                to_close.extend(bucket.idle)
+                bucket.idle.clear()
+                bucket.cond.notify_all()
+        for proc in to_close:
+            proc.close()
 
 
 def play_game(game: XiangqiGame, red: EnginePlayer, black: EnginePlayer, opening: list[str]) -> dict:

@@ -42,7 +42,7 @@ if str(REPO) not in sys.path:
 
 from minimax_flow.engine_packs import default_engines_cache_dir, resolve_engine_homes
 from minimax_flow.xiangqi import XiangqiGame
-from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, play_game
+from minimax_flow.xiangqi_engines import EnginePlayer, EnginePool, EngineSpec, play_game
 from minimax_flow.xiangqi_recipe import load_xq_eval_openings
 
 GAME = "xiangqi"
@@ -198,11 +198,19 @@ def load_engines(
             for part in engine["command"]
         ]
         options = {k: v.replace("{dir}", str(home)) for k, v in engine.get("options", {}).items()}
+        device = str(engine.get("device", "cpu"))
+        max_instances = engine.get("max_instances")
         for limit in engine["limits"]:
             name = f"{engine['id']}@{limit_tag(limit)}"
             specs[name] = EngineSpec(
-                command=command, limit=limit, protocol=engine.get("protocol", "uci"), options=options,
-                first_rank=engine.get("first_rank", 0), cwd=str(home),
+                command=command,
+                limit=limit,
+                protocol=engine.get("protocol", "uci"),
+                options=options,
+                first_rank=engine.get("first_rank", 0),
+                cwd=str(home),
+                device=device,
+                max_instances=(None if max_instances is None else int(max_instances)),
             )
             players.append({
                 "id": name, "engine": engine["id"], "name": engine["name"], "version": engine["version"], "search_limit": limit,
@@ -224,6 +232,20 @@ def checkpoint_evals(player_id: str) -> int:
     return int(tag[1:])
 
 
+def _is_gpu_engine(specs: set[str] | frozenset[str] | dict[str, EngineSpec], pid: str) -> bool:
+    if not isinstance(specs, dict):
+        return False
+    spec = specs.get(pid)
+    return spec is not None and spec.device == "gpu"
+
+
+def _is_cpu_engine(specs: set[str] | frozenset[str] | dict[str, EngineSpec], pid: str) -> bool:
+    if isinstance(specs, dict):
+        spec = specs.get(pid)
+        return spec is not None and spec.device == "cpu"
+    return pid in specs
+
+
 def next_scheduled_pair(
     ids: list[str],
     played: dict[tuple[str, str], tuple[float, int]],
@@ -236,24 +258,31 @@ def next_scheduled_pair(
     active_pairs: list[tuple[str, str]],
     cpu_workers: int,
     gpu_workers: int,
+    gpu_engine_workers: int = 1,
 ) -> tuple[str, str] | None:
     """Schedule the most informative pairing that fits current GPU and CPU concurrency limits.
 
     Filters eligible pairings up front so unmet pairs still run first, while honoring `cpu_workers == 0`
     (never launching external CPU engine processes) and leaving CPU headroom when mixed GPU-vs-CPU games run.
     """
-    is_cpu_only = lambda p: p[0] in engine_ids and p[1] in engine_ids
-    is_mixed = lambda p: (p[0] in engine_ids) != (p[1] in engine_ids)
-    is_network = lambda p: p[0] not in engine_ids or p[1] not in engine_ids
-    active_gpu = sum(1 for p in active_pairs if is_network(p))
+    is_gpu_eng = lambda p: _is_gpu_engine(engine_ids, p[0]) or _is_gpu_engine(engine_ids, p[1])
+    is_cpu_only = lambda p: _is_cpu_engine(engine_ids, p[0]) and _is_cpu_engine(engine_ids, p[1])
+    is_mixed = lambda p: (not is_cpu_only(p)) and (_is_cpu_engine(engine_ids, p[0]) or _is_cpu_engine(engine_ids, p[1]))
+    is_gpu_pair = lambda p: not is_cpu_only(p)
+    active_gpu = sum(1 for p in active_pairs if is_gpu_pair(p))
+    active_gpu_eng = sum(1 for p in active_pairs if is_gpu_eng(p))
     active_mixed = sum(1 for p in active_pairs if is_mixed(p))
     active_cpu_only = sum(1 for p in active_pairs if is_cpu_only(p))
     cpu_budget = max(1, cpu_workers - active_mixed // 2) if cpu_workers > 0 else 0
+    has_gpu_engines = isinstance(engine_ids, dict) and any(s.device == "gpu" for s in engine_ids.values())
+    gpu_budget = max(gpu_workers, gpu_engine_workers if has_gpu_engines else 0)
 
     def can_schedule(pair: tuple[str, str]) -> bool:
         if is_cpu_only(pair):
             return active_cpu_only < cpu_budget
-        if active_gpu >= gpu_workers:
+        if active_gpu >= gpu_budget:
+            return False
+        if is_gpu_eng(pair) and active_gpu_eng >= gpu_engine_workers:
             return False
         if is_mixed(pair) and cpu_workers <= 0:
             return False
@@ -699,17 +728,29 @@ def sync_distributed_checkpoints(
     return newly_added
 
 
+@contextmanager
+def open_pair(open_player, pair: tuple[str, str], *, engine_pool: EnginePool | None = None):
+    if engine_pool is not None and pair[0] in engine_pool and pair[1] in engine_pool:
+        with engine_pool.pair(pair[0], pair[1]) as (a, b):
+            yield a, b
+        return
+    with open_player(pair[0]) as a, open_player(pair[1]) as b:
+        yield a, b
+
+
 def play_leased_group(
     open_player,
     pair: tuple[str, str],
     opening_id: int,
     opening: list[str],
     sides: list[tuple[str, str]],
+    *,
+    engine_pool: EnginePool | None = None,
 ) -> tuple[list[dict], Exception | None]:
     """Play 1 or 2 leased colors of `(pair, opening_id)` reusing a single opened pair of players."""
     game, out = XiangqiGame(max_moves=0), []
     try:
-        with open_player(pair[0]) as a, open_player(pair[1]) as b:
+        with open_pair(open_player, pair, engine_pool=engine_pool) as (a, b):
             by_name = {pair[0]: a, pair[1]: b}
             for red_name, black_name in sides:
                 result = play_game(game, by_name[red_name], by_name[black_name], opening)
@@ -753,11 +794,13 @@ def read_records(log: Path) -> list[dict]:
     return unique([json.loads(line) for line in lines])
 
 
-def play_pair(open_player, pair, opening_id, opening) -> tuple[list[dict], Exception | None]:
+def play_pair(
+    open_player, pair, opening_id, opening, *, engine_pool: EnginePool | None = None
+) -> tuple[list[dict], Exception | None]:
     """Play one opening with both colours. A failed engine ends the pair but keeps the game that finished."""
     game, out = XiangqiGame(max_moves=0), []
     try:
-        with open_player(pair[0]) as a, open_player(pair[1]) as b:
+        with open_pair(open_player, pair, engine_pool=engine_pool) as (a, b):
             for red, black, names in ((a, b, pair), (b, a, pair[::-1])):
                 result = play_game(game, red, black, opening)
                 out.append({"red": names[0], "black": names[1], "opening": opening_id, **result,
@@ -796,10 +839,12 @@ def run_distributed(
     evals: list[int],
     cpu_workers: int,
     gpu_workers: int,
-    max_games: int,
     open_player: Callable[[str], object],
     check_checkpoint: Callable[[dict], None],
     active_ckpts: dict[str, dict],
+    max_games: int = 10**9,
+    gpu_engine_workers: int = 1,
+    engine_pool: EnginePool | None = None,
     stop_event: threading.Event | None = None,
     idle_poll_seconds: float = IDLE_POLL_SECONDS,
     renew_seconds: float = RENEW_SECONDS,
@@ -820,7 +865,22 @@ def run_distributed(
         cache_dir / f"pending_upload_{node_slug}.jsonl",
         dead_letter_path=cache_dir / f"dead_letter_{node_slug}.jsonl",
     )
-    available_engines = sorted({p["engine"] for p in engine_players}) if cpu_workers > 0 else []
+    gpu_engine_workers = max(0, int(gpu_engine_workers))
+    is_gpu_eng = lambda pid: pid in specs and specs[pid].device == "gpu"
+    is_cpu_eng = lambda pid: pid in specs and specs[pid].device == "cpu"
+    uses_gpu_eng = lambda pair: is_gpu_eng(pair[0]) or is_gpu_eng(pair[1])
+    is_cpu_only_pair = lambda pair: is_cpu_eng(pair[0]) and is_cpu_eng(pair[1])
+
+    available_engines = sorted({
+        p["engine"]
+        for p in engine_players
+        if p["id"] in specs
+        and ((specs[p["id"]].device == "cpu" and cpu_workers > 0)
+             or (specs[p["id"]].device == "gpu" and gpu_engine_workers > 0))
+    })
+    has_cpu_engines = cpu_workers > 0 and any(s.device == "cpu" for s in specs.values())
+    has_gpu_engines = gpu_engine_workers > 0 and any(s.device == "gpu" for s in specs.values())
+
     registered_ids: set[str] = set()
     finished_games = 0
     started_games = 0
@@ -864,7 +924,12 @@ def run_distributed(
             registered_ids.add(p["id"])
 
     def ready_player_ids() -> set[str]:
-        base = set(specs.keys()) if cpu_workers > 0 else set()
+        base = {
+            pid
+            for pid, spec in specs.items()
+            if (spec.device == "cpu" and cpu_workers > 0)
+            or (spec.device == "gpu" and gpu_engine_workers > 0)
+        }
         return base | {p["id"] for p in checkpoint_players(list(active_ckpts.values()))}
 
     def try_flush() -> None:
@@ -910,19 +975,23 @@ def run_distributed(
             if side in played:
                 held_lease_ids.discard(lid)
 
-    def slot_counts() -> tuple[int, int, int]:
+    def slot_counts() -> tuple[int, int, int, int]:
         active_pairs = [meta[0] for meta in jobs.values()]
-        active_gpu = sum(1 for p in active_pairs if p[0] not in specs or p[1] not in specs)
-        active_mixed = sum(1 for p in active_pairs if (p[0] in specs) != (p[1] in specs))
-        active_cpu_only = sum(1 for p in active_pairs if p[0] in specs and p[1] in specs)
+        active_gpu_eng = sum(1 for p in active_pairs if uses_gpu_eng(p))
+        active_cpu_only = sum(1 for p in active_pairs if is_cpu_only_pair(p))
+        active_gpu = len(active_pairs) - active_cpu_only
+        active_mixed = sum(
+            1 for p in active_pairs if (not is_cpu_only_pair(p)) and (is_cpu_eng(p[0]) or is_cpu_eng(p[1]))
+        )
         cpu_budget = max(1, cpu_workers - active_mixed // 2) if cpu_workers > 0 else 0
-        return active_gpu, active_cpu_only, cpu_budget
+        return active_gpu, active_gpu_eng, active_cpu_only, cpu_budget
 
     # Flush any unconfirmed games left over from a prior crash before leasing new work.
     try_flush()
 
     queued_cpu: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
-    max_pool_workers = max(1, cpu_workers + gpu_workers)
+    queued_gpu_engine: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
+    max_pool_workers = max(1, cpu_workers + max(gpu_workers, gpu_engine_workers if has_gpu_engines else 0))
     pool = ThreadPoolExecutor(max_pool_workers)
     fast_abort = False
     try:
@@ -947,13 +1016,24 @@ def run_distributed(
                     print(f"Checkpoint poll failed: {error}", flush=True)
                 next_ckpt_poll = time.monotonic() + max(SYNC_SECONDS, 300)
 
-            # Drain any locally queued CPU-only leased games up to current cpu_budget.
+            # Drain any locally queued CPU-only and GPU-engine leased games up to current capacity.
             while queued_cpu and not stop.is_set():
-                _, active_cpu_only, cpu_budget = slot_counts()
+                _, _, active_cpu_only, cpu_budget = slot_counts()
                 if active_cpu_only >= cpu_budget:
                     break
                 q_pair, q_opening, q_sides, q_lids = queued_cpu.popleft()
-                fut = pool.submit(play_leased_group, open_player, q_pair, q_opening, openings[q_opening], q_sides)
+                fut = pool.submit(
+                    play_leased_group, open_player, q_pair, q_opening, openings[q_opening], q_sides, engine_pool=engine_pool
+                )
+                jobs[fut] = (q_pair, q_opening, q_sides, q_lids)
+            while queued_gpu_engine and not stop.is_set():
+                _, active_gpu_eng, _, _ = slot_counts()
+                if active_gpu_eng >= gpu_engine_workers:
+                    break
+                q_pair, q_opening, q_sides, q_lids = queued_gpu_engine.popleft()
+                fut = pool.submit(
+                    play_leased_group, open_player, q_pair, q_opening, openings[q_opening], q_sides, engine_pool=engine_pool
+                )
                 jobs[fut] = (q_pair, q_opening, q_sides, q_lids)
 
             if not stop.is_set() and started_games < max_games and time.monotonic() >= next_lease_after:
@@ -962,16 +1042,27 @@ def run_distributed(
                 for allow_net in (True, False):
                     if stop.is_set() or started_games >= max_games:
                         break
-                    active_gpu, active_cpu_only, cpu_budget = slot_counts()
+                    active_gpu, active_gpu_eng, active_cpu_only, cpu_budget = slot_counts()
                     remaining = max_games - started_games
                     if allow_net:
-                        if gpu_workers <= 0 or not active_ckpts or active_gpu >= gpu_workers:
+                        queued_net = sum(
+                            1 for g_pair, *_ in queued_gpu_engine if g_pair[0] not in specs or g_pair[1] not in specs
+                        )
+                        net_in_flight = active_gpu + queued_net
+                        if gpu_workers <= 0 or not active_ckpts or net_in_flight >= gpu_workers:
                             continue
-                        want_count = min(max_lease_batch, gpu_workers - active_gpu, max(1, (remaining + 1) // 2))
+                        want_count = min(max_lease_batch, gpu_workers - net_in_flight, max(1, (remaining + 1) // 2))
                     else:
-                        if cpu_budget <= active_cpu_only + len(queued_cpu) or not available_engines:
+                        cpu_room = max(0, cpu_budget - active_cpu_only - len(queued_cpu)) if has_cpu_engines else 0
+                        gpu_eng_room = (
+                            max(0, gpu_engine_workers - active_gpu_eng - len(queued_gpu_engine))
+                            if has_gpu_engines
+                            else 0
+                        )
+                        ext_room = max(cpu_room, gpu_eng_room)
+                        if ext_room <= 0 or not available_engines:
                             continue
-                        want_count = min(max_lease_batch, cpu_budget - active_cpu_only - len(queued_cpu), max(1, (remaining + 1) // 2))
+                        want_count = min(max_lease_batch, ext_room, max(1, (remaining + 1) // 2))
 
                     attempted_lease = True
                     defs = pending_player_defs()
@@ -1023,17 +1114,26 @@ def run_distributed(
                         held_lease_ids.update(lease_ids)
                         leased_any = True
                         started_games += len(sides)
-                        is_cpu_only = pair[0] in specs and pair[1] in specs
-                        _, cur_cpu, cur_budget = slot_counts()
-                        if is_cpu_only and cur_cpu >= cur_budget:
+                        _, cur_gpu_eng, cur_cpu, cur_budget = slot_counts()
+                        if uses_gpu_eng(pair) and cur_gpu_eng >= gpu_engine_workers:
+                            queued_gpu_engine.append((pair, opening_id, sides, lease_ids))
+                        elif is_cpu_only_pair(pair) and cur_cpu >= cur_budget:
                             queued_cpu.append((pair, opening_id, sides, lease_ids))
                         else:
-                            fut = pool.submit(play_leased_group, open_player, pair, opening_id, openings[opening_id], sides)
+                            fut = pool.submit(
+                                play_leased_group,
+                                open_player,
+                                pair,
+                                opening_id,
+                                openings[opening_id],
+                                sides,
+                                engine_pool=engine_pool,
+                            )
                             jobs[fut] = (pair, opening_id, sides, lease_ids)
                     if rejected_ids:
                         try_release(rejected_ids)
 
-                if not leased_any and not jobs and not queued_cpu:
+                if not leased_any and not jobs and not queued_cpu and not queued_gpu_engine:
                     if idle_poll_seconds <= 0:
                         break
                     backoff = idle_poll_seconds if attempted_lease else min(idle_poll_seconds, 15.0)
@@ -1121,6 +1221,7 @@ def main() -> None:
     parser.add_argument("--distributed", action="store_true", help="stateless Hub-leased mode (no local games.jsonl state machine)")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--gpu-workers", type=int, default=8, help="concurrent games involving checkpoints to fill GPU batches")
+    parser.add_argument("--gpu-engine-workers", type=int, default=1, help="concurrent games using GPU-backed external engines (0 disables)")
     parser.add_argument("--nn-threads", type=int, default=None, help="CUDA inference worker streams (default: 2 on SM>=7.0, 1 on Pascal)")
     parser.add_argument("--eval-cache", type=int, default=200_000, help="cached NN evaluations per checkpoint (0 disables)")
     parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto", help="checkpoint inference precision")
@@ -1148,18 +1249,26 @@ def main() -> None:
         all_ids.update(r[side] for r in records for side in ("red", "black"))
         return show(sorted(all_ids), records)
 
+    cuda_available = False
+    try:
+        import torch
+
+        cuda_available = bool(torch.cuda.is_available())
+    except Exception:
+        cuda_available = False
+
     engine_filter = (
         {s.strip() for s in args.only_engines.split(",") if s.strip()}
         if args.only_engines
         else None
     )
     if args.root is not None:
-        homes, skipped_engines = resolve_engine_homes(args.engines, root=args.root, engine_ids=engine_filter)
-        specs, engine_players = (
-            load_engines(args.engines, homes=homes, allow_system_node=False)
-            if engine_filter is not None
-            else load_engines(args.engines, args.root, allow_system_node=False)
+        homes, skipped_engines = resolve_engine_homes(
+            args.engines, root=args.root, engine_ids=engine_filter, has_cuda=cuda_available
         )
+        if skipped_engines:
+            print(f"Skipping unavailable or optional engines: {', '.join(skipped_engines)}", flush=True)
+        specs, engine_players = load_engines(args.engines, homes=homes, allow_system_node=False)
     else:
         homes, skipped_engines = resolve_engine_homes(
             args.engines,
@@ -1168,10 +1277,13 @@ def main() -> None:
             engine_ids=engine_filter,
             mirrors=args.engine_mirror or None,
             allow_download=not args.no_download_engines,
+            has_cuda=cuda_available,
         )
         if skipped_engines:
             print(f"Skipping engines unavailable on this platform: {', '.join(skipped_engines)}", flush=True)
         specs, engine_players = load_engines(args.engines, homes=homes)
+
+    engine_pool = EnginePool(specs)
 
     hub = Hub(args.worker_config) if args.worker_config else None
     _, openings = load_xq_eval_openings(LADDER_OPENINGS)
@@ -1235,7 +1347,7 @@ def main() -> None:
     networks = None
 
     def open_player(name: str):
-        return EnginePlayer(specs[name]) if name in specs else networks.player(name)
+        return engine_pool.player(name) if name in engine_pool else networks.player(name)
 
     def sync() -> None:
         # Results do not wait for a checkpoint download, and a bad checkpoint does not hold back results.
@@ -1249,19 +1361,24 @@ def main() -> None:
                 print(f"Hub sync failed, retrying in {SYNC_SECONDS}s: {error}", flush=True)
 
     gpu_workers = max(0, int(args.gpu_workers)) if (checkpoints or hub) else 0
+    gpu_engine_workers = max(0, int(args.gpu_engine_workers)) if cuda_available else 0
     if args.distributed and gpu_workers > 0:
+        if not cuda_available:
+            gpu_workers = 0
+        else:
+            import torch
+
+            conditions["gpu"] = torch.cuda.get_device_name(torch.device("cuda"))
+    elif cuda_available:
         try:
             import torch
 
-            if not torch.cuda.is_available():
-                gpu_workers = 0
-            else:
-                conditions["gpu"] = torch.cuda.get_device_name(torch.device("cuda"))
+            conditions["gpu"] = torch.cuda.get_device_name(torch.device("cuda"))
         except Exception:
-            gpu_workers = 0
+            pass
 
-    if args.workers <= 0 and gpu_workers <= 0:
-        parser.error("at least one of --workers or --gpu-workers must be positive")
+    if args.workers <= 0 and gpu_workers <= 0 and (gpu_engine_workers <= 0 or not any(s.device == "gpu" for s in specs.values())):
+        parser.error("at least one of --workers, --gpu-workers, or active GPU external engines must be positive")
     if checkpoints or (hub and gpu_workers > 0) or (hub and not args.distributed):
         from minimax_flow.ladder_network import NetworkPool
 
@@ -1294,6 +1411,8 @@ def main() -> None:
                 evals=args.evals,
                 cpu_workers=args.workers,
                 gpu_workers=gpu_workers,
+                gpu_engine_workers=gpu_engine_workers,
+                engine_pool=engine_pool,
                 max_games=args.games,
                 open_player=open_player,
                 check_checkpoint=check_checkpoint,
@@ -1305,6 +1424,7 @@ def main() -> None:
                 idle_fill=bool(args.idle_fill),
             )
         finally:
+            engine_pool.close()
             if networks is not None:
                 networks.close()
             if shared_executor is not None:
@@ -1313,7 +1433,8 @@ def main() -> None:
     pending: dict[tuple[str, str], set[int]] = {}
     failures: Counter[tuple[str, str]] = Counter()
     started, next_sync, failed_in_a_row, net_failed_in_a_row = 0, 0.0, 0, 0
-    max_pool_workers = max(1, args.workers + gpu_workers)
+    has_gpu_engines = gpu_engine_workers > 0 and any(s.device == "gpu" for s in specs.values())
+    max_pool_workers = max(1, args.workers + max(gpu_workers, gpu_engine_workers if has_gpu_engines else 0))
     try:
         with ThreadPoolExecutor(max_pool_workers) as pool, ThreadPoolExecutor(1) as background, log.open("a") as sink:
             jobs, syncing = {}, None
@@ -1336,13 +1457,23 @@ def main() -> None:
                         active_pairs=[p for p, _ in jobs.values()],
                         cpu_workers=args.workers,
                         gpu_workers=gpu_workers,
+                        gpu_engine_workers=gpu_engine_workers,
                     )
                     if pair is None:
                         break
                     opening_id = next_opening(records, pair, pending.setdefault(pair, set()), len(openings))
                     pending[pair].add(opening_id)
                     started += 2
-                    jobs[pool.submit(play_pair, open_player, pair, opening_id, openings[opening_id])] = (pair, opening_id)
+                    jobs[
+                        pool.submit(
+                            play_pair,
+                            open_player,
+                            pair,
+                            opening_id,
+                            openings[opening_id],
+                            engine_pool=engine_pool,
+                        )
+                    ] = (pair, opening_id)
                 if not jobs:
                     if hub is None or started >= args.games:
                         break
@@ -1376,6 +1507,7 @@ def main() -> None:
                     syncing.result()
                 hub.upload(out_dir, records, engine_players + checkpoint_players(checkpoints), conditions)
     finally:
+        engine_pool.close()
         if networks is not None:
             networks.close()
         if shared_executor is not None:

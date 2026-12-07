@@ -5,7 +5,7 @@ use super::infer_pool::{InferPool, NativeNetworkPlayer};
 use super::packs::{
     default_ladder_cache_dir, load_engines, load_openings_124, FileLock, LadderPlayerMeta,
 };
-use super::uci::{play_game, EnginePlayer, EngineSpec, LadderPlayer};
+use super::uci::{play_game, EngineDevice, EnginePool, LadderPlayer};
 use crate::artifacts::{unpack, MODEL_LIMIT};
 use crate::config::WorkerConfig;
 use anyhow::{anyhow, ensure, Context, Result};
@@ -34,6 +34,7 @@ pub struct NativeLadderConfig {
     pub device_index: Option<usize>,
     pub cpu_workers: usize,
     pub gpu_workers: usize,
+    pub gpu_engine_workers: usize,
     pub evals: Vec<u32>,
     pub engines_root: Option<PathBuf>,
     pub engines_cache: Option<PathBuf>,
@@ -861,15 +862,11 @@ fn group_leases(leases: Vec<LeaseItem>) -> Vec<LeasedGroup> {
 
 fn open_player(
     player_id: &str,
-    specs: &HashMap<String, EngineSpec>,
+    engine_pool: &EnginePool,
     pool: Option<&Arc<InferPool>>,
-    abort: &Arc<AtomicBool>,
 ) -> Result<Box<dyn LadderPlayer>> {
-    if let Some(spec) = specs.get(player_id) {
-        return Ok(Box::new(EnginePlayer::spawn(
-            spec.clone(),
-            Arc::clone(abort),
-        )?));
+    if engine_pool.contains(player_id) {
+        return Ok(Box::new(engine_pool.checkout(player_id)?));
     }
     let pool = pool.ok_or_else(|| anyhow!("No GPU pool available for network player {player_id}"))?;
     let ckpt = checkpoint_key(player_id).to_string();
@@ -884,14 +881,22 @@ fn open_player(
 fn play_leased_group_blocking(
     group: LeasedGroup,
     opening: Vec<String>,
-    specs: Arc<HashMap<String, EngineSpec>>,
+    engine_pool: Arc<EnginePool>,
     pool: Option<Arc<InferPool>>,
     abort: Arc<AtomicBool>,
 ) -> (LeasedGroup, Vec<GameRecord>, Option<String>) {
     let mut out = Vec::with_capacity(group.sides.len());
     let run_res: Result<()> = (|| {
-        let mut a = open_player(&group.pair.0, &specs, pool.as_ref(), &abort)?;
-        let mut b = open_player(&group.pair.1, &specs, pool.as_ref(), &abort)?;
+        let (mut a, mut b): (Box<dyn LadderPlayer>, Box<dyn LadderPlayer>) =
+            if engine_pool.contains(&group.pair.0) && engine_pool.contains(&group.pair.1) {
+                let (pa, pb) = engine_pool.checkout_pair(&group.pair.0, &group.pair.1)?;
+                (Box::new(pa), Box::new(pb))
+            } else {
+                (
+                    open_player(&group.pair.0, &engine_pool, pool.as_ref())?,
+                    open_player(&group.pair.1, &engine_pool, pool.as_ref())?,
+                )
+            };
         for (red_name, black_name) in &group.sides {
             if abort.load(Ordering::Relaxed) {
                 return Err(anyhow!("Ladder game aborted"));
@@ -957,7 +962,7 @@ pub async fn run_native_ladder(
         "lease_ttl_sec must be 60..=14400"
     );
     ensure!(
-        cfg.cpu_workers > 0 || cfg.gpu_workers > 0,
+        cfg.cpu_workers > 0 || cfg.gpu_workers > 0 || cfg.gpu_engine_workers > 0,
         "At least one CPU or GPU ladder worker must be enabled"
     );
 
@@ -967,25 +972,44 @@ pub async fn run_native_ladder(
         .build()?;
     let hub = HubLadderClient::new(http.clone(), &worker_cfg)?;
 
+    let has_cuda = cfg.device_index.is_some();
+    let effective_gpu_engine_workers = if has_cuda { cfg.gpu_engine_workers } else { 0 };
     let loaded = load_engines(
         &http,
         cfg.engines_root.as_deref(),
         cfg.engines_cache.as_deref(),
         cfg.only_engines.as_deref(),
+        has_cuda,
     )
     .await?;
     let specs = Arc::new(loaded.specs);
     let engine_players = loaded.players;
+    let engine_pool = Arc::new(EnginePool::try_new(&specs, Arc::clone(&abort))?);
 
-    let available_engines: Vec<String> = if cfg.cpu_workers > 0 {
+    let is_cpu_eng = |pid: &str| specs.get(pid).is_some_and(|s| s.device == EngineDevice::Cpu);
+    let is_gpu_eng = |pid: &str| specs.get(pid).is_some_and(|s| s.device == EngineDevice::Gpu);
+    let uses_gpu_eng = |pair: &(String, String)| is_gpu_eng(&pair.0) || is_gpu_eng(&pair.1);
+    let is_cpu_only_pair = |pair: &(String, String)| is_cpu_eng(&pair.0) && is_cpu_eng(&pair.1);
+
+    let available_engines: Vec<String> = {
         let mut s: BTreeSet<String> = BTreeSet::new();
         for p in &engine_players {
-            s.insert(p.engine.clone());
+            let Some(spec) = specs.get(&p.id) else {
+                continue;
+            };
+            let enabled = match spec.device {
+                EngineDevice::Cpu => cfg.cpu_workers > 0,
+                EngineDevice::Gpu => effective_gpu_engine_workers > 0,
+            };
+            if enabled {
+                s.insert(p.engine.clone());
+            }
         }
         s.into_iter().collect()
-    } else {
-        Vec::new()
     };
+    let has_cpu_engines = cfg.cpu_workers > 0 && specs.values().any(|s| s.device == EngineDevice::Cpu);
+    let has_gpu_engines =
+        effective_gpu_engine_workers > 0 && specs.values().any(|s| s.device == EngineDevice::Gpu);
 
     let pool = match (cfg.gpu_workers > 0, cfg.device_index) {
         (true, Some(dev_idx)) => Some(InferPool::open_cuda(dev_idx, Arc::clone(&abort))?),
@@ -1020,6 +1044,7 @@ pub async fn run_native_ladder(
         node_id = %hub.node_id,
         gpu = ?gpu_name,
         gpu_workers = effective_gpu_workers,
+        gpu_engine_workers = effective_gpu_engine_workers,
         cpu_workers = cfg.cpu_workers,
         engines = available_engines.len(),
         idle_fill = cfg.idle_fill,
@@ -1037,13 +1062,16 @@ pub async fn run_native_ladder(
     let mut job_meta: HashMap<u64, LeasedGroup> = HashMap::new();
     let mut next_job_id = 1u64;
     let mut queued_cpu: VecDeque<LeasedGroup> = VecDeque::new();
+    let mut queued_gpu_engine: VecDeque<LeasedGroup> = VecDeque::new();
 
     let max_games = cfg.max_games.unwrap_or(u64::MAX);
     let mut started_games = 0u64;
     let mut finished_games = 0u64;
     let mut failed_in_a_row = 0usize;
     let mut net_failed_in_a_row = 0usize;
-    let max_pool_workers = (cfg.cpu_workers + effective_gpu_workers).max(1);
+    let max_pool_workers = (cfg.cpu_workers
+        + effective_gpu_workers.max(if has_gpu_engines { effective_gpu_engine_workers } else { 0 }))
+    .max(1);
 
     let renew_interval = Duration::from_secs(RENEW_SECS.min((cfg.lease_ttl_sec / 3).max(30)));
     let mut next_renew = Instant::now() + renew_interval;
@@ -1058,18 +1086,20 @@ pub async fn run_native_ladder(
         out
     };
 
-    let slot_counts = |meta: &HashMap<u64, LeasedGroup>| -> (usize, usize, usize) {
+    let slot_counts = |meta: &HashMap<u64, LeasedGroup>| -> (usize, usize, usize, usize) {
         let mut active_gpu = 0usize;
+        let mut active_gpu_eng = 0usize;
         let mut active_mixed = 0usize;
         let mut active_cpu_only = 0usize;
         for g in meta.values() {
-            let a_eng = specs.contains_key(&g.pair.0);
-            let b_eng = specs.contains_key(&g.pair.1);
-            if a_eng && b_eng {
+            if uses_gpu_eng(&g.pair) {
+                active_gpu_eng += 1;
+            }
+            if is_cpu_only_pair(&g.pair) {
                 active_cpu_only += 1;
             } else {
                 active_gpu += 1;
-                if a_eng != b_eng {
+                if is_cpu_eng(&g.pair.0) || is_cpu_eng(&g.pair.1) {
                     active_mixed += 1;
                 }
             }
@@ -1079,7 +1109,7 @@ pub async fn run_native_ladder(
         } else {
             0
         };
-        (active_gpu, active_cpu_only, cpu_budget)
+        (active_gpu, active_gpu_eng, active_cpu_only, cpu_budget)
     };
 
     // Flush any pending games left from a prior crash.
@@ -1155,9 +1185,9 @@ pub async fn run_native_ladder(
             next_ckpt_poll = Instant::now() + Duration::from_secs(CKPT_POLL_SECS);
         }
 
-        // Drain locally queued CPU-only leased groups up to current cpu_budget.
+        // Drain locally queued CPU-only and GPU-engine leased groups up to current capacity.
         while !stopping {
-            let (_, active_cpu_only, cpu_budget) = slot_counts(&job_meta);
+            let (_, _, active_cpu_only, cpu_budget) = slot_counts(&job_meta);
             if active_cpu_only >= cpu_budget {
                 break;
             }
@@ -1167,12 +1197,32 @@ pub async fn run_native_ladder(
             let jid = next_job_id;
             next_job_id += 1;
             let op = openings[group.opening_id].clone();
-            let sp = Arc::clone(&specs);
+            let ep = Arc::clone(&engine_pool);
             let pl = pool.clone();
             let ab = Arc::clone(&abort);
             job_meta.insert(jid, group.clone());
             active_jobs.spawn_blocking(move || {
-                let (g, recs, err) = play_leased_group_blocking(group, op, sp, pl, ab);
+                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, ab);
+                (jid, g, recs, err)
+            });
+        }
+        while !stopping {
+            let (_, active_gpu_eng, _, _) = slot_counts(&job_meta);
+            if active_gpu_eng >= effective_gpu_engine_workers {
+                break;
+            }
+            let Some(group) = queued_gpu_engine.pop_front() else {
+                break;
+            };
+            let jid = next_job_id;
+            next_job_id += 1;
+            let op = openings[group.opening_id].clone();
+            let ep = Arc::clone(&engine_pool);
+            let pl = pool.clone();
+            let ab = Arc::clone(&abort);
+            job_meta.insert(jid, group.clone());
+            active_jobs.spawn_blocking(move || {
+                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, ab);
                 (jid, g, recs, err)
             });
         }
@@ -1185,26 +1235,42 @@ pub async fn run_native_ladder(
                 if *stop_rx.borrow() || started_games >= max_games {
                     break;
                 }
-                let (active_gpu, active_cpu_only, cpu_budget) = slot_counts(&job_meta);
+                let (active_gpu, active_gpu_eng, active_cpu_only, cpu_budget) =
+                    slot_counts(&job_meta);
                 let remaining = (max_games - started_games) as usize;
                 let want_count = if allow_net {
+                    let queued_net = queued_gpu_engine
+                        .iter()
+                        .filter(|g| !specs.contains_key(&g.pair.0) || !specs.contains_key(&g.pair.1))
+                        .count();
+                    let net_in_flight = active_gpu + queued_net;
                     if effective_gpu_workers == 0
                         || active_ckpts.is_empty()
-                        || active_gpu >= effective_gpu_workers
+                        || net_in_flight >= effective_gpu_workers
                     {
                         continue;
                     }
                     cfg.max_lease_batch
-                        .min(effective_gpu_workers - active_gpu)
+                        .min(effective_gpu_workers - net_in_flight)
                         .min(remaining.div_ceil(2).max(1))
                 } else {
-                    if cpu_budget <= active_cpu_only + queued_cpu.len()
-                        || available_engines.is_empty()
-                    {
+                    let cpu_room = if has_cpu_engines {
+                        cpu_budget.saturating_sub(active_cpu_only + queued_cpu.len())
+                    } else {
+                        0
+                    };
+                    let gpu_eng_room = if has_gpu_engines {
+                        effective_gpu_engine_workers
+                            .saturating_sub(active_gpu_eng + queued_gpu_engine.len())
+                    } else {
+                        0
+                    };
+                    let ext_room = cpu_room.max(gpu_eng_room);
+                    if ext_room == 0 || available_engines.is_empty() {
                         continue;
                     }
                     cfg.max_lease_batch
-                        .min(cpu_budget - active_cpu_only - queued_cpu.len())
+                        .min(ext_room)
                         .min(remaining.div_ceil(2).max(1))
                 };
 
@@ -1282,11 +1348,16 @@ pub async fn run_native_ladder(
                     }
                 }
 
-                let mut ready_ids: HashSet<String> = if cfg.cpu_workers > 0 {
-                    specs.keys().cloned().collect()
-                } else {
-                    HashSet::new()
-                };
+                let mut ready_ids: HashSet<String> = specs
+                    .iter()
+                    .filter_map(|(id, spec)| {
+                        let enabled = match spec.device {
+                            EngineDevice::Cpu => cfg.cpu_workers > 0,
+                            EngineDevice::Gpu => effective_gpu_engine_workers > 0,
+                        };
+                        enabled.then(|| id.clone())
+                    })
+                    .collect();
                 for c in active_ckpts.values() {
                     for p in c.players() {
                         ready_ids.insert(p.id);
@@ -1314,21 +1385,21 @@ pub async fn run_native_ladder(
                     }
                     leased_any = true;
                     started_games += g.sides.len() as u64;
-                    let is_cpu_only =
-                        specs.contains_key(&g.pair.0) && specs.contains_key(&g.pair.1);
-                    let (_, cur_cpu, cur_budget) = slot_counts(&job_meta);
-                    if is_cpu_only && cur_cpu >= cur_budget {
+                    let (_, cur_gpu_eng, cur_cpu, cur_budget) = slot_counts(&job_meta);
+                    if uses_gpu_eng(&g.pair) && cur_gpu_eng >= effective_gpu_engine_workers {
+                        queued_gpu_engine.push_back(g);
+                    } else if is_cpu_only_pair(&g.pair) && cur_cpu >= cur_budget {
                         queued_cpu.push_back(g);
                     } else {
                         let jid = next_job_id;
                         next_job_id += 1;
                         let op = openings[g.opening_id].clone();
-                        let sp = Arc::clone(&specs);
+                        let ep = Arc::clone(&engine_pool);
                         let pl = pool.clone();
                         let ab = Arc::clone(&abort);
                         job_meta.insert(jid, g.clone());
                         active_jobs.spawn_blocking(move || {
-                            let (grp, recs, err) = play_leased_group_blocking(g, op, sp, pl, ab);
+                            let (grp, recs, err) = play_leased_group_blocking(g, op, ep, pl, ab);
                             (jid, grp, recs, err)
                         });
                     }
@@ -1343,7 +1414,11 @@ pub async fn run_native_ladder(
             if loop_error.is_some() {
                 break;
             }
-            if !leased_any && job_meta.is_empty() && queued_cpu.is_empty() {
+            if !leased_any
+                && job_meta.is_empty()
+                && queued_cpu.is_empty()
+                && queued_gpu_engine.is_empty()
+            {
                 if cfg.idle_poll_seconds == 0 {
                     break;
                 }
@@ -1501,6 +1576,7 @@ pub async fn run_native_ladder(
     // so child engines and CUDA VRAM are guaranteed released before returning.
     if loop_error.is_some() || abort.load(Ordering::Relaxed) {
         abort.store(true, Ordering::Release);
+        engine_pool.shutdown();
         if let Some(p) = &pool {
             p.shutdown();
         }
@@ -1537,6 +1613,7 @@ pub async fn run_native_ladder(
         }
     }
 
+    engine_pool.shutdown();
     if let Some(p) = pool {
         p.shutdown();
     }

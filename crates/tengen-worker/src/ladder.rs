@@ -65,6 +65,7 @@ pub struct LadderOptions<'a> {
     pub device: &'a str,
     pub workers: Option<usize>,
     pub gpu_workers: usize,
+    pub gpu_engine_workers: usize,
     pub evals: &'a str,
     pub precision: &'a str,
     pub engines_root: Option<&'a Path>,
@@ -146,6 +147,8 @@ fn build_python_args(
         abs_path(cfg_path).display().to_string(),
         "--gpu-workers".to_string(),
         gpu_workers.to_string(),
+        "--gpu-engine-workers".to_string(),
+        opts.gpu_engine_workers.to_string(),
         "--precision".to_string(),
         opts.precision.to_string(),
         "--evals".to_string(),
@@ -349,6 +352,7 @@ impl IdleLadderRunner {
                 device_index,
                 cpu_workers,
                 gpu_workers: if device_index.is_some() { gpu_workers } else { 0 },
+                gpu_engine_workers: if device_index.is_some() { 1 } else { 0 },
                 evals: vec![129, 1025],
                 engines_root: None,
                 engines_cache: Some(abs_path(&opts.cache_dir.join("engines"))),
@@ -670,12 +674,14 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
     )?;
 
     if use_native {
-        let device_index =
-            if opts.gpu_workers == 0 || opts.device.trim().eq_ignore_ascii_case("cpu") {
-                None
-            } else {
-                probe_native_cuda_index(opts.device)?
-            };
+        let is_cpu = opts.device.trim().eq_ignore_ascii_case("cpu");
+        let device_index = if is_cpu || (opts.gpu_workers == 0 && opts.gpu_engine_workers == 0) {
+            None
+        } else if opts.gpu_workers > 0 {
+            probe_native_cuda_index(opts.device)?
+        } else {
+            probe_native_cuda_index(opts.device).ok().flatten()
+        };
         let cpu_workers = opts.workers.unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get().saturating_sub(2).max(1))
@@ -687,6 +693,11 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
             cpu_workers,
             gpu_workers: if device_index.is_some() {
                 opts.gpu_workers
+            } else {
+                0
+            },
+            gpu_engine_workers: if device_index.is_some() {
+                opts.gpu_engine_workers
             } else {
                 0
             },
@@ -874,6 +885,7 @@ mod tests {
             device: "cuda:2",
             workers: Some(7),
             gpu_workers: 8,
+            gpu_engine_workers: 1,
             evals: "64,800",
             precision: "auto",
             engines_root: Some(Path::new("rel/engines")),

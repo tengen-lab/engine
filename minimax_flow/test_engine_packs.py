@@ -198,7 +198,7 @@ class EnginePacksTests(unittest.TestCase):
                     "size_bytes": 100, "required_files": ["demo"], "executables": ["demo"],
                 }],
             }))
-            # Explicit --root returns local path directly even if incomplete, never touching network.
+            # Explicit --root returns local CPU path directly even if incomplete, never touching network.
             homes, skipped = resolve_engine_homes(catalog_path, root=root / "local_engines", manifest_path=manifest_path)
             self.assertEqual(skipped, [])
             self.assertEqual(homes["demo"], (root / "local_engines" / "demo").resolve())
@@ -209,6 +209,61 @@ class EnginePacksTests(unittest.TestCase):
             )
             self.assertEqual(homes2, {})
             self.assertEqual(skipped2, ["demo"])
+
+    def test_resolve_engine_homes_skips_optional_and_gpu_engines_when_unavailable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            catalog_path = root / "catalog.json"
+            catalog_path.write_text(json.dumps({
+                "game": "xiangqi",
+                "engines": [
+                    {
+                        "id": "cpu-demo", "name": "CPU", "version": "1", "author": "A",
+                        "source": "https://example.com", "license": "MIT", "dir": "cpu-demo",
+                        "command": ["{dir}/cpu"], "limits": ["nodes 10"], "method": "HCE",
+                    },
+                    {
+                        "id": "px0-295", "name": "Px0", "version": "net-295", "author": "P",
+                        "source": "https://example.com", "license": "GPL-3.0", "dir": "px0-295",
+                        "device": "gpu", "optional": True,
+                        "command": ["{dir}/lc0", "--weights={dir}/w.pb.gz"],
+                        "limits": ["nodes 1"], "method": "MCTS",
+                    },
+                ],
+            }))
+
+            local_root = root / "engines"
+            (local_root / "cpu-demo").mkdir(parents=True)
+            (local_root / "px0-295").mkdir(parents=True)
+
+            # Optional GPU engine missing binary/weights is skipped cleanly even when has_cuda=True.
+            homes_missing, skipped_missing = resolve_engine_homes(catalog_path, root=local_root, has_cuda=True)
+            self.assertEqual(sorted(homes_missing.keys()), ["cpu-demo"])
+            self.assertEqual(skipped_missing, ["px0-295"])
+
+            # Populated optional GPU engine is included when has_cuda=True and skipped when has_cuda=False.
+            exe = local_root / "px0-295" / "lc0"
+            exe.write_bytes(b"#!/bin/sh\n")
+            exe.chmod(0o755)
+            (local_root / "px0-295" / "w.pb.gz").write_bytes(b"weights")
+            homes_cuda, skipped_cuda = resolve_engine_homes(catalog_path, root=local_root, has_cuda=True)
+            self.assertEqual(sorted(homes_cuda.keys()), ["cpu-demo", "px0-295"])
+            self.assertEqual(skipped_cuda, [])
+
+            homes_no_cuda, skipped_no_cuda = resolve_engine_homes(catalog_path, root=local_root, has_cuda=False)
+            self.assertEqual(sorted(homes_no_cuda.keys()), ["cpu-demo"])
+            self.assertEqual(skipped_no_cuda, ["px0-295"])
+
+            # Cache mode without manifest entry also picks up locally installed optional GPU engine.
+            cache_dir = root / "cache"
+            (cache_dir / "px0-295").mkdir(parents=True)
+            cache_exe = cache_dir / "px0-295" / "lc0"
+            cache_exe.write_bytes(b"#!/bin/sh\n")
+            cache_exe.chmod(0o755)
+            (cache_dir / "px0-295" / "w.pb.gz").write_bytes(b"weights")
+            homes_cache, skipped_cache = resolve_engine_homes(catalog_path, cache_dir=cache_dir, has_cuda=True)
+            self.assertEqual(homes_cache, {"px0-295": (cache_dir / "px0-295").resolve()})
+            self.assertEqual(skipped_cache, ["cpu-demo"])
 
     def test_resolve_engine_homes_and_load_engines_with_node_placeholder(self):
         with tempfile.TemporaryDirectory() as td:

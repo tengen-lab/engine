@@ -34,7 +34,7 @@ from minimax_flow.model import BoardTransformer
 from minimax_flow.pb_bvw import GumbelSearchAgent
 from minimax_flow.symmetry import maybe_game_symmetry
 from minimax_flow.xiangqi import XiangqiGame
-from minimax_flow.xiangqi_engines import EnginePlayer, EngineSpec, board_fen, play_game, shift_ranks
+from minimax_flow.xiangqi_engines import EnginePlayer, EnginePool, EngineSpec, board_fen, play_game, shift_ranks
 from scripts.public_ladder import (
     ELO,
     Hub,
@@ -1246,6 +1246,177 @@ class PublicLadderTests(unittest.TestCase):
             assert sync_offers_checked_while_active is True
             # Failed replacement offer must not evict run_a:r64 while its job is in `jobs`.
             assert "run_a:r64" in active_ckpts
+
+    def test_engine_pool_reuses_warm_process_evicts_crashed_and_avoids_deadlock(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_path = root / "pids_and_limits.log"
+            fake_engine = (
+                "import os, sys\n"
+                "log_path = sys.argv[1]\n"
+                "pid = os.getpid()\n"
+                "with open(log_path, 'a') as f: f.write(f'INIT:{pid}\\n')\n"
+                "crash_next = False\n"
+                "for line in sys.stdin:\n"
+                "    words = line.split()\n"
+                "    if words == ['uci']: print('uciok', flush=True)\n"
+                "    elif words == ['isready']: print('readyok', flush=True)\n"
+                "    elif words[:1] == ['go']:\n"
+                "        with open(log_path, 'a') as f: f.write(f'GO:{pid}:{line.strip()}\\n')\n"
+                "        if crash_next: sys.exit(1)\n"
+                "        if 'nodes 2' in line: crash_next = True\n"
+                "        print('bestmove h2e2', flush=True)\n"
+                "    elif words == ['quit']: break\n"
+            )
+            make_spec = lambda lim: EngineSpec(
+                command=[sys.executable, "-u", "-c", fake_engine, str(log_path)],
+                limit=lim,
+                device="gpu",
+                max_instances=2,
+            )
+            specs = {
+                "eng@n1": make_spec("nodes 1"),
+                "eng@n32": make_spec("nodes 32"),
+                "eng@n2": make_spec("nodes 2"),
+            }
+            pool = EnginePool(specs)
+            try:
+                with pool.player("eng@n1") as p1:
+                    p1.new_game()
+                    assert p1.best_move([]) == "h2e2"
+                with pool.player("eng@n32") as p32:
+                    p32.new_game()
+                    assert p32.best_move([]) == "h2e2"
+                lines = log_path.read_text().splitlines()
+                assert len([l for l in lines if l.startswith("INIT:")]) == 1
+                assert any("go nodes 1" in l for l in lines)
+                assert any("go nodes 32" in l for l in lines)
+
+                def run_pair(_):
+                    for _ in range(5):
+                        with pool.pair("eng@n1", "eng@n32") as (a, b):
+                            a.new_game()
+                            b.new_game()
+                            assert a.best_move([]) == "h2e2"
+                            assert b.best_move([]) == "h2e2"
+
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    for fut in [ex.submit(run_pair, i) for i in range(4)]:
+                        fut.result()
+                init_after = [l for l in log_path.read_text().splitlines() if l.startswith("INIT:")]
+                assert len(init_after) <= 2
+
+                with pool.player("eng@n2") as crash_p:
+                    crash_p.new_game()
+                    assert crash_p.best_move([]) == "h2e2"
+                    with self.assertRaises(RuntimeError):
+                        crash_p.best_move([])
+                with pool.player("eng@n1") as ok_p:
+                    ok_p.new_game()
+                    assert ok_p.best_move([]) == "h2e2"
+            finally:
+                pool.close()
+
+    def test_distributed_caps_concurrent_gpu_external_engine_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "node-gpu-eng"}))
+            hub = Hub(cfg)
+
+            def gpu_spec(replies):
+                return EngineSpec(
+                    [sys.executable, "-u", "-c", FAKE, "uci", "0", ",".join(replies)],
+                    "nodes 1",
+                    "uci",
+                    device="gpu",
+                    max_instances=2,
+                )
+
+            specs = {
+                "px0@n1": gpu_spec(["h2e2"]),
+                "px0@n32": gpu_spec([]),
+                "cpu@n1": spec(["h2e2"]),
+            }
+            engine_players = [
+                {"id": "px0@n1", "engine": "px0", "name": "Px0", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+                {"id": "px0@n32", "engine": "px0", "name": "Px0", "version": "1", "search_limit": "nodes 32", "run_id": None, "milestone": None, "details": {}},
+                {"id": "cpu@n1", "engine": "cpu", "name": "CPU", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+            ]
+            leased_once = False
+            uploaded: list[dict] = []
+
+            def fake_call(path, body=None):
+                nonlocal leased_once
+                if path == "lease":
+                    if leased_once:
+                        return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
+                    leased_once = True
+                    assert set(body["available_engines"]) == {"cpu", "px0"}
+                    return {
+                        "game": "xiangqi",
+                        "leases": [
+                            {"lease_id": "ll_1", "first": "px0@n1", "second": "px0@n32", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                            {"lease_id": "ll_2", "first": "px0@n1", "second": "cpu@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                        ],
+                        "checkpoints": [],
+                        "archived": [],
+                    }
+                if path == "results":
+                    uploaded.extend(body["games"])
+                    return {"ok": True, "added": len(body["games"])}
+                raise AssertionError(f"unexpected path {path}")
+
+            pool = EnginePool(specs)
+            active_gpu_games = 0
+            max_concurrent_gpu_games = 0
+            conc_lock = threading.Lock()
+
+            try:
+                from scripts import public_ladder
+
+                def wrapped_play(open_player, pair, opening_id, opening, sides, *, engine_pool=None):
+                    nonlocal active_gpu_games, max_concurrent_gpu_games
+                    is_gpu = any(specs[p].device == "gpu" for p in pair)
+                    if is_gpu:
+                        with conc_lock:
+                            active_gpu_games += 1
+                            max_concurrent_gpu_games = max(max_concurrent_gpu_games, active_gpu_games)
+                    try:
+                        return play_leased_group(open_player, pair, opening_id, opening, sides, engine_pool=engine_pool)
+                    finally:
+                        if is_gpu:
+                            with conc_lock:
+                                active_gpu_games -= 1
+
+                with (
+                    mock.patch.object(hub, "call", fake_call),
+                    mock.patch.object(public_ladder, "play_leased_group", wrapped_play),
+                ):
+                    finished = run_distributed(
+                        hub,
+                        root / "cache",
+                        specs=specs,
+                        engine_players=engine_players,
+                        openings=[[]],
+                        conditions={"cpu": "test", "gpu": "GPU", "threads": 1, "hash_mb": 64, "openings": 1},
+                        evals=[129],
+                        cpu_workers=1,
+                        gpu_workers=0,
+                        gpu_engine_workers=1,
+                        engine_pool=pool,
+                        max_games=2,
+                        open_player=lambda name: pool.player(name),
+                        check_checkpoint=lambda _: None,
+                        active_ckpts={},
+                        idle_poll_seconds=0,
+                        exit_on_watchdog=False,
+                    )
+                assert finished == 2
+                assert len(uploaded) == 2
+                assert max_concurrent_gpu_games == 1
+            finally:
+                pool.close()
 
 
 class LadderOpeningsTests(unittest.TestCase):

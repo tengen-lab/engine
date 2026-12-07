@@ -120,6 +120,9 @@ enum Commands {
         /// Concurrent checkpoint games to fill GPU batches (0 disables neural networks)
         #[arg(long, default_value_t = 8)]
         gpu_workers: usize,
+        /// Concurrent games using GPU-backed external engines (e.g. px0; 0 disables GPU external engines)
+        #[arg(long, default_value_t = 1)]
+        gpu_engine_workers: usize,
         /// Comma-separated search evaluation budgets for Tengen checkpoints (e.g. 64,800)
         #[arg(long, default_value = "64,800")]
         evals: String,
@@ -346,6 +349,7 @@ async fn main() -> Result<()> {
             device,
             workers,
             gpu_workers,
+            gpu_engine_workers,
             evals,
             precision,
             engines_root,
@@ -395,6 +399,7 @@ async fn main() -> Result<()> {
                 device: &device,
                 workers,
                 gpu_workers,
+                gpu_engine_workers,
                 evals: &evals,
                 precision: &precision,
                 engines_root: engines_root.as_deref(),

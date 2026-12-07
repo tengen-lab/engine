@@ -2,7 +2,7 @@
 //! Shares the exact `~/.cache/tengen/engines/<engine_id>-<platform>-<sha12>` + `.verified` layout
 //! with `minimax_flow/engine_packs.py`.
 
-use super::uci::EngineSpec;
+use super::uci::{EngineDevice, EngineSpec};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,12 @@ struct EngineEntry {
     #[serde(default)]
     first_rank: i32,
     #[serde(default)]
+    optional: bool,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    max_instances: Option<usize>,
+    #[serde(default)]
     options: BTreeMap<String, String>,
     limits: Vec<String>,
     method: String,
@@ -69,6 +75,8 @@ struct PackEntry {
     executables: Vec<String>,
     #[serde(default)]
     requires_system_node: bool,
+    #[serde(default)]
+    requires_cuda: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,11 +241,12 @@ fn candidate_artifacts<'a>(
     engine_id: &str,
     plat: &str,
     has_system_node: bool,
+    has_cuda: bool,
 ) -> Vec<&'a PackEntry> {
     let matches: Vec<&PackEntry> = manifest
         .packs
         .iter()
-        .filter(|p| p.engine_id == engine_id)
+        .filter(|p| p.engine_id == engine_id && (!p.requires_cuda || has_cuda))
         .collect();
     let exact = matches.iter().copied().find(|p| p.platform == plat);
     let generic = matches.iter().copied().find(|p| p.platform == "any");
@@ -528,12 +537,45 @@ pub struct LoadedEngines {
     pub players: Vec<LadderPlayerMeta>,
 }
 
+fn dir_referenced_path(raw: &str, home_str: &str) -> Option<PathBuf> {
+    let idx = raw.find("{dir}")?;
+    Some(PathBuf::from(raw[idx..].replace("{dir}", home_str)))
+}
+
+fn local_engine_ready(home: &Path, entry: &EngineEntry) -> bool {
+    if !home.is_dir() {
+        return false;
+    }
+    let home_str = home.display().to_string();
+    for (idx, part) in entry.command.iter().enumerate() {
+        let Some(p) = dir_referenced_path(part, &home_str) else {
+            continue;
+        };
+        if idx == 0 && part.starts_with("{dir}") {
+            if !is_executable_file(&p) {
+                return false;
+            }
+        } else if !p.is_file() {
+            return false;
+        }
+    }
+    for val in entry.options.values() {
+        if let Some(p) = dir_referenced_path(val, &home_str) {
+            if !p.is_file() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Resolve and (if needed) download third-party Xiangqi engine packs and build `EngineSpec`s.
 pub async fn load_engines(
     client: &reqwest::Client,
     engines_root: Option<&Path>,
     engines_cache: Option<&Path>,
     only_engines: Option<&str>,
+    has_cuda: bool,
 ) -> Result<LoadedEngines> {
     let catalog: EnginesFile =
         serde_json::from_str(BUNDLED_ENGINES_JSON).context("parse bundled public_ladder_xiangqi.json")?;
@@ -564,6 +606,18 @@ pub async fn load_engines(
                 continue;
             }
         }
+        let device = EngineDevice::parse(entry.device.as_deref())?;
+        if let Some(max_inst) = entry.max_instances {
+            ensure!(
+                max_inst >= 1,
+                "Engine {} max_instances must be >= 1 (got {max_inst})",
+                entry.id
+            );
+        }
+        if device == EngineDevice::Gpu && !has_cuda {
+            tracing::info!(engine = %entry.id, "Skipping GPU ladder engine (CUDA unavailable)");
+            continue;
+        }
         let needs_python = entry.command.iter().any(|c| c.contains("{python}"));
         if needs_python && system_python.is_none() {
             tracing::info!(engine = %entry.id, "Skipping Python-scripted ladder engine (no python3 in PATH)");
@@ -573,32 +627,53 @@ pub async fn load_engines(
         let home = if let Some(root) = engines_root {
             let p = root.join(&entry.dir);
             if !p.is_dir() {
-                tracing::warn!(engine = %entry.id, path = %p.display(), "Skipping missing engine dir");
+                if entry.optional {
+                    tracing::info!(engine = %entry.id, path = %p.display(), "Skipping optional missing engine dir");
+                } else {
+                    tracing::warn!(engine = %entry.id, path = %p.display(), "Skipping missing engine dir");
+                }
                 continue;
             }
-            fs::canonicalize(p)?
+            let canonical = fs::canonicalize(p)?;
+            if entry.optional && !local_engine_ready(&canonical, &entry) {
+                tracing::info!(engine = %entry.id, path = %canonical.display(), "Skipping optional engine missing local files");
+                continue;
+            }
+            canonical
         } else {
-            let cands = candidate_artifacts(&manifest, &entry.id, &plat, system_node.is_some());
+            let cands =
+                candidate_artifacts(&manifest, &entry.id, &plat, system_node.is_some(), has_cuda);
             if cands.is_empty() {
-                tracing::info!(engine = %entry.id, platform = %plat, "No engine pack for host platform");
-                continue;
-            }
-            let mut resolved = None;
-            for cand in cands {
-                match ensure_engine_pack(client, cand, &mirrors, &cache_dir).await {
-                    Ok(dir) => {
-                        resolved = Some(dir);
-                        break;
+                if entry.optional {
+                    let local_dir = cache_dir.join(&entry.dir);
+                    if local_engine_ready(&local_dir, &entry) {
+                        fs::canonicalize(local_dir)?
+                    } else {
+                        tracing::info!(engine = %entry.id, path = %local_dir.display(), "Skipping optional engine (not installed locally)");
+                        continue;
                     }
-                    Err(err) => {
-                        tracing::warn!(engine = %entry.id, error = %err, "Failed to install engine pack candidate");
+                } else {
+                    tracing::info!(engine = %entry.id, platform = %plat, "No engine pack for host platform");
+                    continue;
+                }
+            } else {
+                let mut resolved = None;
+                for cand in cands {
+                    match ensure_engine_pack(client, cand, &mirrors, &cache_dir).await {
+                        Ok(dir) => {
+                            resolved = Some(dir);
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(engine = %entry.id, error = %err, "Failed to install engine pack candidate");
+                        }
                     }
                 }
+                let Some(dir) = resolved else {
+                    continue;
+                };
+                dir
             }
-            let Some(dir) = resolved else {
-                continue;
-            };
-            dir
         };
 
         let local_node = home.join("node");
@@ -648,6 +723,8 @@ pub async fn load_engines(
                     options: options.clone(),
                     first_rank: entry.first_rank,
                     cwd: Some(home.clone()),
+                    device,
+                    max_instances: entry.max_instances,
                 },
             );
             players.push(LadderPlayerMeta {
@@ -680,10 +757,71 @@ mod tests {
         let openings = load_openings_124();
         assert_eq!(openings.len(), 124);
         let catalog: EnginesFile = serde_json::from_str(BUNDLED_ENGINES_JSON).unwrap();
-        assert_eq!(catalog.engines.len(), 6);
+        assert_eq!(catalog.engines.len(), 7);
         let manifest: PackManifest = serde_json::from_str(BUNDLED_PACKS_JSON).unwrap();
         assert_eq!(manifest.packs.len(), 7);
         assert_eq!(limit_tag("nodes 1000").unwrap(), "n1000");
         assert_eq!(limit_tag("depth 6").unwrap(), "d6");
+    }
+
+    #[test]
+    fn test_local_engine_ready_and_cuda_pack_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("px0-295");
+        fs::create_dir_all(&home).unwrap();
+        let entry = EngineEntry {
+            id: "px0-295".into(),
+            name: "Px0".into(),
+            version: "net-295".into(),
+            author: "A".into(),
+            source: "https://example.com".into(),
+            license: "GPL-3.0".into(),
+            dir: "px0-295".into(),
+            command: vec![
+                "{dir}/lc0".into(),
+                "--weights={dir}/weights.pb.gz".into(),
+            ],
+            protocol: None,
+            first_rank: 0,
+            optional: true,
+            device: Some("gpu".into()),
+            max_instances: Some(2),
+            options: BTreeMap::new(),
+            limits: vec!["nodes 1".into()],
+            method: "MCTS".into(),
+        };
+        assert!(!local_engine_ready(&home, &entry));
+
+        let exe = home.join("lc0");
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!local_engine_ready(&home, &entry));
+
+        fs::write(home.join("weights.pb.gz"), b"weights").unwrap();
+        assert!(local_engine_ready(&home, &entry));
+
+        let manifest = PackManifest {
+            mirrors: vec![],
+            packs: vec![PackEntry {
+                engine_id: "px0-295".into(),
+                platform: "linux-x86_64".into(),
+                filename: "px0-linux-x86_64-000000000000.tar.gz".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 123,
+                required_files: vec!["lc0".into()],
+                executables: vec!["lc0".into()],
+                requires_system_node: false,
+                requires_cuda: true,
+            }],
+        };
+        assert!(candidate_artifacts(&manifest, "px0-295", "linux-x86_64", false, false).is_empty());
+        assert_eq!(
+            candidate_artifacts(&manifest, "px0-295", "linux-x86_64", false, true).len(),
+            1
+        );
     }
 }
