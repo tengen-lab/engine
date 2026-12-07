@@ -185,6 +185,13 @@ enum OriginRegistrationStep {
     Owner(crate::p2p::OriginFetchGuard),
 }
 
+/// Time a fetch from LAN peers or the blob mirror, or a wait for one, as `p2p`. Only the remote part is timed:
+/// committing or hashing the local copy afterwards is `cache_read` or untimed, and the origin download is `download`.
+async fn lan<T>(fetch: impl std::future::Future<Output = T>) -> T {
+    let _clock = crate::telemetry::timer("p2p");
+    fetch.await
+}
+
 async fn acquire_or_join_origin(
     peer_node: &crate::p2p::P2pNode,
     blob: &Path,
@@ -209,7 +216,7 @@ async fn acquire_or_join_origin(
                 return Ok(OriginRegistrationStep::Owner(guard));
             }
             crate::p2p::OriginFetchRegistration::Joined(rx) => {
-                let _ = crate::p2p::wait_for_origin_fetch(rx, wait_budget).await;
+                let _ = lan(crate::p2p::wait_for_origin_fetch(rx, wait_budget)).await;
                 if let Some(hit) = try_serve_from_cache(blob, digest, size_limit, dest_path)
                     .await
                     .map_err(stop)?
@@ -364,14 +371,11 @@ async fn ensure_downloaded_inner(
 
         let mut origin_guard = None;
         if !private {
-            // LAN peers, the blob mirror and joining a peer's origin fetch; the origin download below is `download`.
-            let _lan_clock = crate::telemetry::timer("p2p");
             let configured_mirror = crate::p2p::blob_mirror();
             // 1) Fast LAN P2P cached hit (skip UDP broadcast wait when a dedicated mirror is set).
             if let Some(peer_node) = p2p {
-                if let Some((got_sha, size)) = peer_node
-                    .try_fetch_blob(digest, size_limit, &tmp_path, configured_mirror.is_none())
-                    .await
+                if let Some((got_sha, size)) =
+                    lan(peer_node.try_fetch_blob(digest, size_limit, &tmp_path, configured_mirror.is_none())).await
                 {
                     commit_verified_tmp(&tmp_path, &blob, dest_path, false, size)
                         .await
@@ -381,14 +385,8 @@ async fn ensure_downloaded_inner(
             }
             // 2) Explicit LAN pull-through mirror (--blob-mirror / TENGEN_BLOB_MIRROR).
             if let Some(mirror) = configured_mirror {
-                if let Some((got_sha, size)) = crate::p2p::fetch_from_blob_mirror(
-                    &mirror,
-                    &url,
-                    digest,
-                    size_limit,
-                    &tmp_path,
-                )
-                .await
+                if let Some((got_sha, size)) =
+                    lan(crate::p2p::fetch_from_blob_mirror(&mirror, &url, digest, size_limit, &tmp_path)).await
                 {
                     commit_verified_tmp(&tmp_path, &blob, dest_path, false, size)
                         .await
@@ -399,9 +397,8 @@ async fn ensure_downloaded_inner(
             // 3) P2P adaptive consensus leader-fetch (re-runs on every retry so failed origin routes
             //    immediately re-elect a healthy LAN peer).
             if let Some(peer_node) = p2p {
-                if let Some((got_sha, size)) = peer_node
-                    .try_leader_fetch_blob(&url, digest, size_limit, &tmp_path)
-                    .await
+                if let Some((got_sha, size)) =
+                    lan(peer_node.try_leader_fetch_blob(&url, digest, size_limit, &tmp_path)).await
                 {
                     commit_verified_tmp(&tmp_path, &blob, dest_path, false, size)
                         .await
