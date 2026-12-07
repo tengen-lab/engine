@@ -73,6 +73,9 @@ def _load_model(game_name: str, arm: str, ckpt_path: Path, device: torch.device)
     return _load_eval_model(setup, ckpt_path, device)
 
 
+_DEFAULT_PAIRS = {"go9": 50, "gomoku15_multirule": 60, "xiangqi": 64}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run same-model horizontal budget elasticity probe (idea-0044)")
     ap.add_argument("--game", choices=["xiangqi", "gomoku15_multirule", "go9"], required=True)
@@ -80,7 +83,7 @@ def main() -> int:
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--from-evals", type=int, required=True)
     ap.add_argument("--to-evals", type=int, required=True)
-    ap.add_argument("--pairs", type=int, default=64)
+    ap.add_argument("--pairs", type=int, default=None, help="Opening pairs (defaults: go9=50, gomoku15_multirule=60, xiangqi=64)")
     ap.add_argument("--min-pairs", type=int, default=16)
     ap.add_argument("--opening-file", default=None)
     ap.add_argument("--batch-size", type=int, default=128)
@@ -88,9 +91,10 @@ def main() -> int:
     ap.add_argument("--no-cuda-graphs", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
+    pairs = _DEFAULT_PAIRS[args.game] if args.pairs is None else int(args.pairs)
 
     device = torch.device(args.device)
-    game, openings_by_rule = _load_openings(args.game, args.pairs, args.opening_file)
+    game, openings_by_rule = _load_openings(args.game, pairs, args.opening_file)
     model = _load_model(args.game, args.arm, args.checkpoint, device)
     inference = LadderInference(args.game, device, enabled=(device.type == "cuda" and not args.no_cuda_graphs))
 
