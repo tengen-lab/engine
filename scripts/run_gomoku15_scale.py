@@ -188,7 +188,7 @@ def build_gm15_cfg(
         field_grad_target=0.035,
         field_balance_ema=0.90,
         field_weight=0.0,
-        value_loss_weight=0.35,
+        value_loss_weight=1.0,
         ownership_mode="stones",
         node_batch_size=256,
         td_batch_size=256,

@@ -221,6 +221,7 @@ class PBBVWConfig:
     replay_window_beta: float = 0.72
     replay_window_min: int = 8192
     max_replay_per_round: float = 0.0
+    target_reuse: float = 0.0
     balanced_opening_prob: float = 0.0
     balanced_opening_candidates: int = 8
     balanced_opening_draw_penalty: float = 0.30
@@ -6793,6 +6794,10 @@ def train_gumbel_rounds(
         raise ValueError(f"gate_min_floor must be in [0.0, 1/3), got {cfg.gate_min_floor!r}")
     if float(cfg.gate_weight_decay) < 0.0:
         raise ValueError(f"gate_weight_decay must be >= 0.0, got {cfg.gate_weight_decay!r}")
+    if float(cfg.value_loss_weight) < 0.0 or not math.isfinite(float(cfg.value_loss_weight)):
+        raise ValueError(f"value_loss_weight must be finite >= 0.0, got {cfg.value_loss_weight!r}")
+    if float(cfg.target_reuse) < 0.0 or not math.isfinite(float(cfg.target_reuse)):
+        raise ValueError(f"target_reuse must be finite >= 0.0, got {cfg.target_reuse!r}")
     torch.manual_seed(seed)
     np.random.seed(seed)
     rng = np.random.default_rng(seed)
@@ -6970,6 +6975,7 @@ def train_gumbel_rounds(
     grad_ratio_field_to_v = 0.0
     grad_ratio_field_to_main = 0.0
     grad_ratio_intra_to_root = 0.0
+    local_sample_credit = 0.0
     eff_tau_schedule_evals = int(cfg.tau_schedule_evals)
     prev_tau_play: float | None = None
 
@@ -7158,6 +7164,7 @@ def train_gumbel_rounds(
         runner.skipped_nonfinite_steps = int(ck.get("skipped_nonfinite_steps", 0))
         runner.train_root_rows = int(ck.get("train_root_rows", 0))
         runner.train_intra_rows = int(ck.get("train_intra_rows", 0))
+        local_sample_credit = max(0.0, float(ck.get("local_sample_credit", 0.0)))
         if isinstance(ck.get("milestone_records"), dict):
             milestone_records = {str(k): dict(v) for k, v in ck["milestone_records"].items()}
         if "saved_swa_milestones" in ck:
@@ -7457,6 +7464,10 @@ def train_gumbel_rounds(
             ck_obj["skipped_nonfinite_steps"] = int(runner.skipped_nonfinite_steps)
         ck_obj["train_root_rows"] = int(runner.train_root_rows)
         ck_obj["train_intra_rows"] = int(runner.train_intra_rows)
+        ck_obj["value_loss_weight"] = float(cfg.value_loss_weight)
+        if float(cfg.target_reuse) > 0.0:
+            ck_obj["target_reuse"] = float(cfg.target_reuse)
+            ck_obj["local_sample_credit"] = float(local_sample_credit)
         _save_resume_ckpt(save_dir / f"{game.name}_{arm_name}_resume.pt", ck_obj)
 
     spool_path = Path(actor_spool_dir) if actor_spool_dir is not None else None
@@ -7731,6 +7742,8 @@ def train_gumbel_rounds(
         train_started = perf_counter()
         round_steps_applied = 0
         rows_added = buf.total_rows_added - rows_before
+        if live_round is None and float(cfg.target_reuse) > 0.0:
+            local_sample_credit += float(rows_added) * float(cfg.target_reuse)
         training_metrics: dict[str, float | int] = {}
         metrics_rng = None
         report_metrics = live_round is not None and live_round.get("report_training_metrics", False)
@@ -7740,12 +7753,15 @@ def train_gumbel_rounds(
             w_eff = buf.active_window_size()
             if live_round is not None:
                 eff_train_steps = min(live_round["samples_per_round"], credit) // gumbel_batch_size if r else 0
-            elif float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0 and w_eff > 0:
-                eff_bs = min(int(gumbel_batch_size), int(w_eff))
-                max_steps_by_buf = int((float(cfg.max_replay_per_round) * float(w_eff)) // float(eff_bs))
-                eff_train_steps = min(int(train_steps_per_round), max_steps_by_buf)
             else:
-                eff_train_steps = int(train_steps_per_round)
+                max_steps = int(train_steps_per_round)
+                if float(cfg.max_replay_per_round) > 0.0 and float(gumbel_batch_size) > 0.0 and w_eff > 0:
+                    eff_bs = min(int(gumbel_batch_size), int(w_eff))
+                    max_steps = min(max_steps, int((float(cfg.max_replay_per_round) * float(w_eff)) // float(eff_bs)))
+                if float(cfg.target_reuse) > 0.0 and gumbel_batch_size > 0:
+                    eff_train_steps = min(max_steps, max(0, int(local_sample_credit // float(gumbel_batch_size))))
+                else:
+                    eff_train_steps = max_steps
             if live_round is not None and eff_train_steps > 0:
                 on_train_start = live_round.get("on_train_start")
                 if on_train_start is not None:
@@ -7803,6 +7819,12 @@ def train_gumbel_rounds(
                     raise RuntimeError(
                         f"All {eff_train_steps} training steps in round {r + 1} skipped due to non-finite gradients"
                     )
+        if live_round is None and float(cfg.target_reuse) > 0.0:
+            max_carry = max(65536.0, float(max(1, int(train_steps_per_round)) * int(gumbel_batch_size)))
+            local_sample_credit = min(
+                max_carry,
+                max(0.0, local_sample_credit - float(round_steps_applied * gumbel_batch_size)),
+            )
 
         train_seconds = perf_counter() - train_started
         old_rows = buf.size - fresh_rows

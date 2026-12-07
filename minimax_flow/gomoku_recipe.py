@@ -127,6 +127,8 @@ def build_gm15_cfg(
     lr_decay_rounds: int = 256,
     migrate_continual: bool = False,
     auto_scale_evals_full: bool = False,
+    value_loss_weight: float = 1.0,
+    target_reuse: float = 0.0,
 ) -> PBBVWConfig:
     eff_swa_scale = 64 if swa_scale is None else int(swa_scale)
     cfg = PBBVWConfig(
@@ -170,7 +172,8 @@ def build_gm15_cfg(
         field_grad_target=0.035,
         field_balance_ema=0.90,
         field_weight=0.0,
-        value_loss_weight=0.35,
+        value_loss_weight=float(value_loss_weight),
+        target_reuse=float(target_reuse),
         ownership_mode="stones",
         node_batch_size=256,
         td_batch_size=256,
@@ -257,6 +260,8 @@ def train_cfg_from_args(args: argparse.Namespace, device: torch.device) -> PBBVW
         lr_decay_rounds=int(args.lr_decay_rounds),
         migrate_continual=bool(args.migrate_continual) or (args.migrate_from is not None),
         auto_scale_evals_full=bool(getattr(args, "auto_scale_evals_full", False)),
+        value_loss_weight=float(getattr(args, "value_loss_weight", 1.0)),
+        target_reuse=float(getattr(args, "target_reuse", 0.0)),
     )
 
 
@@ -276,6 +281,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
     ap.add_argument("--auto-scale-evals-full", action="store_true")
+    ap.add_argument("--value-loss-weight", type=float, default=1.0)
+    ap.add_argument("--target-reuse", type=float, default=0.0)
     ap.add_argument("--milestones", default="")
     ap.add_argument("--continual", action="store_true", help="Enable horizon-free inv_sqrt LR, power-law replay window, and pure-rule openings.")
     ap.add_argument("--lr-decay-rounds", type=int, default=256)
