@@ -26,6 +26,16 @@ impl std::fmt::Display for NetworkChanged {
 }
 impl std::error::Error for NetworkChanged {}
 
+/// The device ran out of memory while allocating model weights or scratch buffers.
+#[derive(Debug)]
+pub struct OutOfMemory(pub String);
+impl std::fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for OutOfMemory {}
+
 pub struct Batch<'a> {
     pub n: usize,
     pub tokens: &'a [u8],
@@ -72,6 +82,23 @@ pub trait Inference: Send {
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output>;
     fn precision(&self) -> Precision;
     fn device(&self) -> DeviceInfo;
+
+    /// Load an additional weight set of the same network specification into a resident slot.
+    fn load_slot(&mut self, _weights: &Path) -> Result<usize> {
+        bail!("resident weight slots are not supported by this backend")
+    }
+
+    /// Select which resident weight slot serves subsequent `run` calls (0 is the primary model).
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot == 0,
+            "resident weight slots are not supported by this backend"
+        );
+        Ok(())
+    }
+
+    /// Release all extra resident weight slots (> 0) and select slot 0.
+    fn clear_slots(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +118,7 @@ pub fn open(backend: Backend, device: usize, weights: &Path) -> Result<Box<dyn I
 }
 
 pub fn reference(weights: &Path, precision: Precision) -> Result<Box<dyn Inference>> {
-    Ok(Box::new(cpu::Cpu(model::Model::load(
+    Ok(Box::new(cpu::Cpu::new(model::Model::load(
         weights, precision, precision,
     )?)))
 }

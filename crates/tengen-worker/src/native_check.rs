@@ -33,6 +33,7 @@ fn diff(a: f32, b: f32) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     samples: &[RootSample],
     high: &mut dyn Inference,
@@ -43,6 +44,7 @@ pub(super) fn check(
     logs: &Path,
     weights: &Path,
     mut meta: Value,
+    total_outliers: &mut usize,
 ) -> Result<()> {
     let mut measured: f64 = 0.;
     let mut rows = vec![];
@@ -136,7 +138,8 @@ pub(super) fn check(
         }
         outliers += usize::from(outside);
     }
-    crate::telemetry::measurements(&json!({"self_check_outliers":outliers}));
+    *total_outliers += outliers;
+    crate::telemetry::measurements(&json!({"self_check_outliers": *total_outliers}));
     let Some(reason) = failure else {
         return Ok(());
     };
@@ -236,6 +239,7 @@ mod tests {
             })
             .collect();
         let run = |rows: &[RootSample]| {
+            let mut total = 0;
             check(
                 rows,
                 &mut Uniform,
@@ -246,6 +250,7 @@ mod tests {
                 dir.path(),
                 &weights,
                 json!({}),
+                &mut total,
             )
         };
         rows[0].value = 1.;
@@ -270,7 +275,8 @@ mod tests {
             .map(|_| RootSample { tokens: vec![0], legal: vec![1, 1], tau: 1., log_pi: vec![-2f32.ln(); 2], value: 0., draw: 1. / 3. })
             .collect();
         let run = |rows: &[RootSample]| {
-            check(rows, &mut Uniform, None, Precision::Float32, 384, 12, dir.path(), &weights, json!({}))
+            let mut total = 0;
+            check(rows, &mut Uniform, None, Precision::Float32, 384, 12, dir.path(), &weights, json!({}), &mut total)
         };
         run(&rows).unwrap();
         // Log-policy and value agree; only the draw probability is wrong.
