@@ -6848,7 +6848,10 @@ def train_gumbel_rounds(
     tau_m = 1.0
 
     loading_session = perf_counter()
-    model, eval_model, _ = _build_gumbel_model_and_eval(game, cfg, device)
+    # A pure learner (`evals_per_round is None`) never runs local self-play; avoid allocating an
+    # Inductor CUDA Graph pool on `eval_model` during the startup `verifier_self_test`.
+    build_cfg = replace(cfg, compile_eval=False) if evals_per_round is None else cfg
+    model, eval_model, _ = _build_gumbel_model_and_eval(game, build_cfg, device)
     compile_eval_active = isinstance(eval_model, CompiledEvalWrapper)
     is_iface_mode = cfg.field_balance_mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema")
     if cfg.field_balance_mode in ("rmsnorm_cos", "rmsnorm_cos_ema") and not isinstance(getattr(model, "final_norm", None), RMSNorm):
