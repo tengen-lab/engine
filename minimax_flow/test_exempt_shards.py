@@ -44,6 +44,12 @@ def producer_outputs(arrays, game, cfg, model):
     return np.asarray(flat, dtype=np.float32)
 
 
+def with_root_outputs(payload, outputs):
+    """A schema-4 shard: the schema-3 members plus `root_outputs`, as an actor writes it when its lease asks."""
+    meta = {**json.loads(payload["meta_json"].tobytes()), "schema_version": 4}
+    return {**payload, "meta_json": np.frombuffer(json.dumps(meta).encode(), np.uint8), ROOT_OUTPUTS: outputs}
+
+
 def counting_forward():
     calls = []
     real = shard_verification.forward
@@ -86,7 +92,7 @@ class ExemptShards(unittest.TestCase):
         path.unlink()
         _, arrays = read_shard(self.write(payload, "plain.npz"), game, cfg, budget)
         self.assertIn(1, arrays["steps"]["precision"])
-        with_outputs = {**payload, ROOT_OUTPUTS: producer_outputs(arrays, game, cfg, actor.model)}
+        with_outputs = with_root_outputs(payload, producer_outputs(arrays, game, cfg, actor.model))
         return actor, payload, with_outputs
 
     def models(self):
@@ -155,6 +161,13 @@ class ExemptShards(unittest.TestCase):
                            self.game, self.cfg, 400)
         with self.assertRaisesRegex(ValueError, "member list"):
             read_shard(self.write({**payload, "extra": out}, "extra.npz"), self.game, self.cfg, 400)
+        # The declared format and the members must agree both ways.
+        for name, data in (
+            ("schema 3 with root_outputs", {**payload, ROOT_OUTPUTS: out}),
+            ("schema 4 without root_outputs", {k: v for k, v in with_outputs.items() if k != ROOT_OUTPUTS}),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "declared schema_version"):
+                read_shard(self.write(data, "mismatch.npz"), self.game, self.cfg, 400)
 
     def test_producer_outputs_replace_the_root_forward_with_bitwise_rows(self):
         for game in (self.game, XiangqiGame(max_moves=20), Go9Game(max_moves=16)):
@@ -366,7 +379,7 @@ class ExemptLearnRound(unittest.TestCase):
                 with np.load(play["output_shard_path"], allow_pickle=False) as z:
                     payload = dict(z)
                 _, arrays = read_shard(play["output_shard_path"], setup.game, vcfg, 1300, complete=True)
-                payload[ROOT_OUTPUTS] = producer_outputs(arrays, setup.game, vcfg, producer)
+                payload = with_root_outputs(payload, producer_outputs(arrays, setup.game, vcfg, producer))
                 path = root / "exempt.npz"
                 np.savez(path, **payload)
 

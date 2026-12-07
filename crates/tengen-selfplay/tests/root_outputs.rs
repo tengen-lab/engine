@@ -36,6 +36,8 @@ fn root_outputs_follow_the_full_search_roots_only_when_asked() {
         let outputs = member(&mut archive, "root_outputs");
         assert_eq!(outputs.is_some(), asked);
         assert_eq!(archive.len(), 8 + usize::from(asked));
+        let meta: serde_json::Value = serde_json::from_slice(&member(&mut archive, "meta_json").unwrap()).unwrap();
+        assert_eq!(meta["schema_version"], if asked { 4 } else { 3 });
         let Some(outputs) = outputs else { continue };
         let outputs: Vec<f32> = outputs.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         let steps = member(&mut archive, "steps").unwrap();

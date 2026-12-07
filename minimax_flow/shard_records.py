@@ -45,6 +45,8 @@ DTYPES = {
 # with the learner's own forward exactly as before.
 ROOT_OUTPUTS = "root_outputs"
 OPTIONAL_DTYPES = {ROOT_OUTPUTS: np.dtype("<f4")}
+# Shard formats this reader accepts: `schema_version` 3 has the eight members above, 4 adds `root_outputs`.
+SHARD_FORMATS = (3, 4)
 
 
 _INITIAL_FINGERPRINT_PREFIX: dict[tuple[str, type, int, int], bytes] = {}
@@ -264,8 +266,10 @@ def _read_shard(path, game, cfg, target, complete):
         meta = json.loads(arrays.pop("meta_json").tobytes())
     except RecursionError as exc:
         raise ValueError("nested shard metadata") from exc
-    if type(meta) is not dict or meta.get("schema_version") != 3:
-        raise ValueError("expected schema_version 3")
+    if type(meta) is not dict or meta.get("schema_version") not in SHARD_FORMATS:
+        raise ValueError("expected schema_version 3 or 4")
+    if (meta["schema_version"] == 4) != (ROOT_OUTPUTS in arrays):
+        raise ValueError("archive member list differs from the declared schema_version")
     for arr in (arrays["root_q"], arrays["policies"], arrays["steps"]["value"], arrays["steps"]["weight"]):
         if not np.isfinite(arr).all():
             raise ValueError("non-finite search data")

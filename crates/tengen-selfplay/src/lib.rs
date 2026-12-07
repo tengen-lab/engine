@@ -418,7 +418,9 @@ pub fn play(
         }
     }
     progress(evals, games.len())?;
-    let meta = json!({"schema_version":3,"epoch":task.epoch,"actor_id":task.actor,"seq":task.seq,
+    // Schema 4 is schema 3 plus the `root_outputs` member; readers that only know 3 must not be given it.
+    let schema = if task.root_outputs { 4 } else { 3 };
+    let meta = json!({"schema_version":schema,"epoch":task.epoch,"actor_id":task.actor,"seq":task.seq,
         "model_round":task.round,"model_rounds":[task.round],"game_name":"xiangqi","arch":"u_dw_ray",
         "d_model":task.width,"depth":task.depth,"continual":true,"tau_play":0.25,"evals":evals,
         "root_evals":roots,"rows":rows,"n_trajs_added":games.len()});
