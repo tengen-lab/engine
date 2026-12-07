@@ -489,6 +489,7 @@ class HubTaskRunnerTests(unittest.TestCase):
         from minimax_flow import pb_bvw, shard_verification
         from minimax_flow.games import GAMES
         from minimax_flow.model import BoardTransformer
+        from minimax_flow.pb_bvw import CompiledEvalWrapper
         from minimax_flow.test_distributed_decoupled import _mini_cfg
 
         g = GAMES["othello4"]
@@ -498,6 +499,7 @@ class HubTaskRunnerTests(unittest.TestCase):
         cfg.n_heads = 2
         cfg.depth = 2
         seen_build_compile_eval: list[bool] = []
+        seen_self_test_compile_eval: list[bool] = []
         seen_self_test_types: list[type] = []
 
         orig_build = pb_bvw._build_gumbel_model_and_eval
@@ -507,7 +509,7 @@ class HubTaskRunnerTests(unittest.TestCase):
             return orig_build(game, bcfg, dev)
 
         def _spy_self_test(_game, scfg, eval_model, _dev):
-            self.assertTrue(scfg.compile_eval)
+            seen_self_test_compile_eval.append(bool(scfg.compile_eval))
             seen_self_test_types.append(type(eval_model))
 
         with (
@@ -532,9 +534,52 @@ class HubTaskRunnerTests(unittest.TestCase):
                 res = stop.value
 
         self.assertEqual(seen_build_compile_eval, [False])
+        self.assertEqual(seen_self_test_compile_eval, [False])
         self.assertEqual(seen_self_test_types, [BoardTransformer])
         self.assertFalse(res["compile_eval_active"])
         self.assertTrue(cfg.compile_eval)
+
+        # Same-process regression: pure-learner eager self-test must NOT poison `_verified_configs`
+        # for a subsequent compiled verifier running in `"default"` / `"reduce-overhead"` mode.
+        verify_cfg = replace(cfg, compile_eval=True, compile_eval_mode="default")
+        prev_verified = set(shard_verification._verified_configs)
+        shard_verification._verified_configs.clear()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                gen = pb_bvw.train_gumbel_rounds(
+                    g,
+                    verify_cfg,
+                    seed=17,
+                    rounds=0,
+                    evals_per_round=None,
+                    train_steps_per_round=1,
+                    device=torch.device("cpu"),
+                    save_dir=None,
+                    actor_spool_dir=Path(td) / "spool_real",
+                )
+                try:
+                    next(gen)
+                except StopIteration as stop:
+                    real_res = stop.value
+
+            raw_model = real_res["model"].eval()
+            # Even calling verifier_self_test with declared verify_cfg + eager raw_model must only cache "eager".
+            shard_verification.verifier_self_test(g, verify_cfg, raw_model, torch.device("cpu"))
+
+            def _broken_compile(_fn, **_kw):
+                def _fail(*_args, **_kwargs):
+                    raise RuntimeError("broken compiled forward")
+
+                return _fail
+
+            with mock.patch.object(torch, "compile", _broken_compile):
+                broken_compiled = CompiledEvalWrapper(raw_model, mode="default")
+
+            with self.assertRaisesRegex(shard_verification.VerifierSelfTestFailed, "broken compiled forward"):
+                shard_verification.verifier_self_test(g, verify_cfg, broken_compiled, torch.device("cpu"))
+        finally:
+            shard_verification._verified_configs.clear()
+            shard_verification._verified_configs.update(prev_verified)
 
     def test_end_to_end_learn_selfplay_eval_othello4(self) -> None:
         script = REPO / "scripts" / "run_hub_task.py"

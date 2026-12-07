@@ -1901,15 +1901,17 @@ def verifier_self_test(game, cfg, model, device):
     import json
     from pathlib import Path
     from tempfile import TemporaryDirectory
-    from minimax_flow.pb_bvw import collect_gumbel_selfplay_batch, select_amp_dtype
+    from minimax_flow.pb_bvw import CompiledEvalWrapper, collect_gumbel_selfplay_batch, select_amp_dtype
     from minimax_flow.shard_records import encode, read_shard
 
     version = (Path(__file__).resolve().parents[1] / "hub_client_version").read_text().strip()
+    eval_mode = str(model.mode) if isinstance(model, CompiledEvalWrapper) else "eager"
     key = (
         version,
         str(device),
         game.name,
         getattr(game, "max_moves", None),
+        eval_mode,
         json.dumps(asdict(cfg), sort_keys=True),
     )
     if key in _verified_configs:

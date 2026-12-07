@@ -7517,7 +7517,7 @@ def train_gumbel_rounds(
         from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model, publish_actor_model_file
         from minimax_flow.shard_verification import verifier_self_test
         checking = perf_counter()
-        verifier_self_test(game,cfg,eval_model,device)
+        verifier_self_test(game, build_cfg, eval_model, device)
         if live_round is not None:
             live_round["self_check_sec"] = perf_counter() - checking
 
