@@ -148,7 +148,7 @@
    "license": "GPL-3.0",
    "optional": true,
    "device": "gpu",
-   "max_instances": 1,
+   "max_instances": 2,
    "dir": "px0-295",
    "command": [
     "{dir}/lc0",

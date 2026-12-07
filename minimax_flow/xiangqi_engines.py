@@ -107,11 +107,16 @@ class EnginePlayer(PikafishUCIPlayer):
         if self.spec.protocol == "uci":
             shift = self.spec.first_rank
             history = " ".join(shift_ranks(m, shift) if shift else m for m in moves)
-            move = self._search(f"position startpos moves {history}" if moves else "position startpos", limit=limit)
+            pos = f"position startpos moves {history}" if moves else "position startpos"
+            move = self._search(pos) if limit is None else self._search(pos, limit=limit)
             return shift_ranks(move, -shift) if move and shift else move
-        move = self._search(f"position fen {START_FEN}" + (" moves " + " ".join(moves) if moves else ""), limit=limit)
+        pos = f"position fen {START_FEN}" + (" moves " + " ".join(moves) if moves else "")
+        move = self._search(pos) if limit is None else self._search(pos, limit=limit)
         # ElephantEye stops moving when its own rules call a draw. The referee decides draws, so ask again without history.
-        return move or self._search(f"position fen {board_fen(moves)}", limit=limit)
+        if move:
+            return move
+        no_hist = f"position fen {board_fen(moves)}"
+        return self._search(no_hist) if limit is None else self._search(no_hist, limit=limit)
 
     def _search(self, position: str, *, limit: str | None = None) -> str | None:
         active_limit = self.spec.limit if limit is None else limit
