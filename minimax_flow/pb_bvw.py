@@ -2488,6 +2488,21 @@ class _PackedBoolMatrix:
             return np.empty((0, self.cols), dtype=np.bool_)
         return np.unpackbits(packed_slice, axis=-1, count=self.cols).view(np.bool_)
 
+    def _gather_rows_d4(
+        self,
+        row_indices: np.ndarray,
+        gs: np.ndarray,
+        act_gather: np.ndarray,
+    ) -> np.ndarray:
+        unpacked = self._unpack_rows(self.packed[row_indices])
+        if len(unpacked) == 0:
+            return unpacked
+        for g in range(1, int(act_gather.shape[0])):
+            mask_g = gs == g
+            if bool(mask_g.any()):
+                unpacked[mask_g] = unpacked[mask_g][:, act_gather[g]]
+        return unpacked
+
     def copy(self) -> "_PackedBoolMatrix":
         out = _PackedBoolMatrix(self.rows, self.cols)
         out.packed[...] = self.packed
@@ -2699,6 +2714,36 @@ class _SparsePolicyMatrix:
                 ov = self.overflow.get(phys_r)
                 if ov is not None:
                     out[local_r, ov[0]] = ov[1]
+        return out
+
+    def _gather_rows_d4(
+        self,
+        row_indices: np.ndarray,
+        gs: np.ndarray,
+        act_forward: np.ndarray,
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        m = int(len(row_indices))
+        if out is None:
+            out = np.zeros((m, self.cols), dtype=np.float32)
+        else:
+            out.fill(0.0)
+        if m == 0:
+            return out
+        if self.inline_k > 0:
+            cnt = self.counts[row_indices]
+            max_c = min(self.inline_k, int(cnt.max()))
+            if max_c > 0:
+                slot_mask = np.arange(max_c, dtype=np.int64)[None, :] < np.minimum(cnt, max_c)[:, None]
+                nz_r, slot = np.nonzero(slot_mask)
+                phys_r = row_indices[nz_r]
+                cols_dst = act_forward[gs[nz_r], self.inline_idx[phys_r, slot]]
+                out[nz_r, cols_dst] = self.inline_val[phys_r, slot]
+        if self.overflow:
+            for local_r, phys_r in enumerate(row_indices.tolist()):
+                ov = self.overflow.get(phys_r)
+                if ov is not None:
+                    out[local_r, act_forward[int(gs[local_r]), ov[0]]] = ov[1]
         return out
 
     def _scatter_rows(self, row_indices: np.ndarray, val: Any) -> None:
@@ -3384,6 +3429,7 @@ class RootReplayBuffer:
         two_fold_disjoint: bool = False,
         persistent_fold_parity: bool = False,
         exact_size: bool = False,
+        _valid_intra_only: bool = False,
     ) -> dict[str, np.ndarray | int | bool]:
         w_eff = self.active_window_size()
         n = batch_size if exact_size else min(batch_size, w_eff)
@@ -3422,19 +3468,31 @@ class RootReplayBuffer:
                         sub_half[fold_split:] = s2
             else:
                 fold_split = 0
-        tok = self.tokens[idxs].astype(np.int64)
-        msk = self.masks[idxs]
-        pit = self.pi_tgt[idxs]
-        fld = self.field_tgt[idxs].astype(np.int64)
-        opit = self.opp_pi_tgt[idxs] if self.opp_pi_tgt is not None else None
         if d4 is not None:
-            tr = d4.transform_batch(rng, tokens=tok, masks=msk, pi=pit, opp_pi=opit, field=fld)
-            tok = tr["tokens"]
-            msk = tr["masks"]
-            pit = tr["pi"]
-            fld = tr["field"]
-            if opit is not None:
-                opit = tr["opp_pi"]
+            gs = rng.integers(0, d4.n_elems, size=n, dtype=np.int64)
+            tok_u8 = self.tokens[idxs]
+            fld_u8 = self.field_tgt[idxs]
+            for g in range(1, d4.n_elems):
+                mask_g = gs == g
+                if bool(mask_g.any()):
+                    cg = d4.cell_gather[g]
+                    tok_u8[mask_g] = tok_u8[mask_g][:, cg]
+                    fld_u8[mask_g] = fld_u8[mask_g][:, cg]
+            tok = tok_u8.astype(np.int64)
+            fld = fld_u8.astype(np.int64)
+            msk = self.masks._gather_rows_d4(idxs, gs, d4.act_gather)
+            pit = self.pi_tgt._gather_rows_d4(idxs, gs, d4.act_forward)
+            opit = (
+                self.opp_pi_tgt._gather_rows_d4(idxs, gs, d4.act_forward)
+                if self.opp_pi_tgt is not None
+                else None
+            )
+        else:
+            tok = self.tokens[idxs].astype(np.int64)
+            msk = self.masks[idxs]
+            pit = self.pi_tgt[idxs]
+            fld = self.field_tgt[idxs].astype(np.int64)
+            opit = self.opp_pi_tgt[idxs] if self.opp_pi_tgt is not None else None
         out_b: dict[str, np.ndarray | int | bool] = {
             "tokens": tok,
             "masks": msk,
@@ -3456,18 +3514,47 @@ class RootReplayBuffer:
         if opit is not None:
             out_b["opp_pi_tgt"] = opit
         if self.intra_tokens is not None and self.intra_masks is not None and self.intra_pi_tgt is not None and self.intra_w is not None:
-            itok = self.intra_tokens[idxs].astype(np.int64)
-            imsk = self.intra_masks[idxs]
-            ipit = self.intra_pi_tgt[idxs]
-            if d4 is not None:
-                tr_i = d4.transform_batch(rng, tokens=itok, masks=imsk, pi=ipit)
-                itok = tr_i["tokens"]
-                imsk = tr_i["masks"]
-                ipit = tr_i["pi"]
-            out_b["intra_tokens"] = itok
-            out_b["intra_masks"] = imsk
-            out_b["intra_pi_tgt"] = ipit
-            out_b["intra_w"] = self.intra_w[idxs]
+            iw = self.intra_w[idxs]
+            gs_i = rng.integers(0, d4.n_elems, size=n, dtype=np.int64) if d4 is not None else None
+            if _valid_intra_only:
+                valid_intra_idx = np.flatnonzero(iw > 0.0)
+                out_b["valid_intra_idx"] = valid_intra_idx
+                if len(valid_intra_idx) > 0:
+                    sub_idxs = idxs[valid_intra_idx]
+                    itok_u8 = self.intra_tokens[sub_idxs]
+                    if d4 is not None:
+                        assert gs_i is not None
+                        gs_sub = gs_i[valid_intra_idx]
+                        for g in range(1, d4.n_elems):
+                            mask_g = gs_sub == g
+                            if bool(mask_g.any()):
+                                itok_u8[mask_g] = itok_u8[mask_g][:, d4.cell_gather[g]]
+                        imsk = self.intra_masks._gather_rows_d4(sub_idxs, gs_sub, d4.act_gather)
+                        ipit = self.intra_pi_tgt._gather_rows_d4(sub_idxs, gs_sub, d4.act_forward)
+                    else:
+                        imsk = self.intra_masks[sub_idxs]
+                        ipit = self.intra_pi_tgt[sub_idxs]
+                    out_b["_intra_tokens"] = itok_u8.astype(np.int64)
+                    out_b["_intra_masks"] = imsk
+                    out_b["_intra_pi_tgt"] = ipit
+                    out_b["_intra_w"] = iw[valid_intra_idx]
+            else:
+                itok_u8 = self.intra_tokens[idxs]
+                if d4 is not None:
+                    assert gs_i is not None
+                    for g in range(1, d4.n_elems):
+                        mask_g = gs_i == g
+                        if bool(mask_g.any()):
+                            itok_u8[mask_g] = itok_u8[mask_g][:, d4.cell_gather[g]]
+                    imsk = self.intra_masks._gather_rows_d4(idxs, gs_i, d4.act_gather)
+                    ipit = self.intra_pi_tgt._gather_rows_d4(idxs, gs_i, d4.act_forward)
+                else:
+                    imsk = self.intra_masks[idxs]
+                    ipit = self.intra_pi_tgt[idxs]
+                out_b["intra_tokens"] = itok_u8.astype(np.int64)
+                out_b["intra_masks"] = imsk
+                out_b["intra_pi_tgt"] = ipit
+                out_b["intra_w"] = iw
         return out_b
 
     def state_dict(self) -> dict:
@@ -3817,7 +3904,15 @@ def _stage_train_batch(
             if n_has_opp > 0:
                 staged["has_opp_pi"] = _to_cpu_tensor(has_opp_np)
                 staged["opp_pi_tgt"] = _to_cpu_tensor(b["opp_pi_tgt"])
-    if cfg.intra_tree_policy and "intra_w" in b:
+    if cfg.intra_tree_policy and "valid_intra_idx" in b:
+        valid_intra_idx = b["valid_intra_idx"]
+        staged["valid_intra_idx"] = valid_intra_idx
+        if len(valid_intra_idx) > 0:
+            staged["_intra_tokens"] = _to_cpu_tensor(b["_intra_tokens"])
+            staged["_intra_masks"] = _to_cpu_tensor(b["_intra_masks"])
+            staged["_intra_pi_tgt"] = _to_cpu_tensor(b["_intra_pi_tgt"])
+            staged["_intra_w"] = _to_cpu_tensor(b["_intra_w"])
+    elif cfg.intra_tree_policy and "intra_w" in b:
         valid_intra_idx = np.flatnonzero(b["intra_w"] > 0.0)
         staged["valid_intra_idx"] = valid_intra_idx
         if len(valid_intra_idx) > 0:
@@ -3869,6 +3964,7 @@ def _iter_prefetched_train_batches(
                     two_fold_disjoint=use_two_fold,
                     persistent_fold_parity=False,
                     exact_size=exact_size,
+                    _valid_intra_only=bool(cfg.intra_tree_policy),
                 )
                 staged = _stage_train_batch(
                     raw_b,
