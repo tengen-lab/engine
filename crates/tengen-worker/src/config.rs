@@ -338,6 +338,7 @@ pub fn collect_capabilities(python_bin: &str, external_engines: Vec<String>, eng
         internal_eval: probe.internal_eval,
         eval_opponent_pairs: probe.eval_opponent_pairs,
         p2p_addrs: Vec::new(),
+        shard_formats: tengen_protocol::SHARD_FORMATS.to_vec(),
     }, gpu_uuid)
 }
 

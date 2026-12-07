@@ -109,7 +109,7 @@ class ExemptShards(unittest.TestCase):
             **dict(
                 shard_id="s1", sha256=SHA, model_round=1, model_rounds=[1], producer_epoch=meta["epoch"],
                 target_evals=budget, rows_count=meta["rows"], evals_spent=meta["evals"], check_level="normal",
-                config_overrides={},
+                config_overrides={}, shard_format=meta["schema_version"],
             ),
             **extra,
         }
@@ -262,6 +262,15 @@ class ExemptShards(unittest.TestCase):
             self.assertEqual(verdict["outcome"], "ingested", (name, verdict))
             roots = sum(n for leaf, measure, _, n in calls if not leaf and not measure)
             results[name] = (buf, roots, calls)
+        # The lease says which format the file must declare; a schema-4 file under a format-3 lease (or one
+        # without the field, an older Hub) is a violation, and so is the reverse.
+        for data, leased in ((with_outputs, 3), (with_outputs, None), (payload, 4)):
+            lease = {k: v for k, v in self.lease(data, 400, verification="exempt").items() if k != "shard_format"}
+            if leased is not None:
+                lease["shard_format"] = leased
+            verdict, *_ = self.ingest(data, lease, actor.model)
+            self.assertEqual((verdict["outcome"], verdict["reason_code"]), ("rejected", "violation"), verdict)
+            self.assertIn("schema_version", verdict["reason"])
         self.assertGreater(full_roots, shard_verification.SPOT_ROOTS)
         # Every full-search root (inline audits also forward a fast-move sample).
         self.assertGreaterEqual(results["full"][1], full_roots)
@@ -420,7 +429,8 @@ class ExemptLearnRound(unittest.TestCase):
 
                 shard = dict(shard_id="s1", path=str(path), sha256=SHA, model_round=1, producer_epoch=0,
                              target_evals=1300, check_level="normal", config_overrides=opts, audit="deferred",
-                             verification="exempt", **{k: res[k] for k in ("rows_count", "model_rounds", "evals_spent")})
+                             verification="exempt", shard_format=4,
+                             **{k: res[k] for k in ("rows_count", "model_rounds", "evals_spent")})
                 metrics = {}
                 measured = hub._measurements.set(metrics)
                 calls, patch = counting_forward()

@@ -369,6 +369,7 @@ fn spawn_learn_prefetch(
                             "target_evals": sh.target_evals,
                             "config_overrides": sh.config_overrides,
                             "verification": sh.verification,
+                            "shard_format": sh.shard_format,
                             "audit": sh.audit,
                             "check_level": sh.check_level,
                             "model_round": sh.model_round,
@@ -582,6 +583,7 @@ fn shard_spec(sh: &ShardInput, path: &Path) -> Value {
         "rows_count": sh.rows_count,
         "audit": sh.audit,
         "verification": sh.verification,
+        "shard_format": sh.shard_format,
     })
 }
 
@@ -820,6 +822,11 @@ fn selfplay_report(epoch: i64, model_round: i64, target_evals: i64, res: &Value)
             .as_str()
             .map(ToString::to_string)
             .unwrap_or_else(|| "{}".to_string()),
+        // The PyTorch actor writes schema 3 and does not say so; the native actor reports what it wrote.
+        shard_format: res["shard_format"]
+            .as_u64()
+            .and_then(|f| u32::try_from(f).ok())
+            .unwrap_or(tengen_protocol::DEFAULT_SHARD_FORMAT),
     })
 }
 
@@ -1208,7 +1215,7 @@ impl NetworkDriver {
             target_evals,
             model_download,
             config_overrides,
-            root_outputs: _,
+            shard_format: _,
         } = &lease.payload
         else {
             return Err(anyhow!("Expected SelfPlayBatch payload"));
@@ -1938,6 +1945,7 @@ impl RuntimeDriver for RustRolloutDriver {
             rows_count,
             wall_sec: t0.elapsed().as_secs_f64(),
             signature_json: sig,
+            shard_format: tengen_protocol::DEFAULT_SHARD_FORMAT,
         })
     }
 
@@ -2374,6 +2382,7 @@ mod tests {
                 games_count: 1,
                 audit: (i % 2 == 1).then(|| ShardInput::AUDIT_DEFERRED.to_string()),
                 verification: (i % 3 == 1).then(|| ShardInput::VERIFICATION_EXEMPT.to_string()),
+                shard_format: (i % 3 == 1).then_some(4),
                 rows_count: 10,
                 signature_json: "{}".into(),
                 config_overrides: json!({}),
@@ -2426,6 +2435,7 @@ mod tests {
             assert_eq!(spec["shard_id"], json!(format!("s{i}")));
             assert_eq!(spec["audit"], if i % 2 == 1 { json!("deferred") } else { Value::Null });
             assert_eq!(spec["verification"], if i % 3 == 1 { json!("exempt") } else { Value::Null });
+            assert_eq!(spec["shard_format"], if i % 3 == 1 { json!(4) } else { Value::Null });
         }
         server.abort();
     }

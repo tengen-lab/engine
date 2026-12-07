@@ -50,7 +50,7 @@ root_q 按每棵树的根边顺序，为每条已访问根边记录一个 float3
 
 站点 `verification_mode` 豁免某生产者时（`external` 下的管理员节点，或 `off`），Hub 在学习租约的该分片上标 `verification: "exempt"`，其余为 `"full"`；旧 Hub 不发此字段，按 `"full"` 处理。`audit` 仍只表示旁路抽检的排期，学习机不再据此推断信任。
 
-根前向不只是检查：完整根的网络先验、价值和和棋概率直接进入训练目标（mix50 下的和棋目标、surprise 权重、根公式核对）。分片里原本没有这些数，所以要免去学习机的根前向，必须由生产者提交。原生客户端在自对弈租约带 `root_outputs: true` 时写 `schema_version=4` 的分片，多一个成员 `root_outputs`（float32），按步序为每个完整搜索根依次写 `value, draw, log_pi[pi_size]`，`log_pi` 与 `policies` 同序、温度 1。读取器核对总长度等于各完整根 `2 + pi_size` 之和、全部有限、价值在 [−1, 1]、和棋概率在 [0, 1]、对数概率不大于 0。只有租约为 `exempt`、分片带此成员、且配方不需要快步根预测时，学习机才用它代替根前向；其余情况照旧逐根前向。何时要求写入由 Hub 决定，前提是所有可能读到该分片的节点都认识这个成员；客户端 17 起两种布局都能读。
+根前向不只是检查：完整根的网络先验、价值和和棋概率直接进入训练目标（mix50 下的和棋目标、surprise 权重、根公式核对）。分片里原本没有这些数，所以要免去学习机的根前向，必须由生产者提交。原生客户端在自对弈租约带 `shard_format: 4` 时写 `schema_version=4` 的分片，多一个成员 `root_outputs`（float32），按步序为每个完整搜索根依次写 `value, draw, log_pi[pi_size]`，`log_pi` 与 `policies` 同序、温度 1。读取器核对总长度等于各完整根 `2 + pi_size` 之和、全部有限、价值在 [−1, 1]、和棋概率在 [0, 1]、对数概率不大于 0。只有租约为 `exempt`、分片带此成员、且配方不需要快步根预测时，学习机才用它代替根前向；其余情况照旧逐根前向。何时要求写入由 Hub 决定：节点注册时声明能读的格式（`shard_formats`），Hub 只把分片派给能读其格式的节点；客户端 17 起两种格式都能读。
 
 使用生产者输出时，根公式、证明区间、访问数和训练行都照常由学习机重算。另随机抽 16 个完整根（种子取分片 SHA-256），用学习机自己的 PyTorch 前向独立核对生产者的策略、价值和和棋概率，并以这些根测得的精度差作为本份容差。与设备自查的规则相同：单个根超限只记作舍入，不计入 max_numeric_ratio；达到 `data/device_check.json` 的 `outliers_to_fail` 个根超限即以 numeric 拒收。原生自查只能比较同一套原生实现的 GPU 与 CPU，抽检根是唯一独立于原生实现的核对，也覆盖和棋头。
 
@@ -103,7 +103,7 @@ Hub 按训练线选最近十份可下载的里程碑权重。每个对手至少�
 - Rust 启动时核对编译进二进制的 hub_client_version 与代码库版本。Python 运行时读取同一文件。注册上报 client_version，Hub 要求的最低版本默认 2，注册或领任务返回 HTTP 426 时应升级并重新编译。升级前已经领到的任务可以交回。
 - self_play_done 含 model_round、仅有生产轮次的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。每份至少有一盘完局。
 - learn_round 每个分片含 node_id、target_evals、model_rounds、check_level，可选 audit 与 verification（`exempt` 或 `full`，缺省为 `full`）；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。学习预取（`/tasks/{lease_id}/prefetch`）的分片带同样的字段。Hub 至少保留最大权重滞后范围内的对弈权重。
-- self_play_batch 可带 `root_outputs: true`，要求原生客户端在分片中写入 `root_outputs` 成员；缺省为 false，写普通 schema-3 分片。PyTorch actor 始终写普通分片。
+- 注册的 capabilities 带 `shard_formats`（客户端 17 为 [3, 4]，缺省视为 [3]），Hub 只把节点能读的格式派给它。self_play_batch 可带 `shard_format: 4`，要求原生客户端写 schema 4 分片；缺省为 3。PyTorch actor 始终写 3。self_play_done 报告实际写入的 `shard_format`（缺省 3）；学习、复核和预取的每个分片带 `shard_format`，文件声明的 schema_version 与之不符即以 violation 拒收。
 - learn_done 返回每个输入的 shard_verdicts。每项含 shard_id、outcome、reason_code、reason、log_e、evals_verified、games_verified、games_skipped、outcomes。outcomes 按最后一手的 model_round 和 rule 汇总 first_wins、draws、second_wins。reason 最长 500 字。
 - 支持内战评测和复核的节点注册时上报 `internal_eval=true`。支持 v3 配额的节点同时上报 `eval_opponent_pairs=true`。Hub 在评测节点支持配额且有合资格的在线学习节点可复核时派发 v3 配额。`eval_milestone` 和 `verify_eval` 可带 `opponents`，缺省为空。每项含 `milestone`、`checkpoint_download` 和可选的 `pairs`。缺省 `pairs` 时每位对手使用 v2 的 20 组开局，Hub 选第 1 和第 4 份可用的历史权重。客户端检查下载指纹和大小并缓存文件。Hub 为评测和复核保留同一组权重和开局配额。
 - eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 还带 report_download。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。

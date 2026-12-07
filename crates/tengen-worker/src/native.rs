@@ -418,12 +418,16 @@ impl Session {
             target_evals,
             model_download,
             config_overrides,
-            root_outputs,
+            shard_format,
         } = &lease.payload
         else {
             bail!("Expected self-play lease");
         };
         ensure!(cancel.has_changed().is_ok(), "Self-play lease cancelled");
+        ensure!(
+            tengen_protocol::SHARD_FORMATS.contains(shard_format),
+            "Unsupported shard_format {shard_format}"
+        );
         let started = Instant::now();
         let recipe = read_recipe(weights, &run.game, &run.arm, config_overrides)?;
         let digest = model_download
@@ -479,7 +483,7 @@ impl Session {
             target: usize::try_from(*target_evals)?,
             estimated_cost: estimate,
             seed,
-            root_outputs: *root_outputs,
+            root_outputs: *shard_format == 4,
         };
         let running = Instant::now();
         let mut last = None;
@@ -542,7 +546,7 @@ impl Session {
             arm: run.arm.clone(),
             digest: digest.to_owned(),
             result: json!({"model_rounds":[model_round],"evals_spent":evals,"games_count":games,"rows_count":m["rows"],
-                    "signature_json":sig.to_string()}),
+                    "signature_json":sig.to_string(),"shard_format":m["schema_version"]}),
             started,
         })
     }

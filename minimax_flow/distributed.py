@@ -482,6 +482,9 @@ def _verify_leased_shard(
             pre_unpacked = None
         if lease and meta["epoch"] != lease["producer_epoch"]:
             raise ValueError("record epoch differs from original actor lease")
+        leased_format = lease.get("shard_format") or 3
+        if lease and meta["schema_version"] != leased_format:
+            raise ValueError(f"shard declares schema_version {meta['schema_version']}, its lease shard_format {leased_format}")
         for k, expected in (
             ("game_name", game_name),
             ("arch", pre_cfg.arch),
