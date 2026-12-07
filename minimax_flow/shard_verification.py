@@ -851,14 +851,13 @@ def verify_games(
         check_level=check_level,
         tau_play=tau_play,
         rng=rng,
-        stage_batch=stage_batch,
         pre_unpacked=pre_unpacked,
         audit=audit,
         collect_outputs=collect_outputs,
         root_outputs=root_outputs,
         cancel_event=cancel_event,
     )
-    return admit(check, recent)
+    return admit(check, recent, stage_batch=stage_batch)
 
 
 @dataclass(frozen=True)
@@ -897,8 +896,10 @@ class ShardCheck:
     costs: dict
 
 
-def admit(check: ShardCheck, recent):
+def admit(check: ShardCheck, recent, *, stage_batch=None):
     """Training rows, digests, credit and stats of a checked shard, skipping games already in ``recent``.
+
+    ``stage_batch`` sees only the rows of admitted games, once each.
 
     A shard with no new game keeps no evidence unless it failed a numeric check: duplicates earn nothing, but a
     numeric failure is a property of the file.
@@ -921,7 +922,7 @@ def admit(check: ShardCheck, recent):
     lengths = [g.length for g in games]
     log_e = check.log_e if games or check.numeric_error else None
     return (
-        [g.batch for g in games] if check.rows_built else [],
+        [stage_batch(g.batch) if stage_batch is not None else g.batch for g in games] if check.rows_built else [],
         [g.digest for g in games],
         dict(evals_verified=evals, games_verified=len(games), log_e=log_e, outcomes=distribution),
         dict(
@@ -951,7 +952,6 @@ def check_games(
     check_level,
     tau_play,
     rng,
-    stage_batch=None,
     pre_unpacked=None,
     audit=True,
     collect_outputs=True,
@@ -975,7 +975,6 @@ def check_games(
             tau_play,
             rng,
             errors,
-            stage_batch,
             pre_unpacked,
             audit,
             collect_outputs,
@@ -995,7 +994,6 @@ def _verify_games(
     tau_play,
     rng,
     errors,
-    stage_batch,
     pre_unpacked,
     audit,
     collect_outputs,
@@ -1841,12 +1839,7 @@ def _verify_games(
             first_result = -result if length % 2 else result
             if emit_rows:
                 batch = finished_game_rows(game, cfg, sl, terminal)
-                game_rows.append(
-                    (
-                        stage_batch(batch) if stage_batch is not None else batch,
-                        (length, first_result) if batch is not None else None,
-                    )
-                )
+                game_rows.append((batch, (length, first_result) if batch is not None else None))
             outcome = None
             if source != "rgsc":
                 rule_name = (

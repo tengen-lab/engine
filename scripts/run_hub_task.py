@@ -106,8 +106,8 @@ class HubExecutor:
         self.prefetched_shards: OrderedDict[tuple[Any, ...], PreparedShard] = OrderedDict()
         self.prefetched_bytes = 0
         self.prefetch_lock = threading.Lock()
-        # CPU networks for background shard checks that no prefetch thread currently owns.
-        self.idle_background_nets: list[BackgroundNet] = []
+        # The CPU network of background shard checks while no prefetch thread owns it.
+        self.idle_background_net: BackgroundNet | None = None
         self.background_lock = threading.Lock()
 
     def lend_background_net(self, game, cfg) -> "BackgroundNet":
@@ -119,18 +119,17 @@ class HubExecutor:
         """
         key = BackgroundNet.key_of(game, cfg)
         with self.background_lock:
-            for i, net in enumerate(self.idle_background_nets):
-                if net.key == key:
-                    return self.idle_background_nets.pop(i)
+            net, self.idle_background_net = self.idle_background_net, None
+        if net is not None and net.key == key:
+            return net
         with torch.random.fork_rng(devices=[]):
             model = _build_gumbel_model_and_eval(game, cfg, torch.device("cpu"))[0].eval()
         return BackgroundNet(key, model)
 
     def return_background_net(self, net: "BackgroundNet") -> None:
-        """Take back a network whose thread has exited; one idle network per structure is kept."""
+        """Take back a network whose thread has exited; only the latest one is kept."""
         with self.background_lock:
-            if all(idle.key != net.key for idle in self.idle_background_nets):
-                self.idle_background_nets.append(net)
+            self.idle_background_net = net
 
     def store_prefetched_shard(
         self,
@@ -176,7 +175,7 @@ class HubExecutor:
         self.actors.clear()
         self.models.clear()
         with self.background_lock:
-            self.idle_background_nets.clear()
+            self.idle_background_net = None
         with self.prefetch_lock:
             self.prefetched_shards.clear()
             self.prefetched_bytes = 0

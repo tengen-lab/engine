@@ -360,6 +360,28 @@ class ExemptShards(unittest.TestCase):
                          (got["outcome"], got["reason_code"], got["reason"]))
         self.assertEqual((again_out["shards_consumed"], again_buf.total_rows_added, calls), (0, 0, []))
 
+    def test_stage_batch_sees_only_the_rows_that_are_admitted(self):
+        actor, payload, _ = self.shard()
+        _, arrays = read_shard(self.write(payload, "plain.npz"), self.game, self.cfg, 400)
+        staged = []
+
+        def run(recent):
+            staged.clear()
+            batches, digests, verified, _ = verify_games(
+                arrays, self.game, self.cfg, lambda _: actor.model, recent, check_level="normal",
+                tau_play=actor.resolve_tau_play(), rng=np.random.default_rng(3),
+                stage_batch=lambda batch: staged.append(batch) or batch,
+            )
+            return batches, digests, verified
+
+        batches, digests, verified = run({})
+        self.assertEqual(len(staged), len(batches))
+        self.assertEqual(verified["games_verified"], len(digests))
+        _, kept, _ = run(dict.fromkeys(digests[:3]))
+        self.assertEqual((len(kept), len(staged)), (len(digests) - 3, len(digests) - 3))
+        _, kept, verified = run(dict.fromkeys(digests))
+        self.assertEqual((kept, staged, verified["games_verified"]), ([], [], 0))
+
     def test_dedup_never_changes_the_sample_or_the_verdict(self):
         actor, _, with_outputs = self.shard()
         _, arrays = read_shard(self.write(with_outputs, "s.npz"), self.game, self.cfg, 400)
@@ -508,7 +530,7 @@ class ExemptLearnRound(unittest.TestCase):
                 self.assertIsNone(again.error)
                 self.assertIsNone(again.check.numeric_error)
                 executor.return_background_net(net)
-                self.assertEqual(len(executor.idle_background_nets), 1)
+                self.assertIs(executor.idle_background_net, net)
             finally:
                 hub._active.reset(token)
 
