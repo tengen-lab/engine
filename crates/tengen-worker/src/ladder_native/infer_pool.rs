@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tengen_games::{
@@ -27,8 +27,9 @@ const ILLEGAL_LOG_PI: f32 = -1e9;
 
 const MAX_INFER_BATCH: usize = 256;
 const MAX_RESIDENT_SLOTS: usize = 6;
-const COALESCE_WAIT: Duration = Duration::from_micros(800);
-const MAX_SPARSE_CACHE_ENTRIES: usize = 120_000;
+const COALESCE_WAIT: Duration = Duration::from_micros(120);
+const EVAL_CACHE_SHARDS: usize = 16;
+const MAX_SPARSE_CACHE_ENTRIES: usize = 512_000;
 const MAX_MOVE_CACHE_ENTRIES: usize = 16_384;
 
 type EvalReply = Result<(Vec<f32>, Vec<f32>)>;
@@ -56,7 +57,27 @@ struct SharedQueue {
     order: VecDeque<String>,
     controls: VecDeque<ControlMsg>,
     total_rows: usize,
+    total_reqs: usize,
     closed: bool,
+}
+
+#[inline(always)]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn shard_index(ckpt_id: u32, tokens: &[u8; N_CELLS]) -> usize {
+    let mut h = mix64((ckpt_id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15));
+    for chunk in tokens.chunks_exact(8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = mix64(h ^ v);
+    }
+    let tail = u16::from_le_bytes([tokens[88], tokens[89]]) as u64;
+    h = mix64(h ^ tail);
+    (h as usize) & (EVAL_CACHE_SHARDS - 1)
 }
 
 #[derive(Clone)]
@@ -66,53 +87,126 @@ struct CachedEval {
     value: f32,
 }
 
-struct PerCkptSparseCache {
-    map: HashMap<[u8; N_CELLS], CachedEval>,
-    fifo: VecDeque<[u8; N_CELLS]>,
+struct EvalCacheShard {
+    cap: usize,
+    cursor: usize,
+    map: HashMap<(u32, [u8; N_CELLS]), usize>,
+    slots: Vec<(u32, [u8; N_CELLS], CachedEval)>,
+}
+
+impl EvalCacheShard {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            cursor: 0,
+            map: HashMap::with_capacity(cap.min(4096)),
+            slots: Vec::with_capacity(cap.min(4096)),
+        }
+    }
+
+    fn get_into(
+        &self,
+        ckpt_id: u32,
+        tokens: &[u8; N_CELLS],
+        legal: &[u8],
+        legal_count: usize,
+        out_log_pi: &mut [f32],
+        out_value: &mut f32,
+    ) -> bool {
+        let Some(&slot_idx) = self.map.get(&(ckpt_id, *tokens)) else {
+            return false;
+        };
+        let cached = &self.slots[slot_idx].2;
+        if cached.indices.len() != legal_count {
+            return false;
+        }
+        if !cached.indices.iter().all(|&a| legal[a as usize] != 0) {
+            return false;
+        }
+        for (&a, &lp) in cached.indices.iter().zip(&cached.log_pi) {
+            out_log_pi[a as usize] = lp;
+        }
+        *out_value = cached.value;
+        true
+    }
+
+    fn insert_entry(&mut self, ckpt_id: u32, tokens: [u8; N_CELLS], entry: CachedEval) {
+        if self.cap == 0 {
+            return;
+        }
+        let key = (ckpt_id, tokens);
+        if let Some(&slot_idx) = self.map.get(&key) {
+            self.slots[slot_idx].2 = entry;
+        } else if self.slots.len() < self.cap {
+            let slot_idx = self.slots.len();
+            self.slots.push((ckpt_id, tokens, entry));
+            self.map.insert(key, slot_idx);
+        } else {
+            let slot_idx = self.cursor;
+            self.cursor = (slot_idx + 1) % self.cap;
+            let old_key = (self.slots[slot_idx].0, self.slots[slot_idx].1);
+            self.map.remove(&old_key);
+            self.slots[slot_idx] = (ckpt_id, tokens, entry);
+            self.map.insert(key, slot_idx);
+        }
+    }
 }
 
 struct SparseEvalCache {
     max_entries: usize,
-    total_entries: usize,
-    by_ckpt: HashMap<String, PerCkptSparseCache>,
-    global_fifo: VecDeque<(String, [u8; N_CELLS])>,
+    shards: Vec<Mutex<EvalCacheShard>>,
 }
 
 impl SparseEvalCache {
     fn new(max_entries: usize) -> Self {
+        let per_shard = if max_entries == 0 {
+            0
+        } else {
+            max_entries.div_ceil(EVAL_CACHE_SHARDS).max(1)
+        };
+        let shards = (0..EVAL_CACHE_SHARDS)
+            .map(|_| Mutex::new(EvalCacheShard::new(per_shard)))
+            .collect();
         Self {
             max_entries,
-            total_entries: 0,
-            by_ckpt: HashMap::new(),
-            global_fifo: VecDeque::with_capacity(max_entries.min(16_384)),
+            shards,
         }
     }
 
-    fn get(&self, ckpt_key: &str, tokens: &[u8], legal: &[u8]) -> Option<&CachedEval> {
-        if self.max_entries == 0 || tokens.len() != N_CELLS {
-            return None;
+    fn get_into(
+        &self,
+        ckpt_id: u32,
+        tokens: &[u8; N_CELLS],
+        legal: &[u8],
+        legal_count: usize,
+        out_log_pi: &mut [f32],
+        out_value: &mut f32,
+    ) -> bool {
+        if self.max_entries == 0 {
+            return false;
         }
-        let per = self.by_ckpt.get(ckpt_key)?;
-        let mut key_tokens = [0u8; N_CELLS];
-        key_tokens.copy_from_slice(tokens);
-        let cached = per.map.get(&key_tokens)?;
-        let legal_count = legal.iter().filter(|&&b| b != 0).count();
-        if cached.indices.len() != legal_count {
-            return None;
-        }
-        if !cached.indices.iter().all(|&a| legal[a as usize] != 0) {
-            return None;
-        }
-        Some(cached)
+        let sh = shard_index(ckpt_id, tokens);
+        self.shards[sh].lock().unwrap().get_into(
+            ckpt_id,
+            tokens,
+            legal,
+            legal_count,
+            out_log_pi,
+            out_value,
+        )
     }
 
-    fn insert(&mut self, ckpt_key: &str, tokens: &[u8], legal: &[u8], log_pi: &[f32], value: f32) {
-        if self.max_entries == 0 || tokens.len() != N_CELLS {
+    fn insert(
+        &self,
+        ckpt_id: u32,
+        tokens: [u8; N_CELLS],
+        legal: &[u8],
+        log_pi: &[f32],
+        value: f32,
+    ) {
+        if self.max_entries == 0 {
             return;
         }
-        let mut key_tokens = [0u8; N_CELLS];
-        key_tokens.copy_from_slice(tokens);
-
         let mut indices = Vec::with_capacity(48);
         let mut vals = Vec::with_capacity(48);
         for (a, (&lp, &m)) in log_pi.iter().zip(legal).enumerate() {
@@ -126,32 +220,11 @@ impl SparseEvalCache {
             log_pi: vals,
             value,
         };
-        let per = self
-            .by_ckpt
-            .entry(ckpt_key.to_string())
-            .or_insert_with(|| PerCkptSparseCache {
-                map: HashMap::new(),
-                fifo: VecDeque::new(),
-            });
-        if per.map.insert(key_tokens, entry).is_none() {
-            per.fifo.push_back(key_tokens);
-            self.global_fifo.push_back((ckpt_key.to_string(), key_tokens));
-            self.total_entries += 1;
-            while self.total_entries > self.max_entries {
-                if let Some((old_ckpt, old_tok)) = self.global_fifo.pop_front() {
-                    if let Some(old_per) = self.by_ckpt.get_mut(&old_ckpt) {
-                        if old_per.map.remove(&old_tok).is_some() {
-                            self.total_entries -= 1;
-                        }
-                        if old_per.fifo.front() == Some(&old_tok) {
-                            old_per.fifo.pop_front();
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
+        let sh = shard_index(ckpt_id, &tokens);
+        self.shards[sh]
+            .lock()
+            .unwrap()
+            .insert_entry(ckpt_id, tokens, entry);
     }
 }
 
@@ -293,11 +366,28 @@ pub struct InferPool {
     device_info: DeviceInfo,
     precision_label: Mutex<String>,
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
-    active_games: Arc<AtomicUsize>,
+    in_flight_searches: Arc<AtomicUsize>,
     abort: Arc<AtomicBool>,
-    eval_cache: Arc<Mutex<SparseEvalCache>>,
+    ckpt_ids: RwLock<HashMap<String, u32>>,
+    eval_cache: Arc<SparseEvalCache>,
     move_cache: Arc<Mutex<MoveCache>>,
     handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct SearchFlightGuard(Arc<InferPool>);
+
+impl SearchFlightGuard {
+    fn enter(pool: &Arc<InferPool>) -> Self {
+        pool.in_flight_searches.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(pool))
+    }
+}
+
+impl Drop for SearchFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight_searches.fetch_sub(1, Ordering::AcqRel);
+        self.0.queue.1.notify_one();
+    }
 }
 
 impl InferPool {
@@ -305,28 +395,42 @@ impl InferPool {
         let device_info = tengen_infer::probe(Backend::Cuda, device_index)
             .with_context(|| format!("Failed to probe CUDA device {device_index}"))?;
         let queue = Arc::new((Mutex::new(SharedQueue::default()), Condvar::new()));
-        let active_games = Arc::new(AtomicUsize::new(0));
-        let eval_cache = Arc::new(Mutex::new(SparseEvalCache::new(MAX_SPARSE_CACHE_ENTRIES)));
+        let in_flight_searches = Arc::new(AtomicUsize::new(0));
+        let eval_cache = Arc::new(SparseEvalCache::new(MAX_SPARSE_CACHE_ENTRIES));
         let move_cache = Arc::new(Mutex::new(MoveCache::new(MAX_MOVE_CACHE_ENTRIES)));
 
         let q_clone = Arc::clone(&queue);
-        let active_clone = Arc::clone(&active_games);
+        let in_flight_clone = Arc::clone(&in_flight_searches);
         let abort_clone = Arc::clone(&abort);
         let handle = thread::Builder::new()
             .name("tengen-ladder-gpu".into())
-            .spawn(move || gpu_worker_loop(device_index, q_clone, active_clone, abort_clone))
+            .spawn(move || gpu_worker_loop(device_index, q_clone, in_flight_clone, abort_clone))
             .context("Failed to spawn GPU batcher thread")?;
 
         Ok(Arc::new(Self {
             device_info,
             precision_label: Mutex::new("fp16".into()),
             queue,
-            active_games,
+            in_flight_searches,
             abort,
+            ckpt_ids: RwLock::new(HashMap::new()),
             eval_cache,
             move_cache,
             handle: Mutex::new(Some(handle)),
         }))
+    }
+
+    fn ckpt_id(&self, ckpt_key: &str) -> u32 {
+        if let Some(&id) = self.ckpt_ids.read().unwrap().get(ckpt_key) {
+            return id;
+        }
+        let mut w = self.ckpt_ids.write().unwrap();
+        if let Some(&id) = w.get(ckpt_key) {
+            return id;
+        }
+        let next = (w.len() as u32).saturating_add(1);
+        w.insert(ckpt_key.to_string(), next);
+        next
     }
 
     pub fn device_info(&self) -> &DeviceInfo {
@@ -373,7 +477,7 @@ impl InferPool {
     }
 
     /// Evaluate a wave of `(tokens, legal)` rows for `ckpt_key`, serving hits from `SparseEvalCache`
-    /// and coalescing misses on the GPU thread.
+    /// (16 shards, exact orientation) and coalescing misses on the GPU thread.
     pub fn eval_wave(
         &self,
         ckpt_key: &str,
@@ -384,53 +488,62 @@ impl InferPool {
         ensure!(tokens.len() == n * N_CELLS, "tokens length mismatch");
         ensure!(legal.len() == n * N_ACTIONS, "legal length mismatch");
 
+        let ckpt_id = self.ckpt_id(ckpt_key);
         let mut log_pi_out = vec![ILLEGAL_LOG_PI; n * N_ACTIONS];
         let mut value_out = vec![0.0f32; n];
         let mut miss_indices = Vec::new();
         let mut miss_tokens = Vec::new();
         let mut miss_legal = Vec::new();
-        // Deduplicate identical positions within this wave before sending to GPU.
-        let mut dup_map: HashMap<([u8; N_CELLS], Vec<u16>), usize> = HashMap::new();
+        // Zero-alloc within-wave deduplication keyed by (tokens, legal_count, legal_hash).
+        let mut dup_map: HashMap<([u8; N_CELLS], u16, u64), usize> = HashMap::new();
         let mut dup_targets: Vec<(usize, usize)> = Vec::new();
 
-        {
-            let cache = self.eval_cache.lock().unwrap();
-            for i in 0..n {
-                let tok = &tokens[i * N_CELLS..(i + 1) * N_CELLS];
-                let leg = &legal[i * N_ACTIONS..(i + 1) * N_ACTIONS];
-                if let Some(hit) = cache.get(ckpt_key, tok, leg) {
-                    let row = &mut log_pi_out[i * N_ACTIONS..(i + 1) * N_ACTIONS];
-                    for (&a, &v) in hit.indices.iter().zip(&hit.log_pi) {
-                        row[a as usize] = v;
-                    }
-                    value_out[i] = hit.value;
-                } else {
-                    let mut tok_arr = [0u8; N_CELLS];
-                    tok_arr.copy_from_slice(tok);
-                    let leg_idx: Vec<u16> = leg
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(a, &m)| (m != 0).then_some(a as u16))
-                        .collect();
-                    let dedup_key = (tok_arr, leg_idx);
-                    if let Some(&first_miss_pos) = dup_map.get(&dedup_key) {
-                        dup_targets.push((i, first_miss_pos));
-                    } else {
-                        let miss_pos = miss_indices.len();
-                        dup_map.insert(dedup_key, miss_pos);
-                        miss_indices.push(i);
-                        miss_tokens.extend_from_slice(tok);
-                        miss_legal.extend_from_slice(leg);
-                    }
+        for i in 0..n {
+            let tok = &tokens[i * N_CELLS..(i + 1) * N_CELLS];
+            let leg = &legal[i * N_ACTIONS..(i + 1) * N_ACTIONS];
+            let mut tok_arr = [0u8; N_CELLS];
+            tok_arr.copy_from_slice(tok);
+            let legal_count = leg.iter().filter(|&&m| m != 0).count();
+            let row_out = &mut log_pi_out[i * N_ACTIONS..(i + 1) * N_ACTIONS];
+            if self.eval_cache.get_into(
+                ckpt_id,
+                &tok_arr,
+                leg,
+                legal_count,
+                row_out,
+                &mut value_out[i],
+            ) {
+                continue;
+            }
+            let mut legal_sig = 0u64;
+            for (a, &m) in leg.iter().enumerate() {
+                if m != 0 {
+                    legal_sig ^= mix64((a as u64).wrapping_add(1));
                 }
             }
+            let dedup_key = (tok_arr, legal_count as u16, legal_sig);
+            if let Some(&first_miss_pos) = dup_map.get(&dedup_key) {
+                let first_leg =
+                    &miss_legal[first_miss_pos * N_ACTIONS..(first_miss_pos + 1) * N_ACTIONS];
+                if first_leg == leg {
+                    dup_targets.push((i, first_miss_pos));
+                    continue;
+                }
+            } else {
+                let miss_pos = miss_indices.len();
+                dup_map.insert(dedup_key, miss_pos);
+            }
+            miss_indices.push(i);
+            miss_tokens.extend_from_slice(&tok_arr);
+            miss_legal.extend_from_slice(leg);
         }
 
-        if !miss_indices.is_empty() {
-            let mut gpu_lp = Vec::with_capacity(miss_indices.len() * N_ACTIONS);
-            let mut gpu_val = Vec::with_capacity(miss_indices.len());
-            for chunk_start in (0..miss_indices.len()).step_by(MAX_INFER_BATCH) {
-                let chunk_end = (chunk_start + MAX_INFER_BATCH).min(miss_indices.len());
+        let n_misses = miss_indices.len();
+        if n_misses > 0 {
+            let mut gpu_lp = Vec::with_capacity(n_misses * N_ACTIONS);
+            let mut gpu_val = Vec::with_capacity(n_misses);
+            for chunk_start in (0..n_misses).step_by(MAX_INFER_BATCH) {
+                let chunk_end = (chunk_start + MAX_INFER_BATCH).min(n_misses);
                 let chunk_n = chunk_end - chunk_start;
                 let (lp, val) = self.submit_gpu(
                     ckpt_key,
@@ -442,25 +555,23 @@ impl InferPool {
                 gpu_val.extend_from_slice(&val);
             }
 
-            {
-                let mut cache = self.eval_cache.lock().unwrap();
-                for (miss_pos, &orig_idx) in miss_indices.iter().enumerate() {
-                    let lp_src = &gpu_lp[miss_pos * N_ACTIONS..(miss_pos + 1) * N_ACTIONS];
-                    let v_src = gpu_val[miss_pos];
-                    log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS]
-                        .copy_from_slice(lp_src);
-                    value_out[orig_idx] = v_src;
-                    let tok = &miss_tokens[miss_pos * N_CELLS..(miss_pos + 1) * N_CELLS];
-                    let leg = &miss_legal[miss_pos * N_ACTIONS..(miss_pos + 1) * N_ACTIONS];
-                    cache.insert(ckpt_key, tok, leg, lp_src, v_src);
-                }
+            for (miss_pos, &orig_idx) in miss_indices.iter().enumerate() {
+                let lp_src = &gpu_lp[miss_pos * N_ACTIONS..(miss_pos + 1) * N_ACTIONS];
+                let leg_src = &miss_legal[miss_pos * N_ACTIONS..(miss_pos + 1) * N_ACTIONS];
+                let v_src = gpu_val[miss_pos];
+                log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS]
+                    .copy_from_slice(lp_src);
+                value_out[orig_idx] = v_src;
+                let mut tok_arr = [0u8; N_CELLS];
+                tok_arr.copy_from_slice(&miss_tokens[miss_pos * N_CELLS..(miss_pos + 1) * N_CELLS]);
+                self.eval_cache
+                    .insert(ckpt_id, tok_arr, leg_src, lp_src, v_src);
             }
             for (orig_idx, first_miss_pos) in dup_targets {
-                let src_idx = miss_indices[first_miss_pos];
-                let lp_copy = log_pi_out[src_idx * N_ACTIONS..(src_idx + 1) * N_ACTIONS].to_vec();
+                let lp_src = &gpu_lp[first_miss_pos * N_ACTIONS..(first_miss_pos + 1) * N_ACTIONS];
                 log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS]
-                    .copy_from_slice(&lp_copy);
-                value_out[orig_idx] = value_out[src_idx];
+                    .copy_from_slice(lp_src);
+                value_out[orig_idx] = gpu_val[first_miss_pos];
             }
         }
 
@@ -499,6 +610,7 @@ impl InferPool {
                 q.order.push_back(key);
             }
             q.total_rows += n;
+            q.total_reqs += 1;
             cv.notify_one();
         }
         rx.recv().context("GPU thread dropped eval reply")?
@@ -534,6 +646,7 @@ fn drain_all_waiters(queue: &(Mutex<SharedQueue>, Condvar), extra: Vec<EvalReque
     let mut q = lock.lock().unwrap();
     q.closed = true;
     q.total_rows = 0;
+    q.total_reqs = 0;
     q.order.clear();
     for (_, mut deq) in q.by_ckpt.drain() {
         while let Some(r) = deq.pop_front() {
@@ -550,7 +663,7 @@ fn drain_all_waiters(queue: &(Mutex<SharedQueue>, Condvar), extra: Vec<EvalReque
 fn gpu_worker_loop(
     device_index: usize,
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
-    active_games: Arc<AtomicUsize>,
+    in_flight_searches: Arc<AtomicUsize>,
     abort: Arc<AtomicBool>,
 ) {
     let mut state = GpuWorkerState::new(device_index);
@@ -574,24 +687,29 @@ fn gpu_worker_loop(
                     break;
                 }
                 if q.total_rows > 0 {
-                    let active = active_games.load(Ordering::Relaxed);
-                    if active <= 1 {
-                        break;
+                    let in_flight = in_flight_searches.load(Ordering::Acquire);
+                    let target = (in_flight.max(1) * 16).min(MAX_INFER_BATCH);
+                    if in_flight > 1 && q.total_reqs < in_flight && q.total_rows < target {
+                        let deadline = Instant::now() + COALESCE_WAIT;
+                        let (guard, _) = cv
+                            .wait_timeout_while(
+                                q,
+                                deadline.saturating_duration_since(Instant::now()),
+                                |q| {
+                                    let cur_in_flight = in_flight_searches.load(Ordering::Acquire);
+                                    let cur_target =
+                                        (cur_in_flight.max(1) * 16).min(MAX_INFER_BATCH);
+                                    q.controls.is_empty()
+                                        && cur_in_flight > 1
+                                        && q.total_reqs < cur_in_flight
+                                        && q.total_rows < cur_target
+                                        && !q.closed
+                                        && !abort.load(Ordering::Relaxed)
+                                },
+                            )
+                            .unwrap();
+                        q = guard;
                     }
-                    let target = (active * 4).min(MAX_INFER_BATCH);
-                    if q.total_rows >= target {
-                        break;
-                    }
-                    let deadline = Instant::now() + COALESCE_WAIT;
-                    let (guard, _) = cv
-                        .wait_timeout_while(q, deadline.saturating_duration_since(Instant::now()), |q| {
-                            q.controls.is_empty()
-                                && q.total_rows < target
-                                && !q.closed
-                                && !abort.load(Ordering::Relaxed)
-                        })
-                        .unwrap();
-                    q = guard;
                     break;
                 }
                 let (guard, _) = cv
@@ -636,6 +754,7 @@ fn gpu_worker_loop(
                     has_more = !deq.is_empty();
                 }
                 q.total_rows -= rows;
+                q.total_reqs = q.total_reqs.saturating_sub(reqs.len());
                 if has_more {
                     q.order.push_back(key.clone());
                 }
@@ -744,9 +863,8 @@ impl NativeNetworkPlayer {
         evals: usize,
         tree_reuse: bool,
     ) -> Self {
-        pool.active_games.fetch_add(1, Ordering::Relaxed);
         let searcher = tree_reuse.then(|| {
-            StatefulGumbelSearcher::new(
+            let mut s = StatefulGumbelSearcher::new(
                 GameKind::Xiangqi,
                 EVAL_MAX_MOVES,
                 0.0,
@@ -755,7 +873,9 @@ impl NativeNetworkPlayer {
                 C_SCALE,
                 true,
                 false,
-            )
+            );
+            s.set_ladder_fast_search(32, 1.0);
+            s
         });
         Self {
             pool,
@@ -898,12 +1018,6 @@ impl NativeNetworkPlayer {
     }
 }
 
-impl Drop for NativeNetworkPlayer {
-    fn drop(&mut self) {
-        self.pool.active_games.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 impl LadderPlayer for NativeNetworkPlayer {
     fn new_game(&mut self) -> Result<()> {
         if let Some(searcher) = &mut self.searcher {
@@ -915,6 +1029,7 @@ impl LadderPlayer for NativeNetworkPlayer {
     }
 
     fn best_move(&mut self, state: &XiangqiState, moves: &[String]) -> Result<Option<String>> {
+        let _flight = SearchFlightGuard::enter(&self.pool);
         let act = if self.searcher.is_some() {
             self.select_action_reused(state, moves)?
         } else {
@@ -964,7 +1079,7 @@ mod tests {
 
     #[test]
     fn test_sparse_eval_cache_respects_legal_mask() {
-        let mut cache = SparseEvalCache::new(4);
+        let cache = SparseEvalCache::new(64);
         let tokens = [1u8; N_CELLS];
         let mut legal_a = vec![0u8; N_ACTIONS];
         legal_a[10] = 1;
@@ -973,18 +1088,76 @@ mod tests {
         lp[10] = -0.3;
         lp[20] = -1.2;
 
-        cache.insert("run:r1", &tokens, &legal_a, &lp, 0.25);
-        assert!(cache.get("run:r1", &tokens, &legal_a).is_some());
+        cache.insert(1, tokens, &legal_a, &lp, 0.25);
+        let mut out_lp = vec![ILLEGAL_LOG_PI; N_ACTIONS];
+        let mut out_v = 0.0f32;
+        assert!(cache.get_into(1, &tokens, &legal_a, 2, &mut out_lp, &mut out_v));
+        assert_eq!(out_v, 0.25);
+        assert_eq!(out_lp[10], -0.3);
+        assert_eq!(out_lp[20], -1.2);
 
-        // Same canonical tokens but different legal mask (e.g. repetition ban) must NOT hit!
+        // Same tokens but different legal mask (e.g. repetition ban) must NOT hit!
         let mut legal_b = vec![0u8; N_ACTIONS];
         legal_b[10] = 1;
-        assert!(cache.get("run:r1", &tokens, &legal_b).is_none());
+        assert!(!cache.get_into(1, &tokens, &legal_b, 1, &mut out_lp, &mut out_v));
 
         let mut legal_c = vec![0u8; N_ACTIONS];
         legal_c[10] = 1;
         legal_c[21] = 1;
-        assert!(cache.get("run:r1", &tokens, &legal_c).is_none());
+        assert!(!cache.get_into(1, &tokens, &legal_c, 2, &mut out_lp, &mut out_v));
+    }
+
+    #[test]
+    fn test_sparse_eval_cache_sharded_hit_eviction_and_ckpt_isolation() {
+        // Capacity 32 => 2 slots per shard across 16 shards.
+        let cache = SparseEvalCache::new(32);
+        let mut s = XiangqiState::initial();
+        let m0 = s.uci_to_action("b2e2").unwrap();
+        s.step_in_place(m0);
+        let mut tok = [0u8; N_CELLS];
+        let mut leg = [0u8; N_ACTIONS];
+        s.encode_and_legal_into(EVAL_MAX_MOVES, &mut tok, &mut leg, &mut Vec::new());
+        let leg_cnt = leg.iter().filter(|&&x| x != 0).count();
+
+        let mut lp_a = vec![ILLEGAL_LOG_PI; N_ACTIONS];
+        for (a, &m) in leg.iter().enumerate() {
+            if m != 0 {
+                lp_a[a] = -(a as f32) * 0.01 - 0.1;
+            }
+        }
+        cache.insert(1, tok, &leg, &lp_a, 0.35);
+
+        // Checkpoint isolation: ckpt 2 must miss ckpt 1's entry even with identical board & mask.
+        let mut out_lp = vec![ILLEGAL_LOG_PI; N_ACTIONS];
+        let mut out_v = 0.0f32;
+        assert!(!cache.get_into(2, &tok, &leg, leg_cnt, &mut out_lp, &mut out_v));
+        assert!(cache.get_into(1, &tok, &leg, leg_cnt, &mut out_lp, &mut out_v));
+        assert_eq!(out_v, 0.35);
+        for (a, &m) in leg.iter().enumerate() {
+            if m != 0 {
+                assert_eq!(out_lp[a], lp_a[a]);
+            }
+        }
+
+        // Fill > capacity in the exact shard holding (1, tok) to exercise ring eviction.
+        let target_sh = shard_index(1, &tok);
+        let mut inserted_same_shard = 0usize;
+        for seed in 1u8..=255 {
+            let mut other_tok = tok;
+            other_tok[0] = seed;
+            if other_tok != tok && shard_index(1, &other_tok) == target_sh {
+                cache.insert(1, other_tok, &leg, &lp_a, seed as f32 * 0.001);
+                inserted_same_shard += 1;
+                if inserted_same_shard == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(inserted_same_shard, 3);
+        assert!(
+            !cache.get_into(1, &tok, &leg, leg_cnt, &mut out_lp, &mut out_v),
+            "ring eviction in full shard should evict oldest entry"
+        );
     }
 
     #[test]
