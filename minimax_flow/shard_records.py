@@ -39,6 +39,14 @@ DTYPES = {
     "root_q": np.dtype("<f4"),
     "policies": np.dtype("<f8"),
 }
+# Optional member written by actors whose lease asks for it (client 17+): the actor's own network outputs at every
+# full-search root, in step order, each `value, draw, log_pi[pi_size]` over the legal moves in policy order. A
+# learner only reads them for shards the Hub marks `verification: "exempt"`; every other shard is root-checked
+# with the learner's own forward exactly as before.
+ROOT_OUTPUTS = "root_outputs"
+OPTIONAL_DTYPES = {ROOT_OUTPUTS: np.dtype("<f4")}
+# Shard formats this reader accepts: `schema_version` 3 has the eight members above, 4 adds `root_outputs`.
+SHARD_FORMATS = (3, 4)
 
 
 _INITIAL_FINGERPRINT_PREFIX: dict[tuple[str, type, int, int], bytes] = {}
@@ -140,8 +148,39 @@ def limits(game, cfg, target, *, complete=False):
         edges=2 * search * steps,
         root_q=search * steps,
         policies=2 * game.n_actions * (min(steps, MAX_HUB_ROOTS) if complete else steps),
+        root_outputs=(2 + game.n_actions) * (min(steps, MAX_HUB_ROOTS) if complete else steps),
     )
-    return spent, {k: n * DTYPES[k].itemsize + 1024 for k, n in counts.items()}
+    return spent, {k: n * {**DTYPES, **OPTIONAL_DTYPES}[k].itemsize + 1024 for k, n in counts.items()}
+
+
+def _check_root_outputs(arrays):
+    steps = arrays["steps"]
+    full = steps["mode"] != 0
+    sizes = steps["pi_size"][full].astype(np.int64) + 2
+    out = arrays[ROOT_OUTPUTS]
+    if int(sizes.sum()) != len(out):
+        raise ValueError("root_outputs length differs from the full-search roots")
+    if not np.isfinite(out).all():
+        raise ValueError("non-finite root_outputs")
+    starts = np.cumsum(sizes) - sizes
+    values, draws = out[starts], out[starts + 1]
+    log_pi = np.ones(len(out), dtype=bool)
+    log_pi[starts] = log_pi[starts + 1] = False
+    if not (np.all(np.abs(values) <= 1) and np.all((0 <= draws) & (draws <= 1)) and np.all(out[log_pi] <= 1e-6)):
+        raise ValueError("root_outputs outside the value, draw or log-probability range")
+
+
+def root_outputs_by_step(arrays):
+    """The actor's root outputs per step index, `(log_pi, value, draw)` like `forward`, or None for fast steps."""
+    out = arrays[ROOT_OUTPUTS]
+    result, at = [], 0
+    for mode, size in zip(arrays["steps"]["mode"].tolist(), arrays["steps"]["pi_size"].tolist()):
+        if not mode:
+            result.append(None)
+            continue
+        result.append((out[at + 2 : at + 2 + size].astype(np.float64), float(out[at]), float(out[at + 1])))
+        at += 2 + size
+    return result
 
 
 def read_shard(path, game, cfg, target, *, complete=False):
@@ -178,14 +217,17 @@ def _read_shard(path, game, cfg, target, complete):
             marker, _, _, _, _, _, _, entries, cd_size, offset = struct.unpack("<4sQ2H2I4Q", raw.read(56))
             if marker != b"PK\x06\x06":
                 raise zipfile.BadZipFile("invalid ZIP64 directory")
-        if entries != len(DTYPES) or cd_size > len(DTYPES) * 256 or offset + cd_size != directory_end:
+        most = len(DTYPES) + len(OPTIONAL_DTYPES)
+        if not len(DTYPES) <= entries <= most or cd_size > most * 256 or offset + cd_size != directory_end:
             raise ValueError("central directory exceeds schema bounds")
     with zipfile.ZipFile(path) as z:
         names = [k + ".npy" for k in DTYPES]
         infos = z.infolist()
-        if sorted(i.filename for i in infos) != sorted(names):
+        present = sorted(i.filename for i in infos)
+        if present not in (sorted(names), sorted(names + [ROOT_OUTPUTS + ".npy"])):
             raise ValueError("archive member list differs from schema 3")
-        if sum(i.file_size for i in infos) > sum(caps.values()):
+        dtypes = {**DTYPES, **({ROOT_OUTPUTS: OPTIONAL_DTYPES[ROOT_OUTPUTS]} if len(present) > len(names) else {})}
+        if sum(i.file_size for i in infos) > sum(caps[k] for k in dtypes):
             raise ValueError("archive total exceeds task limit")
         for i in infos:
             if not 0 <= i.header_offset < offset:
@@ -195,7 +237,7 @@ def _read_shard(path, game, cfg, target, complete):
             if i.compress_type != zipfile.ZIP_STORED or i.flag_bits & ~0x808:
                 raise ValueError("unexpected member compression or ZIP flags")
         arrays = {}
-        for k, dt in DTYPES.items():
+        for k, dt in dtypes.items():
             with z.open(k + ".npy") as member:
                 prefix = member.read(10)
                 if len(prefix) != 10 or prefix[:8] != b"\x93NUMPY\x01\x00":
@@ -224,11 +266,15 @@ def _read_shard(path, game, cfg, target, complete):
         meta = json.loads(arrays.pop("meta_json").tobytes())
     except RecursionError as exc:
         raise ValueError("nested shard metadata") from exc
-    if type(meta) is not dict or meta.get("schema_version") != 3:
-        raise ValueError("expected schema_version 3")
+    if type(meta) is not dict or meta.get("schema_version") not in SHARD_FORMATS:
+        raise ValueError("expected schema_version 3 or 4")
+    if (meta["schema_version"] == 4) != (ROOT_OUTPUTS in arrays):
+        raise ValueError("archive member list differs from the declared schema_version")
     for arr in (arrays["root_q"], arrays["policies"], arrays["steps"]["value"], arrays["steps"]["weight"]):
         if not np.isfinite(arr).all():
             raise ValueError("non-finite search data")
+    if ROOT_OUTPUTS in arrays:
+        _check_root_outputs(arrays)
     for k in ("actor_id", "game_name", "arch"):
         if type(meta[k]) is not str:
             raise ValueError(f"invalid {k}")

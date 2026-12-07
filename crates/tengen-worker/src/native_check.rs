@@ -121,7 +121,13 @@ pub(super) fn check(
             .map(|(&a, &b)| diff(a, b))
             .fold(0., f64::max);
         let mut outside = false;
-        for (field, d) in [("log_pi", lp), ("v", diff(r.high_v, r.sample.value))] {
+        let fields = [
+            ("log_pi", lp),
+            ("v", diff(r.high_v, r.sample.value)),
+            // The draw head feeds the training targets of exempt shards (`root_outputs`), so it is checked too.
+            ("draw", diff(r.high_draw, r.sample.draw)),
+        ];
+        for (field, d) in fields {
             if !tolerance.is_finite() || d > tolerance {
                 outside = true;
                 nonfinite |= !d.is_finite() || !tolerance.is_finite();
@@ -170,6 +176,7 @@ pub(super) fn check(
             }
             for (k, v) in [
                 ("gpu_value", &r.sample.value),
+                ("gpu_draw", &r.sample.draw),
                 ("cpu_value", &r.high_v),
                 ("cpu_low_value", &r.low_v),
                 ("cpu_draw", &r.high_draw),
@@ -225,6 +232,7 @@ mod tests {
                 tau: 1.,
                 log_pi: vec![-2f32.ln(); 2],
                 value: 0.,
+                draw: 1. / 3.,
             })
             .collect();
         let run = |rows: &[RootSample]| {
@@ -251,5 +259,25 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         rows[0].value = f32::NAN;
         assert!(run(&rows[..1]).is_err());
+    }
+
+    #[test]
+    fn a_device_draw_head_that_differs_from_the_reference_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("unused.bin");
+        std::fs::write(&weights, b"uniform").unwrap();
+        let mut rows: Vec<_> = (0..tengen_selfplay::DEVICE_CHECK.sample_count)
+            .map(|_| RootSample { tokens: vec![0], legal: vec![1, 1], tau: 1., log_pi: vec![-2f32.ln(); 2], value: 0., draw: 1. / 3. })
+            .collect();
+        let run = |rows: &[RootSample]| {
+            check(rows, &mut Uniform, None, Precision::Float32, 384, 12, dir.path(), &weights, json!({}))
+        };
+        run(&rows).unwrap();
+        // Log-policy and value agree; only the draw probability is wrong.
+        for row in rows.iter_mut().take(tengen_selfplay::DEVICE_CHECK.outliers_to_fail) {
+            row.draw = 0.9;
+        }
+        let error = run(&rows).unwrap_err().to_string();
+        assert!(error.starts_with("device_self_check_failed draw"), "{error}");
     }
 }

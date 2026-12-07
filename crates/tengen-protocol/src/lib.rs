@@ -65,6 +65,10 @@ pub struct NodeCapabilities {
     /// Optional LAN/Tailscale `host:port` endpoints where this worker serves verified cache blobs to same-account peers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub p2p_addrs: Vec<String>,
+    /// Shard formats this node can read (`SHARD_FORMATS`); the Hub only hands a node shards of these formats.
+    /// Absent means [3].
+    #[serde(default)]
+    pub shard_formats: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,14 +241,42 @@ pub struct ShardInput {
     /// re-searches. Absent means the learner audits inline as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<String>,
+    /// `Some("exempt")` when the site's verification mode exempts this shard's producer: the learner may build the
+    /// training targets from the producer's own root outputs (shard member `root_outputs`) instead of its own root
+    /// forward. `"full"` or absent (an older Hub) keeps the learner's full root forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    /// The format the producer wrote (`meta_json.schema_version`); absent means 3. The learner rejects a file that
+    /// declares another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_format: Option<u32>,
 }
 
 impl ShardInput {
     pub const AUDIT_DEFERRED: &'static str = "deferred";
+    pub const VERIFICATION_EXEMPT: &'static str = "exempt";
 
     pub fn audit_deferred(&self) -> bool {
         self.audit.as_deref() == Some(Self::AUDIT_DEFERRED)
     }
+
+    pub fn verification_exempt(&self) -> bool {
+        self.verification.as_deref() == Some(Self::VERIFICATION_EXEMPT)
+    }
+}
+
+/// Shard formats (`meta_json.schema_version`) this client reads: 3 is the eight schema-3 members, 4 adds
+/// `root_outputs`. Mirrors `SHARD_FORMATS` in minimax_flow/shard_records.py.
+pub const SHARD_FORMATS: [u32; 2] = [3, 4];
+/// The format of shards that do not declare one (older Hubs and clients).
+pub const DEFAULT_SHARD_FORMAT: u32 = 3;
+
+fn default_shard_format() -> u32 {
+    DEFAULT_SHARD_FORMAT
+}
+
+fn is_default_shard_format(format: &u32) -> bool {
+    *format == DEFAULT_SHARD_FORMAT
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +289,11 @@ pub enum TaskPayload {
         target_evals: i64,
         model_download: ArtifactDownload,
         config_overrides: Value,
+        /// The shard format the Hub asks for: 3 (default) or 4, which adds the producer's root network outputs
+        /// (member `root_outputs`). The actor reports the format it actually wrote in `self_play_done.shard_format`
+        /// (the PyTorch actor always writes 3), and everything downstream follows the reported format.
+        #[serde(default = "default_shard_format", skip_serializing_if = "is_default_shard_format")]
+        shard_format: u32,
     },
     EvalMilestone {
         run: RunSummary,
@@ -473,6 +510,9 @@ pub enum CompletionReport {
         rows_count: i64,
         wall_sec: f64,
         signature_json: String,
+        /// The format of the uploaded shard (`meta_json.schema_version`), which may differ from the one the lease asked.
+        #[serde(default = "default_shard_format")]
+        shard_format: u32,
     },
     EvalDone {
         self_check_sec: f64,
@@ -554,11 +594,13 @@ mod tests {
                 rows_count: 240,
                 wall_sec: 1.5,
                 signature_json: "{\"game\":\"go9\"}".to_string(),
+                shard_format: 4,
             },
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["report"]["kind"], json!("self_play_done"));
         assert_eq!(v["report"]["model_round"], json!(3));
+        assert_eq!(v["report"]["shard_format"], json!(4));
         let dec: TaskCompleteRequest = serde_json::from_value(v).unwrap();
         assert_eq!(dec.node_id, "node_1");
     }
@@ -763,6 +805,59 @@ mod tests {
         other["audit"] = json!("inline");
         let parsed: ShardInput = serde_json::from_value(other).unwrap();
         assert!(!parsed.audit_deferred(), "only the exact contract value defers the audit");
+    }
+
+    #[test]
+    fn shard_verification_is_full_unless_the_hub_says_exempt() {
+        let legacy: ShardInput = serde_json::from_value(shard_json()).unwrap();
+        assert_eq!(legacy.verification, None);
+        assert!(!legacy.verification_exempt());
+        assert!(serde_json::to_value(&legacy).unwrap().get("verification").is_none());
+        for (value, exempt) in [("exempt", true), ("full", false), ("EXEMPT", false)] {
+            let mut wire = shard_json();
+            wire["verification"] = json!(value);
+            let parsed: ShardInput = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(parsed.verification_exempt(), exempt, "{value}");
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn shard_format_defaults_to_three_everywhere() {
+        let download = json!({"url": "/m", "sha256": "cd".repeat(32), "size_bytes": 9, "filename": "m"});
+        let mut lease = json!({
+            "kind": "self_play_batch", "run": run_json(), "model_round": 3, "target_evals": 1000,
+            "model_download": download, "config_overrides": {}
+        });
+        let parsed: TaskPayload = serde_json::from_value(lease.clone()).unwrap();
+        assert!(matches!(parsed, TaskPayload::SelfPlayBatch { shard_format: 3, .. }));
+        assert!(serde_json::to_value(&parsed).unwrap().get("shard_format").is_none());
+        lease["shard_format"] = json!(4);
+        let parsed: TaskPayload = serde_json::from_value(lease.clone()).unwrap();
+        assert!(matches!(parsed, TaskPayload::SelfPlayBatch { shard_format: 4, .. }));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), lease);
+
+        let legacy: ShardInput = serde_json::from_value(shard_json()).unwrap();
+        assert_eq!(legacy.shard_format, None);
+        let mut wire = shard_json();
+        wire["shard_format"] = json!(4);
+        let parsed: ShardInput = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(parsed.shard_format, Some(4));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+
+        let done: CompletionReport = serde_json::from_value(json!({
+            "kind": "self_play_done", "epoch": 0, "self_check_sec": 0.0, "model_rounds": [3], "model_round": 3,
+            "evals_spent": 1, "games_count": 1, "rows_count": 1, "wall_sec": 1.0, "signature_json": "{}"
+        }))
+        .unwrap();
+        assert!(matches!(done, CompletionReport::SelfPlayDone { shard_format: 3, .. }));
+    }
+
+    #[test]
+    fn readable_shard_formats_match_the_python_reader() {
+        let reader = include_str!("../../../minimax_flow/shard_records.py");
+        let declared = SHARD_FORMATS.map(|f| f.to_string()).join(", ");
+        assert!(reader.contains(&format!("SHARD_FORMATS = ({declared})")), "update SHARD_FORMATS in both places");
     }
 
     #[test]

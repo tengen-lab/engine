@@ -42,6 +42,8 @@ pub struct Task<'a> {
     pub target: usize,
     pub estimated_cost: Option<f64>,
     pub seed: u64,
+    /// Write the root network outputs of every full search into the shard (lease `root_outputs`).
+    pub root_outputs: bool,
 }
 
 pub struct Shard {
@@ -60,6 +62,7 @@ pub struct RootSample {
     pub tau: f32,
     pub log_pi: Vec<f32>,
     pub value: f32,
+    pub draw: f32,
 }
 
 struct Evaluator<'a> {
@@ -150,6 +153,7 @@ impl Reservoir {
                 tau,
                 log_pi: out.log_pi[actions].to_vec(),
                 value: out.value[i],
+                draw: out.draw[i],
             };
             if j == self.rows.len() {
                 self.rows.push(row);
@@ -201,11 +205,13 @@ fn sparse<T: Copy>(values: &[T], legal: &[u8], i: usize) -> Vec<T> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn turns(
     model: &mut Evaluator,
     states: &[&GameState],
     full: bool,
     full_evals: usize,
+    root_outputs: bool,
     samples: &mut Reservoir,
     rng: &mut Rng,
     tick: &mut impl FnMut(usize) -> Result<()>,
@@ -306,6 +312,9 @@ fn turns(
                     value: values[i] as f32,
                     weight,
                     raw: output.value[i],
+                    // Copied only for a format-4 shard, the one place they are written.
+                    draw: if root_outputs { output.draw[i] } else { 0. },
+                    log_pi: if root_outputs { sparse(&output.log_pi, &legal, i) } else { Vec::new() },
                 },
             },
         )
@@ -368,6 +377,7 @@ pub fn play(
                     &states,
                     is_full,
                     task.full_evals,
+                    task.root_outputs,
                     &mut reservoir,
                     &mut rng,
                     &mut |n| {
@@ -412,13 +422,15 @@ pub fn play(
         }
     }
     progress(evals, games.len())?;
-    let meta = json!({"schema_version":3,"epoch":task.epoch,"actor_id":task.actor,"seq":task.seq,
+    // Schema 4 is schema 3 plus the `root_outputs` member; readers that only know 3 must not be given it.
+    let schema = if task.root_outputs { 4 } else { 3 };
+    let meta = json!({"schema_version":schema,"epoch":task.epoch,"actor_id":task.actor,"seq":task.seq,
         "model_round":task.round,"model_rounds":[task.round],"game_name":"xiangqi","arch":"u_dw_ray",
         "d_model":task.width,"depth":task.depth,"continual":true,"tau_play":0.25,"evals":evals,
         "root_evals":roots,"rows":rows,"n_trajs_added":games.len()});
     let average_length = plies as f64 / games.len() as f64;
     let start = Instant::now();
-    records::write(path, &meta, games, precision)?;
+    records::write(path, &meta, games, precision, task.root_outputs)?;
     Ok(Shard {
         meta,
         samples: reservoir.rows,

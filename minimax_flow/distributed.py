@@ -34,8 +34,24 @@ from minimax_flow.actor_weights import (
     save_actor_weights,
 )
 from minimax_flow.games import Game, GAMES
-from minimax_flow.shard_records import MAX_HUB_ROOTS, limits, max_game_plies, encode, read_shard, trim_recent_games
-from minimax_flow.shard_verification import PreparedShard, verify_games
+from minimax_flow.shard_records import (
+    MAX_HUB_ROOTS,
+    ROOT_OUTPUTS,
+    encode,
+    limits,
+    max_game_plies,
+    read_shard,
+    root_outputs_by_step,
+    trim_recent_games,
+)
+from minimax_flow.shard_verification import (
+    BackgroundCheck,
+    PreparedShard,
+    _needs_fast_predictions,
+    admit,
+    check_games,
+    shard_rng,
+)
 from minimax_flow.idea30_kit import (
     compute_file_sha256,
     is_recorded_milestone,
@@ -293,7 +309,7 @@ def _zero_ingest_stats(traj_counter: int) -> dict[str, Any]:
         "sp_steps": 0,
         "sp_fast_steps": 0,
         "n_trajs_added": 0,
-        "verify_forward_sec": 0.0, "verify_tree_sec": 0.0, "verify_research_sec": 0.0,
+        "verify_forward_sec": 0.0, "verify_tree_sec": 0.0, "verify_research_sec": 0.0, "verify_background_sec": 0.0,
         "spotcheck_moves": 0, "trees_recomputed": 0, "verify_root_positions": 0, "verify_leaf_positions": 0,
         "new_traj_counter": int(traj_counter),
         "sp_vol_term": 0,
@@ -322,12 +338,83 @@ def _zero_ingest_stats(traj_counter: int) -> dict[str, Any]:
 
 
 AUDIT_DEFERRED = "deferred"
+# Lease `verification`: the Hub exempts this shard's producer from re-verification (site verification_mode), so the
+# learner may build its training targets from the producer's own root outputs. Absent (old Hub) means "full".
+VERIFICATION_EXEMPT = "exempt"
 # The work `verify_games` did on a shard. It is spent whatever the verdict, so it is counted for every shard that
 # reached it (rejected, deferred or ingested); otherwise the replay share absorbs it.
 VERIFY_COST_KEYS = (
     "verify_forward_sec", "verify_tree_sec", "verify_research_sec",
     "spotcheck_moves", "trees_recomputed", "verify_root_positions", "verify_leaf_positions",
 )
+VERIFY_TIME_KEYS = ("verify_forward_sec", "verify_tree_sec", "verify_research_sec")
+_CHECK_ERRORS = (ValueError, KeyError, TypeError, IndexError, OverflowError)
+
+
+def _uses_producer_outputs(arrays, cfg, exempt: bool) -> bool:
+    """The lease exempts the shard, it carries its producer's root outputs and they cover every root the recipe needs."""
+    return exempt and ROOT_OUTPUTS in arrays and not _needs_fast_predictions(cfg)
+
+
+def background_check(
+    prepared: PreparedShard,
+    *,
+    game,
+    cfg,
+    sha256: str,
+    model_digest: str,
+    load_model,
+    audit: bool,
+    check_level: str,
+    cancel_event=None,
+) -> BackgroundCheck | None:
+    """Check a prefetched exempt shard during the previous round's training.
+
+    Returns None when the shard carries no producer outputs (it needs the learner's full root forward, which stays
+    in the foreground). Raises ``PrefetchCancelled`` when ``cancel_event`` is set. The check uses the shard's own
+    random stream, so the foreground draws the same sample when it has to check the shard itself.
+    """
+    if not _uses_producer_outputs(prepared.arrays, cfg, True):
+        return None
+    started = perf_counter()
+    check = error = None
+    try:
+        check = check_games(
+            prepared.arrays,
+            game,
+            cfg,
+            load_model,
+            check_level=check_level,
+            tau_play=cfg.tau_play_start,
+            rng=shard_rng(sha256),
+            pre_unpacked=(prepared.unpacked, prepared.token_cache, prepared.mask_cache),
+            audit=audit,
+            collect_outputs=True,
+            root_outputs=root_outputs_by_step(prepared.arrays),
+            cancel_event=cancel_event,
+        )
+    except _CHECK_ERRORS as exc:
+        error = str(exc)
+    return BackgroundCheck(
+        cfg=cfg, model_digest=model_digest, audit=audit, check_level=check_level, check=check, error=error,
+        seconds=perf_counter() - started,
+    )
+
+
+def _stale_reason(background: BackgroundCheck, *, cfg, model_digest, audit, check_level) -> str | None:
+    """Why a background check cannot stand in for this lease's check, or None when it can.
+
+    Only the inputs of the verdict matter; the duplicate history only decides which checked games are admitted.
+    """
+    for name, theirs, ours in (
+        ("weights", background.model_digest, model_digest),
+        ("audit", background.audit, audit),
+        ("check level", background.check_level, check_level),
+        ("verification config", background.cfg, cfg),
+    ):
+        if theirs != ours:
+            return f"{name} differ"
+    return None
 
 
 def _new_verdict(shard_id: str) -> dict[str, Any]:
@@ -363,6 +450,8 @@ def _verify_leased_shard(
     audit: bool,
     collect_outputs: bool,
     costs: dict[str, Any],
+    exempt: bool = False,
+    model_digests: dict[int, str] | None = None,
 ):
     """Check one shard file against its Hub lease and verify its games.
 
@@ -371,6 +460,10 @@ def _verify_leased_shard(
     missing from ``verify_models`` is still stale. Once ``verify_games`` ran, its ``VERIFY_COST_KEYS`` are moved
     from ``stats`` into ``costs``, whatever the verdict. Nothing outside ``verdict``, ``costs`` and ``rng`` is
     changed.
+
+    An ``exempt`` shard carrying its producer's root outputs is checked against them with its own random stream
+    (``shard_rng``); a matching ``prepared.background`` run replaces that check, its time going to
+    ``verify_background_sec`` instead of the foreground keys. ``model_digests`` maps rounds to weight SHA-256.
     """
     try:
         pre_cfg = cfg_for_shard(path, lease, int(lease["model_round"]) if "model_round" in lease else None)
@@ -387,6 +480,9 @@ def _verify_leased_shard(
             pre_unpacked = None
         if lease and meta["epoch"] != lease["producer_epoch"]:
             raise ValueError("record epoch differs from original actor lease")
+        leased_format = lease.get("shard_format") or 3
+        if lease and meta["schema_version"] != leased_format:
+            raise ValueError(f"shard declares schema_version {meta['schema_version']}, its lease shard_format {leased_format}")
         for k, expected in (
             ("game_name", game_name),
             ("arch", pre_cfg.arch),
@@ -419,21 +515,44 @@ def _verify_leased_shard(
             verdict["reason_code"] = "stale"
             raise ValueError(f"weights outside accepted rounds: produced={r}, used={rounds}")
         ver_cfg = cfg_for_shard(path, lease, r)
-        batches, digests, verified, stats = verify_games(
-            arrays,
-            game,
-            ver_cfg,
-            load_model,
-            recent,
-            check_level=lease.get("check_level", "normal"),
-            tau_play=ver_cfg.tau_play_start if lease else meta["tau_play"],
-            rng=rng,
-            pre_unpacked=pre_unpacked,
-            audit=audit,
-            collect_outputs=collect_outputs,
+        check_level = lease.get("check_level", "normal")
+        producer = _uses_producer_outputs(arrays, ver_cfg, exempt)
+        background = prepared.background if prepared is not None and producer else None
+        stale = background is not None and _stale_reason(
+            background, cfg=ver_cfg, model_digest=(model_digests or {}).get(r), audit=audit, check_level=check_level,
         )
+        if stale:
+            print(f"[background_check] {lease.get('shard_id', path.name)} checked again in the foreground: {stale}",
+                  flush=True)
+        if collect_outputs and background is not None and not stale:
+            # The verdict was settled in the background; the history below only picks the games to admit.
+            costs["verify_background_sec"] += background.seconds
+            if background.error is not None:
+                raise ValueError(background.error)
+            check = background.check
+            for k in VERIFY_COST_KEYS:
+                if k not in VERIFY_TIME_KEYS:
+                    costs[k] += check.costs[k]
+        else:
+            check = check_games(
+                arrays,
+                game,
+                ver_cfg,
+                load_model,
+                check_level=check_level,
+                tau_play=ver_cfg.tau_play_start if lease else meta["tau_play"],
+                # An exempt shard's sample comes from its own stream: the same one a background check drew.
+                rng=shard_rng(lease["sha256"]) if producer and lease.get("sha256") else rng,
+                pre_unpacked=pre_unpacked,
+                audit=audit,
+                collect_outputs=collect_outputs,
+                root_outputs=root_outputs_by_step(arrays) if producer else None,
+            )
+            for k in VERIFY_COST_KEYS:
+                costs[k] += check.costs[k]
+        batches, digests, verified, stats = admit(check, recent)
         for k in VERIFY_COST_KEYS:
-            costs[k] += stats.pop(k)
+            stats.pop(k)
         verdict["max_numeric_ratio"] = stats.pop("max_numeric_ratio")
         skips = stats.pop("duplicates")
         numeric_error = stats.pop("numeric_error")
@@ -524,8 +643,13 @@ def ingest_shards_for_round(
     verification_model=None,
     prepared_shards=None,
     shard_cfg_resolver=None,
+    verify_model_digests=None,
 ) -> dict[str, Any]:
-    """Verify each complete shard before changing the replay buffer."""
+    """Verify each complete shard before changing the replay buffer.
+
+    ``verify_model_digests`` (round -> weights SHA-256) lets a prefetched shard's background check stand in for the
+    foreground one when both used the same weights.
+    """
     started = perf_counter()
     spool = ActorSpool(spool_dir)
     game = game if game is not None else GAMES[game_name]
@@ -597,6 +721,8 @@ def ingest_shards_for_round(
             audit=audit_inline,
             collect_outputs=True,
             costs=out,
+            exempt=lease.get("verification") == VERIFICATION_EXEMPT,
+            model_digests=verify_model_digests,
         )
         if checked is None:
             continue

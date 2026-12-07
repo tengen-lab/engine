@@ -80,6 +80,7 @@ fn main() -> Result<()> {
         target: args[1].parse()?,
         estimated_cost: None,
         seed: args[3].parse()?,
+        root_outputs: std::env::var_os("TENGEN_ROOT_OUTPUTS").is_some(),
     };
     let shard = play(
         Path::new(&args[0]),
