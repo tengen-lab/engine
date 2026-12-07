@@ -725,7 +725,7 @@ class BoardTransformer(nn.Module):
                     h = h + h0_inj
                 h = self._run_block(self.outer_blocks[1], h)
             h = self._run_block(self.outer_blocks[2], h)
-        elif use_outer_compile and self.training and self._compiled_train_outer is not None:
+        elif use_outer_compile and self.training and not self.use_grad_checkpoint and self._compiled_train_outer is not None:
             h = self._compiled_train_outer(h)
         else:
             for blk in self.outer_blocks:
@@ -946,7 +946,7 @@ class BoardTransformer(nn.Module):
                             h = h + h0_inj
                         h = self.outer_blocks[1](h, valid_cell_mask=valid_cell_mask)
                     h = self.outer_blocks[2](h, valid_cell_mask=valid_cell_mask)
-            elif self.training and self._compiled_train_outer is not None and valid_cell_mask is None:
+            elif self.training and not self.use_grad_checkpoint and self._compiled_train_outer is not None and valid_cell_mask is None:
                 h = self._compiled_train_outer(h)
             else:
                 for blk in self.outer_blocks:

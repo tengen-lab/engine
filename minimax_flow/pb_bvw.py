@@ -4334,6 +4334,7 @@ class _FullStepCUDAGraphRunner:
         self._active_pairs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
         self._grad_buffers: list[torch.Tensor] = []
         self._pool = torch.cuda.graph_pool_handle()
+        self._pool_reserved_bytes: int = 0
         self._cap_stream = torch.cuda.Stream(device=device)
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._buf_shape: tuple[int, int, int] | None = None
@@ -4357,10 +4358,9 @@ class _FullStepCUDAGraphRunner:
 
     @staticmethod
     def _select_intra_bucket(root_bsz: int, k_valid: int) -> int:
-        if k_valid <= 0:
-            return 0
-        mid = min(root_bsz, max(64, ((3 * root_bsz // 4 + 63) // 64) * 64))
-        return mid if k_valid <= mid else root_bsz
+        # PyTorch CUDA Graph private pools cannot share memory across distinct graph captures;
+        # keep only {0, root_bsz} instead of splitting into mid/full buckets that double private VRAM.
+        return 0 if k_valid <= 0 else int(root_bsz)
 
     def ensure_grad_buffers(self) -> None:
         if self._active_pairs is not None:
@@ -4525,9 +4525,27 @@ class _FullStepCUDAGraphRunner:
                 for _ in range(3):
                     self._run_body(root_bsz, intra_bucket, zero_grads=True)
             cur_stream.wait_stream(self._cap_stream)
+            # Return global warmup blocks to CUDA before capturing into the non-coalescable private pool.
+            torch.cuda.empty_cache()
+            reserved_before = int(torch.cuda.memory_reserved(self.device))
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=self._pool, stream=self._cap_stream):
                 self._run_body(root_bsz, intra_bucket, zero_grads=True)
+            cur_stream.wait_stream(self._cap_stream)
+            reserved_after = int(torch.cuda.memory_reserved(self.device))
+            self._pool_reserved_bytes += max(0, reserved_after - reserved_before)
+            free_b, total_b = torch.cuda.mem_get_info(self.device)
+            min_headroom_b = max(2 * (1024 ** 3), int(total_b) // 8)
+            if total_b > 0 and self._pool_reserved_bytes > int(total_b) // 4 and int(free_b) < min_headroom_b:
+                pool_bytes = self._pool_reserved_bytes
+                self._graphs.clear()
+                self._pool = torch.cuda.graph_pool_handle()
+                self._pool_reserved_bytes = 0
+                del g
+                raise torch.cuda.OutOfMemoryError(
+                    f"CUDA Graph private pool ({pool_bytes} B) leaves insufficient free VRAM "
+                    f"({free_b} B < {min_headroom_b} B)"
+                )
         finally:
             cur_stream.wait_stream(self._cap_stream)
         self._graphs[intra_bucket] = g
@@ -4587,6 +4605,8 @@ class _FullStepCUDAGraphRunner:
         n_actions = int(msk_raw.shape[1])
         if self._buf_shape != (root_bsz, n_cells, n_actions):
             self._graphs.clear()
+            self._pool = torch.cuda.graph_pool_handle()
+            self._pool_reserved_bytes = 0
             self._init_static_bufs(root_bsz, n_cells, n_actions)
 
         self._copy_into(self._s_tok, tok_raw)
@@ -5330,12 +5350,31 @@ class _GumbelStepRunner:
             gi_norm = _trunk_grad_norm_scoped((piw[pvalid] * pce_i).sum() / float(root_bsz), self.trunk_params, retain_graph=False)
             return gi_norm / max(1e-12, gm_norm)
 
-        clear_none = self._cg_runner is None
-        self.model.zero_grad(set_to_none=clear_none)
-        root_bsz, gm_norm, out_fv, out_fm = _root_diag()
-        out_ir = _intra_diag(root_bsz, gm_norm)
-        self.model.zero_grad(set_to_none=clear_none)
-        return out_fv, out_fm, out_ir
+        prev_ckpt = bool(self.model.use_grad_checkpoint)
+        try:
+            # Diagnostic passes run outside the CUDA Graph pool; activation checkpointing skips
+            # _compiled_train_outer and keeps diagnostic VRAM minimal without altering gradient ratios.
+            self.model.use_grad_checkpoint = True
+            self.model.zero_grad(set_to_none=(self._cg_runner is None))
+            for attempt in range(2):
+                oom = False
+                try:
+                    root_bsz, gm_norm, out_fv, out_fm = _root_diag()
+                    out_ir = _intra_diag(root_bsz, gm_norm)
+                except torch.cuda.OutOfMemoryError:
+                    if attempt > 0 or self._cg_runner is None:
+                        raise
+                    oom = True
+                if not oom:
+                    return out_fv, out_fm, out_ir
+                # Leave the exception scope before releasing the graph runner so crashed frames free CUDA tensors.
+                self._cg_runner = None
+                self._cg_disabled = True
+                self.model.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+        finally:
+            self.model.use_grad_checkpoint = prev_ckpt
+            self.model.zero_grad(set_to_none=(self._cg_runner is None))
 
 
 def _validate_gumbel_resume(
@@ -6809,7 +6848,10 @@ def train_gumbel_rounds(
     tau_m = 1.0
 
     loading_session = perf_counter()
-    model, eval_model, _ = _build_gumbel_model_and_eval(game, cfg, device)
+    # A pure learner (`evals_per_round is None`) never runs local self-play; avoid allocating an
+    # Inductor CUDA Graph pool on `eval_model` during the startup `verifier_self_test`.
+    build_cfg = replace(cfg, compile_eval=False) if evals_per_round is None else cfg
+    model, eval_model, _ = _build_gumbel_model_and_eval(game, build_cfg, device)
     compile_eval_active = isinstance(eval_model, CompiledEvalWrapper)
     is_iface_mode = cfg.field_balance_mode in ("interface_fixed", "rmsnorm_cos", "rmsnorm_cos_ema")
     if cfg.field_balance_mode in ("rmsnorm_cos", "rmsnorm_cos_ema") and not isinstance(getattr(model, "final_norm", None), RMSNorm):
@@ -7475,7 +7517,7 @@ def train_gumbel_rounds(
         from minimax_flow.distributed import ingest_shards_for_round, publish_actor_model, publish_actor_model_file
         from minimax_flow.shard_verification import verifier_self_test
         checking = perf_counter()
-        verifier_self_test(game,cfg,eval_model,device)
+        verifier_self_test(game, build_cfg, eval_model, device)
         if live_round is not None:
             live_round["self_check_sec"] = perf_counter() - checking
 

@@ -14,6 +14,7 @@ _IMPORTED_AT = perf_counter()
 
 import contextlib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -99,6 +100,91 @@ class BackgroundNet:
         return self.model
 
 
+def _extract_cached_wrapper(entry: Any) -> Any:
+    """Return the underlying compiled wrapper from a `HubExecutor.models` or `actors` entry."""
+    if isinstance(entry, tuple) and len(entry) >= 3:
+        return entry[2]
+    eval_wrapper = getattr(entry, "eval_model", None)
+    if eval_wrapper is not None:
+        return eval_wrapper
+    return getattr(entry, "model", entry)
+
+
+def _collect_compiled_codes(fn: Any) -> list[Any]:
+    """Collect distinct underlying Python code objects for a compiled callable."""
+    seen_objs: set[int] = set()
+    seen_codes: set[int] = set()
+    codes: list[Any] = []
+    stack = [fn]
+
+    def _record_code(obj: Any) -> None:
+        code = getattr(obj, "__code__", None)
+        if code is not None and id(code) not in seen_codes:
+            seen_codes.add(id(code))
+            codes.append(code)
+
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen_objs:
+            continue
+        seen_objs.add(id(cur))
+        _record_code(cur)
+        stack.append(getattr(cur, "__wrapped__", None))
+        stack.append(getattr(cur, "_orig_mod", None))
+    with contextlib.suppress(Exception):
+        _record_code(inspect.unwrap(fn))
+    return codes
+
+
+def _release_inductor_cudagraphs(wrappers: list[Any], *, full_dynamo_reset: bool) -> None:
+    """Tear down PyTorch Inductor CUDAGraphTreeManager pools held by dropped eval/actor wrappers."""
+    had_cudagraph_wrapper = False
+    codes_to_reset: list[Any] = []
+    seen_codes: set[int] = set()
+
+    def _collect_fn(fn: Any) -> None:
+        for code in _collect_compiled_codes(fn):
+            if id(code) not in seen_codes:
+                seen_codes.add(id(code))
+                codes_to_reset.append(code)
+
+    for w in wrappers:
+        is_cg = bool(getattr(w, "_use_buckets", False))
+        compiled_map = getattr(w, "_compiled_map", None)
+        if isinstance(compiled_map, dict) and is_cg:
+            had_cudagraph_wrapper = True
+            for fn in compiled_map.values():
+                _collect_fn(fn)
+        compiled_single = getattr(w, "_compiled", None)
+        if compiled_single is not None and is_cg:
+            had_cudagraph_wrapper = True
+            _collect_fn(compiled_single)
+
+    # Shut down active CUDAGraphTreeManagers BEFORE dropping wrapper/Dynamo refs; otherwise
+    # finalizing the last cudagraphify_fn sets `container.tree_manager = None` first and
+    # `reset_cudagraph_trees()` skips `shutdown()`.
+    if had_cudagraph_wrapper or (full_dynamo_reset and hasattr(torch, "_dynamo")):
+        with contextlib.suppress(ImportError, AttributeError):
+            from torch._inductor import cudagraph_trees
+
+            cudagraph_trees.reset_cudagraph_trees()
+
+    for w in wrappers:
+        compiled_map = getattr(w, "_compiled_map", None)
+        if isinstance(compiled_map, dict):
+            compiled_map.clear()
+        if hasattr(w, "_compiled"):
+            w._compiled = None
+
+    if full_dynamo_reset and hasattr(torch, "_dynamo"):
+        torch._dynamo.reset()
+    elif had_cudagraph_wrapper:
+        reset_code = getattr(getattr(torch, "_dynamo", None), "reset_code", None)
+        if reset_code is not None:
+            for code in codes_to_reset:
+                reset_code(code)
+
+
 class HubExecutor:
     def __init__(self):
         self.sessions = {}
@@ -175,17 +261,40 @@ class HubExecutor:
     def inventory(self):
         return [s["descriptor"] for s in self.sessions.values()]
 
+    def _drop_cached_entries(
+        self,
+        *,
+        actors: bool = False,
+        models: bool = False,
+        full_dynamo_reset: bool = False,
+        empty_cuda_cache: bool = True,
+    ) -> None:
+        dropped: list[Any] = []
+        if actors and self.actors:
+            dropped.extend(_extract_cached_wrapper(actor) for actor in self.actors.values())
+            self.actors.clear()
+        if models and self.models:
+            dropped.extend(_extract_cached_wrapper(entry) for entry in self.models.values())
+            self.models.clear()
+        if dropped or full_dynamo_reset:
+            _release_inductor_cudagraphs(dropped, full_dynamo_reset=full_dynamo_reset)
+            dropped.clear()
+        gc.collect()
+        if empty_cuda_cache:
+            torch.cuda.empty_cache()
+
     def release_models(self):
-        self.actors.clear()
-        self.models.clear()
         with self.background_lock:
             self.idle_background_net = None
         with self.prefetch_lock:
             self.prefetched_shards.clear()
             self.prefetched_bytes = 0
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        self._drop_cached_entries(
+            actors=True,
+            models=True,
+            full_dynamo_reset=not self.sessions,
+            empty_cuda_cache=torch.cuda.is_available(),
+        )
 
     def model(self, setup, path, device, digest):
         start = perf_counter()
@@ -195,8 +304,13 @@ class HubExecutor:
             return compiled
         if model is None:
             # Keep at most one reconstructible model of each device type.
+            evicted = []
             for old in [k for k in self.models if k[-1] == str(device)]:
-                del self.models[old]
+                evicted.append(_extract_cached_wrapper(self.models.pop(old)))
+            if evicted:
+                _release_inductor_cudagraphs(evicted, full_dynamo_reset=False)
+                evicted.clear()
+                gc.collect()
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                 model, compiled, _ = _build_gumbel_model_and_eval(setup.game, setup.cfg, device)
                 model.eval()
@@ -416,8 +530,12 @@ def _handle_selfplay(task: dict[str, Any], device: torch.device) -> dict[str, An
     key = (run["id"], run["epoch"], repr(cfg), str(device))
     worker = state.actors.get(key) if state else None
     if worker is None:
-        if state:
-            state.actors.clear()
+        if state and state.actors:
+            state._drop_cached_entries(
+                actors=True,
+                full_dynamo_reset=False,
+                empty_cuda_cache=(device.type == "cuda" and torch.cuda.is_available()),
+            )
         worker = SelfPlayActorWorker(
             game,
             cfg,
@@ -845,6 +963,14 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         }
         if _protocol.get() is not None:
             print(json.dumps({"event": "train_started", "data": payload}), file=_protocol.get(), flush=True)
+        if device.type == "cuda" and (executor.models or executor.actors):
+            # Release cached GPU wrappers and tear down any Inductor CUDA Graph tree pools before training.
+            executor._drop_cached_entries(
+                actors=True,
+                models=True,
+                full_dynamo_reset=False,
+                empty_cuda_cache=True,
+            )
         if prefetch_ready_dir is not None and prefetch_thread is None:
             prefetch_thread = threading.Thread(
                 target=_pre_unpack_worker,
@@ -857,9 +983,15 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     def _on_round(_r_done: int, _m, _swa, _b, entry: dict[str, Any]) -> None:
         _print_progress(entry["ingested_evals"] + entry["local_sp_evals"], entry["sp_trajs"], perf_counter() - t0)
 
+    verify_setup = (
+        replace(setup, cfg=replace(setup.cfg, compile_eval_mode="default"))
+        if getattr(setup.cfg, "compile_eval_mode", "default") in ("reduce-overhead", "max-autotune")
+        else setup
+    )
+
     def verification_model(r):
         item = verification_weights[r]
-        return executor.model(setup, Path(item["path"]), device, item.get("sha256") or item["path"])
+        return executor.model(verify_setup, Path(item["path"]), device, item.get("sha256") or item["path"])
 
     def shard_cfg_resolver(lease: dict[str, Any], model_round: int | None) -> PBBVWConfig:
         sh_ov = lease.get("config_overrides") if isinstance(lease, dict) else None
