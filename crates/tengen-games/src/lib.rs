@@ -9,7 +9,9 @@ pub mod spec;
 pub mod xiangqi;
 
 pub use fe_search::{GameKind, GameState, RustFEForest};
-pub use gumbel_search::RustGumbelForest;
+pub use gumbel_search::{
+    ExtractedSubtree, ReuseStats, RootInit, RustGumbelForest, StatefulGumbelSearcher,
+};
 pub use pb_search::RustPBForest;
 pub use spec::{
     descriptor_for_kind, find_game_descriptor, registered_games, BoardGame,

@@ -23,11 +23,18 @@ pub fn should_use_native_driver(
     gpu_workers: usize,
     precision: &str,
     symmetry_cache: bool,
+    tree_reuse: bool,
 ) -> Result<bool> {
     let explicit_non_native_precision =
         !precision.eq_ignore_ascii_case("auto") && !precision.eq_ignore_ascii_case("fp16");
     match driver {
-        "pytorch" => Ok(false),
+        "pytorch" => {
+            ensure!(
+                !tree_reuse,
+                "--tree-reuse requires --driver native (not yet supported by --driver pytorch)"
+            );
+            Ok(false)
+        }
         "native" => {
             ensure!(
                 !symmetry_cache,
@@ -44,6 +51,21 @@ pub fn should_use_native_driver(
             Ok(true)
         }
         "auto" => {
+            if tree_reuse {
+                ensure!(
+                    !symmetry_cache,
+                    "--tree-reuse cannot be combined with --symmetry-cache under --driver auto"
+                );
+                ensure!(
+                    !explicit_non_native_precision,
+                    "--tree-reuse cannot be combined with --precision {precision} under --driver auto"
+                );
+                if gpu_workers > 0 && !device.trim().eq_ignore_ascii_case("cpu") {
+                    probe_native_cuda_index(device)
+                        .context("--tree-reuse requires native CUDA when GPU workers > 0")?;
+                }
+                return Ok(true);
+            }
             if symmetry_cache || explicit_non_native_precision {
                 return Ok(false);
             }
@@ -74,6 +96,7 @@ pub struct LadderOptions<'a> {
     pub games: Option<u64>,
     pub no_cuda_graphs: bool,
     pub symmetry_cache: bool,
+    pub tree_reuse: bool,
 }
 
 fn parse_evals(raw: &str) -> Result<Vec<u32>> {
@@ -360,6 +383,7 @@ impl IdleLadderRunner {
                 idle_poll_seconds: 0,
                 idle_fill: true,
                 symmetry_cache: false,
+                tree_reuse: false,
             };
             return Ok(Self {
                 backend: IdleBackend::Native {
@@ -667,6 +691,7 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
         opts.gpu_workers,
         opts.precision,
         opts.symmetry_cache,
+        opts.tree_reuse,
     )?;
 
     if use_native {
@@ -701,6 +726,7 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
             idle_poll_seconds: 60,
             idle_fill: false,
             symmetry_cache: false,
+            tree_reuse: opts.tree_reuse,
         };
         let (stop_tx, stop_rx) = watch::channel(false);
         let abort = Arc::new(AtomicBool::new(false));
@@ -853,14 +879,16 @@ mod tests {
         assert!(device_env_and_gpu("cuda:0", 6, Some("")).is_err());
         assert!(device_env_and_gpu("cuda:foo", 4, None).is_err());
 
-        // Driver selection & precision / symmetry_cache compatibility checks.
-        assert!(!should_use_native_driver("pytorch", "cpu", 0, "auto", false).unwrap());
-        assert!(should_use_native_driver("auto", "cpu", 0, "auto", false).unwrap());
-        assert!(!should_use_native_driver("auto", "cpu", 0, "fp32", false).unwrap());
-        assert!(!should_use_native_driver("auto", "cpu", 0, "auto", true).unwrap());
-        assert!(should_use_native_driver("native", "cpu", 0, "fp32", false).is_err());
-        assert!(should_use_native_driver("native", "cpu", 0, "auto", true).is_err());
-        assert!(should_use_native_driver("native", "cpu", 0, "auto", false).unwrap());
+        // Driver selection & precision / symmetry_cache / tree_reuse compatibility checks.
+        assert!(!should_use_native_driver("pytorch", "cpu", 0, "auto", false, false).unwrap());
+        assert!(should_use_native_driver("pytorch", "cpu", 0, "auto", false, true).is_err());
+        assert!(should_use_native_driver("auto", "cpu", 0, "auto", false, false).unwrap());
+        assert!(!should_use_native_driver("auto", "cpu", 0, "fp32", false, false).unwrap());
+        assert!(!should_use_native_driver("auto", "cpu", 0, "auto", true, false).unwrap());
+        assert!(should_use_native_driver("auto", "cpu", 0, "auto", false, true).unwrap());
+        assert!(should_use_native_driver("native", "cpu", 0, "fp32", false, false).is_err());
+        assert!(should_use_native_driver("native", "cpu", 0, "auto", true, false).is_err());
+        assert!(should_use_native_driver("native", "cpu", 0, "auto", false, true).unwrap());
     }
 
     #[test]
@@ -883,6 +911,7 @@ mod tests {
             games: Some(10),
             no_cuda_graphs: true,
             symmetry_cache: false,
+            tree_reuse: false,
         };
         let args = build_python_args(
             Path::new("scripts/public_ladder.py"),
