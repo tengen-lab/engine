@@ -253,3 +253,28 @@ fn resident_weight_slots_switch_and_clear() -> Result<()> {
     assert!(engine.select_slot(s1).is_err());
     Ok(())
 }
+
+#[test]
+fn extreme_temperatures_produce_finite_legal_log_policy() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("actor.safetensors");
+    fixture(&path, 0, false, json!({}))?;
+    let mut engine = reference(&path, Precision::Float32)?;
+    let mut mask = vec![0; N_ACTIONS];
+    mask[3] = 1;
+    mask[9] = 1;
+    let batch = Batch {
+        n: 1,
+        tokens: &[0; N_CELLS],
+        legal: &mask,
+    };
+    for tau in [f32::MAX, 1e-30] {
+        let out = engine.run(&batch, tau)?;
+        for a in [3, 9] {
+            assert!(out.log_pi[a].is_finite(), "non-finite log_pi for tau={tau}");
+            assert!((out.log_pi[a] + 2f32.ln()).abs() < 1e-6);
+        }
+        assert!(out.log_pi[2].is_infinite() && out.log_pi[2].is_sign_negative());
+    }
+    Ok(())
+}

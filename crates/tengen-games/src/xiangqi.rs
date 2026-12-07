@@ -245,6 +245,11 @@ impl Index<usize> for SmallHist {
     type Output = HistEntry;
     #[inline(always)]
     fn index(&self, idx: usize) -> &HistEntry {
+        let len = self.len();
+        assert!(
+            idx < len,
+            "SmallHist index {idx} out of bounds for length {len}"
+        );
         let plen = self.prefix.as_ref().map_or(0, |p| p.len());
         if idx < plen {
             &self.prefix.as_ref().unwrap()[idx]
@@ -1774,6 +1779,10 @@ impl XiangqiState {
         if key != expected_key || hist.last().map(|h| h.key) != Some(key) {
             return Err("Corrupt Zobrist key or history tail in XiangqiState".to_string());
         }
+        let actual_check = is_in_check(&board, king_sq, stm);
+        if in_check != actual_check || hist.last().map(|h| h.in_check) != Some(actual_check) {
+            return Err("Corrupt in_check flag in XiangqiState".to_string());
+        }
         let mut st = Self {
             board,
             king_sq,
@@ -1960,5 +1969,33 @@ mod tests {
             assert!(s.is_legal_action(act));
             s.step_in_place(act);
         }
+    }
+
+    #[test]
+    fn from_bytes_rejects_corrupt_in_check_flag() {
+        let s = XiangqiState::from_fen("3k5/9/9/9/9/9/9/4r4/9/R3K4 w - - 0 1").unwrap();
+        assert!(s.in_check);
+        let mut bytes = s.to_bytes();
+        bytes[97] = 0; // flip in_check byte to false
+        let err = XiangqiState::from_bytes(&bytes).unwrap_err();
+        assert!(err.contains("in_check"), "{err}");
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn small_hist_clear_invalidates_old_indices() {
+        let mut h = SmallHist::from_vec(Vec::new());
+        for k in 0..24u64 {
+            h.push(HistEntry {
+                key: k,
+                from_sq: 0,
+                to_sq: 1,
+                in_check: false,
+            });
+        }
+        assert_eq!(h.len(), 24);
+        h.clear();
+        assert_eq!(h.len(), 0);
+        let _ = h[0];
     }
 }

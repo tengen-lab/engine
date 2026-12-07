@@ -321,6 +321,7 @@ KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *le
     __shared__ float s_logits[2062];
     __shared__ int s_n_legal;
     __shared__ float s_warp[8];
+    __shared__ float s_bcast;
 
     int b = blockIdx.x;
     int tid = threadIdx.x;
@@ -372,7 +373,7 @@ KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *le
     float tau = *tau_ptr;
     float tmax = -CUDART_INF_F;
     for (int idx = tid; idx < nl; idx += 256)
-        tmax = fmaxf(tmax, s_logits[idx] / tau);
+        tmax = fmaxf(tmax, s_logits[idx]);
     for (int s = 16; s; s >>= 1)
         tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, s));
     if (lane == 0)
@@ -383,14 +384,14 @@ KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *le
         for (int s = 16; s; s >>= 1)
             v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, s));
         if (lane == 0)
-            s_warp[0] = v;
+            s_bcast = v;
     }
     __syncthreads();
 
-    float max_scaled = s_warp[0];
+    float raw_max = s_bcast;
     float tsum = 0.f;
     for (int idx = tid; idx < nl; idx += 256)
-        tsum += expf(s_logits[idx] / tau - max_scaled);
+        tsum += expf((s_logits[idx] - raw_max) / tau);
     for (int s = 16; s; s >>= 1)
         tsum += __shfl_xor_sync(0xffffffff, tsum, s);
     if (lane == 0)
@@ -401,14 +402,14 @@ KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *le
         for (int s = 16; s; s >>= 1)
             v += __shfl_xor_sync(0xffffffff, v, s);
         if (lane == 0)
-            s_warp[0] = tau * (max_scaled + logf(v));
+            s_bcast = logf(v);
     }
     __syncthreads();
 
-    float lse = s_warp[0];
+    float log_z = s_bcast;
     for (int idx = tid; idx < nl; idx += 256) {
         int a = s_acts[idx];
-        y[row_off + a] = (s_logits[idx] - lse) / tau;
+        y[row_off + a] = (s_logits[idx] - raw_max) / tau - log_z;
     }
 }
 KERNEL void wdl_finish(float *value, float *draw, const float *wdl, int n) {

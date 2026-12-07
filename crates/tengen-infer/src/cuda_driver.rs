@@ -44,6 +44,7 @@ driver! {
     function:"cuModuleGetFunction"(*mut Handle,Handle,*const c_char),
     alloc:"cuMemAlloc_v2"(*mut u64,usize), free:"cuMemFree_v2"(u64),
     upload:"cuMemcpyHtoD_v2"(u64,*const c_void,usize),
+    ctx_sync:"cuCtxSynchronize"(),
     host_alloc:"cuMemHostAlloc"(*mut *mut c_void,usize,c_uint), host_free:"cuMemFreeHost"(*mut c_void),
     stream_create:"cuStreamCreate"(*mut Handle,c_uint), stream_destroy:"cuStreamDestroy_v2"(Handle),
     stream_sync:"cuStreamSynchronize"(Handle),
@@ -261,10 +262,16 @@ impl ContextHandle {
         })
     }
     pub fn upload<T>(&self, dst: u64, data: &[T]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.api.check(
             unsafe { (self.api.upload)(dst, data.as_ptr().cast(), std::mem::size_of_val(data)) },
             "copying input to GPU",
-        )
+        )?;
+        // Default-stream pageable HtoD must be context-synced before CU_STREAM_NON_BLOCKING reads it.
+        self.api
+            .check(unsafe { (self.api.ctx_sync)() }, "synchronizing GPU upload")
     }
     pub fn stream(self: &Arc<Self>) -> Result<Stream> {
         let mut h = ptr::null_mut();
@@ -279,10 +286,12 @@ impl ContextHandle {
     }
     pub fn alloc_pinned(self: &Arc<Self>, bytes: usize) -> Result<PinnedBuffer> {
         let mut raw = ptr::null_mut();
+        let alloc_bytes = bytes.max(1);
         self.api.check(
-            unsafe { (self.api.host_alloc)(&mut raw, bytes.max(1), CU_MEMHOSTALLOC_PORTABLE) },
+            unsafe { (self.api.host_alloc)(&mut raw, alloc_bytes, CU_MEMHOSTALLOC_PORTABLE) },
             "allocating pinned host memory",
         )?;
+        unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, alloc_bytes) };
         Ok(PinnedBuffer {
             context: self.clone(),
             ptr: raw.cast(),

@@ -3434,6 +3434,7 @@ class RootReplayBuffer:
         w_eff = self.active_window_size()
         n = batch_size if exact_size else min(batch_size, w_eff)
         idxs = self._draw_from_indices(rng, n, surprise_frac)
+        m = int(len(idxs))
         fold_split = n // 2
         folds_disjoint = False
         persistent_ok = False
@@ -3469,15 +3470,16 @@ class RootReplayBuffer:
             else:
                 fold_split = 0
         if d4 is not None:
-            gs = rng.integers(0, d4.n_elems, size=n, dtype=np.int64)
+            gs = rng.integers(0, d4.n_elems, size=m, dtype=np.int64)
             tok_u8 = self.tokens[idxs]
             fld_u8 = self.field_tgt[idxs]
-            for g in range(1, d4.n_elems):
-                mask_g = gs == g
-                if bool(mask_g.any()):
-                    cg = d4.cell_gather[g]
-                    tok_u8[mask_g] = tok_u8[mask_g][:, cg]
-                    fld_u8[mask_g] = fld_u8[mask_g][:, cg]
+            if m > 0:
+                for g in range(1, d4.n_elems):
+                    mask_g = gs == g
+                    if bool(mask_g.any()):
+                        cg = d4.cell_gather[g]
+                        tok_u8[mask_g] = tok_u8[mask_g][:, cg]
+                        fld_u8[mask_g] = fld_u8[mask_g][:, cg]
             tok = tok_u8.astype(np.int64)
             fld = fld_u8.astype(np.int64)
             msk = self.masks._gather_rows_d4(idxs, gs, d4.act_gather)
@@ -3515,7 +3517,7 @@ class RootReplayBuffer:
             out_b["opp_pi_tgt"] = opit
         if self.intra_tokens is not None and self.intra_masks is not None and self.intra_pi_tgt is not None and self.intra_w is not None:
             iw = self.intra_w[idxs]
-            gs_i = rng.integers(0, d4.n_elems, size=n, dtype=np.int64) if d4 is not None else None
+            gs_i = rng.integers(0, d4.n_elems, size=m, dtype=np.int64) if d4 is not None else None
             if _valid_intra_only:
                 valid_intra_idx = np.flatnonzero(iw > 0.0)
                 out_b["valid_intra_idx"] = valid_intra_idx
@@ -3542,10 +3544,11 @@ class RootReplayBuffer:
                 itok_u8 = self.intra_tokens[idxs]
                 if d4 is not None:
                     assert gs_i is not None
-                    for g in range(1, d4.n_elems):
-                        mask_g = gs_i == g
-                        if bool(mask_g.any()):
-                            itok_u8[mask_g] = itok_u8[mask_g][:, d4.cell_gather[g]]
+                    if m > 0:
+                        for g in range(1, d4.n_elems):
+                            mask_g = gs_i == g
+                            if bool(mask_g.any()):
+                                itok_u8[mask_g] = itok_u8[mask_g][:, d4.cell_gather[g]]
                     imsk = self.intra_masks._gather_rows_d4(idxs, gs_i, d4.act_gather)
                     ipit = self.intra_pi_tgt._gather_rows_d4(idxs, gs_i, d4.act_forward)
                 else:

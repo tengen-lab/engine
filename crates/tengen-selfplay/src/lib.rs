@@ -326,12 +326,11 @@ fn turns(
 struct ActiveSlot {
     slot: Slot,
     want_full: bool,
-    evals_spent: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn step_and_collect(
-    active: Vec<ActiveSlot>,
+    mut active: Vec<ActiveSlot>,
     indices: &[usize],
     chosen: Vec<Turn>,
     task: &Task,
@@ -340,13 +339,11 @@ fn step_and_collect(
     games: &mut Vec<Game>,
     rows: &mut usize,
     plies: &mut usize,
-    finished_evals: &mut usize,
 ) -> Vec<ActiveSlot> {
     let mut results: Vec<Option<Turn>> = (0..active.len()).map(|_| None).collect();
     for (&i, t) in indices.iter().zip(chosen) {
         results[i] = Some(t);
     }
-    let mut active = active;
     let ends: Vec<Option<f32>> = active
         .par_iter_mut()
         .zip(results)
@@ -354,7 +351,6 @@ fn step_and_collect(
             let Some(turn) = turn_opt else {
                 return None;
             };
-            a.evals_spent += 1 + if turn.step.full { task.full_evals } else { 0 };
             a.slot.state.step_in_place(turn.action);
             a.slot.game.moves.push(turn.action as u16);
             a.slot.game.rounds.push(task.round);
@@ -370,9 +366,7 @@ fn step_and_collect(
             let mut g = a.slot.game;
             g.result = tv as i8;
             pool.finished(&g);
-            let full_cnt = g.steps.iter().filter(|s| s.full).count();
-            *finished_evals += a.evals_spent;
-            *rows += full_cnt;
+            *rows += g.steps.iter().filter(|s| s.full).count();
             *plies += g.moves.len();
             games.push(g);
         } else {
@@ -409,218 +403,130 @@ pub fn play(
         seen: 0,
         rng: Rng::new(),
     };
-    let initial_prior = if task.estimated_cost.is_none() && task.target >= 4096 {
-        let avg_evals_per_ply = 0.25 * (task.full_evals as f64 + 1.0) + 0.75;
-        Some((100.0 * avg_evals_per_ply).max(32.0))
-    } else {
-        None
-    };
-    let prior_cost = task.estimated_cost.filter(|v| *v > 0.).or(initial_prior);
-    let (mut evals, mut finished_evals, mut roots, mut steps, mut batches, mut rows, mut plies) =
-        (0, 0, 0, 0, 0, 0, 0);
-    let mut games: Vec<Game> = Vec::new();
-    let mut slots: Vec<ActiveSlot> = Vec::new();
-    let min_refill = (task.parallel / 8).clamp(4, 24);
-
-    let calc_to_spawn = |active: &[ActiveSlot],
-                         evals_done: usize,
-                         fin_games: usize,
-                         fin_evals: usize,
-                         rows_done: usize|
-     -> usize {
-        if evals_done >= task.target {
-            return 0;
+    let mut cost = task.estimated_cost.filter(|v| *v > 0.);
+    let cold = cost.is_none();
+    // Conservative 400-ply upper bound per cold game prevents a short lucky first game from
+    // exploding Cohort 2 before 4+ completed games stabilize the empirical mean.
+    let worst_game_evals =
+        ((f64::from(LIMIT) * (1.0 + 0.30 * task.full_evals as f64)) + 44.0).ceil() as usize;
+    let (mut evals, mut roots, mut steps, mut batches, mut rows, mut plies) = (0, 0, 0, 0, 0, 0);
+    let mut games = Vec::new();
+    while evals < task.target {
+        let rem = task.target - evals;
+        let safe_upper = (rem / worst_game_evals.max(1)).max(1);
+        let mut wanted = cost.map_or(safe_upper, |e| {
+            ((rem as f64 / e).round_ties_even() as usize).max(1)
+        });
+        if cold && games.len() < 4 {
+            wanted = wanted.min(safe_upper.max(2));
         }
-        let row_cap_total = 65_536usize.saturating_sub(rows_done) / usize::from(LIMIT);
-        let room = task
-            .parallel
-            .saturating_sub(active.len())
-            .min(row_cap_total.saturating_sub(active.len()));
-        if room == 0 {
-            return 0;
-        }
-        let n_started = fin_games + active.len();
-        let active_spent: f64 = active.iter().map(|a| a.evals_spent as f64).sum();
-        let m_ref: Option<f64> = if fin_games > 0
-            && fin_evals > 0
-            && (active.is_empty() || (fin_games >= 12 && fin_games * 2 >= active.len()))
-        {
-            let obs = fin_evals as f64 / fin_games as f64;
-            let raw_lb = (fin_evals as f64 + active_spent) / n_started.max(1) as f64;
-            let emp = raw_lb.max(obs);
-            Some(if active.len() * 2 > fin_games {
-                prior_cost.map_or(emp, |p| emp.max(p * 0.85))
-            } else {
-                emp
-            })
-        } else {
-            prior_cost
-        };
-        let desired_additional = if let Some(m) = m_ref {
-            let in_flight_rem: f64 = active
-                .iter()
-                .map(|a| {
-                    let s = a.evals_spent as f64;
-                    (m.max(s) + 0.25 * s) - s
-                })
-                .sum();
-            let e = if n_started > 0 && (active.is_empty() || fin_games >= 12) {
-                ((fin_evals as f64 + active_spent + in_flight_rem) / n_started as f64).max(1.0)
-            } else {
-                m.max(1.0)
-            };
-            let rem_budget = (task.target - evals_done) as f64;
-            let net = ((rem_budget - in_flight_rem).max(0.0) / e).round_ties_even() as usize;
-            if active.is_empty() {
-                net.max(1)
-            } else {
-                net
-            }
-        } else if active.is_empty() {
-            1
-        } else {
-            0
-        };
-        desired_additional.min(room)
-    };
-
-    let spawn_slots = |count: usize,
-                       pool: &mut RegretPool,
-                       model: &mut Evaluator,
-                       rng: &mut Rng,
-                       evals: &mut usize,
-                       roots: &mut usize,
-                       slots: &mut Vec<ActiveSlot>|
-     -> Result<()> {
-        let (new_slots, opening_cost) =
-            opening::cohort(count, pool, model, task.round, rng)?;
-        *evals += opening_cost;
-        *roots += opening_cost;
-        let per_slot_open = opening_cost / count.max(1);
-        for (idx, sl) in new_slots.into_iter().enumerate() {
-            let wf = rng.f64() < 0.25;
-            slots.push(ActiveSlot {
-                slot: sl,
-                want_full: wf,
-                evals_spent: per_slot_open + usize::from(idx < opening_cost % count.max(1)),
-            });
-        }
-        Ok(())
-    };
-
-    loop {
-        let to_spawn = calc_to_spawn(&slots, evals, games.len(), finished_evals, rows);
-        if to_spawn > 0 && (slots.is_empty() || to_spawn >= min_refill) {
-            progress(evals, games.len())?;
-            spawn_slots(
-                to_spawn,
-                pool,
-                &mut model,
-                &mut rng,
-                &mut evals,
-                &mut roots,
-                &mut slots,
-            )?;
-        }
-        if slots.is_empty() {
+        let count = wanted
+            .min(task.parallel)
+            .min((65_536usize.saturating_sub(rows)) / usize::from(LIMIT));
+        if count == 0 {
             break;
         }
+        progress(evals, games.len())?;
+        let (opened, opening_cost) =
+            opening::cohort(count, pool, &mut model, task.round, &mut rng)?;
+        evals += opening_cost;
+        roots += opening_cost;
+        let mut slots: Vec<ActiveSlot> = opened
+            .into_iter()
+            .map(|slot| ActiveSlot {
+                slot,
+                want_full: rng.f64() < 0.25,
+            })
+            .collect();
 
-        // Advance fast-ply slots in batched waves so full-search slots coalesce into wide GPU batches.
-        for _ in 0..12 {
-            let fast_idx: Vec<usize> = slots
+        // Advance fast-ply slots in batched waves inside each cohort so full searches coalesce cleanly.
+        while !slots.is_empty() {
+            for _ in 0..12 {
+                let fast_idx: Vec<usize> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| (!a.want_full).then_some(i))
+                    .collect();
+                let full_cnt = slots.len() - fast_idx.len();
+                if fast_idx.is_empty()
+                    || (full_cnt >= 32 && fast_idx.len() * 8 < full_cnt)
+                    || (full_cnt > 0 && fast_idx.len() <= 2 && slots.len() >= 16)
+                {
+                    break;
+                }
+                batches += 1;
+                steps += fast_idx.len();
+                roots += fast_idx.len();
+                let states: Vec<_> = fast_idx.iter().map(|&i| &slots[i].slot.state).collect();
+                let chosen = turns(
+                    &mut model,
+                    &states,
+                    false,
+                    task.full_evals,
+                    task.root_outputs,
+                    &mut reservoir,
+                    &mut rng,
+                    &mut |n| {
+                        evals += n;
+                        progress(evals, games.len())
+                    },
+                )?;
+                slots = step_and_collect(
+                    slots,
+                    &fast_idx,
+                    chosen,
+                    task,
+                    pool,
+                    &mut rng,
+                    &mut games,
+                    &mut rows,
+                    &mut plies,
+                );
+                if slots.is_empty() {
+                    break;
+                }
+            }
+
+            let full_idx: Vec<usize> = slots
                 .iter()
                 .enumerate()
-                .filter_map(|(i, a)| (!a.want_full).then_some(i))
+                .filter_map(|(i, a)| a.want_full.then_some(i))
                 .collect();
-            let full_cnt = slots.len() - fast_idx.len();
-            if fast_idx.is_empty()
-                || (full_cnt >= 32 && fast_idx.len() * 8 < full_cnt)
-                || (full_cnt > 0 && fast_idx.len() <= 2 && slots.len() >= 16)
-            {
-                break;
-            }
-            batches += 1;
-            steps += fast_idx.len();
-            roots += fast_idx.len();
-            let states: Vec<_> = fast_idx.iter().map(|&i| &slots[i].slot.state).collect();
-            let chosen = turns(
-                &mut model,
-                &states,
-                false,
-                task.full_evals,
-                task.root_outputs,
-                &mut reservoir,
-                &mut rng,
-                &mut |n| {
-                    evals += n;
-                    progress(evals, games.len())
-                },
-            )?;
-            slots = step_and_collect(
-                slots,
-                &fast_idx,
-                chosen,
-                task,
-                pool,
-                &mut rng,
-                &mut games,
-                &mut rows,
-                &mut plies,
-                &mut finished_evals,
-            );
-            let spawn_now = calc_to_spawn(&slots, evals, games.len(), finished_evals, rows);
-            if spawn_now >= min_refill {
-                spawn_slots(
-                    spawn_now,
-                    pool,
+            if !full_idx.is_empty() {
+                batches += 1;
+                steps += full_idx.len();
+                roots += full_idx.len();
+                let states: Vec<_> = full_idx.iter().map(|&i| &slots[i].slot.state).collect();
+                let chosen = turns(
                     &mut model,
+                    &states,
+                    true,
+                    task.full_evals,
+                    task.root_outputs,
+                    &mut reservoir,
                     &mut rng,
-                    &mut evals,
-                    &mut roots,
-                    &mut slots,
+                    &mut |n| {
+                        evals += n;
+                        progress(evals, games.len())
+                    },
                 )?;
-            }
-            if slots.is_empty() {
-                break;
+                slots = step_and_collect(
+                    slots,
+                    &full_idx,
+                    chosen,
+                    task,
+                    pool,
+                    &mut rng,
+                    &mut games,
+                    &mut rows,
+                    &mut plies,
+                );
             }
         }
 
-        let full_idx: Vec<usize> = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| a.want_full.then_some(i))
-            .collect();
-        if !full_idx.is_empty() {
-            batches += 1;
-            steps += full_idx.len();
-            roots += full_idx.len();
-            let states: Vec<_> = full_idx.iter().map(|&i| &slots[i].slot.state).collect();
-            let chosen = turns(
-                &mut model,
-                &states,
-                true,
-                task.full_evals,
-                task.root_outputs,
-                &mut reservoir,
-                &mut rng,
-                &mut |n| {
-                    evals += n;
-                    progress(evals, games.len())
-                },
-            )?;
-            slots = step_and_collect(
-                slots,
-                &full_idx,
-                chosen,
-                task,
-                pool,
-                &mut rng,
-                &mut games,
-                &mut rows,
-                &mut plies,
-                &mut finished_evals,
-            );
+        cost = Some(evals as f64 / games.len() as f64);
+        if !cold && count == wanted {
+            break;
         }
     }
     progress(evals, games.len())?;
@@ -642,4 +548,42 @@ pub fn play(
         average_batch: steps as f64 / batches as f64,
         publish_sec: start.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tengen_infer::Uniform;
+
+    #[test]
+    fn cold_start_bounds_cohort_overshoot_across_budgets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for full_evals in [4usize, 16usize] {
+            let shard_path = dir.path().join(format!("cold_{full_evals}.npz"));
+            let task = Task {
+                actor: "test",
+                epoch: 0,
+                round: 0,
+                seq: 0,
+                width: 32,
+                depth: 3,
+                parallel: 256,
+                full_evals,
+                target: 4096,
+                estimated_cost: None,
+                seed: 1,
+                root_outputs: false,
+            };
+            let mut pool = RegretPool::default();
+            let mut model = Uniform;
+            let shard = play(&shard_path, &task, &mut model, &mut pool, |_, _| Ok(()))?;
+            let used = shard.meta["evals"].as_u64().unwrap();
+            assert!(used >= 4096, "full_evals={full_evals}: expected >= target evals, got {used}");
+            assert!(
+                used < 6500,
+                "full_evals={full_evals}: cold calibration should prevent large overshoot on target=4096, got {used}"
+            );
+        }
+        Ok(())
+    }
 }

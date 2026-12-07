@@ -978,6 +978,30 @@ class RootReplayBufferSamplingTests(unittest.TestCase):
                 else:
                     self.assertEqual(vp, vd, msg=k)
 
+    def test_empty_buffer_d4_exact_size_returns_empty_and_preserves_rng(self) -> None:
+        g = GAMES["othello4"]
+        d4 = maybe_d4_symmetry(g)
+        self.assertIsNotNone(d4)
+        for valid_intra_only in (False, True):
+            buf = RootReplayBuffer(16, g.n_cells, g.n_actions, store_intra=True)
+            rng = np.random.default_rng(0)
+            state_before = rng.bit_generator.state
+            batch = buf.sample(
+                4,
+                rng,
+                d4=d4,
+                exact_size=True,
+                _valid_intra_only=valid_intra_only,
+            )
+            self.assertEqual(rng.bit_generator.state, state_before)
+            self.assertEqual(batch["tokens"].shape, (0, g.n_cells))
+            self.assertEqual(batch["masks"].shape, (0, g.n_actions))
+            self.assertEqual(batch["pi_tgt"].shape, (0, g.n_actions))
+            if valid_intra_only:
+                self.assertEqual(len(batch["valid_intra_idx"]), 0)
+            else:
+                self.assertEqual(batch["intra_tokens"].shape, (0, g.n_cells))
+
 
 class IntraBucketPaddingAndZeroSyncTests(unittest.TestCase):
     def _make_runner(

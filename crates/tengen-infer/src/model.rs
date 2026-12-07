@@ -751,22 +751,22 @@ pub(crate) fn finish(mut logits: Vec<f32>, wdl: &[f32], mask: &[u8], tau: f32) -
         .chunks_exact_mut(N_ACTIONS)
         .zip(mask.chunks_exact(N_ACTIONS))
     {
-        let max = row
+        let raw_max = row
             .iter()
             .zip(legal)
             .filter(|(_, m)| **m != 0)
-            .map(|(v, _)| *v / tau)
+            .map(|(v, _)| *v)
             .fold(f32::NEG_INFINITY, f32::max);
         let sum: f32 = row
             .iter()
             .zip(legal)
             .filter(|(_, m)| **m != 0)
-            .map(|(v, _)| (*v / tau - max).exp())
+            .map(|(v, _)| ((*v - raw_max) / tau).exp())
             .sum();
-        let lse = tau * (max + sum.ln());
+        let log_z = sum.ln();
         for (v, &m) in row.iter_mut().zip(legal) {
             *v = if m != 0 {
-                (*v - lse) / tau
+                (*v - raw_max) / tau - log_z
             } else {
                 f32::NEG_INFINITY
             };

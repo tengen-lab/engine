@@ -559,8 +559,12 @@ impl InferPool {
                 let lp_src = &gpu_lp[miss_pos * N_ACTIONS..(miss_pos + 1) * N_ACTIONS];
                 let leg_src = &miss_legal[miss_pos * N_ACTIONS..(miss_pos + 1) * N_ACTIONS];
                 let v_src = gpu_val[miss_pos];
-                log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS]
-                    .copy_from_slice(lp_src);
+                let dst = &mut log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS];
+                for a in 0..N_ACTIONS {
+                    if leg_src[a] != 0 {
+                        dst[a] = lp_src[a];
+                    }
+                }
                 value_out[orig_idx] = v_src;
                 let mut tok_arr = [0u8; N_CELLS];
                 tok_arr.copy_from_slice(&miss_tokens[miss_pos * N_CELLS..(miss_pos + 1) * N_CELLS]);
@@ -569,8 +573,13 @@ impl InferPool {
             }
             for (orig_idx, first_miss_pos) in dup_targets {
                 let lp_src = &gpu_lp[first_miss_pos * N_ACTIONS..(first_miss_pos + 1) * N_ACTIONS];
-                log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS]
-                    .copy_from_slice(lp_src);
+                let leg_src = &miss_legal[first_miss_pos * N_ACTIONS..(first_miss_pos + 1) * N_ACTIONS];
+                let dst = &mut log_pi_out[orig_idx * N_ACTIONS..(orig_idx + 1) * N_ACTIONS];
+                for a in 0..N_ACTIONS {
+                    if leg_src[a] != 0 {
+                        dst[a] = lp_src[a];
+                    }
+                }
                 value_out[orig_idx] = gpu_val[first_miss_pos];
             }
         }
@@ -874,7 +883,7 @@ impl NativeNetworkPlayer {
                 true,
                 false,
             );
-            s.set_ladder_fast_search(32, 1.0);
+            s.set_ladder_fast_search(32, 0.0);
             s
         });
         Self {

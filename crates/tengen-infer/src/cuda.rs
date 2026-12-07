@@ -9,12 +9,12 @@ use crate::{
     Batch, DeviceInfo, Inference, Output, Precision,
 };
 
+const INITIAL_SCRATCH_CHUNK: usize = 16;
 const MAX_CHUNK: usize = 256;
 
 struct DeviceWeights {
     float: Buffer,
     half: Buffer,
-    len: usize,
 }
 impl DeviceWeights {
     fn new(ctx: &Arc<ContextHandle>, weights: &[f32]) -> Result<Self> {
@@ -23,24 +23,13 @@ impl DeviceWeights {
         ctx.upload(float.ptr, weights)?;
         let packed: Vec<_> = weights.iter().copied().map(f16::from_f32).collect();
         ctx.upload(half.ptr, &packed)?;
-        Ok(Self {
-            float,
-            half,
-            len: weights.len(),
-        })
-    }
-
-    fn overwrite(&self, ctx: &ContextHandle, weights: &[f32]) -> Result<()> {
-        ensure!(weights.len() == self.len, crate::NetworkChanged);
-        ctx.upload(self.float.ptr, weights)?;
-        let packed: Vec<_> = weights.iter().copied().map(f16::from_f32).collect();
-        ctx.upload(self.half.ptr, &packed)?;
-        Ok(())
+        Ok(Self { float, half })
     }
 }
 
 struct Scratch {
     // Nonoverlapping activation lifetimes reuse the same device storage.
+    capacity: usize,
     _buffer: Buffer,
     slots: Vec<u64>,
     tokens: u64,
@@ -85,6 +74,7 @@ impl Scratch {
         ctx.upload(base + tokens_off, &vec![0u8; capacity * N_CELLS])?;
         ctx.upload(base + legal_off, &vec![0u8; capacity * N_ACTIONS])?;
         Ok(Self {
+            capacity,
             _buffer: buffer,
             slots: offsets.into_iter().map(|o| base + o).collect(),
             tokens: base + tokens_off,
@@ -153,6 +143,7 @@ pub(crate) struct Cuda {
     stream: Stream,
     io: PinnedIo,
     scratch: Option<Scratch>,
+    stream_poisoned: bool,
     graphs: HashMap<(usize, usize), GraphExec>,
 }
 // Module function handles belong to our private context and are used only with that context current.
@@ -256,7 +247,7 @@ impl Cuda {
         }
         let stream = ctx.stream()?;
         let io = PinnedIo::new(&ctx, MAX_CHUNK)?;
-        let scratch = Some(Scratch::new(&ctx, &model, &half, MAX_CHUNK)?);
+        let scratch = Some(Scratch::new(&ctx, &model, &half, INITIAL_SCRATCH_CHUNK)?);
         drop(bound);
         Ok(Self {
             ctx,
@@ -269,6 +260,7 @@ impl Cuda {
             stream,
             io,
             scratch,
+            stream_poisoned: false,
             graphs: HashMap::new(),
         })
     }
@@ -392,15 +384,34 @@ impl Cuda {
         legal: &[u8],
         tau: f32,
     ) -> Result<Output> {
+        ensure!(
+            !self.stream_poisoned,
+            "CUDA stream poisoned by prior unsynchronized error"
+        );
         let b_n = bucket_n(n);
         debug_assert!(b_n <= MAX_CHUNK);
-        let ctx = self.ctx.clone();
-        let s = self.scratch.as_ref().expect("scratch initialized");
-        let active_slot = self.active;
+        if self.scratch.as_ref().map_or(true, |s| b_n > s.capacity) {
+            if self.scratch.is_some() {
+                if let Err(err) = self.stream.sync() {
+                    self.stream_poisoned = true;
+                    self.graphs.clear();
+                    self.scratch = None;
+                    return Err(err);
+                }
+                self.graphs.clear();
+                self.scratch = None;
+            }
+            let cap = b_n.max(INITIAL_SCRATCH_CHUNK).min(MAX_CHUNK);
+            self.scratch = Some(Scratch::new(&self.ctx, &self.model, &self.half, cap)?);
+        }
 
+        let active_slot = self.active;
         // Ensure CUDA graph exists before queuing work on the stream.
         if !self.graphs.contains_key(&(active_slot, b_n)) {
-            let exec = self.record_graph(s, active_slot, b_n)?;
+            let exec = {
+                let s = self.scratch.as_ref().expect("scratch initialized");
+                self.record_graph(s, active_slot, b_n)?
+            };
             self.graphs.insert((active_slot, b_n), exec);
         }
 
@@ -411,52 +422,71 @@ impl Cuda {
         let val_bytes = n * 4;
 
         let base_ptr = self.io.buf.ptr;
-        unsafe {
-            let buf = self.io.buf.as_slice_mut();
-            buf[self.io.tokens_off..self.io.tokens_off + tok_bytes].copy_from_slice(tokens);
-            buf[self.io.legal_off..self.io.legal_off + leg_bytes].copy_from_slice(legal);
-            if b_n > n {
-                buf[self.io.legal_off + leg_bytes..self.io.legal_off + leg_padded].fill(0);
-            }
-            buf[self.io.tau_off..self.io.tau_off + 4].copy_from_slice(&tau.to_ne_bytes());
-
-            ctx.upload_async_raw(
-                &self.stream,
-                s.tokens,
-                base_ptr.add(self.io.tokens_off),
-                tok_bytes,
-            )?;
-            ctx.upload_async_raw(
-                &self.stream,
-                s.legal,
-                base_ptr.add(self.io.legal_off),
-                leg_padded,
-            )?;
-            ctx.upload_async_raw(&self.stream, s.tau, base_ptr.add(self.io.tau_off), 4)?;
-
+        let io_res = {
+            let s = self.scratch.as_ref().expect("scratch initialized");
             let graph = self.graphs.get(&(active_slot, b_n)).unwrap();
-            ctx.launch_graph(&self.stream, graph)?;
+            let logits_dev = s.slots[self.model.slots[self.model.logits]];
+            (|| -> Result<()> {
+                unsafe {
+                    let buf = self.io.buf.as_slice_mut();
+                    buf[self.io.tokens_off..self.io.tokens_off + tok_bytes].copy_from_slice(tokens);
+                    buf[self.io.legal_off..self.io.legal_off + leg_bytes].copy_from_slice(legal);
+                    if b_n > n {
+                        buf[self.io.legal_off + leg_bytes..self.io.legal_off + leg_padded].fill(0);
+                    }
+                    buf[self.io.tau_off..self.io.tau_off + 4].copy_from_slice(&tau.to_ne_bytes());
 
-            ctx.download_async_raw(
-                &self.stream,
-                base_ptr.add(self.io.log_pi_off),
-                s.slots[self.model.slots[self.model.logits]],
-                log_pi_bytes,
-            )?;
-            ctx.download_async_raw(
-                &self.stream,
-                base_ptr.add(self.io.value_off),
-                s.out_value,
-                val_bytes,
-            )?;
-            ctx.download_async_raw(
-                &self.stream,
-                base_ptr.add(self.io.draw_off),
-                s.out_draw,
-                val_bytes,
-            )?;
+                    self.ctx.upload_async_raw(
+                        &self.stream,
+                        s.tokens,
+                        base_ptr.add(self.io.tokens_off),
+                        tok_bytes,
+                    )?;
+                    self.ctx.upload_async_raw(
+                        &self.stream,
+                        s.legal,
+                        base_ptr.add(self.io.legal_off),
+                        leg_padded,
+                    )?;
+                    self.ctx.upload_async_raw(
+                        &self.stream,
+                        s.tau,
+                        base_ptr.add(self.io.tau_off),
+                        4,
+                    )?;
+                    self.ctx.launch_graph(&self.stream, graph)?;
+                    self.ctx.download_async_raw(
+                        &self.stream,
+                        base_ptr.add(self.io.log_pi_off),
+                        logits_dev,
+                        log_pi_bytes,
+                    )?;
+                    self.ctx.download_async_raw(
+                        &self.stream,
+                        base_ptr.add(self.io.value_off),
+                        s.out_value,
+                        val_bytes,
+                    )?;
+                    self.ctx.download_async_raw(
+                        &self.stream,
+                        base_ptr.add(self.io.draw_off),
+                        s.out_draw,
+                        val_bytes,
+                    )?;
+                }
+                Ok(())
+            })()
+        };
+        let sync_res = self.stream.sync();
+        if io_res.is_err() || sync_res.is_err() {
+            if sync_res.is_err() {
+                self.stream_poisoned = true;
+                self.graphs.clear();
+                self.scratch = None;
+            }
+            io_res?;
+            sync_res?;
         }
-        self.stream.sync()?;
 
         let mut log_pi = vec![0f32; n * N_ACTIONS];
         let mut value = vec![0f32; n];
@@ -498,11 +528,12 @@ impl Inference for Cuda {
         let next = self.model.replacement_weights(weights)?;
         let ctx = self.ctx.clone();
         let _bound = ctx.enter()?;
-        // Synchronize stream and drop extra slots/graphs before updating slot 0 in place.
+        // Allocate and upload replacement weights before tearing down the live weights/graphs.
+        let packed = DeviceWeights::new(&ctx, &next)?;
         self.stream.sync()?;
-        self.graphs.retain(|&(slot, _), _| slot == 0);
-        self.weights.truncate(1);
-        self.weights[0].overwrite(&ctx, &next)?;
+        self.graphs.clear();
+        self.weights.clear();
+        self.weights.push(packed);
         self.active = 0;
         Ok(())
     }
