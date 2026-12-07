@@ -63,7 +63,8 @@ impl Scratch {
 pub(crate) struct Cuda {
     ctx: Arc<ContextHandle>,
     model: Model,
-    weights: DeviceWeights,
+    weights: Vec<DeviceWeights>,
+    active: usize,
     half: Vec<bool>,
     moves: Buffer,
     kernels: HashMap<&'static str, *mut c_void>,
@@ -159,7 +160,8 @@ impl Cuda {
         Ok(Self {
             ctx,
             model,
-            weights,
+            weights: vec![weights],
+            active: 0,
             half,
             moves,
             kernels,
@@ -179,8 +181,9 @@ impl Cuda {
         let model = &self.model;
         ctx.upload(s.tokens, tokens)?;
         ctx.upload(s.legal, legal)?;
-        let f = |idx: usize| self.weights.float.ptr + 4 * idx as u64;
-        let h = |idx: usize| self.weights.half.ptr + 2 * idx as u64;
+        let active = &self.weights[self.active];
+        let f = |idx: usize| active.float.ptr + 4 * idx as u64;
+        let h = |idx: usize| active.half.ptr + 2 * idx as u64;
         const THREADS: [u32; 3] = [256, 1, 1];
         const WARPS: [u32; 3] = [32, 4, 1];
         macro_rules! launch {
@@ -282,9 +285,34 @@ impl Inference for Cuda {
         let next = self.model.replacement_weights(weights)?;
         let _bound = self.ctx.enter()?;
         let packed = DeviceWeights::new(&self.ctx, &next)?;
-        self.weights = packed;
+        self.weights.truncate(1);
+        self.weights[0] = packed;
+        self.active = 0;
         // The same graph and modules can serve every round of a network specification.
         Ok(())
+    }
+    fn load_slot(&mut self, weights: &Path) -> Result<usize> {
+        let next = self.model.replacement_weights(weights)?;
+        let _bound = self.ctx.enter()?;
+        let packed = DeviceWeights::new(&self.ctx, &next)?;
+        self.weights.push(packed);
+        Ok(self.weights.len() - 1)
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < self.weights.len(),
+            "weight slot {slot} out of range (loaded {})",
+            self.weights.len()
+        );
+        self.active = slot;
+        Ok(())
+    }
+    fn clear_slots(&mut self) {
+        if self.weights.len() > 1 {
+            let _bound = self.ctx.enter();
+            self.weights.truncate(1);
+        }
+        self.active = 0;
     }
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
         validate(batch, tau)?;

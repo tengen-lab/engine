@@ -523,20 +523,38 @@ async fn download_eval_opponents(
     cache_dir: &Path,
     dir: &Path,
     opponents: &[EvalOpponent],
-) -> Result<Vec<Value>> {
+) -> Result<Vec<crate::native::EvalOpponentFile>> {
     let mut inputs = Vec::with_capacity(opponents.len());
     for (index, opponent) in opponents.iter().enumerate() {
         let artifact = &opponent.checkpoint_download;
         let digest = artifact.sha256.as_deref().context("Missing eval opponent fingerprint")?;
         let path = dir.join(format!("opponent-{index}.pt"));
         download_model(client, hub_url, cache_dir, artifact, &path).await?;
-        let mut input = json!({"milestone":opponent.milestone, "sha256":digest, "checkpoint_path":path});
-        if let Some(pairs) = opponent.pairs {
-            input["pairs"] = json!(pairs);
-        }
-        inputs.push(input);
+        inputs.push(crate::native::EvalOpponentFile {
+            milestone: opponent.milestone,
+            sha256: digest.to_owned(),
+            pairs: opponent.pairs.and_then(|p| usize::try_from(p).ok()),
+            checkpoint_path: path,
+        });
     }
     Ok(inputs)
+}
+
+fn eval_opponents_json(opponents: &[crate::native::EvalOpponentFile]) -> Vec<Value> {
+    opponents
+        .iter()
+        .map(|opponent| {
+            let mut input = json!({
+                "milestone": opponent.milestone,
+                "sha256": opponent.sha256,
+                "checkpoint_path": opponent.checkpoint_path,
+            });
+            if let Some(pairs) = opponent.pairs {
+                input["pairs"] = json!(pairs);
+            }
+            input
+        })
+        .collect()
 }
 
 /// Download one shard; `false` when its content is not what its producer declared. One bad shard must not fail the
@@ -1315,7 +1333,7 @@ impl NetworkDriver {
                 Err(e) if self.engine_dir.is_some() && e.is::<tengen_infer::UnsupportedNetwork>() => {
                     tracing::info!(run_id=%run.id, reason=%e, "这条训练线使用了新的网络结构，已改用 Python 下棋。请更新客户端以使用原生推理。");
                 }
-                Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
+                Err(e) if self.auto && self.engine_dir.is_some() && (e.is::<crate::native::Unsupported>() || e.is::<crate::native::LegacyWeights>()) => {
                     tracing::info!(reason=%e, "Using Python for this self-play lease");
                 }
                 Err(e) => return Err(e),
@@ -1451,9 +1469,12 @@ impl RuntimeDriver for NetworkDriver {
             let (outcome, reason_code, log_e, reason) = if intact {
                 download_model(client,hub_url,cache_dir,checkpoint_download,&checkpoint).await?;
                 let opponents = download_eval_opponents(client, hub_url, cache_dir, &dir, opponents).await?;
+                if let Some(native) = &self.native {
+                    native.release_model().await;
+                }
                 let result = self.invoke_python_runner(json!({"kind":"verify_eval", "run":run,
                     "milestone":milestone, "checkpoint_path":checkpoint,"model_digest":checkpoint_download.sha256, "report_path":report,
-                    "device":self.device, "config_overrides":config_overrides, "opponents":opponents}), progress).await?;
+                    "device":self.device, "config_overrides":config_overrides, "opponents":eval_opponents_json(&opponents)}), progress).await?;
                 (serde_json::from_value(result["outcome"].clone())?,serde_json::from_value(result["reason_code"].clone())?,
                  serde_json::from_value(result["log_e"].clone())?,serde_json::from_value(result["reason"].clone())?)
             } else {
@@ -1483,6 +1504,52 @@ impl RuntimeDriver for NetworkDriver {
         let opponents = download_eval_opponents(client, hub_url, cache_dir, &input_dir, opponents).await?;
 
         let report_out = output_dir.join("eval_report.json");
+        let native_internal_xiangqi = run.game == crate::native::GAME
+            && !opponents.is_empty()
+            && opponents.iter().any(|o| o.pairs.is_some())
+            && tengen_selfplay::eval::xiangqi_skips_external_with_pairs();
+        if native_internal_xiangqi {
+            if let Some(native) = &self.native {
+                crate::telemetry::actor_backend(native.backend_name());
+                match native
+                    .eval_milestone(lease, &ckpt_path, &opponents, &report_out, work_dir, progress)
+                    .await
+                {
+                    Ok(done) => {
+                        upload_artifact(
+                            client,
+                            hub_url,
+                            api_token,
+                            cache_dir,
+                            &self.node_id,
+                            &lease.lease_id,
+                            ArtifactKind::Report,
+                            &report_out,
+                        )
+                        .await?;
+                        return Ok(done);
+                    }
+                    Err(e)
+                        if self.engine_dir.is_some()
+                            && (e.is::<tengen_infer::UnsupportedNetwork>()
+                                || e.is::<crate::native::LegacyWeights>()) =>
+                    {
+                        tracing::info!(run_id = %run.id, reason = %e, "Using Python for this evaluation: incompatible native weights");
+                        native.release_model().await;
+                        crate::telemetry::actor_backend("pytorch");
+                    }
+                    Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
+                        tracing::info!(reason = %e, "Using Python for this evaluation lease");
+                        native.release_model().await;
+                        crate::telemetry::actor_backend("pytorch");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if let Some(native) = &self.native {
+            native.release_model().await;
+        }
+
         let spec = json!({
             "kind": "eval_milestone",
             "lease_id":lease.lease_id,
@@ -1494,7 +1561,7 @@ impl RuntimeDriver for NetworkDriver {
             "diagnostics_dir":work_dir.join("logs"),
             "output_report_path": report_out,
             "config_overrides": config_overrides,
-            "opponents": opponents,
+            "opponents": eval_opponents_json(&opponents),
         });
 
         let res = self.invoke_python_runner(spec, progress).await?;
@@ -1546,6 +1613,32 @@ impl RuntimeDriver for NetworkDriver {
         tokio::fs::create_dir_all(&input_dir).await?;
         let ckpt_path = input_dir.join(&checkpoint_download.filename);
         download_model(client, hub_url, cache_dir, checkpoint_download, &ckpt_path).await?;
+
+        if run.game == crate::native::GAME {
+            if let Some(native) = &self.native {
+                crate::telemetry::actor_backend(native.backend_name());
+                match native.eval_budget_probe(lease, &ckpt_path, progress).await {
+                    Ok(done) => return Ok(done),
+                    Err(e)
+                        if self.engine_dir.is_some()
+                            && (e.is::<tengen_infer::UnsupportedNetwork>()
+                                || e.is::<crate::native::LegacyWeights>()) =>
+                    {
+                        tracing::info!(run_id = %run.id, reason = %e, "Using Python for this budget probe: incompatible native weights");
+                        native.release_model().await;
+                        crate::telemetry::actor_backend("pytorch");
+                    }
+                    Err(e) if self.auto && self.engine_dir.is_some() && e.is::<crate::native::Unsupported>() => {
+                        tracing::info!(reason = %e, "Using Python for this budget probe lease");
+                        native.release_model().await;
+                        crate::telemetry::actor_backend("pytorch");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if let Some(native) = &self.native {
+            native.release_model().await;
+        }
 
         let spec = json!({
             "kind": "eval_budget_probe",

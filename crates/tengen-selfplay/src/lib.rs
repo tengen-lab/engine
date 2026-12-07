@@ -10,6 +10,7 @@ use tengen_games::{
 };
 use tengen_infer::{Batch, Inference, Output};
 
+pub mod eval;
 pub mod npy_npz;
 mod opening;
 mod records;
@@ -56,6 +57,7 @@ pub struct Shard {
     pub average_inference_batch: f64,
 }
 
+#[derive(Clone)]
 pub struct RootSample {
     pub tokens: Vec<u8>,
     pub legal: Vec<u8>,

@@ -1,23 +1,43 @@
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::path::Path;
 use tengen_games::xiangqi::{get_move_table, COLS, N_ACTIONS, N_CELLS, ROWS};
 
 use crate::model::{finish, rounded, validate, Model, Op};
 use crate::{Batch, DeviceInfo, Inference, Output, Precision};
 
-pub(crate) struct Cpu(pub Model);
+pub(crate) struct Cpu {
+    model: Model,
+    extra: Vec<Vec<f32>>,
+    active: usize,
+}
 
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
 impl Cpu {
+    pub(crate) fn new(model: Model) -> Self {
+        Self {
+            model,
+            extra: Vec::new(),
+            active: 0,
+        }
+    }
+
+    fn active_weights(&self) -> &[f32] {
+        if self.active == 0 {
+            &self.model.weights
+        } else {
+            &self.extra[self.active - 1]
+        }
+    }
+
     // Evaluate one position at a time. The device check samples at most four roots.
     fn position(&self, tokens: &[u8], legal: &[u8], scratch: &mut [Vec<f32>]) {
-        let m = &self.0;
+        let m = &self.model;
         let p = m.precision;
         let cast = |x| rounded(x, p);
-        let w = &m.weights;
+        let w = self.active_weights();
         for (i, node) in m.nodes.iter().enumerate() {
             let slot = m.slots[i];
             let mut buffer = std::mem::take(&mut scratch[slot]);
@@ -277,13 +297,37 @@ impl Cpu {
 
 impl Inference for Cpu {
     fn load(&mut self, path: &Path) -> Result<()> {
-        self.0.weights = self.0.replacement_weights(path)?;
+        let next = self.model.replacement_weights(path)?;
+        self.extra.clear();
+        self.model.weights = next;
+        self.active = 0;
         Ok(())
+    }
+
+    fn load_slot(&mut self, path: &Path) -> Result<usize> {
+        let next = self.model.replacement_weights(path)?;
+        self.extra.push(next);
+        Ok(self.extra.len())
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            slot <= self.extra.len(),
+            "weight slot {slot} out of range (loaded {})",
+            self.extra.len() + 1
+        );
+        self.active = slot;
+        Ok(())
+    }
+
+    fn clear_slots(&mut self) {
+        self.extra.clear();
+        self.active = 0;
     }
 
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
         validate(batch, tau)?;
-        let m = &self.0;
+        let m = &self.model;
         let mut scratch = m.sizes.iter().map(|&n| vec![0.; n]).collect::<Vec<_>>();
         let mut logits = Vec::with_capacity(batch.legal.len());
         let mut wdl = Vec::with_capacity(3 * batch.n);
@@ -300,7 +344,7 @@ impl Inference for Cpu {
     }
 
     fn precision(&self) -> Precision {
-        self.0.precision
+        self.model.precision
     }
     fn device(&self) -> DeviceInfo {
         DeviceInfo {

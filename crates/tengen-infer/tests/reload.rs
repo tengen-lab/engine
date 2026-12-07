@@ -213,3 +213,43 @@ fn declared_network_semantics_must_match_the_actor_graph() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn resident_weight_slots_switch_and_clear() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let primary = files.path().join("primary.safetensors");
+    let opp1 = files.path().join("opp1.safetensors");
+    let opp2 = files.path().join("opp2.safetensors");
+    fixture(&primary, 0, false, json!({}))?;
+    fixture(&opp1, 0x3f80, false, json!({}))?; // BF16 +1.0
+    fixture(&opp2, 0xbf80, false, json!({}))?; // BF16 -1.0
+
+    let mut engine = reference(&primary, Precision::Float32)?;
+    let s1 = engine.load_slot(&opp1)?;
+    let s2 = engine.load_slot(&opp2)?;
+    assert_eq!((s1, s2), (1, 2));
+
+    let mut mask = vec![0; N_ACTIONS];
+    mask[3] = 1;
+    mask[9] = 1;
+    let batch = Batch {
+        n: 1,
+        tokens: &[0; N_CELLS],
+        legal: &mask,
+    };
+
+    engine.select_slot(0)?;
+    assert_eq!(engine.run(&batch, 1.)?.value, [0.]);
+    engine.select_slot(s1)?;
+    assert!(engine.run(&batch, 1.)?.value[0] > 0.3);
+    engine.select_slot(s2)?;
+    assert!(engine.run(&batch, 1.)?.value[0] < -0.1);
+    engine.select_slot(0)?;
+    assert_eq!(engine.run(&batch, 1.)?.value, [0.]);
+    assert!(engine.select_slot(3).is_err());
+
+    engine.clear_slots();
+    assert_eq!(engine.run(&batch, 1.)?.value, [0.]);
+    assert!(engine.select_slot(s1).is_err());
+    Ok(())
+}

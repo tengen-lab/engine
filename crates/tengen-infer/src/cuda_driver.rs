@@ -58,7 +58,7 @@ impl Api {
             unsafe { CStr::from_ptr(text) }.to_string_lossy()
         };
         if code == 2 {
-            bail!("{action}: insufficient GPU memory ({msg})");
+            return Err(crate::OutOfMemory(format!("{action}: insufficient GPU memory ({msg})")).into());
         }
         match code {
             34 => bail!(
