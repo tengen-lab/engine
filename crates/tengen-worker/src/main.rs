@@ -9,6 +9,7 @@ mod executor;
 mod import;
 mod install_download;
 mod ladder;
+mod ladder_native;
 mod managed;
 mod native;
 mod native_check;
@@ -104,6 +105,9 @@ enum Commands {
         /// Board game identifier (currently: xiangqi)
         #[arg(long, default_value = "xiangqi")]
         game: String,
+        /// Inference backend for checkpoint games (auto / native / pytorch)
+        #[arg(long, default_value = "auto", value_parser = ["auto", "native", "pytorch"])]
+        driver: String,
         /// Path to tengen/engine checkout (optional; uses managed runtime when installed)
         #[arg(long)]
         engine_dir: Option<PathBuf>,
@@ -337,6 +341,7 @@ async fn main() -> Result<()> {
         }
         Commands::Ladder {
             game,
+            driver,
             engine_dir,
             device,
             workers,
@@ -351,7 +356,15 @@ async fn main() -> Result<()> {
             no_cuda_graphs,
             symmetry_cache,
         } => {
-            let installed = managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
+            let use_native = ladder::should_use_native_driver(
+                &driver,
+                &device,
+                gpu_workers,
+                &precision,
+                symmetry_cache,
+            )?;
+            let installed =
+                !use_native && managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
             let mut resolved_engine = engine_dir;
             let mut interpreter = python.to_owned();
             let mut _active = None;
@@ -377,6 +390,7 @@ async fn main() -> Result<()> {
                 config_path: &cfg_path,
                 python_bin: &interpreter,
                 engine_dir: resolved_engine.as_deref(),
+                driver: &driver,
                 game: &game,
                 device: &device,
                 workers,
