@@ -27,6 +27,11 @@ pub fn is_conflict(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<StatusCode>(), Some(&StatusCode::CONFLICT))
 }
 
+/// The Hub refused the request with this error code (`{"error": code}`).
+pub fn refused_with(e: &anyhow::Error, code: &str) -> bool {
+    e.downcast_ref::<StatusCode>().is_some() && e.to_string().contains(&format!("\"{code}\""))
+}
+
 pub fn retry_after(response: &Response) -> Duration {
     let Some(raw) = response
         .headers()

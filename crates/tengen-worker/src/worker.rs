@@ -11,11 +11,12 @@ use tokio::sync::watch;
 use crate::auth::register_node;
 use crate::config::{NodeIdentityOverride, WorkerConfig};
 use crate::connection;
-use crate::driver::{ActorUpload, AnyDriver, PlayedBatch, RuntimeDriver, SelfPlayStage, TrainedRound};
+use crate::cache::RegisteredModel;
+use crate::driver::{AnyDriver, PlayedBatch, RuntimeDriver, SelfPlayStage, TrainedRound};
 use crate::engines::EnginePaths;
 use crate::pipeline::{
-    deliver, post_fail, wait_true, ActiveLease, Delivered, Finalizer, HeldLease, HubCtx, LeaseClock, Lookahead,
-    Stop, LOOKAHEAD_DELAY, SHUTDOWN_FLUSH_TIMEOUT,
+    deliver, post_fail, post_publish, wait_true, ActiveLease, Delivered, Finalizer, HeldLease, HubCtx, LeaseClock,
+    Stop, SHUTDOWN_FLUSH_TIMEOUT,
 };
 use crate::resume_uploader::ResumeUploader;
 use std::time::Duration;
@@ -130,7 +131,7 @@ async fn finish_pending_uploads(
 
 /// Let in-flight background deliveries finish before exit, bounded like the resume uploads.
 async fn flush_finalizers(
-    learner: &mut Finalizer<ActorUpload>,
+    learner: &mut Finalizer<()>,
     actor: &mut Finalizer<()>,
     loop_failed: bool,
     force_abort_rx: &mut watch::Receiver<bool>,
@@ -146,7 +147,7 @@ async fn flush_finalizers(
     }
     tracing::info!("Finishing background task deliveries before exit");
     let settle = async {
-        for (lease_id, result) in [learner.settle().await.map(|(id, r)| (id, r.map(|_| ()))), actor.settle().await]
+        for (lease_id, result) in [learner.settle().await, actor.settle().await]
             .into_iter()
             .flatten()
         {
@@ -294,136 +295,168 @@ async fn release_held(hub: &HubCtx, held: HeldLease, reason: &str, stop: &Stop) 
     post_fail(hub, &id, reason, None, Some(stop)).await
 }
 
-/// The learner's overlap of two rounds: the round delivered in the background and the next round, held from its
-/// lookahead grant until the foreground runs it.
+/// The learner's overlap: a committed round's actor model is uploaded and published in the background while the
+/// node runs whatever comes next. One publish runs at a time, and a learning round is declared only after it.
 struct LearnerPipeline {
-    slot: Finalizer<ActorUpload>,
-    run_id: Option<String>,
-    child: Option<HeldLease>,
+    slot: Finalizer<()>,
+    /// The run and epoch of the round being published: a failed publish ends their work only.
+    publishing: Option<(String, i64)>,
 }
 
-enum LearnRoute {
-    /// Delivered in the background; the held successor runs next.
-    Background,
-    /// Deliver here (no usable successor, the client is stopping, or the previous round moved the delta anchor), in
-    /// full in the last case.
-    Foreground { held: Box<HeldLease>, trained: Box<TrainedRound>, force_full: bool },
-    /// The previous round never reached the Hub, so this one cannot be committed.
-    PredecessorFailed(anyhow::Error),
+/// How a trained round ended.
+enum LearnEnd {
+    /// Committed, with its actor model publishing in the background, which also retires the lease.
+    Deferred(Option<TaskLeaseResponse>),
+    /// Delivered here, model included.
+    Done(TaskEnd),
+}
+
+/// The session goes on after this round (not its last round, not a handover), so its actor model may be published
+/// after `/complete`. The Hub applies the same rule.
+fn session_continues(lease: &TaskLease) -> bool {
+    matches!(&lease.payload, TaskPayload::LearnRound { run, target_round, release_session: false, .. }
+        if run.target_rounds <= 0 || *target_round < run.target_rounds)
+}
+
+fn continues_run(lease: &TaskLease, run_id: &str, epoch: i64) -> bool {
+    matches!(&lease.payload, TaskPayload::LearnRound { run, .. } if run.id == run_id && run.epoch == epoch)
 }
 
 impl LearnerPipeline {
     fn new() -> Self {
-        Self { slot: Finalizer::new("learner"), run_id: None, child: None }
+        Self { slot: Finalizer::new("learner"), publishing: None }
     }
 
-    /// Turns true when the background round fails, so the round after it stops early.
-    fn failure(&self) -> Option<watch::Receiver<bool>> {
-        self.slot.is_busy().then(|| self.slot.failure())
+    /// Turns true when the publish in flight fails, for a learning lease that continues its run and epoch. Stopping
+    /// that lease's Python call stops the executor, and with it every session it holds; the Hub rolls them back.
+    fn failure_for(&self, lease: &TaskLease) -> Option<watch::Receiver<bool>> {
+        let (run_id, epoch) = self.publishing.as_ref().filter(|_| self.slot.is_busy())?;
+        continues_run(lease, run_id, *epoch).then(|| self.slot.failure())
     }
 
-    /// The held next round, unless the Hub ended it meanwhile.
-    fn take_child(&mut self) -> Option<HeldLease> {
-        let child = self.child.take()?;
-        if child.is_ended() {
-            tracing::warn!(lease_id = %child.id(), "The next learning round ended before it started; requesting a new lease");
-            return None;
-        }
-        Some(child)
-    }
-
-    /// Wait for the round before `staged`, then deliver `staged` behind its successor when there is one.
-    ///
-    /// The background slot is the node's only one: a self-play shard still being delivered by `actor` is settled
-    /// before `staged` takes it.
-    ///
-    /// A round whose predecessor moved the delta anchor (an unexpected full upload) uploads in full, because it was
-    /// leased against the old anchor. Its successor was leased against the old anchor as well, so it is given back
-    /// and this round delivered here: the next round is then leased once the Hub knows the new anchor, instead of
-    /// every pipelined round after it uploading in full too.
-    #[allow(clippy::too_many_arguments)]
-    async fn route(
+    /// Act on a settled publish: a failed one drops the session of its run and epoch. The failure is returned when
+    /// `lease` continues that run and epoch, so that it is not committed.
+    async fn settled(
         &mut self,
-        hub: &HubCtx,
+        driver: &AnyDriver,
+        settled: Option<(String, Result<()>)>,
+        lease: Option<&TaskLease>,
+    ) -> Result<Option<anyhow::Error>> {
+        let Some((lease_id, result)) = settled else { return Ok(None) };
+        let publishing = self.publishing.take();
+        let (Err(e), Some((run_id, epoch))) = (result, publishing) else { return Ok(None) };
+        if connection::fatal_hub_error(&e) {
+            return Err(e);
+        }
+        tracing::error!(%lease_id, error = %e, "Publishing a learning round failed; discarding its session");
+        driver.discard_learning_session_by_id(&run_id, Some(epoch)).await;
+        let depends = lease.is_some_and(|l| continues_run(l, &run_id, epoch));
+        // A fresh error: the Hub's refusal (409) must not make the worker loop drop this lease without `/fail`.
+        Ok(depends.then(|| anyhow!("Publishing the previous round {lease_id} failed: {e:#}")))
+    }
+
+    /// Settle a publish that ended (with `wait`, wait for it): before the node asks for work or updates itself.
+    async fn settle(&mut self, driver: &AnyDriver, wait: bool, stop: &Stop) -> Result<()> {
+        let settled = if wait { self.slot.settle_or_abort(stop).await? } else { self.slot.settle_finished().await };
+        self.settled(driver, settled, None).await.map(drop)
+    }
+
+    /// Deliver a trained round: pack its actor model, wait for the previous publish, declare the model, then
+    /// `/complete`. With `defer`, the round is committed first and its model uploaded and published in the
+    /// background; otherwise, when the client is stopping by then, or when the Hub does not defer it, the model is
+    /// uploaded before `/complete`. A publish already running when the client stops finishes in the exit flush.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver(
+        &mut self,
+        driver: &AnyDriver,
         staged: StagedLearn,
-        stopping: bool,
-        uploader: ResumeUploader,
+        defer: bool,
+        next: Option<&TaskLeaseRequest>,
+        finalizing: &ActiveLease,
+        shutdown: &watch::Receiver<bool>,
+        force_abort: &mut watch::Receiver<bool>,
         record: TaskRecord,
-        actor: &mut Finalizer<()>,
         stop: &Stop,
-    ) -> Result<LearnRoute> {
-        let StagedLearn { held, trained, child } = staged;
-        // A round that finished training while the previous round is still being delivered (upload, /complete and
-        // its cleanup) waits for it here; that wait is this round's `wait_predecessor`. Only a running delivery adds
-        // the field, so rounds that did not wait do not report it.
-        let delivering = self.slot.active().get().is_some();
+    ) -> Result<LearnEnd> {
+        let StagedLearn { mut held, trained } = staged;
+        crate::telemetry::delivery();
+        let mut packed = match trained.pack().await {
+            Ok(packed) => packed,
+            Err(e) => return Ok(LearnEnd::Done(TaskEnd::Failed(e))),
+        };
+        let hub = packed.hub().clone();
+        // The previous round's publish is this round's `wait_predecessor`. Only a running publish adds the field.
+        let publishing = self.slot.active().get().is_some();
         let waiting = std::time::Instant::now();
         let settled = self.slot.settle_or_abort(stop).await?;
-        if delivering {
+        if publishing {
             crate::telemetry::add("wait_predecessor", waiting.elapsed().as_secs_f64());
         }
-        let force_full = match settled {
-            Some((previous, Err(e))) => {
-                self.run_id = None;
-                if let Some(c) = child {
-                    release_held(hub, c, "The previous learning round was not delivered", stop).await?;
-                }
-                return Ok(LearnRoute::PredecessorFailed(
-                    e.context(format!("Background delivery of the previous round {previous} failed")),
-                ));
-            }
-            Some((_, Ok(upload))) => upload.moved_anchor(),
-            None => false,
-        };
-        let give_back = if stopping {
-            Some("Client stopped before starting the next task")
-        } else if force_full {
-            Some("The previous learning round moved the delta anchor; this round is delivered before the next is leased")
-        } else {
-            None
-        };
-        let child = match (child.filter(|c| !c.is_ended()), give_back) {
-            (Some(c), Some(reason)) => {
-                release_held(hub, c, reason, stop).await?;
-                None
-            }
-            (Some(c), None) => {
-                actor_delivery_result(actor.settle_or_abort(stop).await?)?;
-                Some(c).filter(|c| !c.is_ended())
-            }
-            (None, _) => None,
-        };
-        let Some(c) = child else {
-            crate::telemetry::delivery(false);
-            return Ok(LearnRoute::Foreground { held: Box::new(held), trained: Box::new(trained), force_full });
-        };
-        crate::telemetry::delivery(true);
-        let lease_id = held.id().to_owned();
-        let metrics = record.metrics.clone();
-        self.run_id = Some(record.run_id.clone());
-        let job = deliver_in_background(hub.clone(), held, trained.deliver(false), uploader, record);
-        self.slot.submit(lease_id, crate::telemetry::TASK.scope(metrics, job))?;
-        self.child = Some(c);
-        Ok(LearnRoute::Background)
-    }
-
-    /// Before asking the Hub for an unrelated lease (which would expire a round still being delivered): finish
-    /// the background round, and drop the local session if it never reached the Hub.
-    async fn settle(&mut self, hub: &HubCtx, driver: &AnyDriver, stop: &Stop) -> Result<()> {
-        if let Some((lease_id, Err(e))) = self.slot.settle_or_abort(stop).await? {
-            tracing::error!(%lease_id, error = %e, "Background delivery of a learning round failed; discarding the local session");
-            if connection::fatal_hub_error(&e) {
-                return Err(e);
-            }
-            if let Some(c) = self.child.take() {
-                release_held(hub, c, "The previous learning round was not delivered", stop).await?;
-            }
-            if let Some(run_id) = self.run_id.take() {
-                driver.discard_learning_session_by_id(&run_id).await;
-            }
+        if let Some(e) = self.settled(driver, settled, Some(&held.lease)).await? {
+            return Ok(LearnEnd::Done(TaskEnd::Failed(e)));
         }
-        Ok(())
+        let mut delivered = complete_here(&hub, driver, &mut held, async {
+            let model = packed.declare().await?;
+            // Decided as the first `/complete` goes out: a client stopping by then uploads first, so that it leaves
+            // no committed round behind without publishing it.
+            let deferred = defer && !*shutdown.borrow();
+            if !deferred {
+                model.upload(&hub.client, &hub.hub_url, &hub.api_token).await?;
+            }
+            Ok((packed.report(deferred), (model, deferred)))
+        }, next, Some(finalizing), shutdown, force_abort).await;
+        if matches!(&delivered, Ok(Delivered::Failed(e)) if connection::refused_with(e, "deferral_not_allowed")) {
+            tracing::info!(lease_id = %held.id(), "The Hub publishes this round with its commit; uploading the actor model first");
+            delivered = complete_here(&hub, driver, &mut held, async {
+                let model = packed.declare().await?;
+                model.upload(&hub.client, &hub.hub_url, &hub.api_token).await?;
+                Ok((packed.report(false), (model, false)))
+            }, next, Some(finalizing), shutdown, force_abort).await;
+        }
+        Ok(match delivered {
+            Ok(Delivered::Completed { next, extra: (model, true) }) => {
+                let TaskPayload::LearnRound { run, .. } = &held.lease.payload else { unreachable!("a learning lease") };
+                self.publishing = Some((run.id.clone(), run.epoch));
+                let lease_id = held.id().to_owned();
+                drop(held);
+                let job = publish_in_background(hub, model, driver.resume_uploader().clone(), record);
+                self.slot.submit(lease_id, job)?;
+                LearnEnd::Deferred(next.map(|next| *next))
+            }
+            Ok(delivered) => LearnEnd::Done(delivered.into()),
+            Err(e) => LearnEnd::Done(TaskEnd::Failed(e)),
+        })
     }
+}
+
+/// Upload a deferred round's actor model and publish it, then upload the resume staged for it and retire the lease.
+/// The background timings (`upload`, `upload_regrant`) go with `/publish`.
+async fn publish_in_background(
+    hub: HubCtx,
+    model: RegisteredModel,
+    uploader: ResumeUploader,
+    record: TaskRecord,
+) -> Result<()> {
+    let times = crate::telemetry::new(None);
+    let outcome = crate::telemetry::TASK
+        .scope(times.clone(), async {
+            if !model.upload(&hub.client, &hub.hub_url, &hub.api_token).await? {
+                tracing::info!(lease_id = %record.lease_id, "The actor model was already published");
+                return Ok(());
+            }
+            let t = crate::telemetry::snapshot(&times);
+            let (upload, regrant) = (t["upload"].as_f64().unwrap_or(0.0), t["upload_regrant"].as_f64().unwrap_or(0.0));
+            let timings = serde_json::json!({"upload": upload, "upload_regrant": regrant, "background": upload + regrant});
+            post_publish(&hub, &record.lease_id, timings).await
+        })
+        .await;
+    match &outcome {
+        Ok(()) => uploader.commit_staged(&record.lease_id).await,
+        Err(_) => uploader.discard_staged(&record.lease_id).await,
+    }
+    let error = outcome.as_ref().err().map(|e| format!("Publishing the actor model failed: {e}"));
+    record.finish(if error.is_none() { "completed" } else { "failed" }, error).await;
+    outcome
 }
 
 pub struct JoinOptions<'a> {
@@ -702,8 +735,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     };
 
     let mut supplied: Option<TaskLeaseResponse> = None;
-    // Background deliveries: one learning round behind the round training in the foreground (`child`),
-    // and one self-play shard whose self-check and upload run while the GPU plays the next lease.
+    // Background work: the publish of the last learning round committed with a deferred actor model, and one
+    // self-play shard whose self-check and upload run while the GPU plays the next lease.
     let mut learner = LearnerPipeline::new();
     let mut actor: Finalizer<()> = Finalizer::new("actor");
     let stop = Stop::new(shutdown_rx.clone(), force_abort_rx.clone());
@@ -727,17 +760,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     )
                     .await?;
                 }
-                if let Some(c) = learner.child.take() {
-                    release_held(&HubCtx::new(&client, &cfg, &node_id), c, "Client stopped before starting the next task", &stop).await?;
-                }
                 break;
             }
             actor_delivery_result(actor.settle_finished().await)?;
-            let waiting = supplied.as_ref().is_none_or(|next| next.lease.is_none()) && learner.child.is_none();
+            let waiting = supplied.as_ref().is_none_or(|next| next.lease.is_none());
             if opts.managed && waiting && crate::managed::due() {
                 // An update waits for deliveries in flight.
                 actor_delivery_result(actor.settle_or_abort(&stop).await?)?;
-                learner.settle(&HubCtx::new(&client, &cfg, &node_id), &driver, &stop).await?;
+                learner.settle(&driver, true, &stop).await?;
             }
             if opts.managed
                 && supplied.as_ref().is_none_or(|next| next.lease.is_none())
@@ -772,15 +802,12 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 }
                 next_peer_refresh = Instant::now() + Duration::from_secs(900);
             }
-            let held_child = learner.take_child();
-            let chained = supplied.is_some() || held_child.is_some();
-            let response = if let Some(c) = &held_child {
-                TaskLeaseResponse { lease: Some(c.lease.clone()), retry_after_sec: 0, reason: None, discard_sessions: vec![] }
-            } else if let Some(r) = supplied.take() {
+            let chained = supplied.is_some();
+            let response = if let Some(r) = supplied.take() {
                 r
             } else {
-                // A new lease request would expire the learning round still being delivered.
-                learner.settle(&HubCtx::new(&client, &cfg, &node_id), &driver, &stop).await?;
+                // A publish that failed meanwhile drops its session before the Hub is told which sessions live.
+                learner.settle(&driver, false, &stop).await?;
                 let current_live = driver.live_sessions().await;
                 if driver.has_pending_for_missing_session(&current_live) {
                     tracing::info!(
@@ -822,7 +849,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             if !response.discard_sessions.is_empty() {
                 for run_id in &response.discard_sessions {
                     tracing::info!(run_id = %run_id, "Releasing superseded resident learning session");
-                    driver.discard_learning_session_by_id(run_id).await;
+                    driver.discard_learning_session_by_id(run_id, None).await;
                 }
             }
             let Some(lease) = response.lease else {
@@ -913,40 +940,32 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     next,
                     None,
                     RunOptions {
-                        held: held_child,
                         finalizing: Some(&finalizing),
-                        predecessor_failed: learner.failure(),
+                        predecessor_failed: learner.failure_for(&lease),
                         stage_selfplay: true,
                     },
                 )).await
             };
-            // A learning round is delivered behind the next round when the Hub granted one; a native shard is
-            // checked and uploaded while the GPU plays on. Both wait for the delivery before them first.
+            // A learning round is committed here and, while its session goes on, its actor model published in the
+            // background; a native shard is checked and uploaded while the GPU plays on. Both wait for the
+            // background work of their kind first.
             let result = match result {
                 Ok(TaskEnd::Trained(staged)) => {
-                    let uploader = driver.resume_uploader().clone();
-                    // Read the flag first: a `borrow()` guard kept across the awaits below would block the
-                    // signal task's next `send`.
-                    let stopping = *shutdown_rx.borrow();
-                    let routed = crate::telemetry::TASK.scope(
+                    let defer = next.is_some() && session_continues(&lease);
+                    let delivered = crate::telemetry::TASK.scope(
                         metrics.clone(),
-                        learner.route(&hub, *staged, stopping, uploader, record.clone(), &mut actor, &stop),
+                        learner.deliver(&driver, *staged, defer, next, &finalizing, &shutdown_rx, &mut force_abort_rx, record.clone(), &stop),
                     );
-                    match routed.await? {
-                        LearnRoute::Background => None,
-                        LearnRoute::PredecessorFailed(e) => Some(Ok(TaskEnd::Failed(e))),
-                        LearnRoute::Foreground { held, trained, force_full } => {
-                            let report = async move { Ok(trained.deliver(force_full).await?.0) };
-                            Some(crate::telemetry::TASK.scope(metrics.clone(), deliver_in_foreground(
-                                &hub, &driver, *held, report, next, Some(&finalizing), &shutdown_rx, &mut force_abort_rx,
-                            )).await)
+                    match delivered.await? {
+                        LearnEnd::Deferred(next) => {
+                            supplied = next;
+                            None
                         }
+                        LearnEnd::Done(end) => Some(Ok(end)),
                     }
                 }
                 Ok(TaskEnd::Played(staged)) => {
                     let StagedPlay { held, played } = *staged;
-                    // The background slot is the node's only one, whichever finalizer last used it.
-                    learner.settle(&hub, &driver, &stop).await?;
                     let previous = actor.settle_or_abort(&stop).await;
                     if let Err(e) = previous.and_then(actor_delivery_result) {
                         release_held(&hub, held, "The previous self-play delivery did not finish", &stop).await?;
@@ -1102,9 +1121,6 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     if let Some(il) = &mut idle_ladder {
         il.stop_and_drain(&mut force_abort_rx).await;
     }
-    if let Some(c) = learner.child.take() {
-        let _ = release_held(&HubCtx::new(&client, &cfg, &node_id), c, "Client stopped before starting the next task", &stop).await;
-    }
     // Deliveries commit staged resumes, so they finish before the resume uploads are flushed.
     flush_finalizers(&mut learner.slot, &mut actor, loop_result.is_err(), &mut force_abort_rx, SHUTDOWN_FLUSH_TIMEOUT).await;
     finish_pending_uploads(
@@ -1129,7 +1145,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
 
 pub(crate) enum TaskEnd {
     Completed(Option<TaskLeaseResponse>),
-    /// A trained learning round, still to be delivered; `child` is its successor if the Hub granted one.
+    /// A trained learning round, still to be delivered.
     Trained(Box<StagedLearn>),
     /// A natively played shard, still to be self-checked and delivered.
     Played(Box<StagedPlay>),
@@ -1141,7 +1157,6 @@ pub(crate) enum TaskEnd {
 pub(crate) struct StagedLearn {
     pub held: HeldLease,
     pub trained: TrainedRound,
-    pub child: Option<HeldLease>,
 }
 
 pub(crate) struct StagedPlay {
@@ -1151,11 +1166,9 @@ pub(crate) struct StagedPlay {
 
 #[derive(Default)]
 pub(crate) struct RunOptions<'a> {
-    /// A lease already held (a lookahead round); otherwise the lease is held from its grant.
-    pub held: Option<HeldLease>,
     /// The self-play lease delivered in the background, sent as `finalizing_lease_id` with `next`.
     pub finalizing: Option<&'a ActiveLease>,
-    /// Fails the task once the delivery of the round before it has failed.
+    /// Fails the task once the publish of the round before it has failed.
     pub predecessor_failed: Option<watch::Receiver<bool>>,
     /// Return native self-play as `Played` when the next lease is chained, instead of finishing it here.
     pub stage_selfplay: bool,
@@ -1181,15 +1194,9 @@ pub(crate) async fn run_leased_task(
     opts: RunOptions<'_>,
 ) -> Result<TaskEnd> {
     let hub = HubCtx::new(client, cfg, node_id);
-    let stop = Stop::new(shutdown.clone(), force_abort.clone());
-    let mut held = match opts.held {
-        Some(held) => held,
-        None => HeldLease::hold(&hub, lease.clone(), LeaseClock::for_lease(lease)?),
-    };
+    let mut held = HeldLease::hold(&hub, lease.clone(), LeaseClock::for_lease(lease)?);
     // Overlap only when the loop goes on to another lease.
     let pipelined = next.is_some() && !*shutdown.borrow() && import_files.is_none();
-    let lookahead = (pipelined && matches!(lease.payload, TaskPayload::LearnRound { .. }))
-        .then(|| Lookahead::new(hub.clone(), lease, LOOKAHEAD_DELAY, opts.finalizing.cloned().unwrap_or_default(), stop.clone()));
     let progress = held.progress().clone();
     let (work_dir, cache_dir) = (&cfg.work_dir, &cfg.cache_dir);
     let execute = async {
@@ -1200,7 +1207,7 @@ pub(crate) async fn run_leased_task(
         }
         match &lease.payload {
             TaskPayload::LearnRound { .. } => driver
-                .train_learn(work_dir, client, &cfg.hub_url, &cfg.api_token, cache_dir, lease, &progress, lookahead.as_ref())
+                .train_learn(work_dir, client, &cfg.hub_url, &cfg.api_token, cache_dir, lease, &progress)
                 .await
                 .map(Executed::Trained),
             TaskPayload::SelfPlayBatch { .. } if opts.stage_selfplay && pipelined => {
@@ -1236,24 +1243,15 @@ pub(crate) async fn run_leased_task(
             Err(e) => TaskEnd::Failed(e),
         }),
         _ = shutdown.changed() => Err(TaskEnd::Failed(anyhow!("Client stopped while executing task"))),
-        _ = predecessor => Err(TaskEnd::Failed(anyhow!("Delivery of the previous learning round failed"))),
-    };
-    let child = match &lookahead {
-        Some(lookahead) => lookahead.finish().await,
-        None => None,
+        _ = predecessor => Err(TaskEnd::Failed(anyhow!("Publishing the previous learning round failed"))),
     };
     match executed {
-        Ok(Executed::Trained(trained)) => Ok(TaskEnd::Trained(Box::new(StagedLearn { held, trained, child }))),
+        Ok(Executed::Trained(trained)) => Ok(TaskEnd::Trained(Box::new(StagedLearn { held, trained }))),
         Ok(Executed::Played(played)) => Ok(TaskEnd::Played(Box::new(StagedPlay { held, played }))),
         Ok(Executed::Report(report)) => {
             deliver_in_foreground(&hub, driver, held, async { Ok(report) }, next, opts.finalizing, &shutdown, &mut force_abort).await
         }
-        Err(end) => {
-            if let Some(child) = child {
-                release_held(&hub, child, "The learning round before it did not finish", &stop).await?;
-            }
-            Ok(end)
-        }
+        Err(end) => Ok(end),
     }
 }
 
@@ -1272,6 +1270,25 @@ pub(crate) async fn deliver_in_foreground<P>(
 where
     P: Future<Output = Result<CompletionReport>>,
 {
+    let prepare = async { prepare.await.map(|report| (report, ())) };
+    complete_here(hub, driver, &mut held, prepare, next, finalizing, shutdown, force_abort).await.map(TaskEnd::from)
+}
+
+/// `deliver_in_foreground` for a lease still held afterwards, with what `prepare` returned besides the report.
+#[allow(clippy::too_many_arguments)]
+async fn complete_here<X, P>(
+    hub: &HubCtx,
+    driver: &AnyDriver,
+    held: &mut HeldLease,
+    prepare: P,
+    next: Option<&TaskLeaseRequest>,
+    finalizing: Option<&ActiveLease>,
+    shutdown: &watch::Receiver<bool>,
+    force_abort: &mut watch::Receiver<bool>,
+) -> Result<Delivered<X>>
+where
+    P: Future<Output = Result<(CompletionReport, X)>>,
+{
     // Rebuilt for every attempt: sessions and the background delivery may change, a signal may arrive.
     let next_request = || async {
         if *shutdown.borrow() {
@@ -1282,14 +1299,19 @@ where
         request.finalizing_lease_id = finalizing.and_then(ActiveLease::get);
         Some(request)
     };
-    let prepare = async { prepare.await.map(|report| (report, ())) };
     tokio::select! {
-        delivered = deliver(hub, &mut held, prepare, next_request) => Ok(match delivered {
+        delivered = deliver(hub, held, prepare, next_request) => Ok(delivered),
+        _ = wait_true(force_abort) => Err(anyhow!("Aborted on second Ctrl+C during task completion")),
+    }
+}
+
+impl<X> From<Delivered<X>> for TaskEnd {
+    fn from(delivered: Delivered<X>) -> Self {
+        match delivered {
             Delivered::Completed { next, .. } => TaskEnd::Completed(next.map(|next| *next)),
             Delivered::Cancelled(reason) => TaskEnd::Cancelled(reason),
             Delivered::Failed(e) => TaskEnd::Failed(e),
-        }),
-        _ = wait_true(force_abort) => Err(anyhow!("Aborted on second Ctrl+C during task completion")),
+        }
     }
 }
 
@@ -1341,36 +1363,91 @@ pub(crate) async fn report_fail(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock_hub::{cached_anchor, grant_uploads, learn_lease, weights_pair, MockHub, Reply};
-    use serde_json::json;
+    use crate::mock_hub::{learn_lease, weights_pair, MockHub, Reply};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use tengen_protocol::DeltaBaseHint;
 
-    struct Fixture {
-        server: MockHub,
-        dir: tempfile::TempDir,
-        hub: HubCtx,
-        uploader: ResumeUploader,
-        stop: Stop,
-        abort: watch::Sender<bool>,
-        shutdown: watch::Sender<bool>,
+    /// How the mock Hub answers, per lease id.
+    #[derive(Default)]
+    struct Rules {
+        /// Lifetime of every upload link; 0 makes the link from the declaration unusable.
+        expires_in: u64,
+        /// PUTs that take this long.
+        slow_put: HashMap<String, Duration>,
+        /// A re-grant answers `already_published`.
+        published: Vec<String>,
+        /// A re-grant and `/publish` answer `stale_round`.
+        stale: Vec<String>,
+        /// `/publish` answers 503 forever.
+        stuck: Vec<String>,
+        /// A deferred `/complete` answers `deferral_not_allowed`.
+        no_defer: Vec<String>,
+        /// Declarations answered this late.
+        slow_declare: HashMap<String, Duration>,
+        /// The first declaration answers 503.
+        busy_once: Vec<String>,
+        uploads: HashMap<String, usize>,
     }
 
-    /// A Hub that grants uploads, renews leases and accepts completions, except for leases in `refuse`.
-    async fn fixture(refuse: Arc<Mutex<Vec<String>>>) -> Fixture {
+    struct Fixture {
+        server: MockHub,
+        rules: Arc<Mutex<Rules>>,
+        dir: tempfile::TempDir,
+        hub: HubCtx,
+        stop: Stop,
+        shutdown: watch::Sender<bool>,
+        abort: watch::Sender<bool>,
+        next: TaskLeaseRequest,
+    }
+
+    fn lease_of(r: &crate::mock_hub::Recorded) -> String {
+        r.path.rsplit('/').nth(1).unwrap_or_default().to_owned()
+    }
+
+    async fn fixture() -> Fixture {
+        let rules = Arc::new(Mutex::new(Rules { expires_in: 60, ..Default::default() }));
+        let shared = rules.clone();
         let server = MockHub::start(move |r| {
-            if let Some(reply) = grant_uploads(r) {
-                return reply;
+            let mut rules = shared.lock().unwrap();
+            if r.method == "PUT" {
+                let lease = r.path.rsplit('/').next().unwrap_or_default();
+                return Reply::status(200).after(rules.slow_put.get(lease).copied().unwrap_or_default());
             }
-            let lease = r.path.rsplit('/').nth(1).unwrap_or_default().to_owned();
-            if lease.starts_with("stuck") && (r.path.ends_with("/complete") || r.path.ends_with("/fail")) {
-                return Reply::status(503);
+            let lease = lease_of(r);
+            if r.path.ends_with("/uploads") {
+                let n = rules.uploads.entry(lease.clone()).or_default();
+                *n += 1;
+                let regrant = *n > 1;
+                if regrant && rules.published.contains(&lease) {
+                    return Reply::json(json!({"error": "already_published"})).with_status(409);
+                }
+                if regrant && rules.stale.contains(&lease) {
+                    return Reply::json(json!({"error": "stale_round"})).with_status(409);
+                }
+                if !regrant && rules.busy_once.contains(&lease) {
+                    return Reply::status(503);
+                }
+                let late = rules.slow_declare.get(&lease).copied().unwrap_or_default();
+                return Reply::json(json!({"url": format!("/put/{lease}"), "headers": {}, "expires_in": rules.expires_in})).after(late);
             }
             if r.path.ends_with("/complete") {
-                if refuse.lock().unwrap().contains(&lease) {
-                    return Reply::json(json!({"error": "predecessor_not_completed"})).with_status(409);
+                let body = r.json();
+                if body["report"]["actor_model"] == "deferred" && rules.no_defer.contains(&lease) {
+                    return Reply::json(json!({"error": "deferral_not_allowed"})).with_status(400);
                 }
-                return Reply::json(json!({"ok": true, "next": null}));
+                let next = (!body["next"].is_null()).then(|| learn_lease(&format!("after-{lease}"), 11, Some("sess"), 60));
+                return Reply::json(json!({"ok": true, "next": {"lease": next, "retry_after_sec": 0, "reason": null}}));
+            }
+            if r.path.ends_with("/publish") {
+                if rules.stuck.contains(&lease) {
+                    return Reply::status(503);
+                }
+                if rules.stale.contains(&lease) {
+                    return Reply::json(json!({"error": "stale_round"})).with_status(409);
+                }
+                return Reply::json(json!({"ok": true}));
             }
             if r.path.ends_with("/heartbeat") {
                 return Reply::json(json!({"ok": true, "cancel": false, "expires_at": null}));
@@ -1386,32 +1463,34 @@ mod tests {
         };
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (abort, force_abort) = watch::channel(false);
-        Fixture {
-            server,
-            dir: tempfile::tempdir().unwrap(),
-            hub,
-            uploader: ResumeUploader::new(),
-            stop: Stop::new(shutdown, force_abort),
-            abort,
-            shutdown: shutdown_tx,
-        }
+        let next = TaskLeaseRequest {
+            exclude_runs: vec![], live_sessions: vec![], node_id: "node_1".into(), roles: vec![WorkerRole::Learner],
+            games: vec![], run_id: None, driver: "rust-rollout".into(), finalizing_lease_id: None,
+        };
+        Fixture { server, rules, dir: tempfile::tempdir().unwrap(), hub, stop: Stop::new(shutdown, force_abort), shutdown: shutdown_tx, abort, next }
+    }
+
+    /// A learning lease of `run` at `epoch`, training `from_round` + 1 of `target_rounds` (0: open-ended).
+    fn lease(id: &str, run_id: &str, epoch: i64, from_round: i64, target_rounds: i64) -> TaskLease {
+        let mut lease = learn_lease(id, from_round, Some("sess"), 60);
+        lease.run_id = run_id.into();
+        let TaskPayload::LearnRound { run, .. } = &mut lease.payload else { unreachable!() };
+        (run.id, run.epoch, run.target_rounds) = (run_id.into(), epoch, target_rounds);
+        lease
+    }
+
+    fn rollout() -> crate::driver::RustRolloutDriver {
+        crate::driver::RustRolloutDriver { sessions: Default::default(), node_id: "node_1".into(), resume_uploader: Default::default() }
     }
 
     impl Fixture {
-        fn hold(&self, lease: &TaskLease) -> HeldLease {
-            HeldLease::hold(&self.hub, lease.clone(), LeaseClock::for_lease(lease).unwrap())
-        }
-
-        /// Round `id` trained from `from_round`, its actor weights, optional delta hint and granted successor.
-        fn staged(&self, id: &str, from_round: i64, weights: &[u8], hint: Option<DeltaBaseHint>, child: Option<&str>) -> StagedLearn {
-            let lease = learn_lease(id, from_round, Some("sess"), 60);
-            let actor = self.dir.path().join(format!("{id}.safetensors"));
+        fn staged(&self, lease: &TaskLease, weights: &[u8], hint: Option<DeltaBaseHint>) -> StagedLearn {
+            let actor = self.dir.path().join(format!("{}.safetensors", lease.lease_id));
             std::fs::write(&actor, weights).unwrap();
             let cache = self.dir.path().join("cache");
             StagedLearn {
-                held: self.hold(&lease),
-                trained: TrainedRound::for_test(self.hub.clone(), &cache, &lease, actor, hint, self.uploader.clone()),
-                child: child.map(|c| self.hold(&learn_lease(c, from_round + 1, Some("sess"), 60))),
+                held: HeldLease::hold(&self.hub, lease.clone(), LeaseClock::for_lease(lease).unwrap()),
+                trained: TrainedRound::for_test(self.hub.clone(), &cache, lease, actor, hint, ResumeUploader::new()),
             }
         }
 
@@ -1429,280 +1508,291 @@ mod tests {
             }
         }
 
-        fn delta_declared(&self, lease: &str) -> bool {
-            let uploads = self.server.calls(&format!("/{lease}/uploads"));
-            assert_eq!(uploads.len(), 1, "{lease} uploads once");
-            !uploads[0].json()["delta_base_sha256"].is_null()
+        /// Deliver a trained round as the worker loop does, under its own timing record.
+        async fn deliver(&self, p: &mut LearnerPipeline, driver: &AnyDriver, staged: StagedLearn, defer: bool) -> Result<LearnEnd> {
+            let record = self.record(staged.held.id());
+            let mut force_abort = self.stop.force_abort.clone();
+            let shutdown = self.stop.shutdown.clone();
+            let finalizing = ActiveLease::default();
+            let work = p.deliver(driver, staged, defer, Some(&self.next), &finalizing, &shutdown, &mut force_abort, record.clone(), &self.stop);
+            crate::telemetry::TASK.scope(record.metrics.clone(), work).await
+        }
+
+        /// What was sent about `lease` (endpoint, or `put`), in arrival order, without heartbeats.
+        fn trail(&self, lease: &str) -> Vec<String> {
+            self.server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path.ends_with(&format!("/put/{lease}")) || lease_of(r) == lease)
+                .map(|r| if r.method == "PUT" { "put".into() } else { r.path.rsplit('/').next().unwrap().to_owned() })
+                .filter(|what| what != "heartbeat")
+                .collect()
+        }
+
+        fn body(&self, lease: &str, what: &str) -> Value {
+            self.server.calls(&format!("/{lease}/{what}")).last().expect(what).json()
         }
     }
 
     #[tokio::test]
-    async fn learner_rounds_are_delivered_in_order_behind_the_next_round() {
-        let f = fixture(Default::default()).await;
-        let cache = f.dir.path().join("cache");
+    async fn a_continuing_round_is_committed_first_and_its_model_published_behind_the_next_round() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
         let (base, next) = weights_pair(3);
-        let anchor = cached_anchor(f.dir.path(), &cache, &base);
-        let mut pipeline = LearnerPipeline::new();
-        let mut actor = Finalizer::new("actor");
+        let mut p = LearnerPipeline::new();
 
-        // Each round routes under its own timing record, as in the worker loop.
-        let record_a = f.record("A");
-        // A has a successor: delivered behind it, with its anchor.
-        let route = crate::telemetry::TASK
-            .scope(record_a.metrics.clone(), pipeline.route(&f.hub, f.staged("A", 10, &next, Some(anchor.clone()), Some("B")), false, f.uploader.clone(), record_a, &mut actor, &f.stop))
-            .await
-            .unwrap();
-        assert!(matches!(route, LearnRoute::Background));
-        assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("B"));
-        assert!(pipeline.failure().is_some());
-        // B waits for A, then goes behind C. The wait is B's own time, reported as B's `wait_predecessor`.
-        let record_b = f.record("B");
-        let route = crate::telemetry::TASK
-            .scope(record_b.metrics.clone(), pipeline.route(&f.hub, f.staged("B", 11, &next, Some(anchor.clone()), Some("C")), false, f.uploader.clone(), record_b, &mut actor, &f.stop))
-            .await
-            .unwrap();
-        assert!(matches!(route, LearnRoute::Background));
-        assert!(!f.dir.path().join("leases/A").exists(), "A's files go once it is delivered");
-        assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("C"));
-        // C has no successor: delivered here, with the anchor.
-        let record_c = f.record("C");
-        let metrics_c = record_c.metrics.clone();
-        let route = crate::telemetry::TASK
-            .scope(metrics_c.clone(), pipeline.route(&f.hub, f.staged("C", 12, &next, Some(anchor), None), false, f.uploader.clone(), record_c, &mut actor, &f.stop))
-            .await
-            .unwrap();
-        let c_timings = crate::telemetry::snapshot(&metrics_c);
-        assert_eq!(c_timings["foreground"], c_timings["total"], "C is delivered in the foreground: all of it is its own time");
-        assert!(c_timings.get("background").is_none());
-        assert!(c_timings["wait_predecessor"].as_f64().is_some_and(|s| s > 0.0), "C waited for B's delivery");
-        let LearnRoute::Foreground { trained, force_full, .. } = route else { panic!("C has no successor") };
-        assert!(!force_full);
-        assert_eq!(trained.deliver(false).await.unwrap().1.mode, crate::cache::ModelUploadMode::Delta);
-        assert!(f.delta_declared("A") && f.delta_declared("B") && f.delta_declared("C"));
+        // A: no anchor, so its model is declared in full; committed with the next round, then uploaded and published.
+        let a = lease("A", "r1", 3, 10, 0);
+        let LearnEnd::Deferred(Some(granted)) = f.deliver(&mut p, &driver, f.staged(&a, &base, None), true).await.unwrap() else {
+            panic!("A is committed before its model is published");
+        };
+        assert_eq!(granted.lease.unwrap().lease_id, "after-A", "the next round comes with /complete");
+        p.settle(&driver, true, &f.stop).await.unwrap();
+        assert_eq!(f.trail("A"), ["uploads", "complete", "put", "publish"]);
+        let complete = f.body("A", "complete");
+        assert_eq!(complete["report"]["actor_model"], "deferred");
+        assert!(!complete["next"].is_null());
+        let t = &complete["timings"];
+        assert!(t["compress"].as_f64().is_some() && t["upload_grant"].as_f64().is_some(), "{t}");
+        assert_eq!(t["foreground"], t["total"], "everything up to /complete is the round's own time: {t}");
+        assert!(t["upload"].is_null() && t.get("background").is_none(), "the upload is reported with /publish: {t}");
+        let publish = f.body("A", "publish");
+        assert_eq!(publish["node_id"], "node_1");
+        let pt = &publish["timings"];
+        let (upload, regrant) = (pt["upload"].as_f64().unwrap(), pt["upload_regrant"].as_f64().unwrap());
+        assert!(upload > 0.0 && regrant == 0.0, "{pt}");
+        assert_eq!(pt["background"].as_f64().unwrap(), upload + regrant);
+        assert!(!f.dir.path().join("leases/A").exists(), "the publish retires A's lease");
 
-        let completed: Vec<String> = f.server.requests().into_iter().filter(|r| r.path.ends_with("/complete"))
-            .map(|r| r.path.rsplit('/').nth(1).unwrap().to_owned()).collect();
-        assert_eq!(completed, ["A", "B"], "background rounds complete in lease order");
-        for lease in ["A", "B"] {
-            let body = f.server.calls(&format!("/{lease}/complete"))[0].json();
-            assert!(body["next"].is_null(), "a background delivery never chains a lease");
-            assert_eq!(body["report"]["kind"], "learn_done");
-            assert!(body["timings"]["upload"].as_f64().is_some(), "{lease} records its own upload timings");
-        }
-        let timings = |lease: &str| f.server.calls(&format!("/{lease}/complete"))[0].json()["timings"].clone();
-        assert!(timings("A")["wait_predecessor"].is_null(), "A had no delivery to wait for");
-        let waited = timings("B")["wait_predecessor"].clone();
-        assert!(waited.as_f64().is_some_and(|s| s > 0.0), "B waited for A: {waited}");
-        for lease in ["A", "B"] {
-            // Delivered behind the next round: the round's own time ends at the hand-off, the rest is the delivery's.
-            let t = timings(lease);
-            let (fg, bg, total) = (t["foreground"].as_f64().unwrap(), t["background"].as_f64().unwrap(), t["total"].as_f64().unwrap());
-            assert!(fg > 0.0 && bg > 0.0, "{lease}: {t}");
-            assert!((fg + bg - total).abs() < 1e-6, "{lease}: foreground {fg} + background {bg} != total {total}");
-        }
+        // B is leased against A's full model as its anchor: the copy declared locally is its delta base.
+        let declared = f.body("A", "uploads");
+        let hint = DeltaBaseHint { round: 11, sha256: declared["sha256"].as_str().unwrap().into(), size_bytes: declared["size_bytes"].as_u64().unwrap() };
+        let b = lease("B", "r1", 3, 11, 0);
+        f.deliver(&mut p, &driver, f.staged(&b, &next, Some(hint.clone())), true).await.unwrap();
+        p.settle(&driver, true, &f.stop).await.unwrap();
+        assert_eq!(f.body("B", "uploads")["delta_base_sha256"], json!(hint.sha256));
         assert!(f.server.calls("/fail").is_empty());
     }
 
     #[tokio::test]
-    async fn a_full_fallback_realigns_the_delta_anchor_after_one_serial_round() {
-        let f = fixture(Default::default()).await;
-        let cache = f.dir.path().join("cache");
-        let (base, next) = weights_pair(19);
-        let anchor = cached_anchor(f.dir.path(), &cache, &base);
-        let missing = DeltaBaseHint { sha256: "cd".repeat(32), ..anchor.clone() };
-        let mut pipeline = LearnerPipeline::new();
-        let mut actor = Finalizer::new("actor");
-
-        // A: its anchor is gone locally, so it uploads in full and moves the Hub's anchor.
-        let route = pipeline.route(&f.hub, f.staged("A", 10, &next, Some(missing), Some("B")), false, f.uploader.clone(), f.record("A"), &mut actor, &f.stop).await.unwrap();
-        assert!(matches!(route, LearnRoute::Background));
-        assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("B"));
-
-        // B was leased against the old anchor, and so was its successor C: C is given back and B delivered here,
-        // in full, so the next round is leased against the anchor B leaves.
-        let route = pipeline.route(&f.hub, f.staged("B", 11, &next, Some(anchor.clone()), Some("C")), false, f.uploader.clone(), f.record("B"), &mut actor, &f.stop).await.unwrap();
-        let LearnRoute::Foreground { trained, force_full, .. } = route else { panic!("B is delivered serially") };
-        assert!(force_full);
-        let fails = f.server.calls("/C/fail");
-        assert_eq!(fails.len(), 1, "the successor leased against the old anchor is given back");
-        assert!(fails[0].json()["error"].as_str().unwrap().contains("delta anchor"), "{:?}", fails[0].json());
-        assert!(pipeline.take_child().is_none());
-        let (_, upload) = trained.deliver(force_full).await.unwrap();
-        assert_eq!(upload, ActorUpload { mode: crate::cache::ModelUploadMode::Full, hinted: true });
-
-        // Realigned after that one round: D, leased against the anchor the Hub now knows, pipelines and uses it.
-        let route = pipeline.route(&f.hub, f.staged("D", 12, &next, Some(anchor.clone()), Some("E")), false, f.uploader.clone(), f.record("D"), &mut actor, &f.stop).await.unwrap();
-        assert!(matches!(route, LearnRoute::Background));
-        assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("E"));
-        let route = pipeline.route(&f.hub, f.staged("E", 13, &next, Some(anchor), None), false, f.uploader.clone(), f.record("E"), &mut actor, &f.stop).await.unwrap();
-        let LearnRoute::Foreground { trained, force_full, .. } = route else { panic!("E has no successor") };
-        assert!(!force_full, "D used its anchor, so E is not forced into a full upload");
-        assert_eq!(trained.deliver(false).await.unwrap().1.mode, crate::cache::ModelUploadMode::Delta);
-        assert!(!f.delta_declared("A") && !f.delta_declared("B"));
-        assert!(f.delta_declared("D") && f.delta_declared("E"));
-        let completed: Vec<String> = f.server.requests().into_iter().filter(|r| r.path.ends_with("/complete"))
-            .map(|r| r.path.rsplit('/').nth(1).unwrap().to_owned()).collect();
-        assert_eq!(completed, ["A", "D"]);
-        assert_eq!(f.server.calls("/fail").len(), 1);
+    async fn a_round_is_declared_only_after_the_previous_round_is_published() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        let (base, next) = weights_pair(5);
+        f.rules.lock().unwrap().slow_put.insert("A".into(), Duration::from_millis(400));
+        let mut p = LearnerPipeline::new();
+        f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &base, None), true).await.unwrap();
+        assert!(f.server.calls("/A/publish").is_empty(), "A uploads in the background");
+        f.deliver(&mut p, &driver, f.staged(&lease("B", "r1", 3, 11, 0), &next, None), true).await.unwrap();
+        let order: Vec<String> = f.server.requests().into_iter()
+            .filter(|r| r.path.ends_with("/A/publish") || r.path.ends_with("/B/uploads"))
+            .map(|r| r.path).collect();
+        assert!(order[0].ends_with("/A/publish") && order[1].ends_with("/B/uploads"), "{order:?}");
+        let waited = &f.body("B", "complete")["timings"]["wait_predecessor"];
+        assert!(waited.as_f64().is_some_and(|s| s > 0.0), "B reports its wait for A's publish: {waited}");
+        assert!(f.body("A", "complete")["timings"]["wait_predecessor"].is_null(), "A had nothing to wait for");
+        p.settle(&driver, true, &f.stop).await.unwrap();
     }
 
     #[tokio::test]
-    async fn a_learning_round_takes_the_background_slot_only_after_the_self_play_delivery() {
-        let f = fixture(Default::default()).await;
-        let (_, next) = weights_pair(15);
-        let mut pipeline = LearnerPipeline::new();
-        let mut actor: Finalizer<()> = Finalizer::new("actor");
-        // Self-play shard X is still being uploaded when learning round L, with a successor, has trained.
-        let (release, gate) = tokio::sync::oneshot::channel::<()>();
-        actor.submit("X".into(), async move {
-            gate.await.ok();
-            Ok(())
-        })
-        .unwrap();
-        let x = actor.active();
-        let watch_slot = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(x.get().as_deref(), Some("X"), "X is still being delivered");
-            assert!(f.server.calls("/L/uploads").is_empty() && f.server.calls("/L/complete").is_empty(), "L waits for X");
-            release.send(()).unwrap();
+    async fn an_expired_link_is_granted_again_after_complete() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        f.rules.lock().unwrap().expires_in = 0;
+        let mut p = LearnerPipeline::new();
+        f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &weights_pair(7).0, None), true).await.unwrap();
+        p.settle(&driver, true, &f.stop).await.unwrap();
+        assert_eq!(f.trail("A"), ["uploads", "complete", "uploads", "put", "publish"]);
+        let declared = f.server.calls("/A/uploads");
+        assert_eq!(declared[0].json(), declared[1].json(), "the same record is granted again");
+        let t = &f.body("A", "publish")["timings"];
+        let (upload, regrant) = (t["upload"].as_f64().unwrap(), t["upload_regrant"].as_f64().unwrap());
+        assert!(regrant > 0.0, "{t}");
+        assert_eq!(t["background"].as_f64().unwrap(), upload + regrant);
+    }
+
+    #[tokio::test]
+    async fn an_already_published_model_is_not_uploaded_again() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        {
+            let mut rules = f.rules.lock().unwrap();
+            rules.expires_in = 0;
+            rules.published.push("A".into());
+        }
+        let mut p = LearnerPipeline::new();
+        f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &weights_pair(9).0, None), true).await.unwrap();
+        let (_, result) = p.slot.settle().await.unwrap();
+        result.unwrap();
+        assert_eq!(f.trail("A"), ["uploads", "complete", "uploads"]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_round_ends_only_the_work_of_its_run_and_epoch() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        if let AnyDriver::RustRollout(d) = &driver {
+            let mut sessions = d.sessions.lock().await;
+            for (run_id, epoch) in [("r1", 3), ("r2", 7)] {
+                sessions.insert(run_id.into(), tengen_protocol::LiveSession { run_id: run_id.into(), session_id: "sess".into(), round: 11, epoch });
+            }
+        }
+        f.rules.lock().unwrap().stale.push("A".into());
+        let mut p = LearnerPipeline::new();
+        let (base, next) = weights_pair(11);
+        f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &base, None), true).await.unwrap();
+        // The round training behind A on the same run and epoch learns of the failure; other work does not.
+        let b = lease("B", "r1", 3, 11, 0);
+        let mut failed = p.failure_for(&b).expect("B continues A");
+        tokio::time::timeout(Duration::from_secs(10), failed.wait_for(|f| *f)).await.unwrap().unwrap();
+        assert!(p.failure_for(&lease("X", "r1", 4, 11, 0)).is_none(), "another epoch of the run");
+        assert!(p.failure_for(&lease("Y", "r2", 7, 11, 0)).is_none(), "another run");
+
+        // B trained anyway: it is not declared, and only A's session goes.
+        let LearnEnd::Done(TaskEnd::Failed(e)) = f.deliver(&mut p, &driver, f.staged(&b, &next, None), true).await.unwrap() else {
+            panic!("B cannot be committed after A");
         };
-        let route = pipeline.route(&f.hub, f.staged("L", 10, &next, None, Some("C")), false, f.uploader.clone(), f.record("L"), &mut actor, &f.stop);
-        let (route, ()) = tokio::join!(route, watch_slot);
-        assert!(matches!(route.unwrap(), LearnRoute::Background));
-        assert!(!actor.is_busy(), "X was settled before L took the slot");
-        assert_eq!(pipeline.take_child().map(|c| c.id().to_owned()).as_deref(), Some("C"));
-        pipeline.settle(&f.hub, &AnyDriver::RustRollout(rollout()), &f.stop).await.unwrap();
-        assert_eq!(f.server.calls("/L/complete").len(), 1);
+        assert!(format!("{e:#}").contains("Publishing the previous round A failed") && format!("{e:#}").contains("stale_round"), "{e:#}");
+        assert!(!connection::obsolete_task(&e), "B is reported with /fail, not dropped as obsolete");
+        assert!(f.server.calls("/B/uploads").is_empty());
+        let live: Vec<_> = driver.live_sessions().await.into_iter().map(|s| (s.run_id, s.epoch)).collect();
+        assert_eq!(live, [("r2".to_string(), 7)]);
 
-        // A self-play failure that would stop a foreground task still stops the worker.
-        actor.submit("Y".into(), async { Err(anyhow!("device_self_check_failed v difference=1")) }).unwrap();
-        let err = pipeline.route(&f.hub, f.staged("M", 20, &next, None, Some("N")), false, f.uploader.clone(), f.record("M"), &mut actor, &f.stop).await.err().expect("fatal");
-        assert!(format!("{err:#}").contains("Background delivery of Y failed"), "{err:#}");
-        assert!(!pipeline.slot.is_busy() && f.server.calls("/M/uploads").is_empty());
+        // The same failure, from a re-grant this time, noticed before the next lease request keeps a session at
+        // another epoch.
+        if let AnyDriver::RustRollout(d) = &driver {
+            d.sessions.lock().await.insert("r1".into(), tengen_protocol::LiveSession { run_id: "r1".into(), session_id: "s4".into(), round: 2, epoch: 4 });
+        }
+        {
+            let mut rules = f.rules.lock().unwrap();
+            rules.stale.push("C".into());
+            rules.expires_in = 0;
+        }
+        f.deliver(&mut p, &driver, f.staged(&lease("C", "r1", 3, 12, 0), &next, None), true).await.unwrap();
+        while p.slot.active().get().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        p.settle(&driver, false, &f.stop).await.unwrap();
+        assert!(!p.slot.is_busy());
+        assert_eq!(f.trail("C"), ["uploads", "complete", "uploads"], "nothing is uploaded for a stale round");
+        assert_eq!(driver.live_sessions().await.len(), 2, "r1 at epoch 4 and r2 stay");
     }
 
     #[tokio::test]
-    async fn a_background_delivery_prunes_the_cache_when_it_retires_its_lease() {
-        let f = fixture(Default::default()).await;
-        let (_, next) = weights_pair(17);
+    async fn last_and_handover_rounds_upload_their_model_before_complete() {
+        assert!(session_continues(&lease("A", "r1", 3, 10, 0)), "an open-ended run goes on");
+        assert!(session_continues(&lease("A", "r1", 3, 10, 12)));
+        assert!(!session_continues(&lease("A", "r1", 3, 11, 12)), "round 12 of 12 is the last");
+        let mut handover = lease("A", "r1", 3, 10, 0);
+        if let TaskPayload::LearnRound { release_session, .. } = &mut handover.payload {
+            *release_session = true;
+        }
+        assert!(!session_continues(&handover));
+
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        let mut p = LearnerPipeline::new();
+        let end = f.deliver(&mut p, &driver, f.staged(&lease("L", "r1", 3, 11, 12), &weights_pair(13).0, None), false).await.unwrap();
+        assert!(matches!(end, LearnEnd::Done(TaskEnd::Completed(_))));
+        assert_eq!(f.trail("L"), ["uploads", "put", "complete"]);
+        assert!(f.body("L", "complete")["report"].get("actor_model").is_none());
+        assert!(!p.slot.is_busy());
+
+        // The Hub has the last word: a deferral it refuses (the run was paused meanwhile) is delivered the same way.
+        f.rules.lock().unwrap().no_defer.push("P".into());
+        let end = f.deliver(&mut p, &driver, f.staged(&lease("P", "r1", 3, 12, 0), &weights_pair(13).1, None), true).await.unwrap();
+        assert!(matches!(end, LearnEnd::Done(TaskEnd::Completed(_))));
+        assert_eq!(f.trail("P"), ["uploads", "complete", "uploads", "put", "complete"]);
+        let completes = f.server.calls("/P/complete");
+        assert_eq!(completes[0].json()["report"]["actor_model"], "deferred");
+        assert!(completes[1].json()["report"].get("actor_model").is_none());
+        assert!(!p.slot.is_busy() && f.server.calls("/publish").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopping_client_leaves_no_committed_round_unpublished() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        let (base, next) = weights_pair(19);
+        let mut p = LearnerPipeline::new();
+        // Ctrl+C while S's model is being declared: S was meant to be deferred, but uploads before /complete.
+        f.rules.lock().unwrap().slow_declare.insert("S".into(), Duration::from_millis(300));
+        let shutdown = f.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            shutdown.send_replace(true);
+        });
+        let end = f.deliver(&mut p, &driver, f.staged(&lease("S", "r1", 3, 10, 0), &base, None), true).await.unwrap();
+        assert!(matches!(end, LearnEnd::Done(TaskEnd::Completed(_))));
+        assert_eq!(f.trail("S"), ["uploads", "put", "complete"]);
+        let complete = f.body("S", "complete");
+        assert!(complete["report"].get("actor_model").is_none() && complete["next"].is_null(), "{complete}");
+        assert!(!p.slot.is_busy());
+
+        // A publish already running when the client stops finishes in the exit flush.
+        let f = fixture().await;
+        f.rules.lock().unwrap().slow_put.insert("A".into(), Duration::from_millis(300));
+        let mut p = LearnerPipeline::new();
+        assert!(matches!(f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 11, 0), &next, None), true).await.unwrap(), LearnEnd::Deferred(_)));
+        f.shutdown.send_replace(true);
+        let mut force_abort = f.stop.force_abort.clone();
+        flush_finalizers(&mut p.slot, &mut Finalizer::new("actor"), false, &mut force_abort, SHUTDOWN_FLUSH_TIMEOUT).await;
+        assert_eq!(f.trail("A"), ["uploads", "complete", "put", "publish"]);
+    }
+
+    #[tokio::test]
+    async fn a_retried_declaration_counts_its_wait_once() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        f.rules.lock().unwrap().busy_once.push("G".into());
+        let mut p = LearnerPipeline::new();
+        f.deliver(&mut p, &driver, f.staged(&lease("G", "r1", 3, 10, 0), &weights_pair(21).0, None), false).await.unwrap();
+        let t = &f.body("G", "complete")["timings"];
+        let (waited, grant) = (t["deliver_retries"]["seconds"].as_f64().unwrap(), t["upload_grant"].as_f64().unwrap());
+        assert!(waited > 0.5, "{t}");
+        // The two attempts take milliseconds; the wait between them is counted once.
+        assert!(grant >= waited && grant < waited + 0.5, "{t}");
+        assert!(t["total"].as_f64().unwrap() >= grant, "{t}");
+    }
+
+    #[tokio::test]
+    async fn a_second_ctrl_c_stops_waiting_for_a_stuck_publish() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        f.rules.lock().unwrap().stuck.push("A".into());
+        let mut p = LearnerPipeline::new();
+        let (base, next) = weights_pair(15);
+        f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &base, None), true).await.unwrap();
+        let abort = f.abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            abort.send_replace(true);
+        });
+        let begun = std::time::Instant::now();
+        let deliver_b = f.deliver(&mut p, &driver, f.staged(&lease("B", "r1", 3, 11, 0), &next, None), true);
+        let err = tokio::time::timeout(Duration::from_secs(10), deliver_b).await.expect("must not wait for the stuck publish").err().expect("aborted");
+        assert!(err.to_string().contains("second Ctrl+C"), "{err}");
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        assert!(!p.slot.is_busy(), "the stuck publish was aborted");
+        assert!(!f.server.calls("/A/publish").is_empty() && f.server.calls("/B/uploads").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_background_publish_prunes_the_cache_when_it_retires_its_lease() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
         let old = f.dir.path().join("cache/shared_blobs/ab").join("ab".repeat(32));
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         let blob = std::fs::File::create(&old).unwrap();
         blob.set_len(crate::cache::CACHE_MAX_BYTES + 1).unwrap();
         blob.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
         drop(blob);
-        let StagedLearn { held, trained, .. } = f.staged("A", 10, &next, None, None);
-        let record = f.record("A");
-        deliver_in_background(f.hub.clone(), held, trained.deliver(false), f.uploader.clone(), record).await.unwrap();
-        assert_eq!(f.server.calls("/A/complete").len(), 1);
+        let mut p = LearnerPipeline::new();
+        f.deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &weights_pair(17).1, None), true).await.unwrap();
+        p.settle(&driver, true, &f.stop).await.unwrap();
+        assert_eq!(f.server.calls("/A/publish").len(), 1);
         assert!(!f.dir.path().join("leases/A").exists());
-        assert!(!old.exists(), "the cache is back under its limit once the background delivery retired its lease");
-    }
-
-    #[tokio::test]
-    async fn returning_the_next_round_on_exit_gives_way_to_a_second_ctrl_c() {
-        let f = fixture(Default::default()).await;
-        let (_, next) = weights_pair(13);
-        let mut pipeline = LearnerPipeline::new();
-        // A has trained and holds its successor; the client is stopping, and the Hub answers /fail with 503.
-        let staged = f.staged("A", 10, &next, None, Some("stuck"));
-        f.shutdown.send_replace(true);
-        let abort = f.abort.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            abort.send_replace(true);
-        });
-        let begun = std::time::Instant::now();
-        let err = tokio::time::timeout(
-            Duration::from_secs(10),
-            pipeline.route(&f.hub, staged, true, f.uploader.clone(), f.record("A"), &mut Finalizer::new("actor"), &f.stop),
-        )
-        .await
-        .expect("returning the successor must not outlast a second Ctrl+C")
-        .err()
-        .expect("aborted");
-        assert!(err.to_string().contains("second Ctrl+C"), "{err}");
-        assert!(begun.elapsed() < Duration::from_secs(5));
-        assert!(!f.server.calls("/stuck/fail").is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_failed_background_round_stops_the_rounds_after_it() {
-        let refuse = Arc::new(Mutex::new(vec!["A".to_string()]));
-        let f = fixture(refuse.clone()).await;
-        let (_, next) = weights_pair(5);
-        let mut pipeline = LearnerPipeline::new();
-        pipeline.route(&f.hub, f.staged("A", 10, &next, None, Some("B")), false, f.uploader.clone(), f.record("A"), &mut Finalizer::new("actor"), &f.stop).await.unwrap();
-        let child = pipeline.take_child().unwrap();
-        let mut failed = pipeline.failure().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), failed.wait_for(|f| *f)).await.unwrap().unwrap();
-        assert_eq!(f.server.calls("/A/fail").len(), 1, "the refused round is reported failed");
-        assert!(!f.dir.path().join("leases/A").exists());
-
-        // B trained anyway (its abort raced the failure) and was granted C: both are given back.
-        let mut staged = f.staged("B", 11, &next, None, Some("C"));
-        staged.held = child;
-        match pipeline.route(&f.hub, staged, false, f.uploader.clone(), f.record("B"), &mut Finalizer::new("actor"), &f.stop).await.unwrap() {
-            LearnRoute::PredecessorFailed(e) => assert!(format!("{e:#}").contains("previous round A"), "{e:#}"),
-            _ => panic!("B cannot be committed after A"),
-        }
-        assert_eq!(f.server.calls("/C/fail").len(), 1);
-        assert!(f.server.calls("/B/uploads").is_empty() && f.server.calls("/B/complete").is_empty());
-
-        // A failure noticed before the next lease request drops the session that ran ahead of the Hub.
-        let driver = AnyDriver::RustRollout(rollout());
-        if let AnyDriver::RustRollout(d) = &driver {
-            d.sessions.lock().await.insert("r1".into(), tengen_protocol::LiveSession {
-                run_id: "r1".into(), session_id: "sess".into(), round: 12, epoch: 3,
-            });
-        }
-        refuse.lock().unwrap().push("E".into());
-        pipeline.route(&f.hub, f.staged("E", 20, &next, None, Some("F")), false, f.uploader.clone(), f.record("E"), &mut Finalizer::new("actor"), &f.stop).await.unwrap();
-        pipeline.settle(&f.hub, &driver, &f.stop).await.unwrap();
-        assert!(driver.live_sessions().await.is_empty());
-        assert_eq!(f.server.calls("/F/fail").len(), 1, "the held next round is given back");
-        assert!(pipeline.child.is_none() && pipeline.failure().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_successor_is_not_used_when_the_client_stops() {
-        let f = fixture(Default::default()).await;
-        let (_, next) = weights_pair(9);
-        let mut pipeline = LearnerPipeline::new();
-        let route = pipeline.route(&f.hub, f.staged("A", 10, &next, None, Some("B")), true, f.uploader.clone(), f.record("A"), &mut Finalizer::new("actor"), &f.stop).await.unwrap();
-        assert!(matches!(route, LearnRoute::Foreground { force_full: false, .. }));
-        assert_eq!(f.server.calls("/B/fail").len(), 1);
-        assert!(pipeline.take_child().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_second_ctrl_c_stops_waiting_for_a_stuck_background_round() {
-        let f = fixture(Default::default()).await;
-        let (_, next) = weights_pair(11);
-        let mut pipeline = LearnerPipeline::new();
-        // The Hub answers stuck's /complete with 503 forever: the delivery keeps retrying.
-        pipeline.route(&f.hub, f.staged("stuck", 10, &next, None, Some("B")), false, f.uploader.clone(), f.record("stuck"), &mut Finalizer::new("actor"), &f.stop).await.unwrap();
-        let mut staged = f.staged("B", 11, &next, None, None);
-        staged.held = pipeline.take_child().unwrap();
-        let abort = f.abort.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            abort.send_replace(true);
-        });
-        let begun = std::time::Instant::now();
-        let err = tokio::time::timeout(
-            Duration::from_secs(10),
-            pipeline.route(&f.hub, staged, false, f.uploader.clone(), f.record("B"), &mut Finalizer::new("actor"), &f.stop),
-        )
-        .await
-        .expect("route must not wait for the stuck delivery")
-        .err()
-        .expect("aborted");
-        assert!(err.to_string().contains("second Ctrl+C"), "{err}");
-        assert!(begun.elapsed() < Duration::from_secs(5));
-        assert!(pipeline.failure().is_none(), "the stuck delivery was aborted");
-        assert!(!f.server.calls("/stuck/complete").is_empty());
-        assert!(f.server.calls("/B/complete").is_empty());
+        assert!(!old.exists(), "the cache is back under its limit once the publish retired its lease");
     }
 
     #[test]
@@ -1720,7 +1810,7 @@ mod tests {
     #[tokio::test]
     async fn exit_flush_is_bounded_and_aborts_on_failure() {
         let (_tx, mut force_abort) = watch::channel(false);
-        let mut learner: Finalizer<ActorUpload> = Finalizer::new("learner");
+        let mut learner: Finalizer<()> = Finalizer::new("learner");
         let mut actor: Finalizer<()> = Finalizer::new("actor");
         learner.submit("L".into(), std::future::pending()).unwrap();
         actor.submit("A".into(), async { Ok(()) }).unwrap();
@@ -1733,9 +1823,5 @@ mod tests {
         flush_finalizers(&mut learner, &mut actor, true, &mut force_abort, Duration::from_secs(600)).await;
         assert!(begun.elapsed() < Duration::from_secs(1), "a failed loop does not wait");
         assert!(!learner.is_busy());
-    }
-
-    fn rollout() -> crate::driver::RustRolloutDriver {
-        crate::driver::RustRolloutDriver { sessions: Default::default(), node_id: "node_1".into(), resume_uploader: Default::default() }
     }
 }
