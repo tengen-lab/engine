@@ -49,7 +49,7 @@ class PikafishUCIPlayer:
             self.eval_file = str(eval_file)
 
         self.proc: subprocess.Popen[bytes] | None = None
-        self._stderr_tmp = tempfile.NamedTemporaryFile(mode="w+", prefix="pikafish_err_", suffix=".log", delete=False)
+        self._stderr_tmp = tempfile.NamedTemporaryFile(mode="a+", prefix="pikafish_err_", suffix=".log", delete=False)
         self._stderr_path = Path(self._stderr_tmp.name)
         self._rx_buf = bytearray()
         try:
@@ -118,6 +118,11 @@ class PikafishUCIPlayer:
                 return lines
 
     def new_game(self) -> None:
+        try:
+            self._stderr_tmp.seek(0)
+            self._stderr_tmp.truncate(0)
+        except OSError:
+            pass
         self._send("ucinewgame")
         self._send("isready")
         self._read_until_prefix("readyok", cmd="isready")
@@ -168,6 +173,10 @@ class PikafishUCIPlayer:
                     self.proc.wait(timeout=2.0)
                 except Exception:
                     self.proc.kill()
+                    try:
+                        self.proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
         finally:
             for stream in (
                 (self.proc.stdin if self.proc is not None else None),

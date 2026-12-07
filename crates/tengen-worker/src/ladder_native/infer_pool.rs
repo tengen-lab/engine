@@ -5,7 +5,7 @@
 //! zero Python/GIL overhead and exact sparse legal-mask evaluation caching.
 
 use super::uci::LadderPlayer;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -822,18 +822,31 @@ impl LadderPlayer for NativeNetworkPlayer {
     }
 }
 
-/// Probe whether `tengen-infer` CUDA is available on `device` (returns `None` for `cpu`).
-pub fn probe_native_cuda_index(device: &str) -> Result<Option<usize>> {
+/// Parse `--device` into a CUDA ordinal without probing hardware (`Ok(None)` for `cpu`).
+pub fn parse_cuda_device_ordinal(device: &str) -> Result<Option<usize>> {
     let d = device.trim();
     if d.eq_ignore_ascii_case("cpu") {
         return Ok(None);
     }
-    let idx = if d.eq_ignore_ascii_case("auto") || d.eq_ignore_ascii_case("cuda") {
-        0usize
-    } else if let Some(rest) = d.strip_prefix("cuda:") {
-        rest.parse::<usize>()
-            .with_context(|| format!("Invalid CUDA device index in {d:?}"))?
-    } else {
+    if d.eq_ignore_ascii_case("auto") || d.eq_ignore_ascii_case("cuda") {
+        return Ok(Some(0));
+    }
+    if let Some(rest) = d.strip_prefix("cuda:") {
+        ensure!(
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+            "Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>"
+        );
+        let idx = rest
+            .parse::<usize>()
+            .with_context(|| format!("Invalid CUDA device index in {d:?}"))?;
+        return Ok(Some(idx));
+    }
+    bail!("Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>");
+}
+
+/// Probe whether `tengen-infer` CUDA is available on `device` (returns `None` for `cpu`).
+pub fn probe_native_cuda_index(device: &str) -> Result<Option<usize>> {
+    let Some(idx) = parse_cuda_device_ordinal(device)? else {
         return Ok(None);
     };
     let _info = tengen_infer::probe(Backend::Cuda, idx)?;

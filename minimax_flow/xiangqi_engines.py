@@ -77,7 +77,7 @@ class EnginePlayer(PikafishUCIPlayer):
         self.cmd_timeout = float(cmd_timeout)
         self.proc = None
         self._rx_buf = bytearray()
-        self._stderr_tmp = tempfile.NamedTemporaryFile(mode="w+", prefix="xq_engine_", suffix=".log", delete=False)
+        self._stderr_tmp = tempfile.NamedTemporaryFile(mode="a+", prefix="xq_engine_", suffix=".log", delete=False)
         self._stderr_path = Path(self._stderr_tmp.name)
         try:
             self.proc = subprocess.Popen(
@@ -98,6 +98,11 @@ class EnginePlayer(PikafishUCIPlayer):
         return self.proc is not None and self.proc.poll() is None
 
     def new_game(self) -> None:
+        try:
+            self._stderr_tmp.seek(0)
+            self._stderr_tmp.truncate(0)
+        except OSError:
+            pass
         self._send("ucinewgame" if self.spec.protocol == "uci" else "setoption newgame")
         self._send("isready")
         self._read_until_prefix("readyok", cmd="isready")
@@ -225,15 +230,24 @@ class EnginePool:
     def _release_player(self, bucket: _EngineBucket, proc: EnginePlayer, *, tainted: bool) -> None:
         reusable = (not tainted) and proc.is_alive()
         discard: EnginePlayer | None = None
+        if not reusable:
+            proc.close()
+            with bucket.cond:
+                bucket.in_use = max(0, bucket.in_use - 1)
+                bucket.cond.notify_all()
+            return
         with bucket.cond:
-            bucket.in_use = max(0, bucket.in_use - 1)
-            if reusable and not bucket.closed:
+            if not bucket.closed:
+                bucket.in_use = max(0, bucket.in_use - 1)
                 bucket.idle.append(proc)
+                bucket.cond.notify_all()
             else:
                 discard = proc
-            bucket.cond.notify_all()
         if discard is not None:
             discard.close()
+            with bucket.cond:
+                bucket.in_use = max(0, bucket.in_use - 1)
+                bucket.cond.notify_all()
 
     def _spawn_one(self, bucket: _EngineBucket) -> EnginePlayer:
         return EnginePlayer(bucket.template, cmd_timeout=self._cmd_timeout)

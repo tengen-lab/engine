@@ -5,5 +5,5 @@ pub mod packs;
 pub mod runner;
 pub mod uci;
 
-pub use infer_pool::probe_native_cuda_index;
+pub use infer_pool::{parse_cuda_device_ordinal, probe_native_cuda_index};
 pub use runner::{run_native_ladder, NativeLadderConfig};

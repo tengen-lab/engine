@@ -381,13 +381,13 @@ def _local_engine_ready(home: Path, engine: dict) -> bool:
         if resolved is None:
             continue
         if idx == 0 and str(part).startswith("{dir}"):
-            if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            if not resolved.is_file() or resolved.stat().st_size <= 0 or not os.access(resolved, os.X_OK):
                 return False
-        elif not resolved.is_file():
+        elif not resolved.is_file() or resolved.stat().st_size <= 0:
             return False
     for val in engine.get("options", {}).values():
         resolved = _dir_referenced_path(str(val), home)
-        if resolved is not None and not resolved.is_file():
+        if resolved is not None and (not resolved.is_file() or resolved.stat().st_size <= 0):
             return False
     return True
 

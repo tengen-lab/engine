@@ -268,19 +268,17 @@ def next_scheduled_pair(
     is_gpu_eng = lambda p: _is_gpu_engine(engine_ids, p[0]) or _is_gpu_engine(engine_ids, p[1])
     is_cpu_only = lambda p: _is_cpu_engine(engine_ids, p[0]) and _is_cpu_engine(engine_ids, p[1])
     is_mixed = lambda p: (not is_cpu_only(p)) and (_is_cpu_engine(engine_ids, p[0]) or _is_cpu_engine(engine_ids, p[1]))
-    is_gpu_pair = lambda p: not is_cpu_only(p)
-    active_gpu = sum(1 for p in active_pairs if is_gpu_pair(p))
+    is_net_pair = lambda p: (p[0] not in engine_ids) or (p[1] not in engine_ids)
+    active_net = sum(1 for p in active_pairs if is_net_pair(p))
     active_gpu_eng = sum(1 for p in active_pairs if is_gpu_eng(p))
     active_mixed = sum(1 for p in active_pairs if is_mixed(p))
     active_cpu_only = sum(1 for p in active_pairs if is_cpu_only(p))
     cpu_budget = max(1, cpu_workers - active_mixed // 2) if cpu_workers > 0 else 0
-    has_gpu_engines = isinstance(engine_ids, dict) and any(s.device == "gpu" for s in engine_ids.values())
-    gpu_budget = max(gpu_workers, gpu_engine_workers if has_gpu_engines else 0)
 
     def can_schedule(pair: tuple[str, str]) -> bool:
         if is_cpu_only(pair):
             return active_cpu_only < cpu_budget
-        if active_gpu >= gpu_budget:
+        if is_net_pair(pair) and active_net >= gpu_workers:
             return False
         if is_gpu_eng(pair) and active_gpu_eng >= gpu_engine_workers:
             return False
@@ -871,15 +869,32 @@ def run_distributed(
     uses_gpu_eng = lambda pair: is_gpu_eng(pair[0]) or is_gpu_eng(pair[1])
     is_cpu_only_pair = lambda pair: is_cpu_eng(pair[0]) and is_cpu_eng(pair[1])
 
-    available_engines = sorted({
+    cpu_engine_names = sorted({
         p["engine"]
         for p in engine_players
-        if p["id"] in specs
-        and ((specs[p["id"]].device == "cpu" and cpu_workers > 0)
-             or (specs[p["id"]].device == "gpu" and gpu_engine_workers > 0))
+        if p["id"] in specs and specs[p["id"]].device == "cpu"
     })
-    has_cpu_engines = cpu_workers > 0 and any(s.device == "cpu" for s in specs.values())
-    has_gpu_engines = gpu_engine_workers > 0 and any(s.device == "gpu" for s in specs.values())
+    gpu_engine_names = sorted({
+        p["engine"]
+        for p in engine_players
+        if p["id"] in specs and specs[p["id"]].device == "gpu"
+    })
+    has_cpu_engines = cpu_workers > 0 and bool(cpu_engine_names)
+    has_gpu_engines = gpu_engine_workers > 0 and bool(gpu_engine_names)
+
+    def select_lease_engines(*, allow_net: bool, cpu_room: int, gpu_eng_room: int) -> list[str]:
+        out: list[str] = []
+        if allow_net:
+            if cpu_workers > 0:
+                out.extend(cpu_engine_names)
+            if gpu_eng_room > 0:
+                out.extend(gpu_engine_names)
+        else:
+            if cpu_room > 0:
+                out.extend(cpu_engine_names)
+            if gpu_eng_room > 0:
+                out.extend(gpu_engine_names)
+        return out
 
     registered_ids: set[str] = set()
     finished_games = 0
@@ -891,6 +906,8 @@ def run_distributed(
     next_lease_after = 0.0
     jobs: dict = {}
     held_lease_ids: set[str] = set()
+    queued_cpu: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
+    queued_gpu_engine: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
 
     def all_known_players() -> list[dict]:
         return engine_players + checkpoint_players(list(active_ckpts.values()))
@@ -899,6 +916,10 @@ def run_distributed(
         keys: set[str] = set()
         for meta in jobs.values():
             for pid in meta[0]:
+                if pid not in specs:
+                    keys.add(checkpoint_key(pid))
+        for pair, *_ in queued_gpu_engine:
+            for pid in pair:
                 if pid not in specs:
                     keys.add(checkpoint_key(pid))
         return keys
@@ -989,8 +1010,6 @@ def run_distributed(
     # Flush any unconfirmed games left over from a prior crash before leasing new work.
     try_flush()
 
-    queued_cpu: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
-    queued_gpu_engine: deque[tuple[tuple[str, str], int, list[tuple[str, str]], list[str]]] = deque()
     max_pool_workers = max(1, cpu_workers + max(gpu_workers, gpu_engine_workers if has_gpu_engines else 0))
     pool = ThreadPoolExecutor(max_pool_workers)
     fast_abort = False
@@ -1044,23 +1063,28 @@ def run_distributed(
                         break
                     active_gpu, active_gpu_eng, active_cpu_only, cpu_budget = slot_counts()
                     remaining = max_games - started_games
+                    cpu_room = max(0, cpu_budget - active_cpu_only - len(queued_cpu)) if has_cpu_engines else 0
+                    gpu_eng_room = (
+                        max(0, gpu_engine_workers - active_gpu_eng - len(queued_gpu_engine))
+                        if has_gpu_engines
+                        else 0
+                    )
+                    lease_engines = select_lease_engines(
+                        allow_net=allow_net,
+                        cpu_room=cpu_room,
+                        gpu_eng_room=gpu_eng_room,
+                    )
                     if allow_net:
                         queued_net = sum(
                             1 for g_pair, *_ in queued_gpu_engine if g_pair[0] not in specs or g_pair[1] not in specs
                         )
                         net_in_flight = active_gpu + queued_net
-                        if gpu_workers <= 0 or not active_ckpts or net_in_flight >= gpu_workers:
+                        if gpu_workers <= 0 or not active_ckpts or net_in_flight >= gpu_workers or not lease_engines:
                             continue
                         want_count = min(max_lease_batch, gpu_workers - net_in_flight, max(1, (remaining + 1) // 2))
                     else:
-                        cpu_room = max(0, cpu_budget - active_cpu_only - len(queued_cpu)) if has_cpu_engines else 0
-                        gpu_eng_room = (
-                            max(0, gpu_engine_workers - active_gpu_eng - len(queued_gpu_engine))
-                            if has_gpu_engines
-                            else 0
-                        )
-                        ext_room = max(cpu_room, gpu_eng_room)
-                        if ext_room <= 0 or not available_engines:
+                        ext_room = cpu_room + gpu_eng_room
+                        if ext_room <= 0 or not lease_engines:
                             continue
                         want_count = min(max_lease_batch, ext_room, max(1, (remaining + 1) // 2))
 
@@ -1070,7 +1094,7 @@ def run_distributed(
                         reply = hub.lease(
                             count=want_count,
                             max_openings=len(openings),
-                            available_engines=available_engines,
+                            available_engines=lease_engines,
                             allow_networks=allow_net,
                             evals=sorted({e for c in active_ckpts.values() for e in c["evals"]}) if allow_net else None,
                             players=defs or None,
@@ -1107,6 +1131,10 @@ def run_distributed(
                             print(f"Skipping leased pair {pair} (player unavailable locally)", flush=True)
                             rejected_ids.extend(lease_ids)
                             continue
+                        _, cur_gpu_eng, cur_cpu, cur_budget = slot_counts()
+                        if uses_gpu_eng(pair) and cur_gpu_eng + len(queued_gpu_engine) >= gpu_engine_workers:
+                            rejected_ids.extend(lease_ids)
+                            continue
                         if len(sides) > remaining:
                             rejected_ids.extend(lease_ids[remaining:])
                             sides = sides[:remaining]
@@ -1114,7 +1142,6 @@ def run_distributed(
                         held_lease_ids.update(lease_ids)
                         leased_any = True
                         started_games += len(sides)
-                        _, cur_gpu_eng, cur_cpu, cur_budget = slot_counts()
                         if uses_gpu_eng(pair) and cur_gpu_eng >= gpu_engine_workers:
                             queued_gpu_engine.append((pair, opening_id, sides, lease_ids))
                         elif is_cpu_only_pair(pair) and cur_cpu >= cur_budget:
@@ -1296,6 +1323,13 @@ def main() -> None:
         "precision": args.precision,
         "symmetry_cache": bool(args.symmetry_cache),
     }
+    if cuda_available and args.gpu_engine_workers > 0 and any(s.device == "gpu" for s in specs.values()):
+        try:
+            import torch
+
+            conditions["gpu"] = torch.cuda.get_device_name(0)
+        except Exception:
+            pass
 
     shared_executor = None
 

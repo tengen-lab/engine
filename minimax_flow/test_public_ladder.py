@@ -5,6 +5,7 @@ import math
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -1415,6 +1416,167 @@ class PublicLadderTests(unittest.TestCase):
                 assert finished == 2
                 assert len(uploaded) == 2
                 assert max_concurrent_gpu_games == 1
+            finally:
+                pool.close()
+
+    def test_choose_for_slots_respects_zero_gpu_workers_with_gpu_engine_workers(self):
+        from scripts.public_ladder import choose_for_slots
+
+        specs = {
+            "px0@n1": EngineSpec(["px0"], "nodes 1", "uci", device="gpu", max_instances=2),
+            "cpu@n1": EngineSpec(["cpu"], "nodes 1", "uci", device="cpu"),
+        }
+        ids = ["px0@n1", "cpu@n1", "run_a:r10@e129", "run_b:r10@e129"]
+        picked = choose_for_slots(
+            ids,
+            {},
+            {},
+            124,
+            set(),
+            set(),
+            active_pairs=[],
+            engine_ids=specs,
+            cpu_workers=4,
+            gpu_workers=0,
+            gpu_engine_workers=1,
+        )
+        assert picked is not None
+        assert all(p in specs for p in picked), f"gpu_workers=0 scheduled checkpoint pair: {picked}"
+
+    def test_distributed_excludes_saturated_gpu_engine_from_subsequent_leases_and_rejects_excess(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "worker.json"
+            cfg.write_text(json.dumps({"hub_url": "http://hub", "api_token": "tok", "node_id": "node-gpu-sat"}))
+            hub = Hub(cfg)
+
+            specs = {
+                "px0@n1": EngineSpec([sys.executable, "-u", "-c", FAKE, "uci", "0", "h2e2"], "nodes 1", "uci", device="gpu", max_instances=2),
+                "cpu@n1": EngineSpec([sys.executable, "-u", "-c", FAKE, "uci", "0", "h2e2"], "nodes 1", "uci", device="cpu"),
+            }
+            engine_players = [
+                {"id": "px0@n1", "engine": "px0", "name": "Px0", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+                {"id": "cpu@n1", "engine": "cpu", "name": "CPU", "version": "1", "search_limit": "nodes 1", "run_id": None, "milestone": None, "details": {}},
+            ]
+            lease_calls: list[list[str]] = []
+            released: list[str] = []
+            uploaded: list[dict] = []
+            gate = threading.Event()
+
+            def fake_call(path, body=None):
+                if path == "lease":
+                    avail = list(body["available_engines"])
+                    lease_calls.append(avail)
+                    if len(lease_calls) == 1:
+                        return {
+                            "game": "xiangqi",
+                            "leases": [
+                                {"lease_id": "ll_gpu_1", "first": "px0@n1", "second": "cpu@n1", "opening": 0, "expires_at": "2099-01-01T00:00:00Z"},
+                                {"lease_id": "ll_gpu_2", "first": "px0@n1", "second": "cpu@n1", "opening": 1, "expires_at": "2099-01-01T00:00:00Z"},
+                            ],
+                            "checkpoints": [],
+                            "archived": [],
+                        }
+                    gate.set()
+                    return {"game": "xiangqi", "leases": [], "checkpoints": [], "archived": []}
+                if path == "lease/release":
+                    released.extend(body["lease_ids"])
+                    return {"ok": True}
+                if path == "results":
+                    uploaded.extend(body["games"])
+                    return {"ok": True, "added": len(body["games"])}
+                raise AssertionError(f"unexpected path {path}")
+
+            pool = EnginePool(specs)
+            try:
+                from scripts import public_ladder
+
+                orig_play = play_leased_group
+
+                def delayed_play(open_player, pair, opening_id, opening, sides, *, engine_pool=None):
+                    gate.wait(timeout=2.0)
+                    return orig_play(open_player, pair, opening_id, opening, sides, engine_pool=engine_pool)
+
+                with (
+                    mock.patch.object(hub, "call", fake_call),
+                    mock.patch.object(public_ladder, "play_leased_group", delayed_play),
+                ):
+                    finished = run_distributed(
+                        hub,
+                        root / "cache",
+                        specs=specs,
+                        engine_players=engine_players,
+                        openings=[[], []],
+                        conditions={"cpu": "test", "gpu": "GPU", "threads": 1, "hash_mb": 64, "openings": 2},
+                        evals=[129],
+                        cpu_workers=4,
+                        gpu_workers=0,
+                        gpu_engine_workers=1,
+                        engine_pool=pool,
+                        max_games=4,
+                        open_player=lambda name: pool.player(name),
+                        check_checkpoint=lambda _: None,
+                        active_ckpts={},
+                        idle_poll_seconds=0,
+                        exit_on_watchdog=False,
+                    )
+                assert finished == 1
+                assert "ll_gpu_2" in released, f"excess GPU lease was not rejected: {released}"
+                assert len(lease_calls) >= 2
+                assert lease_calls[1] == ["cpu"], f"saturated GPU engine leaked into second lease: {lease_calls[1]}"
+            finally:
+                pool.close()
+
+    def test_engine_pool_drops_tainted_player_before_releasing_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            live_dir = root / "live"
+            live_dir.mkdir()
+            peak_log = root / "peaks.txt"
+            slow_exit_script = (
+                "import os, pathlib, sys, time\n"
+                "live = pathlib.Path(sys.argv[1]); pf = pathlib.Path(sys.argv[2])\n"
+                "me = live / str(os.getpid()); me.touch()\n"
+                "with pf.open('a') as f: f.write(f'{len(list(live.iterdir()))}\\n')\n"
+                "try:\n"
+                "  for raw in sys.stdin:\n"
+                "    cmd = raw.strip()\n"
+                "    if cmd == 'uci': print('uciok', flush=True)\n"
+                "    elif cmd == 'isready': print('readyok', flush=True)\n"
+                "    elif cmd.startswith('go'): print('bestmove h2e2', flush=True)\n"
+                "    elif cmd == 'quit': time.sleep(0.15); break\n"
+                "finally:\n"
+                "  me.unlink(missing_ok=True)\n"
+            )
+            specs = {
+                "px@n1": EngineSpec(
+                    [sys.executable, "-u", "-c", slow_exit_script, str(live_dir), str(peak_log)],
+                    "nodes 1",
+                    "uci",
+                    device="gpu",
+                    max_instances=1,
+                )
+            }
+            pool = EnginePool(specs)
+            try:
+                with pool.player("px@n1") as p1:
+                    waiter_err = []
+
+                    def wait_checkout():
+                        try:
+                            with pool.player("px@n1") as p2:
+                                p2.new_game()
+                        except BaseException as exc:
+                            waiter_err.append(exc)
+
+                    t = threading.Thread(target=wait_checkout)
+                    t.start()
+                    time.sleep(0.05)
+                    p1.tainted = True
+                t.join(timeout=5.0)
+                assert not t.is_alive() and not waiter_err
+                peaks = [int(x) for x in peak_log.read_text().splitlines() if x.strip()]
+                assert all(c <= 1 for c in peaks), f"live count exceeded max_instances=1: {peaks}"
             finally:
                 pool.close()
 

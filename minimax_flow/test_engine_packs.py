@@ -241,8 +241,16 @@ class EnginePacksTests(unittest.TestCase):
             self.assertEqual(sorted(homes_missing.keys()), ["cpu-demo"])
             self.assertEqual(skipped_missing, ["px0-295"])
 
-            # Populated optional GPU engine is included when has_cuda=True and skipped when has_cuda=False.
+            # Zero-byte executable / weights must be rejected as incomplete (P2 #7).
             exe = local_root / "px0-295" / "lc0"
+            exe.write_bytes(b"")
+            exe.chmod(0o755)
+            (local_root / "px0-295" / "w.pb.gz").write_bytes(b"")
+            homes_empty, skipped_empty = resolve_engine_homes(catalog_path, root=local_root, has_cuda=True)
+            self.assertEqual(sorted(homes_empty.keys()), ["cpu-demo"])
+            self.assertEqual(skipped_empty, ["px0-295"])
+
+            # Populated optional GPU engine is included when has_cuda=True and skipped when has_cuda=False.
             exe.write_bytes(b"#!/bin/sh\n")
             exe.chmod(0o755)
             (local_root / "px0-295" / "w.pb.gz").write_bytes(b"weights")

@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,6 +146,7 @@ pub struct EngineSpec {
     pub cwd: Option<PathBuf>,
     pub device: EngineDevice,
     pub max_instances: Option<usize>,
+    pub cuda_visible_devices: Option<String>,
 }
 
 pub trait LadderPlayer: Send {
@@ -187,7 +188,12 @@ impl EnginePlayer {
             .tempfile()
             .ok();
         let stderr_stdio = match &stderr_log {
-            Some(f) => Stdio::from(f.reopen().context("reopen engine stderr log")?),
+            Some(f) => Stdio::from(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(f.path())
+                    .context("open append engine stderr log")?,
+            ),
             None => Stdio::null(),
         };
 
@@ -196,6 +202,9 @@ impl EnginePlayer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr_stdio);
+        if let Some(cvd) = &spec.cuda_visible_devices {
+            cmd.env("CUDA_VISIBLE_DEVICES", cvd);
+        }
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
         }
@@ -259,15 +268,22 @@ impl EnginePlayer {
         let Some(f) = &self.stderr_log else {
             return String::new();
         };
-        let Ok(bytes) = std::fs::read(f.path()) else {
+        let Ok(mut file) = std::fs::File::open(f.path()) else {
             return String::new();
         };
-        let tail = if bytes.len() > 512 {
-            &bytes[bytes.len() - 512..]
-        } else {
-            &bytes[..]
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return String::new();
         };
-        String::from_utf8_lossy(tail).trim().to_string()
+        const MAX_TAIL: u64 = 512;
+        if len > MAX_TAIL && file.seek(SeekFrom::End(-(MAX_TAIL as i64))).is_err() {
+            return String::new();
+        }
+        let mut bytes = Vec::with_capacity(len.min(MAX_TAIL) as usize);
+        if file.read_to_end(&mut bytes).is_err() {
+            return String::new();
+        }
+        let cleaned: Vec<u8> = bytes.into_iter().filter(|&b| b != 0).collect();
+        String::from_utf8_lossy(&cleaned).trim().to_string()
     }
 
     #[cfg(unix)]
@@ -419,6 +435,9 @@ impl EnginePlayer {
 
 impl LadderPlayer for EnginePlayer {
     fn new_game(&mut self) -> Result<()> {
+        if let Some(f) = &self.stderr_log {
+            let _ = f.as_file().set_len(0);
+        }
         if self.spec.protocol == "uci" {
             self.send("ucinewgame")?;
         } else {
@@ -461,6 +480,7 @@ struct EngineProcessKey {
     first_rank: i32,
     cwd: Option<PathBuf>,
     device: EngineDevice,
+    cuda_visible_devices: Option<String>,
 }
 
 impl EngineProcessKey {
@@ -472,6 +492,7 @@ impl EngineProcessKey {
             first_rank: spec.first_rank,
             cwd: spec.cwd.clone(),
             device: spec.device,
+            cuda_visible_devices: spec.cuda_visible_devices.clone(),
         }
     }
 }
@@ -561,21 +582,32 @@ impl Drop for PooledEngineLease {
             Some(p) => !self.tainted && p.is_alive(),
             None => false,
         };
-        let discarded = {
+        if !reusable {
+            drop(maybe_player.take());
+        }
+        let discard = {
+            let mut st = self.bucket.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = maybe_player.take() {
+                if !st.closed {
+                    st.in_use = st.in_use.saturating_sub(1);
+                    st.idle.push(p);
+                    self.bucket.cv.notify_all();
+                    None
+                } else {
+                    Some(p)
+                }
+            } else {
+                st.in_use = st.in_use.saturating_sub(1);
+                self.bucket.cv.notify_all();
+                None
+            }
+        };
+        if let Some(p) = discard {
+            drop(p);
             let mut st = self.bucket.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_use = st.in_use.saturating_sub(1);
-            let discard = if reusable && !st.closed {
-                if let Some(p) = maybe_player.take() {
-                    st.idle.push(p);
-                }
-                None
-            } else {
-                maybe_player.take()
-            };
             self.bucket.cv.notify_all();
-            discard
-        };
-        drop(discarded);
+        }
     }
 }
 
@@ -955,6 +987,7 @@ done
             cwd: None,
             device: EngineDevice::Cpu,
             max_instances: None,
+            cuda_visible_devices: None,
         };
         let abort = Arc::new(AtomicBool::new(false));
         let mut p =
@@ -1032,6 +1065,7 @@ done
             cwd: None,
             device: EngineDevice::Gpu,
             max_instances: Some(2),
+            cuda_visible_devices: None,
         };
         let mut specs = HashMap::new();
         specs.insert("eng@n1".into(), make_spec("nodes 1"));
@@ -1107,5 +1141,125 @@ done
             );
         }
         pool.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_engine_pool_drops_tainted_child_before_releasing_slot_and_resets_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_dir = dir.path().join("live");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let peak_file = dir.path().join("peak.txt");
+        let max_seen_script = r#"
+live_dir="$1"
+echo "$$" > "$live_dir/$$"
+cnt=0
+for f in "$live_dir"/*; do
+  [ -f "$f" ] || continue
+  pid=$(cat "$f" 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    cnt=$((cnt + 1))
+  else
+    rm -f "$f"
+  fi
+done
+echo "$cnt" >> "$2"
+while IFS= read -r line; do
+  case "$line" in
+    uci) printf 'uciok\n' ;;
+    isready) printf 'readyok\n' ;;
+    ucinewgame) ;;
+    go*)
+      printf 'line_err_0123456789\n' >&2
+      printf 'bestmove h2e2\n'
+      ;;
+    quit)
+      break
+      ;;
+  esac
+done
+"#;
+        let script_path = dir.path().join("count_live.sh");
+        std::fs::write(&script_path, max_seen_script).unwrap();
+        let spec = EngineSpec {
+            command: vec![
+                "sh".into(),
+                script_path.display().to_string(),
+                active_dir.display().to_string(),
+                peak_file.display().to_string(),
+            ],
+            limit: "nodes 1".into(),
+            protocol: "uci".into(),
+            options: BTreeMap::new(),
+            first_rank: 0,
+            cwd: None,
+            device: EngineDevice::Gpu,
+            max_instances: Some(1),
+            cuda_visible_devices: None,
+        };
+        let mut specs = HashMap::new();
+        specs.insert("px@n1".into(), spec.clone());
+        let abort = Arc::new(AtomicBool::new(false));
+        let pool = Arc::new(EnginePool::try_new(&specs, Arc::clone(&abort)).unwrap());
+
+        let pool_w = Arc::clone(&pool);
+        let first = pool.checkout("px@n1").unwrap();
+        let waiter = std::thread::spawn(move || {
+            let _second = pool_w.checkout("px@n1").unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // Dropping first (marked tainted via panic or inner taint by exiting) -> actually mark
+        // tainted by dropping a wrapper or test direct tainted drop via private field in unit test:
+        {
+            let mut l = first;
+            l.tainted = true;
+        }
+        waiter.join().unwrap();
+        pool.shutdown();
+
+        let peaks: Vec<usize> = std::fs::read_to_string(&peak_file)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse::<usize>().unwrap())
+            .collect();
+        assert!(peaks.iter().all(|&c| c <= 1), "live count exceeded max_instances=1: {peaks:?}");
+
+        // Verify stderr_log is truncated on new_game() and tail-bounded in stderr_snippet().
+        let err_payload = format!("{}TAIL_END", "X".repeat(1200));
+        let p_err_script = format!(
+            r#"
+while IFS= read -r line; do
+  case "$line" in
+    uci) printf 'uciok\n' ;;
+    isready) printf 'readyok\n' ;;
+    ucinewgame) ;;
+    go*)
+      printf '%s\n' '{err_payload}' >&2
+      printf 'bestmove h2e2\n'
+      ;;
+    quit) break ;;
+  esac
+done
+"#
+        );
+        let err_spec = EngineSpec {
+            command: vec!["sh".into(), "-c".into(), p_err_script.into()],
+            limit: "nodes 1".into(),
+            protocol: "uci".into(),
+            options: BTreeMap::new(),
+            first_rank: 0,
+            cwd: None,
+            device: EngineDevice::Cpu,
+            max_instances: None,
+            cuda_visible_devices: None,
+        };
+        let mut ep = EnginePlayer::spawn(err_spec, abort).unwrap();
+        let st = XiangqiState::initial();
+        let _ = ep.best_move(&st, &[]).unwrap();
+        let snip = ep.stderr_snippet();
+        assert!(snip.len() <= 512, "snippet length {} > 512", snip.len());
+        assert!(snip.ends_with("TAIL_END"), "expected tail, got {snip:?}");
+        ep.new_game().unwrap();
+        assert!(ep.stderr_snippet().is_empty(), "new_game must truncate stderr log");
     }
 }

@@ -3,7 +3,9 @@
 
 use crate::config::WorkerConfig;
 use crate::driver::NetworkDriver;
-use crate::ladder_native::{probe_native_cuda_index, run_native_ladder, NativeLadderConfig};
+use crate::ladder_native::{
+    parse_cuda_device_ordinal, probe_native_cuda_index, run_native_ladder, NativeLadderConfig,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,40 +94,68 @@ fn parse_evals(raw: &str) -> Result<Vec<u32>> {
     Ok(out)
 }
 
+fn resolve_cuda_visible_for_ordinal(
+    idx: usize,
+    parent_cuda_visible: Option<&str>,
+) -> Result<String> {
+    // Respect parent CUDA_VISIBLE_DEVICES mapping if already set (e.g. "3,5" + cuda:1 -> "5",
+    // and explicit empty "" means GPUs are hidden so cuda:<idx> must fail instead of exposing GPU 0).
+    if let Some(parent) = parent_cuda_visible {
+        let entries: Vec<&str> = parent
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mapped = entries.get(idx).ok_or_else(|| {
+            anyhow!("CUDA device ordinal cuda:{idx} is out of range for CUDA_VISIBLE_DEVICES={parent:?}")
+        })?;
+        return Ok((*mapped).to_string());
+    }
+    Ok(idx.to_string())
+}
+
 fn device_env_and_gpu(
     device: &str,
     requested_gpu_workers: usize,
     parent_cuda_visible: Option<&str>,
 ) -> Result<(Option<String>, usize)> {
-    let d = device.trim();
-    if d.eq_ignore_ascii_case("cpu") {
+    let Some(idx) = parse_cuda_device_ordinal(device)? else {
         return Ok((Some(String::new()), 0));
-    }
+    };
+    let d = device.trim();
     if d.eq_ignore_ascii_case("auto") || d.eq_ignore_ascii_case("cuda") {
         return Ok((None, requested_gpu_workers));
     }
-    if let Some(rest) = d.strip_prefix("cuda:") {
-        ensure!(
-            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
-            "Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>"
-        );
-        let idx: usize = rest.parse()?;
-        // Respect parent CUDA_VISIBLE_DEVICES mapping if already set (e.g. "3,5" + cuda:1 -> "5",
-        // and explicit empty "" means GPUs are hidden so cuda:<idx> must fail instead of exposing GPU 0).
-        if let Some(parent) = parent_cuda_visible {
-            let entries: Vec<&str> = parent
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let mapped = entries.get(idx).ok_or_else(|| {
-                anyhow!("--device {d} is out of range for CUDA_VISIBLE_DEVICES={parent:?}")
-            })?;
-            return Ok((Some((*mapped).to_string()), requested_gpu_workers));
-        }
-        return Ok((Some(rest.to_string()), requested_gpu_workers));
+    let mapped = resolve_cuda_visible_for_ordinal(idx, parent_cuda_visible)?;
+    Ok((Some(mapped), requested_gpu_workers))
+}
+
+fn resolve_native_device_index_with<F>(
+    device: &str,
+    gpu_workers: usize,
+    gpu_engine_workers: usize,
+    mut probe_fn: F,
+) -> Result<Option<usize>>
+where
+    F: FnMut(&str) -> Result<Option<usize>>,
+{
+    let Some(_) = parse_cuda_device_ordinal(device)? else {
+        return Ok(None);
+    };
+    if gpu_workers == 0 && gpu_engine_workers == 0 {
+        return Ok(None);
     }
-    bail!("Unsupported --device {d:?}: expected auto, cpu, cuda, or cuda:<index>");
+    let is_auto = device.trim().eq_ignore_ascii_case("auto");
+    match probe_fn(device) {
+        Ok(found) => Ok(found),
+        Err(err) => {
+            if gpu_workers > 0 || !is_auto {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 fn abs_path(p: &Path) -> PathBuf {
@@ -341,15 +371,19 @@ impl IdleLadderRunner {
         };
 
         if prefer_native {
-            let device_index = if gpu_workers == 0 || opts.device.trim().eq_ignore_ascii_case("cpu")
-            {
-                None
-            } else {
-                probe_native_cuda_index(opts.device)?
-            };
+            let device_index = resolve_native_device_index_with(
+                opts.device,
+                gpu_workers,
+                1,
+                probe_native_cuda_index,
+            )?;
+            let gpu_engine_cuda_visible = device_index
+                .map(|idx| resolve_cuda_visible_for_ordinal(idx, parent_cuda.as_deref()))
+                .transpose()?;
             let cfg = NativeLadderConfig {
                 config_path: abs_path(opts.config_path),
                 device_index,
+                gpu_engine_cuda_visible,
                 cpu_workers,
                 gpu_workers: if device_index.is_some() { gpu_workers } else { 0 },
                 gpu_engine_workers: if device_index.is_some() { 1 } else { 0 },
@@ -674,14 +708,16 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
     )?;
 
     if use_native {
-        let is_cpu = opts.device.trim().eq_ignore_ascii_case("cpu");
-        let device_index = if is_cpu || (opts.gpu_workers == 0 && opts.gpu_engine_workers == 0) {
-            None
-        } else if opts.gpu_workers > 0 {
-            probe_native_cuda_index(opts.device)?
-        } else {
-            probe_native_cuda_index(opts.device).ok().flatten()
-        };
+        let device_index = resolve_native_device_index_with(
+            opts.device,
+            opts.gpu_workers,
+            opts.gpu_engine_workers,
+            probe_native_cuda_index,
+        )?;
+        let parent_cuda = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let gpu_engine_cuda_visible = device_index
+            .map(|idx| resolve_cuda_visible_for_ordinal(idx, parent_cuda.as_deref()))
+            .transpose()?;
         let cpu_workers = opts.workers.unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get().saturating_sub(2).max(1))
@@ -690,6 +726,7 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
         let native_cfg = NativeLadderConfig {
             config_path: cfg_abs,
             device_index,
+            gpu_engine_cuda_visible,
             cpu_workers,
             gpu_workers: if device_index.is_some() {
                 opts.gpu_workers
@@ -1071,5 +1108,34 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(stubborn_runner.stop_and_drain(&mut rx).await);
         assert!(!stubborn_runner.is_running());
+    }
+
+    #[test]
+    fn test_resolve_cuda_visible_and_native_device_validation() {
+        assert_eq!(
+            resolve_cuda_visible_for_ordinal(1, Some("3,5")).unwrap(),
+            "5"
+        );
+        assert_eq!(resolve_cuda_visible_for_ordinal(1, None).unwrap(), "1");
+        assert!(resolve_cuda_visible_for_ordinal(2, Some("3,5")).is_err());
+
+        // Malformed --device must fail even when gpu_workers == 0 (P2 #6).
+        let err = resolve_native_device_index_with("cuda:oops", 0, 1, |_| Ok(Some(0)))
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported --device"));
+
+        // Explicit cuda:<idx> with gpu_engine_workers > 0 must propagate probe error, whereas auto falls back.
+        assert!(
+            resolve_native_device_index_with("cuda:1", 0, 1, |_| anyhow::bail!("no cuda"))
+                .is_err()
+        );
+        assert_eq!(
+            resolve_native_device_index_with("auto", 0, 1, |_| anyhow::bail!("no cuda")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_native_device_index_with("cuda:1", 0, 1, |_| Ok(Some(1))).unwrap(),
+            Some(1)
+        );
     }
 }

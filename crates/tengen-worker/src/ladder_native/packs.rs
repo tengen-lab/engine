@@ -542,6 +542,10 @@ fn dir_referenced_path(raw: &str, home_str: &str) -> Option<PathBuf> {
     Some(PathBuf::from(raw[idx..].replace("{dir}", home_str)))
 }
 
+fn non_empty_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 fn local_engine_ready(home: &Path, entry: &EngineEntry) -> bool {
     if !home.is_dir() {
         return false;
@@ -552,16 +556,16 @@ fn local_engine_ready(home: &Path, entry: &EngineEntry) -> bool {
             continue;
         };
         if idx == 0 && part.starts_with("{dir}") {
-            if !is_executable_file(&p) {
+            if !is_executable_file(&p) || !non_empty_file(&p) {
                 return false;
             }
-        } else if !p.is_file() {
+        } else if !non_empty_file(&p) {
             return false;
         }
     }
     for val in entry.options.values() {
         if let Some(p) = dir_referenced_path(val, &home_str) {
-            if !p.is_file() {
+            if !non_empty_file(&p) {
                 return false;
             }
         }
@@ -725,6 +729,7 @@ pub async fn load_engines(
                     cwd: Some(home.clone()),
                     device,
                     max_instances: entry.max_instances,
+                    cuda_visible_devices: None,
                 },
             );
             players.push(LadderPlayerMeta {
@@ -799,6 +804,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        assert!(!local_engine_ready(&home, &entry));
+
+        // Zero-byte files must fail readiness check (P2 #7).
+        fs::write(home.join("weights.pb.gz"), b"").unwrap();
         assert!(!local_engine_ready(&home, &entry));
 
         fs::write(home.join("weights.pb.gz"), b"weights").unwrap();
