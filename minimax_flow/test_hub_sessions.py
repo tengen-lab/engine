@@ -688,7 +688,7 @@ class HubSessions(unittest.TestCase):
         from dataclasses import replace
         from minimax_flow.actor_weights import save_actor_weights
         from minimax_flow.pb_bvw import _build_gumbel_model_and_eval
-        from minimax_flow.shard_records import DTYPES, limits
+        from minimax_flow.shard_records import DTYPES, OPTIONAL_DTYPES, limits
 
         run = _run_meta("othello4", "mini", samples_per_round=512)
         dev = torch.device("cpu")
@@ -722,7 +722,7 @@ class HubSessions(unittest.TestCase):
             )
             expected = [
                 sum(limits(setup.game, replace(setup.cfg, n_evals_full=ev), 100, complete=True)[1].values())
-                + 256 * len(DTYPES)
+                + 256 * (len(DTYPES) + len(OPTIONAL_DTYPES))
                 + 22
                 for ev in (129, 32, 32, 129, 512)
             ]

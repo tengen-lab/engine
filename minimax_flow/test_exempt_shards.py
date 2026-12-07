@@ -1,0 +1,409 @@
+"""Exempt shards: the learner checks a producer's own root outputs instead of repeating the root forward."""
+
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import torch
+
+import minimax_flow.shard_verification as shard_verification
+from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, background_check, ingest_shards_for_round, publish_actor_model
+from minimax_flow.games import GAMES
+from minimax_flow.go9 import Go9Game
+from minimax_flow.pb_bvw import RootReplayBuffer, _build_gumbel_model_and_eval
+from minimax_flow.shard_records import ROOT_OUTPUTS, read_shard, root_outputs_by_step
+from minimax_flow.shard_verification import PrefetchCancelled, forward, prepare_shard, unpack_games, verify_games
+from minimax_flow.test_distributed_decoupled import _mini_cfg
+from minimax_flow.xiangqi import XiangqiGame
+
+DIGEST = "ab" * 32
+SHA = "cd" * 32
+
+
+def producer_outputs(arrays, game, cfg, model):
+    """What an honest producer ships: the same root outputs, batched as the learner's own root forward batches them."""
+    steps = [s for game_steps, *_ in unpack_games(arrays, game, cfg) for s in game_steps]
+    full = [(i, s) for i, s in enumerate(steps) if s[4] != 0]
+    outputs = {}
+    for start in range(0, len(full), 256):
+        chunk = full[start : start + 256]
+        for key in dict.fromkeys((s[0], s[5]) for _, s in chunk):
+            group = [(i, s) for i, s in chunk if (s[0], s[5]) == key]
+            for (i, _), (lp, raw, draw, _) in zip(
+                group, forward(game, cfg, model, [s[1] for _, s in group], key[1], fixed_batch=True, measure_delta=False)
+            ):
+                outputs[i] = (lp, raw, draw)
+    flat = []
+    for i, _ in full:
+        lp, raw, draw = outputs[i]
+        flat.extend([raw, draw, *lp.tolist()])
+    return np.asarray(flat, dtype=np.float32)
+
+
+def counting_forward():
+    calls = []
+    real = shard_verification.forward
+
+    def counting(*args, **kw):
+        calls.append((kw.get("leaf", False), kw.get("measure_delta", True), args[4], len(args[3])))
+        return real(*args, **kw)
+
+    return calls, mock.patch.object(shard_verification, "forward", counting)
+
+
+class ExemptShards(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(641)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.spool = ActorSpool(Path(self.tmp.name))
+        self.game = GAMES["othello4"]
+        self.cfg = _mini_cfg(n_parallel_sp=1)
+        self.device = torch.device("cpu")
+
+    def worker(self, game, cfg, budget):
+        model = _build_gumbel_model_and_eval(game, cfg, self.device)[0].eval()
+        publish_actor_model(
+            self.spool.root, model=model, round_idx=1, cum_evals=0, game_name=game.name, arm_name="test", cfg=cfg
+        )
+        return SelfPlayActorWorker(
+            game, cfg, spool_dir=self.spool.root, device=self.device, seed=334, evals_per_shard=budget,
+            max_pending_shards=32,
+        )
+
+    def shard(self, game=None, cfg=None, budget=400):
+        """A real bfloat16 shard (CPU autocast) and the same file with its producer's root outputs."""
+        game, cfg = game or self.game, cfg or self.cfg
+        actor = self.worker(game, cfg, budget)
+        actor.amp_dtype = torch.bfloat16
+        path = actor.run_one_shard()
+        with np.load(path, allow_pickle=False) as z:
+            payload = dict(z)
+        path.unlink()
+        _, arrays = read_shard(self.write(payload, "plain.npz"), game, cfg, budget)
+        self.assertIn(1, arrays["steps"]["precision"])
+        with_outputs = {**payload, ROOT_OUTPUTS: producer_outputs(arrays, game, cfg, actor.model)}
+        return actor, payload, with_outputs
+
+    def models(self):
+        return {int(p.stem.split("_")[1]): p for p in self.spool.models_dir.glob("round_*.*") if p.suffix != ".json"}
+
+    def write(self, payload, name):
+        path = Path(self.tmp.name) / name
+        np.savez(path, **payload)
+        return path
+
+    def lease(self, payload, budget, **extra):
+        meta = json.loads(payload["meta_json"].tobytes())
+        return {
+            **dict(
+                shard_id="s1", sha256=SHA, model_round=1, model_rounds=[1], producer_epoch=meta["epoch"],
+                target_evals=budget, rows_count=meta["rows"], evals_spent=meta["evals"], check_level="normal",
+                config_overrides={},
+            ),
+            **extra,
+        }
+
+    def ingest(self, payload, lease, model, *, game=None, cfg=None, recent=None, prepared=None, digests=None):
+        game, cfg = game or self.game, cfg or self.cfg
+        name = "shard_r00001_hub_0000.npz"
+        np.savez(self.spool.incoming_dir / name, **payload)
+        buf = RootReplayBuffer(4096, game.n_cells, game.n_actions, store_intra=cfg.intra_tree_policy)
+        calls, patch = counting_forward()
+        with patch:
+            out = ingest_shards_for_round(
+                self.spool.root, buf=buf, game_name=game.name, game=game, cfg=cfg, current_round=2,
+                target_evals=lease["target_evals"], max_model_lag_rounds=4, traj_counter_start=0,
+                verify_models=self.models(), shard_inputs={name: lease}, verification_model=lambda _: model,
+                recent=recent, prepared_shards=(lambda *_: prepared) if prepared is not None else None,
+                verify_model_digests=digests,
+            )
+        (verdict,) = out["shard_verdicts"]
+        return verdict, out, buf, calls
+
+    def assert_same_buffer(self, a, b):
+        self.assertEqual(a.total_rows_added, b.total_rows_added)
+        for field in ("tokens", "pis", "v_tgt", "draw_prob", "log_work_tgt", "surprise_w", "masks"):
+            if hasattr(a, field):
+                np.testing.assert_array_equal(getattr(a, field)[: a.size], getattr(b, field)[: b.size], err_msg=field)
+
+    def test_reader_accepts_and_validates_root_outputs(self):
+        _, payload, with_outputs = self.shard()
+        _, plain = read_shard(self.write(payload, "a.npz"), self.game, self.cfg, 400)
+        self.assertNotIn(ROOT_OUTPUTS, plain)
+        _, arrays = read_shard(self.write(with_outputs, "b.npz"), self.game, self.cfg, 400)
+        per_step = root_outputs_by_step(arrays)
+        full = np.flatnonzero(arrays["steps"]["mode"] != 0)
+        self.assertEqual([i for i, x in enumerate(per_step) if x is not None], full.tolist())
+        for i in full:
+            self.assertEqual(len(per_step[i][0]), arrays["steps"]["pi_size"][i])
+        out = with_outputs[ROOT_OUTPUTS]
+        bad = {
+            "short": out[:-1],
+            "nan": np.where(np.arange(len(out)) == 3, np.float32("nan"), out),
+            "value": np.concatenate([[np.float32(1.5)], out[1:]]),
+            "draw": np.concatenate([out[:1], [np.float32(-0.1)], out[2:]]),
+            "log_pi": np.concatenate([out[:2], [np.float32(0.5)], out[3:]]),
+        }
+        for name, values in bad.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                read_shard(self.write({**with_outputs, ROOT_OUTPUTS: values.astype(np.float32)}, f"{name}.npz"),
+                           self.game, self.cfg, 400)
+        with self.assertRaisesRegex(ValueError, "member list"):
+            read_shard(self.write({**payload, "extra": out}, "extra.npz"), self.game, self.cfg, 400)
+
+    def test_producer_outputs_replace_the_root_forward_with_bitwise_rows(self):
+        for game in (self.game, XiangqiGame(max_moves=20), Go9Game(max_moves=16)):
+            with self.subTest(game=game.name):
+                cfg = _mini_cfg(n_parallel_sp=1)
+                cfg.use_proof_bounds = game.name != "go9"
+                actor, _, with_outputs = self.shard(game, cfg, 512)
+                _, arrays = read_shard(self.write(with_outputs, f"{game.name}.npz"), game, cfg, 512)
+                tau = actor.resolve_tau_play()
+                runs = {}
+                for shipped in (None, root_outputs_by_step(arrays)):
+                    calls, patch = counting_forward()
+                    with patch:
+                        runs[shipped is None] = (*verify_games(
+                            arrays, game, cfg, lambda _: actor.model, {}, check_level="normal", tau_play=tau,
+                            rng=np.random.default_rng(7), audit=False, root_outputs=shipped,
+                        ), calls)
+                b_full, d_full, v_full, s_full, _ = runs[True]
+                b_own, d_own, v_own, s_own, calls = runs[False]
+                self.assertIsNone(s_own["numeric_error"], s_own)
+                self.assertEqual(d_full, d_own)
+                self.assertEqual(v_full["evals_verified"], v_own["evals_verified"])
+                self.assertEqual(v_full["outcomes"], v_own["outcomes"])
+                self.assertEqual(len(b_full), len(b_own))
+                for a, b in zip(b_full, b_own):
+                    for field in a:
+                        if isinstance(a[field], np.ndarray):
+                            np.testing.assert_array_equal(a[field], b[field], err_msg=field)
+                # Only the spot roots reach the network.
+                self.assertEqual(sum(n for leaf, *_, n in calls if leaf), 0)
+                spot = sum(n for leaf, *_, n in calls if not leaf)
+                full_roots = int((arrays["steps"]["mode"] != 0).sum())
+                self.assertEqual(spot, min(shard_verification.SPOT_ROOTS, full_roots))
+                self.assertGreater(full_roots, spot)
+                self.assertEqual(s_own["verify_root_positions"], spot)
+
+    def test_wrong_producer_outputs_are_numeric_rejections(self):
+        actor, _, with_outputs = self.shard()
+        _, arrays = read_shard(self.write(with_outputs, "x.npz"), self.game, self.cfg, 400)
+        full = arrays["steps"]["mode"] != 0
+        sizes = arrays["steps"]["pi_size"][full].astype(int) + 2
+        starts = np.cumsum(sizes) - sizes
+
+        def verify(values):
+            tampered = {**arrays, ROOT_OUTPUTS: values}
+            return verify_games(
+                tampered, self.game, self.cfg, lambda _: actor.model, {}, check_level="normal",
+                tau_play=actor.resolve_tau_play(), rng=np.random.default_rng(3), audit=False,
+                root_outputs=root_outputs_by_step(tampered),
+            )[3]
+
+        # The draw head is not part of the root formula: only the independent spot forward can catch it.
+        draws = arrays[ROOT_OUTPUTS].copy()
+        draws[starts + 1] = np.clip(draws[starts + 1] + 0.3, 0, 1)
+        stats = verify(draws)
+        self.assertTrue(str(stats["numeric_error"]).startswith("spot root draw"), stats["numeric_error"])
+        self.assertGreater(stats["max_numeric_ratio"], 1)
+        # With every root a spot root: one root beyond tolerance is rounding noise, as in the producer's device
+        # self-check; outliers_to_fail of them reject.
+        with mock.patch.object(shard_verification, "SPOT_ROOTS", 10**6):
+            for bad_roots, rejected in ((1, False), (shard_verification.DEVICE_CHECK_RULE["outliers_to_fail"], True)):
+                some = arrays[ROOT_OUTPUTS].copy()
+                some[starts[:bad_roots] + 1] = np.where(some[starts[:bad_roots] + 1] > 0.5, 0.0, 1.0)
+                error = verify(some)["numeric_error"]
+                self.assertEqual(error is not None, rejected, (bad_roots, error))
+        # Values feed the root formula as well, so they cannot drift unnoticed either.
+        values = arrays[ROOT_OUTPUTS].copy()
+        values[starts] = np.clip(values[starts] + 0.5, -1, 1)
+        self.assertIsNotNone(verify(values)["numeric_error"])
+
+    def test_lease_policy_decides_which_shards_skip_the_root_forward(self):
+        actor, payload, with_outputs = self.shard()
+        full_roots = int((payload["steps"]["mode"] != 0).sum())
+        results = {}
+        for name, data, extra in (
+            ("old hub", with_outputs, {}),
+            ("full", with_outputs, {"verification": "full"}),
+            ("exempt", with_outputs, {"verification": "exempt", "audit": "deferred"}),
+            ("exempt without outputs", payload, {"verification": "exempt", "audit": "deferred"}),
+        ):
+            verdict, out, buf, calls = self.ingest(data, self.lease(data, 400, **extra), actor.model)
+            self.assertEqual(verdict["outcome"], "ingested", (name, verdict))
+            roots = sum(n for leaf, measure, _, n in calls if not leaf and not measure)
+            results[name] = (buf, roots, calls)
+        self.assertGreater(full_roots, shard_verification.SPOT_ROOTS)
+        # Every full-search root (inline audits also forward a fast-move sample).
+        self.assertGreaterEqual(results["full"][1], full_roots)
+        self.assertEqual(results["exempt without outputs"][1], full_roots)
+        exempt_calls = results["exempt"][2]
+        self.assertEqual(results["exempt"][1], 0)
+        self.assertLessEqual(sum(n for *_, n in exempt_calls), shard_verification.SPOT_ROOTS)
+        for name in ("full", "exempt", "exempt without outputs"):
+            self.assert_same_buffer(results["old hub"][0], results[name][0])
+
+    def test_background_check_stands_in_for_the_foreground_and_keeps_rejections(self):
+        actor, _, with_outputs = self.shard()
+        exempt = dict(verification="exempt", audit="deferred")
+        path = self.write(with_outputs, "bg.npz")
+
+        def prepared_with(data):
+            p = self.write(data, "prep.npz")
+            prepared = prepare_shard(p, self.game, self.cfg, 400, complete=True)
+            check = background_check(
+                prepared, game=self.game, cfg=self.cfg, sha256=SHA, model_digest=DIGEST,
+                load_model=lambda _: actor.model, audit=False, check_level="normal",
+            )
+            self.assertIsNotNone(check)
+            from dataclasses import replace
+
+            return replace(prepared, background=check)
+
+        prepared = prepared_with(with_outputs)
+        lease = self.lease(with_outputs, 400, **exempt)
+        reference, ref_out, ref_buf, _ = self.ingest(with_outputs, lease, actor.model)
+        verdict, out, buf, calls = self.ingest(with_outputs, lease, actor.model, prepared=prepared,
+                                               digests={1: DIGEST})
+        self.assertEqual(verdict, reference)
+        self.assertEqual(calls, [], "a shard checked in the background needs no forward in its round")
+        self.assert_same_buffer(ref_buf, buf)
+        self.assertGreater(out["verify_background_sec"], 0)
+        self.assertEqual((out["verify_forward_sec"], ref_out["verify_background_sec"]), (0.0, 0.0))
+        self.assertGreater(ref_out["verify_forward_sec"], 0)
+
+        # Other weights, another policy or a game already in the history: the foreground checks it again.
+        for name, kwargs, lease_extra in (
+            ("weights", dict(digests={1: "ef" * 32}), exempt),
+            ("policy", dict(digests={1: DIGEST}), {"audit": "deferred"}),
+            ("check level", dict(digests={1: DIGEST}), {**exempt, "check_level": "high"}),
+        ):
+            with self.subTest(name=name):
+                v, o, _, calls = self.ingest(with_outputs, self.lease(with_outputs, 400, **lease_extra), actor.model,
+                                             prepared=prepared, **kwargs)
+                self.assertEqual(v["outcome"], "ingested", v)
+                self.assertGreater(len(calls), 0)
+                self.assertEqual(o["verify_background_sec"], 0.0)
+        duplicate = {prepared.background.result[1][0]: None}
+        v, o, b, calls = self.ingest(with_outputs, lease, actor.model, prepared=prepared, digests={1: DIGEST},
+                                     recent=dict(duplicate))
+        self.assertEqual((v["outcome"], v["games_skipped"]), ("ingested", 1), v)
+        self.assertGreater(len(calls), 0)
+        self.assertLess(b.total_rows_added, ref_buf.total_rows_added)
+
+        # A shard that fails its background check is rejected with the same verdict and quarantine as in the
+        # foreground, although its round never forwarded it.
+        _, arrays = read_shard(path, self.game, self.cfg, 400)
+        full = arrays["steps"]["mode"] != 0
+        sizes = arrays["steps"]["pi_size"][full].astype(int) + 2
+        starts = np.cumsum(sizes) - sizes
+        bad_outputs = arrays[ROOT_OUTPUTS].copy()
+        bad_outputs[starts + 1] = np.clip(bad_outputs[starts + 1] + 0.3, 0, 1)
+        bad = {**with_outputs, ROOT_OUTPUTS: bad_outputs}
+        bad_prepared = prepared_with(bad)
+        expected, *_ = self.ingest(bad, self.lease(bad, 400, **exempt), actor.model)
+        rejected_before = len(list(self.spool.rejected_dir.glob("*.npz")))
+        got, got_out, got_buf, calls = self.ingest(bad, self.lease(bad, 400, **exempt), actor.model,
+                                                   prepared=bad_prepared, digests={1: DIGEST})
+        self.assertEqual((got["outcome"], got["reason_code"]), ("rejected", "numeric"), got)
+        self.assertEqual(got, expected)
+        self.assertEqual(calls, [])
+        self.assertEqual((got_out["shards_consumed"], got_buf.total_rows_added), (0, 0))
+        self.assertEqual(list(self.spool.incoming_dir.glob("*.npz")), [])
+        self.assertEqual(len(list(self.spool.rejected_dir.glob("*.npz"))), rejected_before + 1)
+
+    def test_background_check_is_cancellable_and_skips_shards_without_outputs(self):
+        actor, payload, with_outputs = self.shard()
+        stop = threading.Event()
+        stop.set()
+        prepared = prepare_shard(self.write(with_outputs, "c.npz"), self.game, self.cfg, 400, complete=True)
+        with self.assertRaises(PrefetchCancelled):
+            background_check(prepared, game=self.game, cfg=self.cfg, sha256=SHA, model_digest=DIGEST,
+                             load_model=lambda _: actor.model, audit=False, check_level="normal", cancel_event=stop)
+        plain = prepare_shard(self.write(payload, "d.npz"), self.game, self.cfg, 400, complete=True)
+        self.assertIsNone(background_check(plain, game=self.game, cfg=self.cfg, sha256=SHA, model_digest=DIGEST,
+                                           load_model=lambda _: actor.model, audit=False, check_level="normal"))
+
+
+class ExemptLearnRound(unittest.TestCase):
+    def test_learn_round_uses_the_background_check_and_reports_its_time_apart(self):
+        from minimax_flow.actor_weights import load_actor_weights
+        from minimax_flow.test_hub_continual_eval import _learn_task, _run_meta, _selfplay_task
+        from scripts import run_hub_task as hub
+
+        run = _run_meta("othello4", "mini", samples_per_round=512)
+        opts = {"n_parallel_sp": 2, "n_evals_full": 4, "root_buf_cap": 320}
+        cpu = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            executor = hub.HubExecutor()
+            token = hub._active.set(executor)
+            try:
+                first = hub._handle_learn(_learn_task(root / "1", run, config_overrides=opts, upload_resume=False), cpu)
+                actor = root / "1" / "actor.pt"
+                play = _selfplay_task(root, run, actor, "sample", model_round=1, target_evals=1300, config_overrides=opts)
+                res = hub._handle_selfplay(play, cpu)
+                setup = hub.resolve_run_setup(run, opts, cpu)
+                vcfg = hub._resolve_shard_cfg(run, setup.cfg, opts, opts, model_path=actor, device=cpu)
+                producer = _build_gumbel_model_and_eval(setup.game, vcfg, cpu)[0].eval()
+                producer.load_state_dict(load_actor_weights(actor))
+                with np.load(play["output_shard_path"], allow_pickle=False) as z:
+                    payload = dict(z)
+                _, arrays = read_shard(play["output_shard_path"], setup.game, vcfg, 1300, complete=True)
+                payload[ROOT_OUTPUTS] = producer_outputs(arrays, setup.game, vcfg, producer)
+                path = root / "exempt.npz"
+                np.savez(path, **payload)
+
+                # What the prefetch thread does while the previous round trains.
+                info = dict(verification="exempt", audit="deferred", check_level="normal", model_round=1,
+                            model_path=str(actor), model_sha256=DIGEST, config_overrides=opts)
+                prepared = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
+                prepared = hub._background_check_prefetched(
+                    executor, prepared, info, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
+                    device=cpu, unpack_cfg=vcfg, cancel_event=None,
+                )
+                self.assertIsNotNone(prepared.background)
+                self.assertIsNone(prepared.background.error)
+                for skipped in ({**info, "verification": "full"}, {**info, "model_path": str(root / "missing.pt")}):
+                    untouched = prepare_shard(path, setup.game, vcfg, 1300, complete=True)
+                    self.assertIs(hub._background_check_prefetched(
+                        executor, untouched, skipped, SHA, run=run, cfg=setup.cfg, overrides=opts, game=setup.game,
+                        device=cpu, unpack_cfg=vcfg, cancel_event=None,
+                    ), untouched)
+                executor.store_prefetched_shard((run["id"], int(run["epoch"]), SHA, 1300, setup.game.name), prepared)
+
+                shard = dict(shard_id="s1", path=str(path), sha256=SHA, model_round=1, producer_epoch=0,
+                             target_evals=1300, check_level="normal", config_overrides=opts, audit="deferred",
+                             verification="exempt", **{k: res[k] for k in ("rows_count", "model_rounds", "evals_spent")})
+                metrics = {}
+                measured = hub._measurements.set(metrics)
+                calls, patch = counting_forward()
+                try:
+                    with patch:
+                        learned = hub._handle_learn(
+                            _learn_task(root / "2", run, shards=[shard],
+                                        verify_models=[dict(round=1, path=str(actor), sha256=DIGEST)],
+                                        from_round=1, target_round=2, session_id=first["session_id"],
+                                        upload_resume=False, config_overrides=opts),
+                            cpu,
+                        )
+                finally:
+                    hub._measurements.reset(measured)
+                (verdict,) = learned["shard_verdicts"]
+                self.assertEqual(verdict["outcome"], "ingested", verdict)
+                self.assertGreater(learned["rows_added"], 0)
+                self.assertEqual(calls, [], "the round itself never forwards the prechecked shard")
+                self.assertGreater(metrics["verify_background"], 0.0)
+                self.assertEqual(metrics["verify"]["forward"], 0.0)
+            finally:
+                hub._active.reset(token)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -58,6 +58,7 @@ fn malformed_opening_and_leaf_never_reach_the_shard() {
             target: 1,
             estimated_cost: None,
             seed,
+            root_outputs: false,
         };
         let error = play(
             &file,

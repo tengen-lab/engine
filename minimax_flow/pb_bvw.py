@@ -7645,6 +7645,7 @@ def train_gumbel_rounds(
                 verification_model=live_round["verification_model"] if live_round is not None else None,
                 prepared_shards=live_round.get("prepared_shards") if live_round is not None else None,
                 shard_cfg_resolver=live_round.get("shard_cfg_resolver") if live_round is not None else None,
+                verify_model_digests=live_round.get("verify_model_digests") if live_round is not None else None,
             )
             ingested_shards = int(ing["shards_consumed"])
             ingested_evals = int(ing["ingested_evals"])
@@ -7937,7 +7938,7 @@ def train_gumbel_rounds(
             sp_round_stats.update({
                 "ingested_shards": int(ingested_shards),
                 "verification_sec": ing["verification_sec"],
-                **{k: ing[k] for k in ("verify_forward_sec","verify_tree_sec","verify_research_sec","spotcheck_moves","trees_recomputed","verify_root_positions","verify_leaf_positions")},
+                **{k: ing[k] for k in ("verify_forward_sec","verify_tree_sec","verify_research_sec","verify_background_sec","spotcheck_moves","trees_recomputed","verify_root_positions","verify_leaf_positions")},
                 "ingested_evals": int(ingested_evals),
                 "local_sp_evals": int(local_sp_evals),
                 "rows_added": rows_added,

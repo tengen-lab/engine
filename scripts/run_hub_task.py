@@ -41,7 +41,15 @@ if str(REPO) not in sys.path:
 import minimax_flow.gomoku_recipe as gm_scale
 import minimax_flow.xiangqi_recipe as xq_scale
 from minimax_flow.actor_weights import load_actor_weights, read_actor_config
-from minimax_flow.distributed import ActorSpool, SelfPlayActorWorker, audit_shards_for_task, publish_actor_model_file
+from minimax_flow.distributed import (
+    AUDIT_DEFERRED,
+    VERIFICATION_EXEMPT,
+    ActorSpool,
+    SelfPlayActorWorker,
+    audit_shards_for_task,
+    background_check,
+    publish_actor_model_file,
+)
 from minimax_flow.shard_records import max_game_plies
 from minimax_flow.shard_verification import PrefetchCancelled, PreparedShard, prepare_shard, verifier_self_test
 from minimax_flow.device_check import DeviceCheckFailed, check_device, sample_roots
@@ -78,6 +86,24 @@ class HubExecutor:
         self.prefetched_shards: OrderedDict[tuple[Any, ...], PreparedShard] = OrderedDict()
         self.prefetched_bytes = 0
         self.prefetch_lock = threading.Lock()
+        # CPU copy of the weights a background shard check spot-forwards: (structure key, digest, model).
+        self.background_model_entry: tuple[Any, str, torch.nn.Module] | None = None
+
+    def background_model(self, game, cfg, path, digest) -> torch.nn.Module:
+        """Weights for the prefetch thread's spot forward. A CPU model shares nothing with the training GPU."""
+        key = (game.name, cfg.arch, cfg.d_model, cfg.depth, cfg.value_bins)
+        entry = self.background_model_entry
+        if entry is not None and entry[0] == key and entry[1] == digest:
+            return entry[2]
+        cpu = torch.device("cpu")
+        if entry is not None and entry[0] == key:
+            model = entry[2]
+        else:
+            with torch.random.fork_rng(devices=[]):
+                model = _build_gumbel_model_and_eval(game, cfg, cpu)[0].eval()
+        model.load_state_dict(load_actor_weights(path), strict=True, assign=False)
+        self.background_model_entry = (key, digest, model)
+        return model
 
     def store_prefetched_shard(
         self,
@@ -122,6 +148,7 @@ class HubExecutor:
     def release_models(self):
         self.actors.clear()
         self.models.clear()
+        self.background_model_entry = None
         with self.prefetch_lock:
             self.prefetched_shards.clear()
             self.prefetched_bytes = 0
@@ -531,6 +558,65 @@ def _handle_verify_shards(task: dict[str, Any], device: torch.device) -> dict[st
     return {"self_check_sec": self_check_sec, "wall_sec": perf_counter() - t0, "shard_verdicts": verdicts}
 
 
+def _background_check_prefetched(
+    executor: "HubExecutor",
+    prepared: PreparedShard,
+    info: dict[str, Any],
+    sha: str,
+    *,
+    run: dict[str, Any],
+    cfg: PBBVWConfig,
+    overrides: dict[str, Any],
+    game: Game,
+    device: torch.device,
+    unpack_cfg: PBBVWConfig,
+    cancel_event: threading.Event | None,
+) -> PreparedShard:
+    """Check a prefetched exempt shard against its producer's root outputs while the GPU trains.
+
+    ``info`` is the prefetch record the client wrote next to the shard: the Hub's per-shard policy (same fields as a
+    lease) and the weights it was played with. The learner reuses the result only if its lease agrees (see
+    ``distributed.background_check``); shards of other policies, or whose weights are missing, are verified in the
+    foreground as before.
+    """
+    model_path, digest, model_round = info.get("model_path"), info.get("model_sha256"), info.get("model_round")
+    if (
+        info.get("verification") != VERIFICATION_EXEMPT
+        or info.get("audit") != AUDIT_DEFERRED
+        or not model_path
+        or not Path(model_path).is_file()
+        or not digest
+        or not isinstance(model_round, int)
+    ):
+        return prepared
+    vcfg = _resolve_shard_cfg(run, cfg, overrides, info.get("config_overrides"), model_path=Path(model_path), device=device)
+    if vcfg.n_evals_full > unpack_cfg.n_evals_full:
+        # The trees were unpacked under a smaller search bound than these weights played with.
+        return prepared
+    # Loaded before the check: a weights problem skips the background check, it never rejects the shard.
+    model = executor.background_model(game, vcfg, Path(model_path), str(digest).lower())
+
+    def load_model(r):
+        if r != model_round:
+            raise ValueError(f"weights outside accepted rounds: produced={model_round}, used={r}")
+        return model
+
+    check = background_check(
+        prepared, game=game, cfg=vcfg, sha256=sha, model_digest=str(digest).lower(), load_model=load_model,
+        audit=False, check_level=str(info.get("check_level") or "normal"), cancel_event=cancel_event,
+    )
+    if check is None:
+        return prepared
+    rows = sum(
+        v.nbytes
+        for batch in (check.result[0] if check.result else ())
+        if batch
+        for v in batch.values()
+        if isinstance(v, np.ndarray)
+    )
+    return replace(prepared, background=check, est_bytes=prepared.est_bytes + rows)
+
+
 def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
     t0 = perf_counter()
     run = task["run"]
@@ -620,6 +706,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         return executor.take_prefetched_shard(key)
 
     verification_weights = {int(m["round"]): m for m in task["verify_models"]}
+    verify_model_digests = {r: str(m["sha256"]).lower() for r, m in verification_weights.items() if m.get("sha256")}
     models_by_round = {int(m["round"]): Path(m["path"]) for m in task["verify_models"]}
     verify_model_max = _verify_model_max_evals_full(models_by_round)
 
@@ -672,6 +759,10 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                             target_ev,
                             complete=True,
                             cancel_event=stop_prefetch,
+                        )
+                        prepared = _background_check_prefetched(
+                            executor, prepared, info, stem, run=run, cfg=cfg, overrides=overrides, game=game,
+                            device=device, unpack_cfg=scfg, cancel_event=stop_prefetch,
                         )
                         executor.store_prefetched_shard(key, prepared, cancel_event=stop_prefetch)
                     found_work = True
@@ -736,6 +827,7 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         verification_model=verification_model,
         prepared_shards=_take_prepared,
         shard_cfg_resolver=shard_cfg_resolver,
+        verify_model_digests=verify_model_digests,
         on_train_start=_on_train_start,
         report_training_metrics=_measurements.get() is not None,
         auto_grad_checkpoint=device.type == "cuda" and overrides.get("grad_checkpoint", "auto") == "auto",
@@ -830,6 +922,8 @@ def _handle_learn(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
         avg_game_length=last["sp_len_mean"] if games_added else None,
         avg_batch_size=cfg.node_batch_size + cfg.td_batch_size if last["samples_trained"] else None,
         verify=_verify_timings(last, verify_load),
+        # Checks of prefetched shards that ran during the previous round's training: not part of this round's time.
+        verify_background=last.get("verify_background_sec"),
         train=last["train_seconds"],publish=last["publish_seconds"]+perf_counter()-copying,
         setup=setup, metrics=inputs["metrics_sec"], diag=inputs["diag_sec"], cleanup=copying - returned,
         steps=last["samples_trained"]//(cfg.node_batch_size+cfg.td_batch_size), lr=last["lr"],
@@ -1074,7 +1168,7 @@ def execute(task):
                     restart_recommended = True
         return {"restart_recommended": restart_recommended}
     if kind == "shard_limits":
-        from minimax_flow.shard_records import limits, DTYPES
+        from minimax_flow.shard_records import limits, DTYPES, OPTIONAL_DTYPES
 
         run = task["run"]
         default_ov = dict(task.get("config_overrides") or {})
@@ -1097,7 +1191,9 @@ def execute(task):
                 unpack_search_floor=verify_model_max,
                 device=device,
             )
-            computed.append(sum(limits(setup.game, scfg, n, complete=True)[1].values()) + 256 * len(DTYPES) + 22)
+            computed.append(
+                sum(limits(setup.game, scfg, n, complete=True)[1].values()) + 256 * (len(DTYPES) + len(OPTIONAL_DTYPES)) + 22
+            )
         res = {"limits": computed}
     elif kind == "self_play_batch":
         res = _handle_selfplay(task, device)

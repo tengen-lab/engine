@@ -10,7 +10,7 @@
 
 ### 文件与记录
 
-`schema_version=3`。NPZ 的成员只有 `meta_json`、`games`、`moves`、`rounds`、`steps`、`edges`、`root_q` 和 `policies` 八个 NPY 数组。字段和字节序由 `minimax_flow/shard_records.py::DTYPES` 定义。每盘记录规则、开局来源、自对弈起始手数、总长度和终局声明，随后是从标准初始局面开始的动作序列。开局库和随机开局的规则着法用轮次 −1；平衡开局中经网络挑选的最后一手记录当前轮次。Hub 从 RGSC 取出的前缀作为已给定的开局记录 −1。每个自对弈动作有独立的轮次、计算精度和搜索模式。Hub 租约使用一轮权重。按上一份分片的平均每盘评估数估算新盘数，新进程可取训练线累计评估数除以盘数。无历史时，先下一盘，再按已完成盘的成本分批，达到预算即停。每批在开局时决定盘数，最后一盘结束后才交付。RGSC 池按训练线和 epoch 保存在进程内存。scale 本地 actor 仍按评估预算交付，在同一个进程内续下未完成的棋。
+`schema_version=3`。NPZ 的成员只有 `meta_json`、`games`、`moves`、`rounds`、`steps`、`edges`、`root_q` 和 `policies` 八个 NPY 数组；自对弈租约带 `root_outputs: true` 时另有第九个 `root_outputs`（见下文“免检生产者”）。字段和字节序由 `minimax_flow/shard_records.py::DTYPES` 定义。每盘记录规则、开局来源、自对弈起始手数、总长度和终局声明，随后是从标准初始局面开始的动作序列。开局库和随机开局的规则着法用轮次 −1；平衡开局中经网络挑选的最后一手记录当前轮次。Hub 从 RGSC 取出的前缀作为已给定的开局记录 −1。每个自对弈动作有独立的轮次、计算精度和搜索模式。Hub 租约使用一轮权重。按上一份分片的平均每盘评估数估算新盘数，新进程可取训练线累计评估数除以盘数。无历史时，先下一盘，再按已完成盘的成本分批，达到预算即停。每批在开局时决定盘数，最后一盘结束后才交付。RGSC 池按训练线和 epoch 保存在进程内存。scale 本地 actor 仍按评估预算交付，在同一个进程内续下未完成的棋。
 
 root_q 按每棵树的根边顺序，为每条已访问根边记录一个 float32 均值，使用搜索公式实际采用的证明区间截断值。一次完整搜索记录合法着法上的策略、混合价值、树边（父节点、着法、子节点、访问次数）、抽中的树内节点、局部策略及权重。节点号从根 0 开始，沿父链即可还原树内路径。快速手只在实际做多次搜索时有树边。Rust 搜索和小棋盘 Python 搜索都在产生树的地方提取证据。三个正式配方均关闭 DAG，共享节点的访问不能当作树的父子访问相加。
 
@@ -44,7 +44,17 @@ root_q 按每棵树的根边顺序，为每条已访问根边记录一个 float3
 
 所有完整搜索都用生产轮权重重算根。快速手在短期价值损失启用、或快步价值引导轨迹目标时逐手前向；其余快步对训练的贡献只依赖规则和终局，按强度抽一手或四手核对着法。在被抽中的树上，还批量评估叶节点，再按每条边的访问和双方视角回传 Q、混合价值和树内策略。校验机器比较提交精度与 float32 在同一批局面上的输出。同一分片、同一提交精度共用所有根的最大实测偏差；树内实测偏差更大时采用较大值。比较余量取两倍精度差与值域内一个相邻浮点间距的较大者，加上 float32 点积与残差累加的舍入项。从 Q 比较到策略比较时计入搜索的缩放系数。数值拒收原因给出观测差、测得的精度差和实际容差。这些是校验机器上的测量，跨设备 1% 的超限率属于监测假设。
 
-自对弈和评测节点上传前，使用实际搜索根的输入和输出在 CPU 独立载入权重、执行 float32 前向。每份抽取最多八个实际根，合批比较根策略和价值。用同一份权重、同一组实际局面，在 CPU 上分别执行单精度和提交精度前向；每次独立标定。与学习机共用 tolerance 公式，对本组合法着法的 log_pi、价值及适用的和棋概率取最大精度差，再比较待检设备的策略和价值。待检设备输出只出现在差值的分子。自查使用最多四个 CPU 线程，结束后恢复执行器原设置。开局、搜索根或搜索叶的实际推理输出出现非有限价值、和棋概率或合法着法策略时，原生客户端立即停止本份任务并报告批次。只有一个根的有限误差超限时，客户端在日志与 `self_check_outliers` 中记录超限根数，并继续交付。至少两个根超限或出现非有限结果时自查失败。失败记录保存在客户端工作目录 logs 中的 device-check-*.npz，含局面、合法着、设备输出、两套 CPU 输出、容差和权重指纹。单份上限 512 KiB，最近五份可离线复查。 用 NumPy 以 allow_pickle=False 打开文件，metadata 给出训练线、轮次、权重 SHA-256、逐样本温度、精度及容差。按编号读取 tokens、legal、gpu_log_pi、cpu_log_pi、cpu_low_log_pi 和相应的 value；WDL 网络另存两个 CPU 和棋概率。自查失败以 `device_self_check_failed` 上报、停止上传并退出，返回原因供管理员检查设备和驱动。
+自对弈和评测节点上传前，使用实际搜索根的输入和输出在 CPU 独立载入权重、执行 float32 前向。每份抽取最多八个实际根，合批比较根策略、价值和和棋概率。用同一份权重、同一组实际局面，在 CPU 上分别执行单精度和提交精度前向；每次独立标定。与学习机共用 tolerance 公式，对本组合法着法的 log_pi、价值及适用的和棋概率取最大精度差，再比较待检设备的策略、价值和和棋概率。待检设备输出只出现在差值的分子。自查使用最多四个 CPU 线程，结束后恢复执行器原设置。开局、搜索根或搜索叶的实际推理输出出现非有限价值、和棋概率或合法着法策略时，原生客户端立即停止本份任务并报告批次。只有一个根的有限误差超限时，客户端在日志与 `self_check_outliers` 中记录超限根数，并继续交付。至少两个根超限或出现非有限结果时自查失败。失败记录保存在客户端工作目录 logs 中的 device-check-*.npz，含局面、合法着、设备输出、两套 CPU 输出、容差和权重指纹。单份上限 512 KiB，最近五份可离线复查。 用 NumPy 以 allow_pickle=False 打开文件，metadata 给出训练线、轮次、权重 SHA-256、逐样本温度、精度及容差。按编号读取 tokens、legal、gpu_log_pi、cpu_log_pi、cpu_low_log_pi 和相应的 value；WDL 网络另存两个 CPU 和棋概率。自查失败以 `device_self_check_failed` 上报、停止上传并退出，返回原因供管理员检查设备和驱动。
+
+### 免检生产者
+
+站点 `verification_mode` 豁免某生产者时（`external` 下的管理员节点，或 `off`），Hub 在学习租约的该分片上标 `verification: "exempt"`，其余为 `"full"`；旧 Hub 不发此字段，按 `"full"` 处理。`audit` 仍只表示旁路抽检的排期，学习机不再据此推断信任。
+
+根前向不只是检查：完整根的网络先验、价值和和棋概率直接进入训练目标（mix50 下的和棋目标、surprise 权重、根公式核对）。分片里原本没有这些数，所以要免去学习机的根前向，必须由生产者提交。原生客户端在自对弈租约带 `root_outputs: true` 时写入可选成员 `root_outputs`（float32），按步序为每个完整搜索根依次写 `value, draw, log_pi[pi_size]`，`log_pi` 与 `policies` 同序、温度 1。读取器核对总长度等于各完整根 `2 + pi_size` 之和、全部有限、价值在 [−1, 1]、和棋概率在 [0, 1]、对数概率不大于 0。只有租约为 `exempt`、分片带此成员、且配方不需要快步根预测时，学习机才用它代替根前向；其余情况照旧逐根前向。Hub 只在该生产者免检且站点 `min_client_version` 不低于 17 时才要求写入，保证所有能读到分片的节点认识这个成员。
+
+使用生产者输出时，根公式、证明区间、访问数和训练行都照常由学习机重算。另随机抽 16 个完整根（种子取分片 SHA-256），用学习机自己的 PyTorch 前向独立核对生产者的策略、价值和和棋概率，并以这些根测得的精度差作为本份容差。与设备自查的规则相同：单个根超限只记作舍入，不计入 max_numeric_ratio；达到 `data/device_check.json` 的 `outliers_to_fail` 个根超限即以 numeric 拒收。原生自查只能比较同一套原生实现的 GPU 与 CPU，抽检根是唯一独立于原生实现的核对，也覆盖和棋头。
+
+上一轮训练期间，客户端从 Hub 预取下一批分片和所用权重。预取记录同时写入每份分片的 `verification`、`audit`、`check_level` 及本地权重路径。对 `exempt`、旁路抽检的分片，学习进程的预取线程在 CPU 上载入该权重，完成全部检查并生成训练行。领到下一轮租约后，只有分片指纹、免检策略、抽检方式、检查强度、校验配置和权重 SHA-256 全部一致，且分片中没有已收录的棋局时，才直接采用后台结果；否则在前台重做同样的检查。后台未通过的分片，在前台以相同的 verdict 拒收并隔离，计功和节点证据与前台检查一致。后台用时单列为 `verify_background`，不计入本轮的 `verify` 各项。
 
 ### 哪些情况影响机器
 
@@ -92,7 +102,8 @@ Hub 按训练线选最近十份可下载的里程碑权重。每个对手至少�
 - 对照 Hub `0a22b4f` 的注册、领任务、续约、上传、交付和失败响应。RunSummary 按 Hub 实发字段读取；注册返回 can_evaluate，学习任务包含 is_milestone，幂等重交成功可只返回 ok 和 next。
 - Rust 启动时核对编译进二进制的 hub_client_version 与代码库版本。Python 运行时读取同一文件。注册上报 client_version，Hub 要求的最低版本默认 2，注册或领任务返回 HTTP 426 时应升级并重新编译。升级前已经领到的任务可以交回。
 - self_play_done 含 model_round、仅有生产轮次的 model_rounds、evals_spent、games_count、rows_count、wall_sec、self_check_sec、signature_json。每份至少有一盘完局。
-- learn_round 每个分片含 node_id、target_evals、model_rounds、check_level；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。Hub 至少保留最大权重滞后范围内的对弈权重。
+- learn_round 每个分片含 node_id、target_evals、model_rounds、check_level，可选 audit 与 verification（`exempt` 或 `full`，缺省为 `full`）；verify_models 列出可用轮次、下载链接、指纹、大小和文件名。学习预取（`/tasks/{lease_id}/prefetch`）的分片带同样的字段。Hub 至少保留最大权重滞后范围内的对弈权重。
+- self_play_batch 可带 `root_outputs: true`，要求原生客户端在分片中写入 `root_outputs` 成员；缺省为 false，写普通 schema-3 分片。PyTorch actor 始终写普通分片。
 - learn_done 返回每个输入的 shard_verdicts。每项含 shard_id、outcome、reason_code、reason、log_e、evals_verified、games_verified、games_skipped、outcomes。outcomes 按最后一手的 model_round 和 rule 汇总 first_wins、draws、second_wins。reason 最长 500 字。
 - 支持内战评测和复核的节点注册时上报 `internal_eval=true`。支持 v3 配额的节点同时上报 `eval_opponent_pairs=true`。Hub 在评测节点支持配额且有合资格的在线学习节点可复核时派发 v3 配额。`eval_milestone` 和 `verify_eval` 可带 `opponents`，缺省为空。每项含 `milestone`、`checkpoint_download` 和可选的 `pairs`。缺省 `pairs` 时每位对手使用 v2 的 20 组开局，Hub 选第 1 和第 4 份可用的历史权重。客户端检查下载指纹和大小并缓存文件。Hub 为评测和复核保留同一组权重和开局配额。
 - eval_done 交 milestone、wall_sec、self_check_sec。verify_eval 还带 report_download。verify_eval_done 返回 milestone、outcome（accepted 或 rejected）、reason_code、reason、log_e 和 wall_sec。该任务不上传文件。

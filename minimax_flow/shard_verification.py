@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from minimax_flow.device_check import tolerance
+from minimax_flow.device_check import _rule as DEVICE_CHECK_RULE, tolerance
 from minimax_flow.pb_bvw import (
     _forward_model,
     _new_sp_slot,
@@ -84,6 +84,9 @@ def _populate_state_caches(game, states, token_cache, mask_cache):
 # A deferred audit still needs the measured float32-vs-low-precision spread of each precision for check_root;
 # this many roots per precision measure it (one small batch), and a failing check re-measures every root.
 DEFERRED_DELTA_PROBE_ROOTS = 16
+# With the actor's own root outputs (an exempt shard), the learner forwards only this many full-search roots per
+# shard, chosen at random, to check those outputs against an independent PyTorch implementation.
+SPOT_ROOTS = 16
 
 
 class PrefetchCancelled(Exception):
@@ -99,6 +102,24 @@ def _needs_fast_predictions(cfg) -> bool:
 
 
 @dataclass(frozen=True)
+class BackgroundCheck:
+    """``verify_games`` of an exempt shard, run in the prefetch stage before its learning round was leased.
+
+    It ran with an empty duplicate history; the learner reuses it only while its lease agrees on every input
+    (exempt policy, audit, check level, verification config and weights) and no game is already in the history.
+    ``result`` is what ``verify_games`` returned, ``error`` the message of the check it failed.
+    """
+
+    cfg: Any
+    model_digest: str
+    audit: bool
+    check_level: str
+    result: tuple | None
+    error: str | None
+    seconds: float
+
+
+@dataclass(frozen=True)
 class PreparedShard:
     meta: dict[str, Any]
     arrays: dict[str, np.ndarray]
@@ -106,6 +127,12 @@ class PreparedShard:
     token_cache: dict[Any, np.ndarray]
     mask_cache: dict[Any, np.ndarray]
     est_bytes: int = 0
+    background: BackgroundCheck | None = None
+
+
+def shard_rng(sha256):
+    """The verification stream of one shard, so a background run and its foreground re-run draw the same roots."""
+    return np.random.default_rng(int(str(sha256)[:16], 16))
 
 
 def prepare_shard(path, game, cfg, target_evals, *, complete=False, cancel_event=None) -> PreparedShard:
@@ -794,6 +821,8 @@ def verify_games(
     pre_unpacked=None,
     audit=True,
     collect_outputs=True,
+    root_outputs=None,
+    cancel_event=None,
 ):
     """Replay, root-check and (with ``audit``) statistically audit one shard.
 
@@ -801,6 +830,11 @@ def verify_games(
     still run, so training rows, digests, row counts and outcomes are bitwise identical to ``audit=True``, but the
     sampled leaf trees, fast-move spot checks and re-searches are left to the evaluator.
     ``collect_outputs=False`` runs every check and count without building training rows (evaluator side).
+    ``root_outputs`` (from ``shard_records.root_outputs_by_step``) are the producer's own root network outputs. When
+    the recipe needs no fast-root predictions they replace the learner's root forward: every root formula check and
+    training target uses them, and only ``SPOT_ROOTS`` random roots are forwarded to check them against this model;
+    ``DEVICE_CHECK_RULE["outliers_to_fail"]`` roots beyond tolerance reject the shard as numeric.
+    ``cancel_event`` stops a background run between games with ``PrefetchCancelled``.
     """
     errors = {"max_ratio": 0.0, "reason": None}
     token = _numeric.set(errors)
@@ -819,6 +853,8 @@ def verify_games(
             pre_unpacked,
             audit,
             collect_outputs,
+            root_outputs,
+            cancel_event,
         )
     finally:
         _numeric.reset(token)
@@ -838,7 +874,13 @@ def _verify_games(
     pre_unpacked,
     audit,
     collect_outputs,
+    root_outputs,
+    cancel_event,
 ):
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise PrefetchCancelled()
+
     root_seconds = tree_seconds = research_seconds = 0.0
     root_positions = leaf_positions = 0
     n_trees = 0
@@ -895,6 +937,13 @@ def _verify_games(
     selected = (arrays["steps"]["mode"] != 0).copy()
     if needs_fast:
         selected[:] = True
+    # Producer outputs cover full-search roots only; a recipe that also needs fast-root predictions forwards all.
+    shipped = root_outputs is not None and not needs_fast
+    spot = frozenset()
+    if shipped:
+        full_roots = np.flatnonzero(selected)
+        spot = frozenset(rng.choice(full_roots, min(SPOT_ROOTS, len(full_roots)), replace=False).tolist())
+    spot_batches = defaultdict(list)
     measure_roots = audited | fast_sample if audit else frozenset()
     unmeasured_roots = np.zeros(len(arrays["steps"]), dtype=bool)
     if pre_unpacked is None:
@@ -1003,6 +1052,7 @@ def _verify_games(
 
     index = 0
     for steps, *_ in unpacked:
+        check_cancel()
         for step in steps:
             key = (step[0], step[5])
             if index in tree_audit:
@@ -1015,16 +1065,22 @@ def _verify_games(
                         if len(leaf_batches[key]) == 256:
                             flush_leaves(key)
             if selected[index]:
-                chunk.append((index, step))
-                if len(chunk) == 256:
-                    flush()
+                if shipped:
+                    outputs_by_step[index] = root_outputs[index]
+                    if index in spot:
+                        spot_batches[key].append((index, step[1]))
+                else:
+                    chunk.append((index, step))
+                    if len(chunk) == 256:
+                        flush()
                 if step[5] != "float32":
-                    if index in measure_roots or (not audit and delta_probe[step[5]] > 0):
+                    if index in measure_roots or (not audit and not shipped and delta_probe[step[5]] > 0):
                         delta_probe[step[5]] -= 1
                         delta_batches[key].append(step[1])
                         if len(delta_batches[key]) == 256:
                             flush_delta_roots(key)
-                    else:
+                    elif not shipped:
+                        # The spot roots measure the spread of a shard checked against its producer's outputs.
                         unmeasured_roots[index] = True
             elif index in fast_sample:
                 fast_sample_steps.append((index, step))
@@ -1059,6 +1115,58 @@ def _verify_games(
         flush_delta_roots(key)
     for key in list(leaf_batches):
         flush_leaves(key)
+    spot_outputs = {}
+    for (r, precision), items in spot_batches.items():
+        check_cancel()
+        started = perf_counter()
+        outputs = forward(
+            game,
+            cfg,
+            load_model(r),
+            [state for _, state in items],
+            precision,
+            fixed_batch=True,
+            measure_delta=True,
+            token_cache=token_cache,
+            mask_cache=mask_cache,
+        )
+        for (i, _), out in zip(items, outputs):
+            spot_outputs[i] = (precision, out)
+            if precision != "float32":
+                shard_delta[precision] = max(shard_delta.get(precision, 0.0), out[3])
+        root_positions += len(items)
+        root_seconds += perf_counter() - started
+
+    def compare_spot_roots():
+        # Like the producer's device self-check: a lone root beyond tolerance is cross-device rounding, so it is
+        # neither a rejection nor folded into max_numeric_ratio; outliers_to_fail such roots reject the shard.
+        outliers, first = 0, None
+        for i in sorted(spot_outputs):
+            precision, (lp, raw, draw, _) = spot_outputs[i]
+            claimed_lp, claimed_raw, claimed_draw = root_outputs[i]
+            require(len(claimed_lp) == len(lp), "root_outputs differ from the legal moves")
+            measured = shard_delta.get(precision, 0.0)
+            tol = float(tolerance(measured, cfg, torch_prec_by_name[precision]))
+            field, d = max(
+                ("spot root log policy", float(np.max(np.abs(claimed_lp - lp), initial=0.0))),
+                ("spot root value", abs(claimed_raw - raw)),
+                ("spot root draw", abs(claimed_draw - draw)),
+                key=lambda x: x[1],
+            )
+            ratio = d / tol
+            if d <= tol:
+                errors["max_ratio"] = max(errors["max_ratio"], ratio)
+                continue
+            outliers += 1
+            if first is None or ratio > first[0]:
+                first = (ratio, field, d, measured, tol)
+        if outliers >= DEVICE_CHECK_RULE["outliers_to_fail"]:
+            ratio, field, d, measured, tol = first
+            errors["max_ratio"] = max(errors["max_ratio"], ratio)
+            errors["reason"] = (
+                f"{field}: difference={d:.8g}, measured={measured:.8g}, tolerance={tol:.8g}, "
+                f"outlier roots={outliers}/{len(spot_outputs)}"
+            )
 
     def measure_remaining_deltas():
         nonlocal root_seconds
@@ -1136,6 +1244,7 @@ def _verify_games(
             p: float(tolerance(shard_delta.get(p, 0.0), cfg, torch_prec_by_name[p]))
             for p in PRECISIONS
         }
+        compare_spot_roots()
         c_visit_f = float(cfg.c_visit)
         c_scale_f = float(cfg.c_scale)
 
@@ -1319,6 +1428,7 @@ def _verify_games(
         empty_policy = np.empty(0, np.float32)
         index = 0
         for steps, terminal, rule, source, result, digest in unpacked:
+            check_cancel()
             pending = defaultdict(list)
             include = bool(new_steps[index])
             emit_game = emit_rows and include

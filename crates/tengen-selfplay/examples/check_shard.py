@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from minimax_flow.pb_bvw import _build_gumbel_model_and_eval
-from minimax_flow.shard_records import read_shard
+from minimax_flow.shard_records import ROOT_OUTPUTS, read_shard, root_outputs_by_step
 from minimax_flow.shard_verification import verify_games
 from scripts.run_hub_task import resolve_run_setup
 
@@ -49,6 +49,19 @@ def main():
         assert stats["numeric_error"] is None, stats["numeric_error"]
         assert sum(len(b["tokens"]) for b in batches if b is not None) == meta["rows"]
         assert verdict["games_verified"] == meta["n_trajs_added"]
+        if ROOT_OUTPUTS in arrays:
+            # The learner's exempt path: the shard's own root outputs replace the root forward, same rows.
+            own, _, own_verdict, own_stats = verify_games(
+                arrays, game, cfg, lambda r: model, OrderedDict(), check_level="normal", tau_play=meta["tau_play"],
+                rng=np.random.default_rng(17), audit=False, root_outputs=root_outputs_by_step(arrays),
+            )
+            assert own_stats["numeric_error"] is None, own_stats["numeric_error"]
+            assert own_verdict["evals_verified"] == verdict["evals_verified"]
+            for a, b in zip(batches, own, strict=True):
+                for k, v in (a or {}).items():
+                    if isinstance(v, np.ndarray):
+                        np.testing.assert_array_equal(v, b[k], err_msg=k)
+            print("root_outputs", own_stats["verify_root_positions"], "spot roots")
         print(meta, verdict, stats)
         return
     src, dst = sys.stdin.buffer, sys.stdout.buffer

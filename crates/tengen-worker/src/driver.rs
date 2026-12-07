@@ -64,6 +64,10 @@ pub(crate) fn complete_shard_raw_limit(
     let policies_bytes = (2u128.saturating_mul(n_actions).saturating_mul(capped_steps))
         .saturating_mul(8)
         .saturating_add(1024);
+    // Optional `root_outputs`: value, draw and the legal log-policy of every full-search root.
+    let root_outputs_bytes = (n_actions.saturating_add(2).saturating_mul(capped_steps))
+        .saturating_mul(4)
+        .saturating_add(1024);
 
     meta_bytes
         .saturating_add(games_bytes)
@@ -73,7 +77,8 @@ pub(crate) fn complete_shard_raw_limit(
         .saturating_add(edges_bytes)
         .saturating_add(root_q_bytes)
         .saturating_add(policies_bytes)
-        .saturating_add(256 * 8 + 22)
+        .saturating_add(root_outputs_bytes)
+        .saturating_add(256 * 9 + 22)
         .min(u64::MAX as u128) as u64
 }
 
@@ -115,6 +120,23 @@ async fn prepare_prefetch_dir(prefetch_dir: &Path, seen_shards: &HashSet<String>
             }
         }
     }
+    // Weights unpacked for background checks of exempt shards (see spawn_learn_prefetch).
+    if let Ok(mut rd) = tokio::fs::read_dir(prefetch_dir.join("models")).await {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(PREFETCH_STALE_SECS));
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let stale = entry
+                .metadata()
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .zip(cutoff)
+                .is_some_and(|(m, c)| m < c);
+            if stale {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,6 +150,7 @@ fn spawn_learn_prefetch(
     prefetch_dir: PathBuf,
     mut seen_shards: HashSet<String>,
     mut seen_models: HashSet<String>,
+    mut known_models: HashMap<String, PathBuf>,
     mut train_rx: watch::Receiver<Option<Value>>,
     poll_interval: std::time::Duration,
 ) -> AbortOnDrop {
@@ -152,9 +175,11 @@ fn spawn_learn_prefetch(
         let wire_dir = prefetch_dir.join("wire");
         let staging_dir = prefetch_dir.join("staging");
         let ready_dir = prefetch_dir.join("ready");
+        let models_dir = prefetch_dir.join("models");
         if tokio::fs::create_dir_all(&wire_dir).await.is_err()
             || tokio::fs::create_dir_all(&staging_dir).await.is_err()
             || tokio::fs::create_dir_all(&ready_dir).await.is_err()
+            || tokio::fs::create_dir_all(&models_dir).await.is_err()
         {
             return;
         }
@@ -184,7 +209,41 @@ fn spawn_learn_prefetch(
             let Ok(payload) = resp.json::<TaskPrefetchResponse>().await else {
                 continue;
             };
+            // An exempt shard is checked against its producer's root outputs while this round trains, which needs
+            // the weights it was played with on disk; other weights are only warmed in the download cache.
+            let background_rounds: HashSet<i64> = payload
+                .shards
+                .iter()
+                .filter(|s| s.verification_exempt() && s.audit_deferred())
+                .map(|s| s.model_round)
+                .collect();
+            let mut round_models: HashMap<i64, (String, PathBuf)> = HashMap::new();
             for model in &payload.verify_models {
+                let sha = model.sha256.to_ascii_lowercase();
+                if background_rounds.contains(&model.round)
+                    && sha.len() == 64
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && model.size_bytes <= MODEL_LIMIT
+                {
+                    if !known_models.contains_key(&sha) {
+                        let path = models_dir.join(format!("model_{sha}.pt"));
+                        let artifact = tengen_protocol::ArtifactDownload {
+                            url: model.url.clone(),
+                            sha256: Some(model.sha256.clone()),
+                            size_bytes: Some(model.size_bytes),
+                            filename: model.filename.clone(),
+                            delta_base: model.delta_base.clone().map(Box::new),
+                        };
+                        if download_model(&client, &hub_url, &cache_dir, &artifact, &path).await.is_ok() {
+                            seen_models.insert(sha.clone());
+                            known_models.insert(sha.clone(), path);
+                        }
+                    }
+                    if let Some(path) = known_models.get(&sha) {
+                        round_models.insert(model.round, (sha, path.clone()));
+                    }
+                    continue;
+                }
                 if let Some(base) = &model.delta_base {
                     if let (Some(bsha), Some(bsize)) = (base.sha256.as_deref(), base.size_bytes) {
                         if bsha.len() == 64
@@ -255,6 +314,7 @@ fn spawn_learn_prefetch(
                     let wire_dir = wire_dir.as_path();
                     let staging_dir = staging_dir.as_path();
                     let ready_dir = ready_dir.as_path();
+                    let model = round_models.get(&sh.model_round).filter(|_| sh.verification_exempt());
                     async move {
                         let wire_fp = wire_dir.join(format!("{sha}.zst"));
                         let dl = ensure_downloaded(
@@ -308,6 +368,12 @@ fn spawn_learn_prefetch(
                             "sha256": sha,
                             "target_evals": sh.target_evals,
                             "config_overrides": sh.config_overrides,
+                            "verification": sh.verification,
+                            "audit": sh.audit,
+                            "check_level": sh.check_level,
+                            "model_round": sh.model_round,
+                            "model_sha256": model.map(|m| &m.0),
+                            "model_path": model.map(|m| &m.1),
                         }))
                         .unwrap_or_default();
                         if tokio::fs::write(&staging_meta, meta_bytes).await.is_ok() {
@@ -515,6 +581,7 @@ fn shard_spec(sh: &ShardInput, path: &Path) -> Value {
         "evals_spent": sh.evals_spent,
         "rows_count": sh.rows_count,
         "audit": sh.audit,
+        "verification": sh.verification,
     })
 }
 
@@ -1134,12 +1201,14 @@ impl NetworkDriver {
         lease: &TaskLease,
         progress: &watch::Sender<ProgressSample>,
     ) -> Result<SelfPlayStage> {
+        // The PyTorch actor always writes a plain schema-3 shard: `root_outputs` is optional for the producer.
         let TaskPayload::SelfPlayBatch {
             run,
             model_round,
             target_evals,
             model_download,
             config_overrides,
+            root_outputs: _,
         } = &lease.payload
         else {
             return Err(anyhow!("Expected SelfPlayBatch payload"));
@@ -1481,6 +1550,12 @@ impl RuntimeDriver for NetworkDriver {
             .iter()
             .map(|m| m.sha256.to_ascii_lowercase())
             .collect();
+        // This lease's verification weights, already unpacked, serve background checks of prefetched shards too.
+        let known_models: HashMap<String, PathBuf> = fetched
+            .models
+            .iter()
+            .filter_map(|m| Some((m["sha256"].as_str()?.to_ascii_lowercase(), PathBuf::from(m["path"].as_str()?))))
+            .collect();
         prepare_prefetch_dir(&prefetch_dir, &seen_shards).await;
 
         let spec = json!({
@@ -1516,6 +1591,7 @@ impl RuntimeDriver for NetworkDriver {
             prefetch_dir,
             seen_shards,
             seen_models,
+            known_models,
             train_rx,
             PREFETCH_POLL_INTERVAL,
         );
@@ -2297,6 +2373,7 @@ mod tests {
                 evals_spent: 64,
                 games_count: 1,
                 audit: (i % 2 == 1).then(|| ShardInput::AUDIT_DEFERRED.to_string()),
+                verification: (i % 3 == 1).then(|| ShardInput::VERIFICATION_EXEMPT.to_string()),
                 rows_count: 10,
                 signature_json: "{}".into(),
                 config_overrides: json!({}),
@@ -2348,6 +2425,7 @@ mod tests {
             assert_eq!(spec["path"], json!(path));
             assert_eq!(spec["shard_id"], json!(format!("s{i}")));
             assert_eq!(spec["audit"], if i % 2 == 1 { json!("deferred") } else { Value::Null });
+            assert_eq!(spec["verification"], if i % 3 == 1 { json!("exempt") } else { Value::Null });
         }
         server.abort();
     }
@@ -2396,6 +2474,7 @@ mod tests {
             prefetch_dir.clone(),
             HashSet::new(),
             HashSet::new(),
+            HashMap::new(),
             train_rx,
             Duration::from_millis(50),
         );
@@ -2444,6 +2523,7 @@ mod tests {
             dir.path().join("prefetch"),
             HashSet::new(),
             HashSet::new(),
+            HashMap::new(),
             train_rx,
             Duration::from_millis(30),
         );
@@ -2510,7 +2590,8 @@ mod tests {
 
     #[test]
     fn complete_shard_raw_limit_matches_python_schema_formula() {
-        // Formula in minimax_flow/shard_records.py::limits(..., complete=True) + 256*8 + 22:
+        // Formula in minimax_flow/shard_records.py::limits(..., complete=True) + 256*9 + 22 (eight schema-3
+        // members and the optional root_outputs):
         let py_ref = |target: u64, parallel: u64, plies: u64, search: u64, n_actions: u64| -> u64 {
             let games = target + parallel;
             let steps = target + parallel * plies;
@@ -2524,7 +2605,8 @@ mod tests {
             let e_b = 2 * search * steps * 14 + 1024;
             let q_b = search * steps * 4 + 1024;
             let p_b = 2 * n_actions * capped * 8 + 1024;
-            meta + g_b + m_b + r_b + s_b + e_b + q_b + p_b + 256 * 8 + 22
+            let o_b = (2 + n_actions) * capped * 4 + 1024;
+            meta + g_b + m_b + r_b + s_b + e_b + q_b + p_b + o_b + 256 * 9 + 22
         };
         for &(target, parallel, plies, search, n_actions) in &[
             (64u64, 16, 400, 64, 2062),
@@ -2612,6 +2694,7 @@ mod tests {
             prefetch_dir.clone(),
             seen_shards,
             HashSet::new(),
+            HashMap::new(),
             train_rx,
             PREFETCH_POLL_INTERVAL,
         );
@@ -2671,6 +2754,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn learn_prefetch_unpacks_weights_and_policy_for_exempt_shards_only() {
+        use crate::mock_hub::{MockHub, Reply};
+        let (exempt_wire, exempt_sha) = compress_bytes(b"exempt-shard", ArtifactKind::Shard);
+        let (full_wire, full_sha) = compress_bytes(b"full-shard", ArtifactKind::Shard);
+        let (model_wire, model_sha) = compress_bytes(b"round-one-weights", ArtifactKind::ActorModel);
+        let mut exempt = prefetch_shard("e", &exempt_sha, exempt_wire.len());
+        exempt["verification"] = json!("exempt");
+        exempt["audit"] = json!("deferred");
+        let mut full = prefetch_shard("f", &full_sha, full_wire.len());
+        full["verification"] = json!("full");
+        let model = json!({"round": 1, "url": "/blob/model", "sha256": model_sha, "size_bytes": model_wire.len(),
+            "filename": "model_r1.pt"});
+        let server = MockHub::start(move |r| match r.path.as_str() {
+            "/api/v1/tasks/L/prefetch" => Reply::json(json!({"shards": [exempt, full], "verify_models": [model]})),
+            "/blob/e" => Reply { status: 200, body: exempt_wire.clone(), delay: Duration::ZERO },
+            "/blob/f" => Reply { status: 200, body: full_wire.clone(), delay: Duration::ZERO },
+            "/blob/model" => Reply { status: 200, body: model_wire.clone(), delay: Duration::ZERO },
+            _ => Reply::status(404),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let prefetch_dir = dir.path().join("prefetch");
+        prepare_prefetch_dir(&prefetch_dir, &HashSet::new()).await;
+        let (_train_tx, train_rx) =
+            watch::channel(Some(json!({"parallel": 4, "plies": 40, "search": 8, "n_actions": 81})));
+        let _guard = spawn_learn_prefetch(
+            Client::builder().no_proxy().build().unwrap(),
+            server.url.clone(),
+            "tok".into(),
+            "node_1".into(),
+            "L".into(),
+            dir.path().join("cache"),
+            prefetch_dir.clone(),
+            HashSet::new(),
+            HashSet::new(),
+            HashMap::new(),
+            train_rx,
+            Duration::from_millis(50),
+        );
+        let ready = prefetch_dir.join("ready");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(ready.join(format!("{exempt_sha}.json")).exists() && ready.join(format!("{full_sha}.json")).exists())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let read = |sha: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(ready.join(format!("{sha}.json"))).unwrap()).unwrap()
+        };
+        let e = read(&exempt_sha);
+        assert_eq!((e["verification"].clone(), e["audit"].clone()), (json!("exempt"), json!("deferred")));
+        assert_eq!((e["model_round"].clone(), e["model_sha256"].clone()), (json!(1), json!(model_sha)));
+        let path = PathBuf::from(e["model_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"round-one-weights", "unpacked weights for the background check");
+        let f = read(&full_sha);
+        assert_eq!(f["verification"], json!("full"));
+        assert_eq!((f["model_path"].clone(), f["model_sha256"].clone()), (Value::Null, Value::Null));
+        assert_eq!(server.calls("/blob/model").len(), 1);
+    }
+
+    #[tokio::test]
     async fn dropping_learn_prefetch_guard_aborts_inflight_download() {
         let (fresh_wire, fresh_sha) = compress_bytes(b"slow-next-shard", ArtifactKind::Shard);
         let prefetch_json = serde_json::to_vec(&json!({
@@ -2707,6 +2851,7 @@ mod tests {
             prefetch_dir.clone(),
             HashSet::new(),
             HashSet::new(),
+            HashMap::new(),
             train_rx,
             PREFETCH_POLL_INTERVAL,
         );

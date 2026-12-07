@@ -418,6 +418,7 @@ impl Session {
             target_evals,
             model_download,
             config_overrides,
+            root_outputs,
         } = &lease.payload
         else {
             bail!("Expected self-play lease");
@@ -478,6 +479,7 @@ impl Session {
             target: usize::try_from(*target_evals)?,
             estimated_cost: estimate,
             seed,
+            root_outputs: *root_outputs,
         };
         let running = Instant::now();
         let mut last = None;

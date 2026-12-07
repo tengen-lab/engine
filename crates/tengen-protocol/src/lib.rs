@@ -237,13 +237,23 @@ pub struct ShardInput {
     /// re-searches. Absent means the learner audits inline as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<String>,
+    /// `Some("exempt")` when the site's verification mode exempts this shard's producer: the learner may build the
+    /// training targets from the producer's own root outputs (shard member `root_outputs`) instead of its own root
+    /// forward. `"full"` or absent (an older Hub) keeps the learner's full root forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
 }
 
 impl ShardInput {
     pub const AUDIT_DEFERRED: &'static str = "deferred";
+    pub const VERIFICATION_EXEMPT: &'static str = "exempt";
 
     pub fn audit_deferred(&self) -> bool {
         self.audit.as_deref() == Some(Self::AUDIT_DEFERRED)
+    }
+
+    pub fn verification_exempt(&self) -> bool {
+        self.verification.as_deref() == Some(Self::VERIFICATION_EXEMPT)
     }
 }
 
@@ -257,6 +267,10 @@ pub enum TaskPayload {
         target_evals: i64,
         model_download: ArtifactDownload,
         config_overrides: Value,
+        /// Write the network outputs of every full-search root into the shard (member `root_outputs`). The Hub asks
+        /// only when every node able to read the shard understands the member; absent means a plain schema-3 shard.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        root_outputs: bool,
     },
     EvalMilestone {
         run: RunSummary,
@@ -763,6 +777,37 @@ mod tests {
         other["audit"] = json!("inline");
         let parsed: ShardInput = serde_json::from_value(other).unwrap();
         assert!(!parsed.audit_deferred(), "only the exact contract value defers the audit");
+    }
+
+    #[test]
+    fn shard_verification_is_full_unless_the_hub_says_exempt() {
+        let legacy: ShardInput = serde_json::from_value(shard_json()).unwrap();
+        assert_eq!(legacy.verification, None);
+        assert!(!legacy.verification_exempt());
+        assert!(serde_json::to_value(&legacy).unwrap().get("verification").is_none());
+        for (value, exempt) in [("exempt", true), ("full", false), ("EXEMPT", false)] {
+            let mut wire = shard_json();
+            wire["verification"] = json!(value);
+            let parsed: ShardInput = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(parsed.verification_exempt(), exempt, "{value}");
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn self_play_root_outputs_default_off() {
+        let download = json!({"url": "/m", "sha256": "cd".repeat(32), "size_bytes": 9, "filename": "m"});
+        let mut lease = json!({
+            "kind": "self_play_batch", "run": run_json(), "model_round": 3, "target_evals": 1000,
+            "model_download": download, "config_overrides": {}
+        });
+        let parsed: TaskPayload = serde_json::from_value(lease.clone()).unwrap();
+        assert!(matches!(parsed, TaskPayload::SelfPlayBatch { root_outputs: false, .. }));
+        assert!(serde_json::to_value(&parsed).unwrap().get("root_outputs").is_none());
+        lease["root_outputs"] = json!(true);
+        let parsed: TaskPayload = serde_json::from_value(lease.clone()).unwrap();
+        assert!(matches!(parsed, TaskPayload::SelfPlayBatch { root_outputs: true, .. }));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), lease);
     }
 
     #[test]

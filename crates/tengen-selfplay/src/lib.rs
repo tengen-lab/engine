@@ -42,6 +42,8 @@ pub struct Task<'a> {
     pub target: usize,
     pub estimated_cost: Option<f64>,
     pub seed: u64,
+    /// Write the root network outputs of every full search into the shard (lease `root_outputs`).
+    pub root_outputs: bool,
 }
 
 pub struct Shard {
@@ -60,6 +62,7 @@ pub struct RootSample {
     pub tau: f32,
     pub log_pi: Vec<f32>,
     pub value: f32,
+    pub draw: f32,
 }
 
 struct Evaluator<'a> {
@@ -150,6 +153,7 @@ impl Reservoir {
                 tau,
                 log_pi: out.log_pi[actions].to_vec(),
                 value: out.value[i],
+                draw: out.draw[i],
             };
             if j == self.rows.len() {
                 self.rows.push(row);
@@ -306,6 +310,8 @@ fn turns(
                     value: values[i] as f32,
                     weight,
                     raw: output.value[i],
+                    draw: output.draw[i],
+                    log_pi: sparse(&output.log_pi, &legal, i),
                 },
             },
         )
@@ -418,7 +424,7 @@ pub fn play(
         "root_evals":roots,"rows":rows,"n_trajs_added":games.len()});
     let average_length = plies as f64 / games.len() as f64;
     let start = Instant::now();
-    records::write(path, &meta, games, precision)?;
+    records::write(path, &meta, games, precision, task.root_outputs)?;
     Ok(Shard {
         meta,
         samples: reservoir.rows,

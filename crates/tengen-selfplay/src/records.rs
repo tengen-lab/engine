@@ -17,6 +17,9 @@ pub(crate) struct Step {
     pub value: f32,
     pub weight: f32,
     pub raw: f32,
+    /// Full-search roots: the network's draw probability and log-policy over the legal moves (policy order).
+    pub draw: f32,
+    pub log_pi: Vec<f32>,
 }
 
 pub(crate) struct Game {
@@ -38,9 +41,13 @@ const ARRAYS: [(&str, &str, usize); 7] = [
     ("policies", "'<f8'", 8),
 ];
 
-fn pack(game: Game, precision: Precision) -> [Vec<u8>; 7] {
-    let [mut header, mut moves, mut rounds, mut steps, mut edges, mut q, mut policies] =
-        [const { Vec::new() }; 7];
+/// Optional member `root_outputs` (see `minimax_flow/shard_records.py`): per full-search root `value, draw,
+/// log_pi[pi_size]`.
+const ROOT_OUTPUTS: (&str, &str, usize) = ("root_outputs", "'<f4'", 4);
+
+fn pack(game: Game, precision: Precision) -> [Vec<u8>; 8] {
+    let [mut header, mut moves, mut rounds, mut steps, mut edges, mut q, mut policies, mut outputs] =
+        [const { Vec::new() }; 8];
     header.extend([0, game.source]);
     header.extend((game.start as u32).to_le_bytes());
     header.extend((game.moves.len() as u32).to_le_bytes());
@@ -61,6 +68,15 @@ fn pack(game: Game, precision: Precision) -> [Vec<u8>; 7] {
             edges.extend((visits as u32).to_le_bytes());
         }
         q.extend(s.root_q.into_iter().flat_map(f32::to_le_bytes));
+        if s.full {
+            debug_assert_eq!(s.log_pi.len(), s.policy.len());
+            outputs.extend(
+                [s.raw, s.draw]
+                    .into_iter()
+                    .chain(s.log_pi)
+                    .flat_map(f32::to_le_bytes),
+            );
+        }
         policies.extend(
             s.policy
                 .into_iter()
@@ -68,19 +84,22 @@ fn pack(game: Game, precision: Precision) -> [Vec<u8>; 7] {
                 .flat_map(|p| f64::from(p).to_le_bytes()),
         );
     }
-    [header, moves, rounds, steps, edges, q, policies]
+    [header, moves, rounds, steps, edges, q, policies, outputs]
 }
 
+/// Write a schema-3 shard; `root_outputs` adds the optional member the lease asked for.
 pub(crate) fn write(
     path: &Path,
     meta: &Value,
     games: Vec<Game>,
     precision: Precision,
+    root_outputs: bool,
 ) -> Result<()> {
     let meta = serde_json::to_vec(meta)?;
     let packed: Vec<_> = games.into_par_iter().map(|g| pack(g, precision)).collect();
     let mut arrays = vec![("meta_json", NpyArray::U8(&meta, vec![meta.len()]))];
-    for (i, (name, descr, size)) in ARRAYS.into_iter().enumerate() {
+    let members = ARRAYS.into_iter().chain(root_outputs.then_some(ROOT_OUTPUTS));
+    for (i, (name, descr, size)) in members.enumerate() {
         let chunks: Vec<_> = packed.iter().map(|g| g[i].as_slice()).collect();
         let count = chunks.iter().map(|b| b.len() / size).sum();
         arrays.push((
