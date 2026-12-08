@@ -334,6 +334,16 @@ impl LearnerPipeline {
         continues_run(lease, run_id, *epoch).then(|| self.slot.failure())
     }
 
+    /// True when an in-flight deferred publish belongs to a `run_id` missing from `live`.
+    /// Settling that publish first ensures its staged resume is committed into `ResumeUploader`
+    /// before `has_pending_for_missing_session` decides whether to flush prior to `/tasks/lease`.
+    fn is_publishing_missing_session(&self, live: &[tengen_protocol::LiveSession]) -> bool {
+        let Some((run_id, _epoch)) = self.publishing.as_ref().filter(|_| self.slot.is_busy()) else {
+            return false;
+        };
+        !live.iter().any(|s| s.run_id == *run_id)
+    }
+
     /// Act on a settled publish: a failed one drops the session of its run and epoch. The failure is returned when
     /// `lease` continues that run and epoch, so that it is not committed.
     async fn settled(
@@ -817,7 +827,17 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             } else {
                 // A publish that failed meanwhile drops its session before the Hub is told which sessions live.
                 learner.settle(&driver, false, &stop).await?;
-                let current_live = driver.live_sessions().await;
+                let mut current_live = driver.live_sessions().await;
+                if learner.is_publishing_missing_session(&current_live) {
+                    tracing::info!(
+                        "Settling in-flight deferred publish for dropped session before checking pending resume uploads"
+                    );
+                    learner.settle(&driver, true, &stop).await?;
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    current_live = driver.live_sessions().await;
+                }
                 if driver.has_pending_for_missing_session(&current_live) {
                     tracing::info!(
                         "Flushing pending background resume upload for dropped session before polling next lease"
@@ -1762,6 +1782,53 @@ mod tests {
         // The two attempts take milliseconds; the wait between them is counted once.
         assert!(grant >= waited && grant < waited + 0.5, "{t}");
         assert!(t["total"].as_f64().unwrap() >= grant, "{t}");
+    }
+
+    #[tokio::test]
+    async fn dropped_session_in_flight_publish_settles_and_promotes_staged_resume() {
+        let f = fixture().await;
+        let driver = AnyDriver::RustRollout(rollout());
+        f.rules.lock().unwrap().slow_put.insert("A".into(), Duration::from_millis(200));
+        let staged_path = f.dir.path().join("staged_a.pt");
+        std::fs::write(&staged_path, b"resume-payload").unwrap();
+        driver
+            .resume_uploader()
+            .stage(crate::resume_uploader::ResumeUploadJob {
+                lease_id: "A".into(),
+                run_id: "r1".into(),
+                epoch: 3,
+                target_round: 10,
+                staged_path,
+                replay_chunks_dir: None,
+                replay_chunk_ids: vec![],
+                client: f.hub.client.clone(),
+                hub_url: f.hub.hub_url.clone(),
+                api_token: f.hub.api_token.clone(),
+                cache_dir: f.dir.path().join("cache"),
+                node_id: "node_1".into(),
+            })
+            .await;
+
+        let mut p = LearnerPipeline::new();
+        let end = f
+            .deliver(&mut p, &driver, f.staged(&lease("A", "r1", 3, 10, 0), &weights_pair(23).0, None), true)
+            .await
+            .unwrap();
+        assert!(matches!(end, LearnEnd::Deferred(_)));
+        assert!(p.slot.is_busy());
+        assert!(!p.is_publishing_missing_session(&[tengen_protocol::LiveSession {
+            run_id: "r1".into(),
+            epoch: 3,
+            round: 10,
+            session_id: "s".into(),
+        }]));
+        assert!(p.is_publishing_missing_session(&[]));
+        assert!(!driver.has_pending_for_missing_session(&[]));
+
+        p.settle(&driver, true, &f.stop).await.unwrap();
+        assert!(!p.is_publishing_missing_session(&[]));
+        assert!(driver.has_pending_for_missing_session(&[]));
+        driver.abort_pending_uploads().await;
     }
 
     #[tokio::test]

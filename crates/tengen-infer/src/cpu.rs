@@ -228,9 +228,10 @@ impl Cpu {
                         }
                     }
                 }
-                Op::Ray { groups } => {
-                    let (v, gate, decay) = (input(0), input(1), input(2));
+                Op::Ray { groups, start } => {
                     let width = groups * 8;
+                    let stride = 2 * c + width;
+                    let vgd = &input(0)[start * stride..];
                     let dirs = [
                         (0, 1),
                         (0, -1),
@@ -250,13 +251,13 @@ impl Cpu {
                             let (mut sum, mut factor) = (0., 1.);
                             while (0..ROWS as i32).contains(&rr) && (0..COLS as i32).contains(&cc) {
                                 let prev = rr as usize * COLS + cc as usize;
-                                sum += factor * v[prev * c + ch];
-                                factor /= 1. + (-decay[prev * width + group]).exp();
+                                sum += factor * vgd[prev * stride + ch];
+                                factor /= 1. + (-vgd[prev * stride + 2 * c + group]).exp();
                                 rr -= dr;
                                 cc -= dc;
                             }
                             let j = cell * c + ch;
-                            out[j] = cast(cast(sum) * cast(silu(gate[j])));
+                            out[j] = cast(cast(sum) * cast(silu(vgd[cell * stride + c + ch])));
                         }
                     }
                 }
@@ -270,8 +271,9 @@ impl Cpu {
                     }
                 }
                 Op::Policy => {
-                    let d = m.nodes[node.inputs[0]].cols;
-                    let (q, k) = (input(0), input(1));
+                    let qk = input(0);
+                    let stride = m.nodes[node.inputs[0]].cols;
+                    let d = stride / 2;
                     let table = get_move_table();
                     let scale = (d as f32).sqrt().recip();
                     for (j, y) in out.iter_mut().enumerate() {
@@ -279,11 +281,11 @@ impl Cpu {
                             *y = f32::NEG_INFINITY;
                             continue;
                         }
-                        let a = table.src[j] as usize * d;
-                        let b = table.dst[j] as usize * d;
-                        *y = q[a..a + d]
+                        let a = table.src[j] as usize * stride;
+                        let b = table.dst[j] as usize * stride + d;
+                        *y = qk[a..a + d]
                             .iter()
-                            .zip(&k[b..b + d])
+                            .zip(&qk[b..b + d])
                             .map(|(a, b)| a * b)
                             .sum::<f32>()
                             * scale;

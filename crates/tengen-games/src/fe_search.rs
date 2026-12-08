@@ -155,6 +155,30 @@ impl GameState {
         }
     }
 
+    pub fn encode_tokens_and_legal_into(
+        &self,
+        max_moves: u16,
+        out_tokens: &mut [u8],
+        out_mask: &mut [u8],
+        out_acts: &mut Vec<usize>,
+    ) {
+        match self {
+            GameState::Xiangqi(s) => {
+                s.encode_and_legal_into(max_moves, out_tokens, out_mask, out_acts);
+            }
+            _ => {
+                self.encode_tokens_into(out_tokens);
+                let _ = self.legal_mask_into(max_moves, out_mask);
+                out_acts.clear();
+                for (i, &v) in out_mask.iter().enumerate() {
+                    if v != 0 {
+                        out_acts.push(i);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn encode_terminal_field_pair(&self, out_even: &mut [u8], out_odd: &mut [u8]) {
         match self {
             GameState::Go9(s) => s.encode_terminal_field_pair(out_even, out_odd),

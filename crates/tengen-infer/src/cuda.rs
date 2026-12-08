@@ -4,10 +4,16 @@ use std::{collections::HashMap, ffi::c_void, path::Path, sync::Arc};
 use tengen_games::xiangqi::{get_move_table, N_ACTIONS, N_CELLS};
 
 use crate::{
-    cuda_driver::{Buffer, ContextHandle},
-    model::{finish, validate, Model, Op},
+    cuda_driver::{Buffer, ContextHandle, GraphExec, PinnedBuffer, Stream},
+    model::{validate, Model, Op},
     Batch, DeviceInfo, Inference, Output, Precision,
 };
+
+#[cfg(test)]
+mod tests;
+
+const INITIAL_SCRATCH_CHUNK: usize = 16;
+const MAX_CHUNK: usize = 256;
 
 struct DeviceWeights {
     float: Buffer,
@@ -26,49 +32,120 @@ impl DeviceWeights {
 
 struct Scratch {
     // Nonoverlapping activation lifetimes reuse the same device storage.
-    _buffer: Buffer,
     capacity: usize,
+    _buffer: Buffer,
     slots: Vec<u64>,
     tokens: u64,
     legal: u64,
+    tau: u64,
+    out_value: u64,
+    out_draw: u64,
 }
 impl Scratch {
     fn new(ctx: &Arc<ContextHandle>, m: &Model, half: &[bool], capacity: usize) -> Result<Self> {
         let mut bytes = 0;
-        let mut reserve = |size: usize| {
+        let mut reserve_per_row = |size: usize| {
             let start = bytes;
             bytes += (size * capacity).next_multiple_of(256);
             start as u64
         };
         let mut sizes = vec![0; m.sizes.len()];
         for (i, node) in m.nodes.iter().enumerate() {
-            let bytes = node.rows * node.cols * if half[i] { 2 } else { 4 };
-            sizes[m.slots[i]] = sizes[m.slots[i]].max(bytes);
+            let elem_bytes = if i == m.logits || i == m.wdl {
+                4
+            } else if half[i] {
+                2
+            } else {
+                4
+            };
+            let node_bytes = node.rows * node.cols * elem_bytes;
+            sizes[m.slots[i]] = sizes[m.slots[i]].max(node_bytes);
         }
-        let offsets: Vec<_> = sizes.into_iter().map(&mut reserve).collect();
-        let tokens = reserve(N_CELLS);
-        let legal = reserve(N_ACTIONS);
+        let offsets: Vec<_> = sizes.into_iter().map(&mut reserve_per_row).collect();
+        let tokens_off = reserve_per_row(N_CELLS);
+        let legal_off = reserve_per_row(N_ACTIONS);
+        let out_value_off = reserve_per_row(4);
+        let out_draw_off = reserve_per_row(4);
+        let tau_off = {
+            let start = bytes;
+            bytes += 256;
+            start as u64
+        };
         let buffer = ctx.allocate(bytes)?;
         let base = buffer.ptr;
         Ok(Self {
-            _buffer: buffer,
             capacity,
+            _buffer: buffer,
             slots: offsets.into_iter().map(|o| base + o).collect(),
-            tokens: base + tokens,
-            legal: base + legal,
+            tokens: base + tokens_off,
+            legal: base + legal_off,
+            tau: base + tau_off,
+            out_value: base + out_value_off,
+            out_draw: base + out_draw_off,
         })
+    }
+}
+
+struct PinnedIo {
+    buf: PinnedBuffer,
+    tokens_off: usize,
+    legal_off: usize,
+    tau_off: usize,
+    log_pi_off: usize,
+    value_off: usize,
+    draw_off: usize,
+}
+impl PinnedIo {
+    fn new(ctx: &Arc<ContextHandle>, capacity: usize) -> Result<Self> {
+        let mut off = 0usize;
+        let mut alloc = |bytes: usize| {
+            let start = off;
+            off += bytes.next_multiple_of(64);
+            start
+        };
+        let tokens_off = alloc(capacity * N_CELLS);
+        let legal_off = alloc(capacity * N_ACTIONS);
+        let tau_off = alloc(4);
+        let log_pi_off = alloc(capacity * N_ACTIONS * 4);
+        let value_off = alloc(capacity * 4);
+        let draw_off = alloc(capacity * 4);
+        let buf = ctx.alloc_pinned(off)?;
+        Ok(Self {
+            buf,
+            tokens_off,
+            legal_off,
+            tau_off,
+            log_pi_off,
+            value_off,
+            draw_off,
+        })
+    }
+}
+
+fn bucket_n(n: usize) -> usize {
+    if n <= 16 {
+        n
+    } else if n <= 64 {
+        n.next_multiple_of(4)
+    } else {
+        n.next_multiple_of(16)
     }
 }
 
 pub(crate) struct Cuda {
     ctx: Arc<ContextHandle>,
     model: Model,
+    fuse: bool,
+    graphs: HashMap<(usize, usize), GraphExec>,
     weights: Vec<DeviceWeights>,
     active: usize,
     half: Vec<bool>,
     moves: Buffer,
     kernels: HashMap<&'static str, *mut c_void>,
+    stream: Stream,
+    io: PinnedIo,
     scratch: Option<Scratch>,
+    stream_poisoned: bool,
 }
 // Module function handles belong to our private context and are used only with that context current.
 unsafe impl Send for Cuda {}
@@ -86,6 +163,7 @@ fn load_kernels(ctx: &ContextHandle) -> Result<HashMap<&'static str, *mut c_void
         "narrow_linear",
         "slice_rows",
         "residual",
+        "residual_rms",
         "modulate",
         "activation",
         "rope",
@@ -93,20 +171,33 @@ fn load_kernels(ctx: &ContextHandle) -> Result<HashMap<&'static str, *mut c_void
         "depthwise",
         "ray",
         "pool",
-        "policy",
+        "policy_log_softmax",
+        "wdl_finish",
     ] {
         kernels.insert(name, ctx.kernel(common, name)?);
     }
-    let (name, code) = if ctx.sm >= 75 {
-        ("gemm", include_str!("../kernels/gemm.ptx"))
+    if ctx.sm >= 80 {
+        let m80 = ctx.module("gemm_sm80", include_str!("../kernels/gemm_sm80.ptx"))?;
+        for name in [
+            "sm80_small_gemm",
+            "sm80_gemm",
+            "sm80_wide_gemm",
+            "sm80_tall_gemm",
+            "sm80_large_gemm",
+        ] {
+            kernels.insert(name, ctx.kernel(m80, name)?);
+        }
+        let m75 = ctx.module("gemm", include_str!("../kernels/gemm.ptx"))?;
+        kernels.insert("tiled_attention", ctx.kernel(m75, "tiled_attention")?);
+        kernels.insert("tiled_attention_full", ctx.kernel(m75, "tiled_attention_full")?);
+    } else if ctx.sm >= 75 {
+        let m75 = ctx.module("gemm", include_str!("../kernels/gemm.ptx"))?;
+        for name in ["gemm", "wide_gemm", "tiled_attention", "tiled_attention_full"] {
+            kernels.insert(name, ctx.kernel(m75, name)?);
+        }
     } else {
-        ("simt", include_str!("../kernels/simt.ptx"))
-    };
-    let module = ctx.module(name, code)?;
-    kernels.insert(name, ctx.kernel(module, name)?);
-    if ctx.sm >= 75 {
-        kernels.insert("wide_gemm", ctx.kernel(module, "wide_gemm")?);
-        kernels.insert("tiled_attention", ctx.kernel(module, "tiled_attention")?);
+        let m60 = ctx.module("simt", include_str!("../kernels/simt.ptx"))?;
+        kernels.insert("simt", ctx.kernel(m60, "simt")?);
     }
     Ok(kernels)
 }
@@ -120,10 +211,18 @@ pub(crate) fn probe(index: usize) -> Result<DeviceInfo> {
 
 impl Cuda {
     pub fn open(device: usize, path: &Path) -> Result<Self> {
+        Self::open_with_fusion(
+            device,
+            path,
+            std::env::var("TENGEN_CUDA_NO_FUSE").as_deref() != Ok("1"),
+        )
+    }
+
+    fn open_with_fusion(device: usize, path: &Path, fuse: bool) -> Result<Self> {
         let ctx = ContextHandle::create(device)?;
         let bound = ctx.enter()?;
         // Compute weight-derived rotation angles in float32 before packing matrix operands.
-        let mut model = Model::load(path, Precision::Float16, Precision::Float32)?;
+        let mut model = Model::load(path, Precision::Float16, Precision::Float32, fuse)?;
         require_supported(&model)?;
         let kernels = load_kernels(&ctx)?;
         let weights = DeviceWeights::new(&ctx, &model.weights)?;
@@ -156,62 +255,109 @@ impl Cuda {
                 _ => i != model.wdl,
             });
         }
+        let stream = ctx.stream()?;
+        let io = PinnedIo::new(&ctx, MAX_CHUNK)?;
+        let scratch = Some(Scratch::new(&ctx, &model, &half, INITIAL_SCRATCH_CHUNK)?);
         drop(bound);
         Ok(Self {
             ctx,
             model,
+            fuse,
             weights: vec![weights],
             active: 0,
             half,
             moves,
             kernels,
-            scratch: None,
+            stream,
+            io,
+            scratch,
+            stream_poisoned: false,
+            graphs: HashMap::new(),
         })
     }
 
-    fn forward(
-        &self,
-        s: &Scratch,
-        n: usize,
-        tokens: &[u8],
-        legal: &[u8],
-        tau: f32,
-    ) -> Result<Output> {
+    fn record_graph(&self, s: &Scratch, slot: usize, b_n: usize) -> Result<GraphExec> {
         let ctx = &self.ctx;
         let model = &self.model;
-        ctx.upload(s.tokens, tokens)?;
-        ctx.upload(s.legal, legal)?;
-        let active = &self.weights[self.active];
+        let active = &self.weights[slot];
         let f = |idx: usize| active.float.ptr + 4 * idx as u64;
         let h = |idx: usize| active.half.ptr + 2 * idx as u64;
         const THREADS: [u32; 3] = [256, 1, 1];
         const WARPS: [u32; 3] = [32, 4, 1];
-        macro_rules! launch {
-            ($name:expr,$grid:expr,$block:expr,$shared:expr; $($x:expr),*)=>{
-                ctx.launch($name,self.kernels[$name],$grid,$block,$shared,[$(($x) as u64),*])?
+        let stream_h = self.stream.handle;
+        ctx.begin_capture(&self.stream)?;
+        let capture_body = (|| -> Result<()> {
+            macro_rules! launch {
+                ($name:expr,$grid:expr,$block:expr,$shared:expr; $($x:expr),*)=>{
+                    ctx.launch_on(stream_h,$name,self.kernels[$name],$grid,$block,$shared,[$(($x) as u64),*])?
+                };
+            }
+            let host = self.io.buf.ptr;
+            let tiled_attention = |dest: u64,
+                                   input: u64,
+                                   r: usize,
+                                   c: usize,
+                                   heads: usize,
+                                   weights: [u64; 4]|
+             -> Result<()> {
+                let (name, tiles) = if b_n >= 8 && r <= 96 {
+                    ("tiled_attention_full", 1)
+                } else {
+                    ("tiled_attention", r.div_ceil(32))
+                };
+                let [q, k, angles, dw] = weights;
+                launch!(name,[b_n as u32,heads as u32, tiles as u32],[256,1,1],0;dest,input,b_n,r,c,heads,q,k,angles,dw);
+                Ok(())
             };
-        }
-        for (i, node) in model.nodes.iter().enumerate() {
-            let out = s.slots[model.slots[i]];
-            let inp = |j: usize| s.slots[model.slots[node.inputs[j]]];
-            let src = |j: usize| &model.nodes[node.inputs[j]];
-            let (r, c) = (node.rows, node.cols);
-            let rows = n * r;
-            let len = rows * c;
-            let g = grid(len, 256);
-            match node.op {
-                Op::Embed { token, pos } => {
-                    launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),n,r,c)
-                }
-                Op::Norm { gain, low } => {
-                    launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low,self.half[i])
-                }
-                Op::Linear { w, bias } => {
-                    let k = src(0).cols;
-                    if c % 8 != 0 || k % 8 != 0 {
-                        launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k,self.half[i]);
-                    } else {
-                        if ctx.sm >= 75 && c >= 512 {
+            for (dst, offset, bytes) in [
+                (s.tokens, self.io.tokens_off, b_n * N_CELLS),
+                (s.legal, self.io.legal_off, b_n * N_ACTIONS),
+                (s.tau, self.io.tau_off, 4),
+            ] {
+                // PinnedIo has a fixed address. Scratch replacements discard the captured graph.
+                unsafe { ctx.upload_async_raw(&self.stream, dst, host.add(offset), bytes)? };
+            }
+            let mut nodes = model.nodes.iter().enumerate();
+            while let Some((i, node)) = nodes.next() {
+                let out = s.slots[model.slots[i]];
+                let inp = |j: usize| s.slots[model.slots[node.inputs[j]]];
+                let src = |j: usize| &model.nodes[node.inputs[j]];
+                let (r, c) = (node.rows, node.cols);
+                let rows = b_n * r;
+                let len = rows * c;
+                let g = grid(len, 256);
+                match node.op {
+                    Op::Embed { token, pos } => {
+                        launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),b_n,r,c)
+                    }
+                    Op::Norm { gain, low } => {
+                        launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low,self.half[i])
+                    }
+                    Op::Linear { w, bias } => {
+                        let k = src(0).cols;
+                        // Projecting register/CLS rows for ray must not change its GEMM variant.
+                        let dispatch_rows = match model.nodes.get(i + 1) {
+                            Some(ray) if matches!(ray.op, Op::Ray { .. }) && ray.inputs == [i] => {
+                                b_n * ray.rows
+                            }
+                            _ => rows,
+                        };
+                        if c % 8 != 0 || k % 8 != 0 {
+                            launch!("narrow_linear",[rows as u32,c.div_ceil(4) as u32,1],WARPS,0;out,inp(0),h(w),bias.map_or(0,f),rows,c,k,self.half[i]);
+                        } else if ctx.sm >= 80 {
+                            let b_u64 = bias.map_or(0, h);
+                            if dispatch_rows <= 192 {
+                                launch!("sm80_small_gemm",[rows.div_ceil(32) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else if dispatch_rows < 512 && c < 512 {
+                                launch!("sm80_gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else if dispatch_rows < 512 {
+                                launch!("sm80_wide_gemm",[rows.div_ceil(64) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else if c < 512 {
+                                launch!("sm80_tall_gemm",[rows.div_ceil(128) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            } else {
+                                launch!("sm80_large_gemm",[rows.div_ceil(128) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),b_u64,rows,c,k);
+                            }
+                        } else if ctx.sm >= 75 && c >= 512 {
                             launch!("wide_gemm",[rows.div_ceil(64) as u32,c.div_ceil(128) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         } else if ctx.sm >= 75 {
                             launch!("gemm",[rows.div_ceil(64) as u32,c.div_ceil(64) as u32,1],[128,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
@@ -219,54 +365,161 @@ impl Cuda {
                             launch!("simt",[rows.div_ceil(128) as u32,c.div_ceil(128) as u32,1],[256,1,1],0;out,inp(0),h(w),bias.map_or(0,h),rows,c,k);
                         }
                     }
-                }
-                Op::Slice { start } => {
-                    launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start,self.half[node.inputs[0]],self.half[i])
-                }
-                Op::Residual {
-                    start,
-                    low,
-                    modulated,
-                } => {
-                    launch!("residual",g,THREADS,0;out,inp(0),inp(1),if modulated{inp(2)}else{0},len,r,c,start,src(1).rows,low)
-                }
-                Op::Modulate { gain } => {
-                    launch!("modulate",grid(rows,4),WARPS,0;out,inp(0),inp(1),f(gain),rows,r,c)
-                }
-                Op::Silu | Op::SwiGlu => {
-                    launch!("activation",[c.div_ceil(256) as u32,rows as u32,1],[128,1,1],0;out,inp(0),rows,c,matches!(node.op,Op::SwiGlu))
-                }
-                Op::Rope {
-                    q,
-                    k,
-                    angles,
-                    heads,
-                } => {
-                    launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads)
-                }
-                Op::Attention { heads } if ctx.sm >= 75 => {
-                    launch!("tiled_attention",[n as u32,heads as u32,r.div_ceil(32) as u32],[256,1,1],0;out,inp(0),n,r,c,heads)
-                }
-                Op::Attention { heads } => {
-                    launch!("attention",[n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),n,r,c,heads)
-                }
-                Op::Depthwise { w } => {
-                    launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c)
-                }
-                Op::Ray { groups } => {
-                    launch!("ray",g,THREADS,0;out,inp(0),inp(1),inp(2),len,c,groups)
-                }
-                Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2),
-                Op::Policy => {
-                    launch!("policy",grid(len,4),WARPS,0;out,inp(0),inp(1),s.legal,self.moves.ptr,n,c,src(0).cols)
+                    Op::Slice { start } => {
+                        launch!("slice_rows",g,THREADS,0;out,inp(0),len,src(0).rows,r,c,start,self.half[node.inputs[0]],self.half[i])
+                    }
+                    Op::Residual {
+                        start,
+                        low,
+                        modulated,
+                    } => {
+                        if let Some(gain) = model.residual_norm_gain(i).filter(|_| self.fuse) {
+                            let (next, _) = nodes.next().unwrap();
+                            let norm = s.slots[model.slots[next]];
+                            launch!("residual_rms",grid(rows,4),WARPS,0;out,norm,inp(0),inp(1),f(gain),rows,r,c,start,src(1).rows);
+                        } else {
+                            launch!("residual",g,THREADS,0;out,inp(0),inp(1),if modulated{inp(2)}else{0},len,r,c,start,src(1).rows,low);
+                        }
+                    }
+                    Op::Modulate { gain } => {
+                        launch!("modulate",grid(rows,4),WARPS,0;out,inp(0),inp(1),f(gain),rows,r,c)
+                    }
+                    Op::Silu | Op::SwiGlu => {
+                        launch!("activation",[c.div_ceil(256) as u32,rows as u32,1],[128,1,1],0;out,inp(0),rows,c,matches!(node.op,Op::SwiGlu))
+                    }
+                    Op::Rope {
+                        q,
+                        k,
+                        angles,
+                        heads,
+                    } => {
+                        if let Some(dw) = model
+                            .rope_attention_depthwise_weight(i)
+                            .filter(|_| self.fuse && ctx.sm >= 75)
+                        {
+                            let (last, _) = nodes.nth(1).unwrap();
+                            tiled_attention(
+                                s.slots[model.slots[last]],
+                                inp(0),
+                                r,
+                                c / 3,
+                                heads,
+                                [f(q), f(k), f(angles), f(dw)],
+                            )?;
+                        } else {
+                            launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads);
+                        }
+                    }
+                    Op::Attention { heads } if ctx.sm >= 75 => {
+                        tiled_attention(out, inp(0), r, c, heads, [0; 4])?;
+                    }
+                    Op::Attention { heads } => {
+                        launch!("attention",[b_n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),b_n,r,c,heads)
+                    }
+                    Op::Depthwise { w } => {
+                        launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c)
+                    }
+                    Op::Ray { groups, start } => {
+                        launch!("ray",grid(b_n*18*c,256),THREADS,0;out,inp(0),b_n*18*c,c,groups,src(0).rows,start)
+                    }
+                    Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2),
+                    Op::Policy => {
+                        let d_head = src(0).cols / 2;
+                        launch!("policy_log_softmax",[b_n as u32,1,1],THREADS,0;out,inp(0),s.legal,self.moves.ptr,s.tau,c,d_head)
+                    }
                 }
             }
+            launch!("wdl_finish",grid(b_n,64),[64,1,1],0;s.out_value,s.out_draw,s.slots[model.slots[model.wdl]],b_n);
+            for (offset, src, elements) in [
+                (
+                    self.io.log_pi_off,
+                    s.slots[model.slots[model.logits]],
+                    b_n * N_ACTIONS,
+                ),
+                (self.io.value_off, s.out_value, b_n),
+                (self.io.draw_off, s.out_draw, b_n),
+            ] {
+                unsafe {
+                    ctx.download_async_raw(&self.stream, host.add(offset), src, 4 * elements)?
+                };
+            }
+            Ok(())
+        })();
+        if let Err(err) = capture_body {
+            let _ = ctx.end_capture_and_instantiate(&self.stream);
+            return Err(err);
         }
-        let mut logits = vec![0.; n * N_ACTIONS];
-        let mut wdl = vec![0.; n * 3];
-        ctx.download(s.slots[model.slots[model.logits]], &mut logits)?;
-        ctx.download(s.slots[model.slots[model.wdl]], &mut wdl)?;
-        Ok(finish(logits, &wdl, legal, tau))
+        ctx.end_capture_and_instantiate(&self.stream)
+    }
+
+    fn forward_into(
+        &mut self,
+        n: usize,
+        tokens: &[u8],
+        legal: &[u8],
+        tau: f32,
+        out: &mut Output,
+    ) -> Result<()> {
+        ensure!(
+            !self.stream_poisoned,
+            "CUDA stream poisoned by prior unsynchronized error"
+        );
+        let b_n = bucket_n(n);
+        debug_assert!(b_n <= MAX_CHUNK);
+        if self.scratch.as_ref().map_or(true, |s| b_n > s.capacity) {
+            if self.scratch.is_some() {
+                if let Err(err) = self.stream.sync() {
+                    self.stream_poisoned = true;
+                    self.graphs.clear();
+                    self.scratch = None;
+                    return Err(err);
+                }
+                self.graphs.clear();
+                self.scratch = None;
+            }
+            let cap = b_n.max(INITIAL_SCRATCH_CHUNK).min(MAX_CHUNK);
+            self.scratch = Some(Scratch::new(&self.ctx, &self.model, &self.half, cap)?);
+        }
+
+        let active_slot = self.active;
+        // Ensure CUDA graph exists before queuing work on the stream.
+        if !self.graphs.contains_key(&(active_slot, b_n)) {
+            let exec = {
+                let s = self.scratch.as_ref().expect("scratch initialized");
+                self.record_graph(s, active_slot, b_n)?
+            };
+            self.graphs.insert((active_slot, b_n), exec);
+        }
+
+        let buf = unsafe { self.io.buf.as_slice_mut() };
+        let staged_tokens = &mut buf[self.io.tokens_off..self.io.tokens_off + b_n * N_CELLS];
+        staged_tokens[..tokens.len()].copy_from_slice(tokens);
+        staged_tokens[tokens.len()..].fill(0);
+        let staged_legal = &mut buf[self.io.legal_off..self.io.legal_off + b_n * N_ACTIONS];
+        staged_legal[..legal.len()].copy_from_slice(legal);
+        staged_legal[legal.len()..].fill(0);
+        buf[self.io.tau_off..self.io.tau_off + 4].copy_from_slice(&tau.to_ne_bytes());
+
+        let launch = self
+            .ctx
+            .launch_graph(&self.stream, &self.graphs[&(active_slot, b_n)]);
+        if let Err(err) = self.stream.sync() {
+            self.stream_poisoned = true;
+            self.graphs.clear();
+            self.scratch = None;
+            return Err(err);
+        }
+        launch?;
+
+        // The completed graph wrote whole, aligned f32 arrays at these pinned offsets.
+        let values = |offset, len| unsafe {
+            std::slice::from_raw_parts(self.io.buf.ptr.add(offset).cast::<f32>(), len)
+        };
+        out.log_pi
+            .extend_from_slice(values(self.io.log_pi_off, legal.len()));
+        out.value.extend_from_slice(values(self.io.value_off, n));
+        out.draw.extend_from_slice(values(self.io.draw_off, n));
+        Ok(())
     }
 }
 fn require_supported(m: &Model) -> Result<()> {
@@ -283,18 +536,22 @@ fn require_supported(m: &Model) -> Result<()> {
 impl Inference for Cuda {
     fn load(&mut self, weights: &Path) -> Result<()> {
         let next = self.model.replacement_weights(weights)?;
-        let _bound = self.ctx.enter()?;
-        let packed = DeviceWeights::new(&self.ctx, &next)?;
-        self.weights.truncate(1);
-        self.weights[0] = packed;
+        let ctx = self.ctx.clone();
+        let _bound = ctx.enter()?;
+        // Allocate and upload replacement weights before tearing down the live weights/graphs.
+        let packed = DeviceWeights::new(&ctx, &next)?;
+        self.stream.sync()?;
+        self.graphs.clear();
+        self.weights.clear();
+        self.weights.push(packed);
         self.active = 0;
-        // The same graph and modules can serve every round of a network specification.
         Ok(())
     }
     fn load_slot(&mut self, weights: &Path) -> Result<usize> {
         let next = self.model.replacement_weights(weights)?;
-        let _bound = self.ctx.enter()?;
-        let packed = DeviceWeights::new(&self.ctx, &next)?;
+        let ctx = self.ctx.clone();
+        let _bound = ctx.enter()?;
+        let packed = DeviceWeights::new(&ctx, &next)?;
         self.weights.push(packed);
         Ok(self.weights.len() - 1)
     }
@@ -309,43 +566,42 @@ impl Inference for Cuda {
     }
     fn clear_slots(&mut self) {
         if self.weights.len() > 1 {
-            let _bound = self.ctx.enter();
+            let ctx = self.ctx.clone();
+            let _bound = ctx.enter();
+            let _ = self.stream.sync();
+            self.graphs.retain(|&(slot, _), _| slot == 0);
             self.weights.truncate(1);
         }
         self.active = 0;
     }
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
+        let mut out = Output::default();
+        self.run_into(batch, tau, &mut out)?;
+        Ok(out)
+    }
+    fn run_into(&mut self, batch: &Batch, tau: f32, out: &mut Output) -> Result<()> {
+        out.clear();
         validate(batch, tau)?;
-        let _bound = self.ctx.enter()?;
-        let mut all = Output::default();
-        for start in (0..batch.n).step_by(256) {
-            let n = (batch.n - start).min(256);
-            if self.scratch.as_ref().is_none_or(|s| s.capacity < n) {
-                drop(self.scratch.take());
-                self.scratch = Some(Scratch::new(
-                    &self.ctx,
-                    &self.model,
-                    &self.half,
-                    n.next_power_of_two(),
-                )?);
-            }
+        let ctx = self.ctx.clone();
+        let _bound = ctx.enter()?;
+        out.log_pi.reserve(batch.legal.len());
+        out.value.reserve(batch.n);
+        out.draw.reserve(batch.n);
+        for start in (0..batch.n).step_by(MAX_CHUNK) {
+            let n = (batch.n - start).min(MAX_CHUNK);
             let end = start + n;
-            let out = self.forward(
-                self.scratch.as_ref().unwrap(),
+            if let Err(err) = self.forward_into(
                 n,
                 &batch.tokens[start * N_CELLS..end * N_CELLS],
                 &batch.legal[start * N_ACTIONS..end * N_ACTIONS],
                 tau,
-            )?;
-            if start == 0 {
-                all = out;
-            } else {
-                all.log_pi.extend(out.log_pi);
-                all.value.extend(out.value);
-                all.draw.extend(out.draw);
+                out,
+            ) {
+                out.clear();
+                return Err(err);
             }
         }
-        Ok(all)
+        Ok(())
     }
     fn precision(&self) -> Precision {
         Precision::Float16

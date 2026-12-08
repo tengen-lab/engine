@@ -76,15 +76,26 @@ struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     fn run(&mut self, batch: &Batch, tau: f32, stage: &str) -> Result<Output> {
+        let mut out = Output::default();
+        self.run_into(batch, tau, stage, &mut out)?;
+        Ok(out)
+    }
+
+    /// Evaluate `batch` into `out`, reusing its buffers (backends that implement
+    /// `Inference::run_into` write in place). Chunking, call accounting, shape and finiteness
+    /// checks are identical to `run`.
+    fn run_into(&mut self, batch: &Batch, tau: f32, stage: &str, out: &mut Output) -> Result<()> {
         if batch.n > MAX_INFERENCE_BATCH {
-            let mut combined = Output {
-                log_pi: Vec::with_capacity(batch.legal.len()),
-                value: Vec::with_capacity(batch.n),
-                draw: Vec::with_capacity(batch.n),
-            };
+            out.log_pi.clear();
+            out.value.clear();
+            out.draw.clear();
+            out.log_pi.reserve(batch.legal.len());
+            out.value.reserve(batch.n);
+            out.draw.reserve(batch.n);
+            let mut part = Output::default();
             for first in (0..batch.n).step_by(MAX_INFERENCE_BATCH) {
                 let end = (first + MAX_INFERENCE_BATCH).min(batch.n);
-                let out = self.run(
+                self.run_into(
                     &Batch {
                         n: end - first,
                         tokens: &batch.tokens[first * N_CELLS..end * N_CELLS],
@@ -92,17 +103,18 @@ impl Evaluator<'_> {
                     },
                     tau,
                     stage,
+                    &mut part,
                 )?;
-                combined.log_pi.extend(out.log_pi);
-                combined.value.extend(out.value);
-                combined.draw.extend(out.draw);
+                out.log_pi.extend_from_slice(&part.log_pi);
+                out.value.extend_from_slice(&part.value);
+                out.draw.extend_from_slice(&part.draw);
             }
-            return Ok(combined);
+            return Ok(());
         }
         self.calls += 1;
         self.rows += batch.n;
         let start = Instant::now();
-        let out = self.model.run(batch, tau)?;
+        self.model.run_into(batch, tau, out)?;
         self.elapsed += start.elapsed();
         ensure!(
             out.log_pi.len() == batch.legal.len()
@@ -126,7 +138,7 @@ impl Evaluator<'_> {
                 anyhow::bail!("device_self_check_failed nonfinite {field} in {stage} batch {} ({} rows, index {index})",self.calls,batch.n);
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -210,6 +222,7 @@ fn sparse<T: Copy>(values: &[T], legal: &[u8], i: usize) -> Vec<T> {
 #[allow(clippy::too_many_arguments)]
 fn turns(
     model: &mut Evaluator,
+    buffers: &mut TurnBuffers,
     states: &[&GameState],
     full: bool,
     full_evals: usize,
@@ -228,8 +241,17 @@ fn turns(
         legal: &legal,
     };
     let tau = if full { 1. } else { 0.25 };
-    let output = model.run(&root, tau, if full { "full root" } else { "fast root" })?;
-    samples.observe(&root, tau, &output);
+    // Root and leaf outputs live in separate persistent buffers: the root output must stay
+    // intact through every leaf wave below (it seeds the forest and feeds the shard targets).
+    let TurnBuffers {
+        out_root,
+        out_leaf,
+        leaf_tokens,
+        leaf_legal,
+    } = buffers;
+    model.run_into(&root, tau, if full { "full root" } else { "fast root" }, out_root)?;
+    let output: &Output = out_root;
+    samples.observe(&root, tau, output);
     tick(states.len())?;
     if !full {
         let seeds: Vec<_> = states.iter().map(|_| rng.u64(..)).collect();
@@ -238,7 +260,7 @@ fn turns(
             .par_chunks_exact(N_ACTIONS)
             .zip(legal.par_chunks_exact(N_ACTIONS))
             .zip(seeds)
-            .zip(output.value)
+            .zip(output.value.par_iter().copied())
             .map(|(((lp, mask), seed), raw)| {
                 let mut rng = Rng::with_seed(seed);
                 let mut legal_weights = lp
@@ -277,18 +299,18 @@ fn turns(
         false,
         rng.u64(..),
     );
-    let (mut tokens, mut leaf_legal) = (Vec::new(), Vec::new());
-    while let Some(n) = forest.next_pending_into(&mut tokens, &mut leaf_legal) {
-        let leaf = model.run(
+    while let Some(n) = forest.next_pending_into(leaf_tokens, leaf_legal) {
+        model.run_into(
             &Batch {
                 n,
-                tokens: &tokens,
-                legal: &leaf_legal,
+                tokens: leaf_tokens,
+                legal: leaf_legal,
             },
             1.,
             "leaf",
+            out_leaf,
         )?;
-        forest.apply_evals(&leaf.log_pi, &leaf.value);
+        forest.apply_evals(&out_leaf.log_pi, &out_leaf.value);
         tick(n)?;
     }
     let intra = forest.intra_for_shard(rng.u64(..));
@@ -323,6 +345,71 @@ fn turns(
         .collect())
 }
 
+/// Inference buffers reused across every `turns` call of one `play` run.
+#[derive(Default)]
+struct TurnBuffers {
+    out_root: Output,
+    out_leaf: Output,
+    leaf_tokens: Vec<u8>,
+    leaf_legal: Vec<u8>,
+}
+
+struct ActiveSlot {
+    slot: Slot,
+    want_full: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_and_collect(
+    mut active: Vec<ActiveSlot>,
+    indices: &[usize],
+    chosen: Vec<Turn>,
+    task: &Task,
+    pool: &mut RegretPool,
+    rng: &mut Rng,
+    games: &mut Vec<Game>,
+    rows: &mut usize,
+    plies: &mut usize,
+) -> Vec<ActiveSlot> {
+    let mut results: Vec<Option<Turn>> = (0..active.len()).map(|_| None).collect();
+    for (&i, t) in indices.iter().zip(chosen) {
+        results[i] = Some(t);
+    }
+    let ends: Vec<Option<f32>> = active
+        .par_iter_mut()
+        .zip(results)
+        .map(|(a, turn_opt)| {
+            let Some(turn) = turn_opt else {
+                return None;
+            };
+            a.slot.state.step_in_place(turn.action);
+            a.slot.game.moves.push(turn.action as u16);
+            a.slot.game.rounds.push(task.round);
+            a.slot.game.steps.push(turn.step);
+            a.slot.state.terminal_value(LIMIT, 7.)
+        })
+        .collect();
+
+    let mut live = Vec::with_capacity(active.len());
+    for (i, (mut a, end)) in active.into_iter().zip(ends).enumerate() {
+        let stepped = indices.binary_search(&i).is_ok();
+        if let Some(tv) = end {
+            let mut g = a.slot.game;
+            g.result = tv as i8;
+            pool.finished(&g);
+            *rows += g.steps.iter().filter(|s| s.full).count();
+            *plies += g.moves.len();
+            games.push(g);
+        } else {
+            if stepped {
+                a.want_full = rng.f64() < 0.25;
+            }
+            live.push(a);
+        }
+    }
+    live
+}
+
 pub fn play(
     path: &Path,
     task: &Task,
@@ -347,37 +434,67 @@ pub fn play(
         seen: 0,
         rng: Rng::new(),
     };
+    let mut buffers = TurnBuffers::default();
     let mut cost = task.estimated_cost.filter(|v| *v > 0.);
     let cold = cost.is_none();
+    // Conservative 400-ply upper bound per cold game prevents a short lucky first game from
+    // exploding Cohort 2 before 4+ completed games stabilize the empirical mean.
+    let worst_game_evals =
+        ((f64::from(LIMIT) * (1.0 + 0.30 * task.full_evals as f64)) + 44.0).ceil() as usize;
     let (mut evals, mut roots, mut steps, mut batches, mut rows, mut plies) = (0, 0, 0, 0, 0, 0);
     let mut games = Vec::new();
     while evals < task.target {
-        let wanted = cost.map_or(1, |e| {
-            (((task.target - evals) as f64 / e).round_ties_even() as usize).max(1)
+        let rem = task.target - evals;
+        let safe_upper = (rem / worst_game_evals.max(1)).max(1);
+        let mut wanted = cost.map_or(safe_upper, |e| {
+            ((rem as f64 / e).round_ties_even() as usize).max(1)
         });
+        if cold && games.len() < 4 {
+            wanted = wanted.min(safe_upper.max(2));
+        }
         let count = wanted
             .min(task.parallel)
-            .min((65_536 - rows) / usize::from(LIMIT));
+            .min((65_536usize.saturating_sub(rows)) / usize::from(LIMIT));
         if count == 0 {
             break;
         }
         progress(evals, games.len())?;
-        let (mut slots, opening_cost) =
+        let (opened, opening_cost) =
             opening::cohort(count, pool, &mut model, task.round, &mut rng)?;
         evals += opening_cost;
         roots += opening_cost;
+        let mut slots: Vec<ActiveSlot> = opened
+            .into_iter()
+            .map(|slot| ActiveSlot {
+                slot,
+                want_full: rng.f64() < 0.25,
+            })
+            .collect();
+
+        // Advance fast-ply slots in batched waves inside each cohort so full searches coalesce cleanly.
         while !slots.is_empty() {
-            batches += 1;
-            steps += slots.len();
-            roots += slots.len();
-            let (full, fast): (Vec<_>, Vec<_>) = (0..slots.len()).partition(|_| rng.f64() < 0.25);
-            let mut chosen: Vec<Option<Turn>> = (0..slots.len()).map(|_| None).collect();
-            for (indices, is_full) in [(&full, true), (&fast, false)] {
-                let states: Vec<_> = indices.iter().map(|&i| &slots[i].state).collect();
-                let results = turns(
+            for _ in 0..12 {
+                let fast_idx: Vec<usize> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| (!a.want_full).then_some(i))
+                    .collect();
+                let full_cnt = slots.len() - fast_idx.len();
+                if fast_idx.is_empty()
+                    || (full_cnt >= 32 && fast_idx.len() * 8 < full_cnt)
+                    || (full_cnt > 0 && fast_idx.len() <= 2 && slots.len() >= 16)
+                {
+                    break;
+                }
+                batches += 1;
+                steps += fast_idx.len();
+                roots += fast_idx.len();
+                let states: Vec<_> = fast_idx.iter().map(|&i| &slots[i].slot.state).collect();
+                let chosen = turns(
                     &mut model,
+                    &mut buffers,
                     &states,
-                    is_full,
+                    false,
                     task.full_evals,
                     task.root_outputs,
                     &mut reservoir,
@@ -387,37 +504,60 @@ pub fn play(
                         progress(evals, games.len())
                     },
                 )?;
-                for (&i, turn) in indices.iter().zip(results) {
-                    chosen[i] = Some(turn);
+                slots = step_and_collect(
+                    slots,
+                    &fast_idx,
+                    chosen,
+                    task,
+                    pool,
+                    &mut rng,
+                    &mut games,
+                    &mut rows,
+                    &mut plies,
+                );
+                if slots.is_empty() {
+                    break;
                 }
             }
-            let ends: Vec<_> = slots
-                .par_iter_mut()
-                .zip(chosen)
-                .map(|(slot, turn)| {
-                    let turn = turn.unwrap();
-                    slot.state.step_in_place(turn.action);
-                    slot.game.moves.push(turn.action as u16);
-                    slot.game.rounds.push(task.round);
-                    slot.game.steps.push(turn.step);
-                    slot.state.terminal_value(LIMIT, 7.)
-                })
+
+            let full_idx: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| a.want_full.then_some(i))
                 .collect();
-            let mut live = Vec::with_capacity(slots.len());
-            for (slot, end) in slots.into_iter().zip(ends) {
-                if let Some(tv) = end {
-                    let mut g = slot.game;
-                    g.result = tv as i8;
-                    pool.finished(&g);
-                    rows += g.steps.iter().filter(|s| s.full).count();
-                    plies += g.moves.len();
-                    games.push(g);
-                } else {
-                    live.push(slot);
-                }
+            if !full_idx.is_empty() {
+                batches += 1;
+                steps += full_idx.len();
+                roots += full_idx.len();
+                let states: Vec<_> = full_idx.iter().map(|&i| &slots[i].slot.state).collect();
+                let chosen = turns(
+                    &mut model,
+                    &mut buffers,
+                    &states,
+                    true,
+                    task.full_evals,
+                    task.root_outputs,
+                    &mut reservoir,
+                    &mut rng,
+                    &mut |n| {
+                        evals += n;
+                        progress(evals, games.len())
+                    },
+                )?;
+                slots = step_and_collect(
+                    slots,
+                    &full_idx,
+                    chosen,
+                    task,
+                    pool,
+                    &mut rng,
+                    &mut games,
+                    &mut rows,
+                    &mut plies,
+                );
             }
-            slots = live;
         }
+
         cost = Some(evals as f64 / games.len() as f64);
         if !cold && count == wanted {
             break;
@@ -442,4 +582,95 @@ pub fn play(
         average_batch: steps as f64 / batches as f64,
         publish_sec: start.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tengen_infer::Uniform;
+
+    #[test]
+    fn run_into_reuses_buffers_and_matches_run_across_chunks() -> Result<()> {
+        let mut states = vec![GameState::Xiangqi(Box::new(
+            tengen_games::xiangqi::XiangqiState::initial(),
+        ))];
+        while states.len() < MAX_INFERENCE_BATCH + 45 {
+            let mut next = states[states.len() - 1].clone();
+            let acts = next.legal_actions(LIMIT);
+            next.step_in_place(acts[states.len() % acts.len()]);
+            if next.terminal_value(LIMIT, 7.).is_some() {
+                next = states[0].clone();
+            }
+            states.push(next);
+        }
+        let refs: Vec<&GameState> = states.iter().collect();
+        let (tokens, legal) = encode(&refs);
+        let batch = Batch {
+            n: refs.len(),
+            tokens: &tokens,
+            legal: &legal,
+        };
+        let mut uniform = Uniform;
+        let mut model = Evaluator {
+            model: &mut uniform,
+            calls: 0,
+            rows: 0,
+            elapsed: Default::default(),
+        };
+        let fresh = model.run(&batch, 1., "leaf")?;
+        assert_eq!((model.calls, model.rows), (2, batch.n));
+        // A dirty, larger buffer is fully overwritten (cleared, then refilled chunk by chunk).
+        let mut reused = Output {
+            log_pi: vec![7.0; 3 * batch.legal.len()],
+            value: vec![7.0; 3 * batch.n],
+            draw: vec![7.0; 3 * batch.n],
+        };
+        model.run_into(&batch, 1., "leaf", &mut reused)?;
+        assert_eq!((model.calls, model.rows), (4, 2 * batch.n));
+        assert_eq!(reused.log_pi, fresh.log_pi);
+        assert_eq!(reused.value, fresh.value);
+        assert_eq!(reused.draw, fresh.draw);
+        let small = Batch {
+            n: 3,
+            tokens: &tokens[..3 * N_CELLS],
+            legal: &legal[..3 * N_ACTIONS],
+        };
+        model.run_into(&small, 1., "leaf", &mut reused)?;
+        assert_eq!(reused.log_pi.len(), 3 * N_ACTIONS);
+        assert_eq!(reused.log_pi[..], fresh.log_pi[..3 * N_ACTIONS]);
+        assert_eq!(reused.value.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_start_bounds_cohort_overshoot_across_budgets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for full_evals in [4usize, 16usize] {
+            let shard_path = dir.path().join(format!("cold_{full_evals}.npz"));
+            let task = Task {
+                actor: "test",
+                epoch: 0,
+                round: 0,
+                seq: 0,
+                width: 32,
+                depth: 3,
+                parallel: 256,
+                full_evals,
+                target: 4096,
+                estimated_cost: None,
+                seed: 1,
+                root_outputs: false,
+            };
+            let mut pool = RegretPool::default();
+            let mut model = Uniform;
+            let shard = play(&shard_path, &task, &mut model, &mut pool, |_, _| Ok(()))?;
+            let used = shard.meta["evals"].as_u64().unwrap();
+            assert!(used >= 4096, "full_evals={full_evals}: expected >= target evals, got {used}");
+            assert!(
+                used < 6500,
+                "full_evals={full_evals}: cold calibration should prevent large overshoot on target=4096, got {used}"
+            );
+        }
+        Ok(())
+    }
 }

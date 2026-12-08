@@ -5,9 +5,28 @@ use crate::fe_search::{GameKind, GameState};
 
 const BOUND_EPS: f64 = 1e-6;
 
+/// How warm-reused root subtrees account for inherited node visits against the search budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReuseBudgetMode {
+    /// Warm subtree visits are free bonus information; up to N new evaluations may run per move.
+    #[default]
+    NewEvals,
+    /// Inherited root visits count toward the total N-node budget (matching Lc0 UCI `go nodes N`).
+    /// DAG searches retain the new-evaluation budget because visits may be shared.
+    TotalVisits,
+}
+
+/// Optional construction-time search controls (defaults reproduce exact baseline training/eval).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct SearchOptions {
+    pub reuse_budget_mode: ReuseBudgetMode,
+    pub max_leaves_per_wave: usize,
+    pub smart_pruning_factor: f64,
+}
+
 #[inline]
-fn node_backup_value(node: &GNode, use_pb: bool) -> f64 {
-    let raw_mean = node.node_v_sum / (node.node_n.max(1) as f64);
+fn node_backup_value_from(node: &GNode, v_sum: f64, node_n: usize, use_pb: bool) -> f64 {
+    let raw_mean = v_sum / (node_n.max(1) as f64);
     if use_pb {
         if node.l >= node.u - BOUND_EPS {
             0.5 * (node.l + node.u)
@@ -17,6 +36,25 @@ fn node_backup_value(node: &GNode, use_pb: bool) -> f64 {
     } else {
         raw_mean
     }
+}
+
+#[inline]
+fn node_backup_value(node: &GNode, use_pb: bool) -> f64 {
+    node_backup_value_from(node, node.node_v_sum, node.node_n, use_pb)
+}
+
+#[inline]
+fn node_real_backup_value(
+    nodes: &[GNode],
+    idx: usize,
+    saved_q: &HashMap<usize, (usize, f64, Vec<f64>)>,
+    use_pb: bool,
+) -> f64 {
+    let node = &nodes[idx];
+    let (v_sum, node_n) = saved_q
+        .get(&idx)
+        .map_or((node.node_v_sum, node.node_n), |&(n, vs, _)| (vs, n));
+    node_backup_value_from(node, v_sum, node_n, use_pb)
 }
 
 #[inline(always)]
@@ -105,6 +143,9 @@ struct GumbelTree {
     phases_left: usize,
     sims_used: usize,
     nn_evals_used: usize,
+    reuse_budget_mode: ReuseBudgetMode,
+    budget_credit: usize,
+    root_q2: Vec<f64>,
     max_considered: usize,
     c_visit: f64,
     c_scale: f64,
@@ -117,6 +158,9 @@ struct GumbelTree {
     phase_budget_left: usize,
     eliminated: Vec<bool>,
     exhaustion_settled: bool,
+    max_leaves_per_wave: usize,
+    smart_pruning_factor: f64,
+    smart_pruned: bool,
 }
 
 #[derive(Clone)]
@@ -362,6 +406,7 @@ struct GumbelPending {
     tree_idx: usize,
     path: Vec<(usize, usize)>,
     state: GameState,
+    acts: Vec<usize>,
 }
 
 fn splitmix64(x: &mut u64) -> u64 {
@@ -580,12 +625,14 @@ fn compute_v_mix_and_completed(
     (v_mix, pi_imp, sigma_q)
 }
 
-fn select_non_root_edge(
+fn select_non_root_edge_excluding(
     node: &GNode,
+    node_idx: usize,
     c_visit: f64,
     c_scale: f64,
     use_proof_bounds: bool,
-) -> usize {
+    queued_edges: Option<&[(usize, usize)]>,
+) -> Option<usize> {
     let (_, pi_imp, _) = compute_v_mix_and_completed(node, c_visit, c_scale, use_proof_bounds);
     let sum_n: usize = node.visits.iter().sum();
     let denom = (1 + sum_n) as f64;
@@ -595,9 +642,9 @@ fn select_non_root_edge(
         None
     };
 
-    let mut best_k = 0usize;
+    let is_blocked = |k: usize| queued_edges.map_or(false, |blk| blk.contains(&(node_idx, k)));
+    let mut best_k = None;
     let mut best_sc = f64::NEG_INFINITY;
-    let mut found_unsolved = false;
 
     for k in 0..node.acts.len() {
         let is_adm = adm.as_ref().map_or(true, |a| a[k]);
@@ -609,36 +656,170 @@ fn select_non_root_edge(
             continue;
         }
         let sc = pi_imp[k] - (node.visits[k] as f64) / denom;
-        if !found_unsolved || sc > best_sc {
+        if best_k.is_none() || sc > best_sc {
             best_sc = sc;
-            best_k = k;
-            found_unsolved = true;
+            best_k = Some(k);
         }
     }
-    if found_unsolved {
-        return best_k;
+    if let Some(k) = best_k {
+        return (!is_blocked(k)).then_some(k);
     }
 
-    // Fallback: all admissible edges are already solved, pick best admissible edge
+    // Fallback: all admissible edges are already solved; pick highest-deficit admissible edge
+    // unless it is currently blocked in this wave.
+    let mut best_fb = None;
+    let mut best_fb_sc = f64::NEG_INFINITY;
     for k in 0..node.acts.len() {
         let is_adm = adm.as_ref().map_or(true, |a| a[k]);
         if !is_adm {
             continue;
         }
         let sc = pi_imp[k] - (node.visits[k] as f64) / denom;
-        if sc > best_sc {
-            best_sc = sc;
-            best_k = k;
+        if best_fb.is_none() || sc > best_fb_sc {
+            best_fb_sc = sc;
+            best_fb = Some(k);
         }
     }
-    best_k
+    best_fb.filter(|&k| !is_blocked(k))
 }
 
-fn backup_path(nodes: &mut [GNode], path: &[(usize, usize)], leaf_val: f64) {
+#[cfg(test)]
+fn select_non_root_edge(
+    node: &GNode,
+    c_visit: f64,
+    c_scale: f64,
+    use_proof_bounds: bool,
+) -> usize {
+    select_non_root_edge_excluding(node, 0, c_visit, c_scale, use_proof_bounds, None).unwrap_or(0)
+}
+
+#[inline]
+fn snapshot_vl_node(
+    nodes: &[GNode],
+    saved_q: &mut HashMap<usize, (usize, f64, Vec<f64>)>,
+    idx: usize,
+) {
+    saved_q.entry(idx).or_insert_with(|| {
+        (
+            nodes[idx].node_n,
+            nodes[idx].node_v_sum,
+            nodes[idx].q_sum.clone(),
+        )
+    });
+}
+
+fn real_backup_path(
+    tree: &mut GumbelTree,
+    saved_q: &mut HashMap<usize, (usize, f64, Vec<f64>)>,
+    path: &[(usize, usize)],
+    leaf_val: f64,
+) {
+    backup_path(tree, path, leaf_val);
+    if !saved_q.is_empty() {
+        let mut val = -leaf_val;
+        for &(node_idx, edge_idx) in path.iter().rev() {
+            if let Some((orig_n, orig_v_sum, orig_q_sum)) = saved_q.get_mut(&node_idx) {
+                orig_q_sum[edge_idx] += val;
+                *orig_v_sum += val;
+                *orig_n += 1;
+            }
+            val = -val;
+        }
+    }
+}
+
+fn maybe_smart_prune_final_phase(
+    tree: &mut GumbelTree,
+    budget_left: usize,
+    max_moves: u16,
+) -> bool {
+    if tree.smart_pruning_factor < 1.0 {
+        return false;
+    }
+    let root = &tree.nodes[0];
+    if tree.smart_pruned
+        || budget_left == 0
+        || tree.phases_left > 1
+        || tree.active_edges.len() != 2
+        || !tree.gumbels.iter().all(|&g| g == 0.0)
+        || (tree.use_proof_bounds && root.l >= root.u - BOUND_EPS)
+    {
+        return false;
+    }
+    let (e0, e1) = (tree.active_edges[0], tree.active_edges[1]);
+    let dominates = |a: usize, b: usize| {
+        tree.use_proof_bounds && root.l_child[a] >= root.u_child[b] - BOUND_EPS
+    };
+    let winner = if dominates(e0, e1) {
+        e0
+    } else if dominates(e1, e0) {
+        e1
+    } else {
+        let n_min = (tree.phase_target / 2).max(32);
+        if root.visits[e0] < n_min || root.visits[e1] < n_min {
+            return false;
+        }
+        let eff_budget =
+            if tree.is_warm_reused { budget_left.min(tree.phase_budget_left) } else { budget_left };
+        if eff_budget == 0 {
+            return false;
+        }
+
+        let remaining = |k: usize| tree.phase_target.saturating_sub(root.visits[k]).min(eff_budget);
+        let end_n0 = root.visits[e0] + remaining(e0);
+        let end_n1 = root.visits[e1] + remaining(e1);
+        let max_n = root.visits.iter().copied().max().unwrap_or(0);
+        let end_n =
+            if tree.is_warm_reused { end_n0.min(end_n1) } else { max_n.max(end_n0.max(end_n1)) };
+        let scale_now = (tree.c_visit + max_n as f64) * tree.c_scale;
+        let scale_end = (tree.c_visit + end_n as f64) * tree.c_scale;
+        let score = |k: usize, scale: f64, q: f64| root.logits[k] + scale * 0.5 * (q + 1.0);
+        let q0 = completed_q_edge(root, e0, root.v_raw, tree.use_proof_bounds);
+        let q1 = completed_q_edge(root, e1, root.v_raw, tree.use_proof_bounds);
+        let (a, b) =
+            if score(e0, scale_end, q0) >= score(e1, scale_end, q1) { (e0, e1) } else { (e1, e0) };
+        if root.visits[a] < root.visits[b] {
+            return false;
+        }
+        if tree.use_proof_bounds
+            && (root.u_child[a] <= -1.0 + BOUND_EPS
+                || root.l_child[b] >= root.u_child[b] - BOUND_EPS)
+        {
+            return false;
+        }
+
+        let shifted_q = |k: usize, bound_val: f64| {
+            let n = root.visits[k] as f64;
+            let eff = (remaining(k) as f64) / tree.smart_pruning_factor;
+            ((root.q_sum[k] + eff * bound_val) / (n + eff))
+                .clamp(root.l_child[k], root.u_child[k])
+        };
+        let low = shifted_q(a, root.l_child[a]);
+        let high = shifted_q(b, root.u_child[b]);
+        if ![scale_now, scale_end].iter().all(|&s| score(a, s, low) > score(b, s, high)) {
+            return false;
+        }
+        if let GameState::Xiangqi(state) = &root.state {
+            if state.step_clone(root.acts[a]).has_immediate_loss_reply(max_moves) {
+                return false;
+            }
+        }
+        a
+    };
+    tree.smart_pruned = true;
+    tree.active_edges = vec![winner];
+    tree.phase_budget_left = 0;
+    true
+}
+
+fn backup_path(tree: &mut GumbelTree, path: &[(usize, usize)], leaf_val: f64) {
+    if !tree.root_q2.is_empty() {
+        tree.root_q2[path[0].1] += leaf_val * leaf_val;
+    }
     // leaf_val is from leaf child's own turn-to-move perspective; immediate parent receives -leaf_val
     let mut val = -leaf_val;
     for &(node_idx, edge_idx) in path.iter().rev() {
-        let nd = &mut nodes[node_idx];
+        let nd = &mut tree.nodes[node_idx];
         nd.q_sum[edge_idx] += val;
         nd.visits[edge_idx] += 1;
         nd.node_v_sum += val;
@@ -772,6 +953,23 @@ fn completed_q_edge(root: &GNode, k: usize, v_mix: f64, use_proof_bounds: bool) 
     }
 }
 
+fn most_visited_action(
+    root: &GNode,
+    admissible: Option<&[bool]>,
+    score: impl Fn(usize) -> f64,
+) -> usize {
+    let k = (0..root.acts.len())
+        .filter(|&k| admissible.is_none_or(|mask| mask[k]))
+        .max_by(|&a, &b| {
+            root.visits[a]
+                .cmp(&root.visits[b])
+                .then_with(|| score(a).total_cmp(&score(b)))
+                .then_with(|| b.cmp(&a))
+        })
+        .expect("nonempty admissible root");
+    root.acts[k]
+}
+
 fn score_edges_with_common_scale(
     root: &GNode,
     gumbels: &[f64],
@@ -848,7 +1046,15 @@ fn init_warm_halving_schedule(tree: &mut GumbelTree) {
         .into_iter()
         .map(|k| (tree.gumbels[k] + root.logits[k], k))
         .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if tree.reuse_budget_mode == ReuseBudgetMode::TotalVisits && rem_budget < 32 {
+        ranked.sort_by(|a, b| {
+            root.visits[b.1].cmp(&root.visits[a.1])
+                .then_with(|| b.0.total_cmp(&a.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+    } else {
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
     ranked.truncate(cap_m);
     tree.active_edges = ranked.into_iter().map(|(_, k)| k).collect();
 
@@ -904,10 +1110,10 @@ fn init_halving_schedule(tree: &mut GumbelTree) {
 impl GumbelTree {
     #[inline]
     fn used_evals(&self) -> usize {
-        if self.use_dag {
-            self.nn_evals_used
-        } else {
-            self.sims_used
+        let new = if self.use_dag { self.nn_evals_used } else { self.sims_used };
+        match self.reuse_budget_mode {
+            ReuseBudgetMode::NewEvals => new,
+            ReuseBudgetMode::TotalVisits => self.budget_credit + new,
         }
     }
 }
@@ -1206,10 +1412,48 @@ impl RustGumbelForest {
         use_dag: bool,
         seed: u64,
     ) -> Self {
+        Self::new_with_subtrees_opts(
+            kind,
+            root_inits,
+            max_moves,
+            komi,
+            n_evals_per_root,
+            max_considered_actions,
+            c_visit,
+            c_scale,
+            add_gumbel,
+            use_proof_bounds,
+            use_dag,
+            seed,
+            SearchOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_subtrees_opts(
+        kind: GameKind,
+        root_inits: Vec<RootInit<'_>>,
+        max_moves: u16,
+        komi: f64,
+        n_evals_per_root: usize,
+        max_considered_actions: usize,
+        c_visit: f64,
+        c_scale: f64,
+        add_gumbel: bool,
+        use_proof_bounds: bool,
+        use_dag: bool,
+        seed: u64,
+        opts: SearchOptions,
+    ) -> Self {
         let n_trees = root_inits.len();
         let n_acts = kind.n_actions();
         let mut trees = Vec::with_capacity(n_trees);
         let mut initial_evals = 0usize;
+        let reuse_budget_mode = if use_dag {
+            ReuseBudgetMode::NewEvals
+        } else {
+            opts.reuse_budget_mode
+        };
         for (i, init) in root_inits.into_iter().enumerate() {
             let mut rng_state =
                 seed ^ ((i as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -1233,6 +1477,11 @@ impl RustGumbelForest {
                         !sub.nodes.is_empty(),
                         "ExtractedSubtree must contain at least a root node"
                     );
+                    let budget_credit = if reuse_budget_mode == ReuseBudgetMode::TotalVisits {
+                        sub.nodes[0].node_n.min(n_evals_per_root)
+                    } else {
+                        0
+                    };
                     maybe_resolve_single_move_terminal_root(&mut sub.nodes, max_moves, komi);
                     let n_a = sub.nodes[0].acts.len();
                     let gumbels: Vec<f64> = if add_gumbel {
@@ -1256,6 +1505,9 @@ impl RustGumbelForest {
                         phases_left: 0,
                         sims_used: 0,
                         nn_evals_used: 0,
+                        reuse_budget_mode,
+                        budget_credit,
+                        root_q2: Vec::new(),
                         max_considered: max_considered_actions.max(2),
                         c_visit,
                         c_scale,
@@ -1268,6 +1520,9 @@ impl RustGumbelForest {
                         phase_budget_left: 0,
                         eliminated: vec![false; n_a],
                         exhaustion_settled: false,
+                        max_leaves_per_wave: 0,
+                        smart_pruning_factor: 0.0,
+                        smart_pruned: false,
                     };
                     init_halving_schedule(&mut tree);
                     trees.push(tree);
@@ -1393,6 +1648,9 @@ impl RustGumbelForest {
                         phases_left: 0,
                         sims_used: 1,
                         nn_evals_used: 1,
+                        reuse_budget_mode,
+                        budget_credit: 0,
+                        root_q2: Vec::new(),
                         max_considered: max_considered_actions.max(2),
                         c_visit,
                         c_scale,
@@ -1405,13 +1663,16 @@ impl RustGumbelForest {
                         phase_budget_left: 0,
                         eliminated: Vec::new(),
                         exhaustion_settled: false,
+                        max_leaves_per_wave: 0,
+                        smart_pruning_factor: 0.0,
+                        smart_pruned: false,
                     };
                     init_halving_schedule(&mut tree);
                     trees.push(tree);
                 }
             }
         }
-        Self {
+        let mut forest = Self {
             kind,
             max_moves,
             komi,
@@ -1421,6 +1682,26 @@ impl RustGumbelForest {
             total_evals: initial_evals,
             wave_iters: 0,
             max_iters: n_evals_per_root * 6 + 16,
+        };
+        if opts.max_leaves_per_wave >= 1 || opts.smart_pruning_factor >= 1.0 {
+            forest.set_ladder_fast_search(opts.max_leaves_per_wave, opts.smart_pruning_factor);
+        }
+        forest
+    }
+
+    pub fn set_ladder_fast_search(&mut self, max_leaves_per_wave: usize, smart_pruning_factor: f64) {
+        for tree in &mut self.trees {
+            tree.max_leaves_per_wave = max_leaves_per_wave;
+            if smart_pruning_factor >= 1.0 {
+                tree.smart_pruning_factor = smart_pruning_factor;
+                if tree.root_q2.is_empty() {
+                    // Previously untracked visits contribute at most one squared value each.
+                    tree.root_q2 = tree.nodes[0].visits.iter().map(|&n| n as f64).collect();
+                }
+            } else {
+                tree.smart_pruning_factor = 0.0;
+                tree.root_q2.clear();
+            }
         }
     }
 
@@ -1518,11 +1799,10 @@ impl RustGumbelForest {
                 .par_iter_mut()
                 .enumerate()
                 .map(|(t_idx, tree)| {
-                    let used = if tree.use_dag {
-                        tree.nn_evals_used
-                    } else {
-                        tree.sims_used
-                    };
+                    let used = tree.used_evals();
+                    if tree.smart_pruned {
+                        return (false, Vec::new());
+                    }
                     if used >= tree.n_evals_per_root
                         || (tree.use_dag && tree.sims_used >= tree.n_evals_per_root * 3)
                     {
@@ -1549,187 +1829,320 @@ impl RustGumbelForest {
                     let active = tree.active_edges.clone();
                     let mut picks = Vec::new();
                     let mut budget_left = tree.n_evals_per_root - used;
+                    if maybe_smart_prune_final_phase(tree, budget_left, max_moves) {
+                        return (false, Vec::new());
+                    }
+                    let multi_leaf = tree.max_leaves_per_wave >= 1;
+                    let wave_cap = if multi_leaf {
+                        tree.max_leaves_per_wave.min(budget_left)
+                    } else {
+                        usize::MAX
+                    };
+                    if multi_leaf && wave_cap == 0 {
+                        return (false, Vec::new());
+                    }
+                    let max_passes = if multi_leaf {
+                        wave_cap.saturating_mul(4).max(1)
+                    } else {
+                        1
+                    };
                     let mut wave_dag_hits = 0usize;
+                    let mut queued_edges: Vec<(usize, usize)> = Vec::new();
+                    let mut vl_edges: Vec<(usize, usize)> = Vec::new();
+                    let mut saved_q: HashMap<usize, (usize, f64, Vec<f64>)> = HashMap::new();
+                    let mut per_root_queued = if multi_leaf {
+                        vec![0usize; tree.nodes[0].acts.len()]
+                    } else {
+                        Vec::new()
+                    };
 
-                    for &root_edge in &active {
-                        if budget_left == 0 {
-                            break;
-                        }
-                        if tree.is_warm_reused && tree.phase_budget_left == 0 {
-                            break;
-                        }
-                        if tree.use_dag
-                            && (tree.sims_used >= tree.n_evals_per_root * 3
-                                || wave_dag_hits >= tree.n_evals_per_root * 2)
-                        {
-                            break;
-                        }
-                        if use_pb {
-                            if tree.nodes[0].l >= tree.nodes[0].u - BOUND_EPS {
-                                picks.clear();
-                                tree.active_edges.clear();
-                                break;
+                    let mut stalled = vec![false; per_root_queued.len()];
+                    'wave: for _ in 0..max_passes {
+                        let prev_picks = picks.len();
+                        let prev_budget = budget_left;
+                        for &root_edge in &active {
+                            if budget_left == 0 {
+                                break 'wave;
                             }
-                            let adm_root = admissible_gumbel_edges(&tree.nodes[0]);
-                            if !adm_root[root_edge]
-                                || tree.nodes[0].l_child[root_edge]
-                                    >= tree.nodes[0].u_child[root_edge] - BOUND_EPS
+                            if multi_leaf && picks.len() >= wave_cap {
+                                break 'wave;
+                            }
+                            if tree.is_warm_reused && tree.phase_budget_left == 0 {
+                                break 'wave;
+                            }
+                            if tree.use_dag
+                                && (tree.sims_used >= tree.n_evals_per_root * 3
+                                    || wave_dag_hits >= tree.n_evals_per_root * 2)
                             {
+                                break 'wave;
+                            }
+                            if multi_leaf && stalled[root_edge] {
                                 continue;
                             }
-                        }
-                        if tree.nodes[0].visits[root_edge] >= target {
-                            continue;
-                        }
-                        let mut cur_node = 0usize;
-                        let mut cur_edge = root_edge;
-                        let mut path = Vec::new();
-                        loop {
-                            path.push((cur_node, cur_edge));
-                            if let Some(child_idx) = tree.nodes[cur_node].children[cur_edge] {
-                                if path.iter().any(|&(pn, _)| pn == child_idx) {
-                                    let existing = &tree.nodes[child_idx];
-                                    let v_est = node_backup_value(existing, use_pb);
-                                    let el = existing.l;
-                                    let eu = existing.u;
-                                    backup_path(&mut tree.nodes, &path, v_est);
-                                    if use_pb {
-                                        backup_bounds_path(&mut tree.nodes, &path, el, eu);
-                                    }
-                                    tree.sims_used += 1;
-                                    wave_dag_hits += 1;
-                                    break;
+                            if use_pb {
+                                if tree.nodes[0].l >= tree.nodes[0].u - BOUND_EPS {
+                                    picks.clear();
+                                    tree.active_edges.clear();
+                                    break 'wave;
                                 }
-                                if tree.nodes[child_idx].is_terminal
-                                    || tree.nodes[child_idx].acts.is_empty()
-                                    || (use_pb && tree.nodes[child_idx].l >= tree.nodes[child_idx].u - BOUND_EPS)
+                                let adm_root = admissible_gumbel_edges(&tree.nodes[0]);
+                                if !adm_root[root_edge]
+                                    || tree.nodes[0].l_child[root_edge]
+                                        >= tree.nodes[0].u_child[root_edge] - BOUND_EPS
                                 {
-                                    let tv = if use_pb && tree.nodes[child_idx].l >= tree.nodes[child_idx].u - BOUND_EPS {
-                                        0.5 * (tree.nodes[child_idx].l + tree.nodes[child_idx].u)
-                                    } else {
-                                        tree.nodes[child_idx].v_raw
-                                    };
-                                    backup_path(&mut tree.nodes, &path, tv);
-                                    if use_pb {
-                                        let cl = tree.nodes[child_idx].l;
-                                        let cu = tree.nodes[child_idx].u;
-                                        backup_bounds_path(&mut tree.nodes, &path, cl, cu);
-                                    }
-                                    tree.sims_used += 1;
-                                    if !tree.use_dag {
-                                        budget_left = budget_left.saturating_sub(1);
-                                        if tree.is_warm_reused {
-                                            tree.phase_budget_left =
-                                                tree.phase_budget_left.saturating_sub(1);
-                                        }
-                                    } else {
-                                        wave_dag_hits += 1;
-                                    }
-                                    break;
+                                    continue;
                                 }
-                                cur_node = child_idx;
-                                cur_edge = select_non_root_edge(
-                                    &tree.nodes[child_idx],
-                                    c_visit,
-                                    c_scale,
-                                    use_pb,
-                                );
-                            } else {
-                                let act = tree.nodes[cur_node].acts[cur_edge];
-                                let child_state = tree.nodes[cur_node].state.step_tree(act);
-                                if let Some(term) = child_state.terminal_value(max_moves, komi) {
-                                    let tv = term as f64;
-                                    let c_idx = tree.nodes.len();
-                                    tree.nodes.push(GNode {
-                                        state: child_state,
-                                        is_terminal: true,
-                                        v_raw: tv,
-                                        node_v_sum: tv,
-                                        node_n: 1,
-                                        l: tv,
-                                        u: tv,
-                                        acts: Vec::new(),
-                                        logits: Vec::new(),
-                                        pi_prior: Vec::new(),
-                                        q_sum: Vec::new(),
-                                        visits: Vec::new(),
-                                        l_child: Vec::new(),
-                                        u_child: Vec::new(),
-                                        children: Vec::new(),
-                                    });
-                                    tree.nodes[cur_node].children[cur_edge] = Some(c_idx);
-                                    backup_path(&mut tree.nodes, &path, tv);
-                                    if use_pb {
-                                        backup_bounds_path(&mut tree.nodes, &path, tv, tv);
-                                    }
-                                    tree.sims_used += 1;
-                                    if !tree.use_dag {
-                                        budget_left = budget_left.saturating_sub(1);
-                                        if tree.is_warm_reused {
-                                            tree.phase_budget_left =
-                                                tree.phase_budget_left.saturating_sub(1);
-                                        }
-                                    } else {
-                                        wave_dag_hits += 1;
-                                    }
+                            }
+                            if tree.nodes[0].visits[root_edge] >= target {
+                                continue;
+                            }
+                            if multi_leaf {
+                                let real_root_v = tree.nodes[0].visits[root_edge]
+                                    .saturating_sub(per_root_queued[root_edge]);
+                                let root_cap = if tree.nodes[0].children[root_edge].is_none() {
+                                    1
                                 } else {
-                                    let mut dag_existing = None;
-                                    if tree.use_dag {
-                                        let h = state_hash(&child_state);
-                                        if let Some(bucket) = tree.tt.get(&h) {
-                                            let child_acts = child_state.legal_actions(max_moves);
-                                            for &cand_idx in bucket {
-                                                if path.iter().any(|&(pn, _)| pn == cand_idx) {
-                                                    continue;
-                                                }
-                                                let cand = &tree.nodes[cand_idx];
-                                                if states_dag_equiv(
-                                                    &cand.state,
-                                                    &child_state,
-                                                    &cand.acts,
-                                                    &child_acts,
-                                                ) {
-                                                    dag_existing = Some(cand_idx);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if let Some(existing_idx) = dag_existing {
-                                        tree.nodes[cur_node].children[cur_edge] =
-                                            Some(existing_idx);
-                                        let existing = &tree.nodes[existing_idx];
-                                        let v_est = node_backup_value(existing, use_pb);
-                                        let el = existing.l;
-                                        let eu = existing.u;
-                                        backup_path(&mut tree.nodes, &path, v_est);
+                                    (real_root_v / 2)
+                                        .max(1)
+                                        .min(wave_cap.div_ceil(active.len().max(1)))
+                                };
+                                if per_root_queued[root_edge] >= root_cap {
+                                    continue;
+                                }
+                            }
+                            let mut cur_node = 0usize;
+                            let mut cur_edge = root_edge;
+                            let mut path = Vec::new();
+                            loop {
+                                path.push((cur_node, cur_edge));
+                                if let Some(child_idx) = tree.nodes[cur_node].children[cur_edge] {
+                                    if path.iter().any(|&(pn, _)| pn == child_idx) {
+                                        let v_est = node_real_backup_value(
+                                            &tree.nodes,
+                                            child_idx,
+                                            &saved_q,
+                                            use_pb,
+                                        );
+                                        let el = tree.nodes[child_idx].l;
+                                        let eu = tree.nodes[child_idx].u;
+                                        real_backup_path(tree, &mut saved_q, &path, v_est);
                                         if use_pb {
                                             backup_bounds_path(&mut tree.nodes, &path, el, eu);
                                         }
                                         tree.sims_used += 1;
-                                        tree.dag_hits += 1;
                                         wave_dag_hits += 1;
+                                        break;
+                                    }
+                                    if tree.nodes[child_idx].is_terminal
+                                        || tree.nodes[child_idx].acts.is_empty()
+                                        || (use_pb
+                                            && tree.nodes[child_idx].l
+                                                >= tree.nodes[child_idx].u - BOUND_EPS)
+                                    {
+                                        let tv = if use_pb
+                                            && tree.nodes[child_idx].l
+                                                >= tree.nodes[child_idx].u - BOUND_EPS
+                                        {
+                                            0.5 * (tree.nodes[child_idx].l
+                                                + tree.nodes[child_idx].u)
+                                        } else {
+                                            tree.nodes[child_idx].v_raw
+                                        };
+                                        real_backup_path(tree, &mut saved_q, &path, tv);
+                                        if use_pb {
+                                            let cl = tree.nodes[child_idx].l;
+                                            let cu = tree.nodes[child_idx].u;
+                                            backup_bounds_path(&mut tree.nodes, &path, cl, cu);
+                                        }
+                                        tree.sims_used += 1;
+                                        if !tree.use_dag {
+                                            budget_left = budget_left.saturating_sub(1);
+                                            if tree.is_warm_reused {
+                                                tree.phase_budget_left =
+                                                    tree.phase_budget_left.saturating_sub(1);
+                                            }
+                                        } else {
+                                            wave_dag_hits += 1;
+                                        }
+                                        break;
+                                    }
+                                    let blk = if multi_leaf {
+                                        Some(queued_edges.as_slice())
                                     } else {
-                                        picks.push(GumbelPending {
-                                            tree_idx: t_idx,
-                                            path,
+                                        None
+                                    };
+                                    if let Some(next_edge) = select_non_root_edge_excluding(
+                                        &tree.nodes[child_idx],
+                                        child_idx,
+                                        c_visit,
+                                        c_scale,
+                                        use_pb,
+                                        blk,
+                                    ) {
+                                        cur_node = child_idx;
+                                        cur_edge = next_edge;
+                                    } else {
+                                        if multi_leaf {
+                                            stalled[root_edge] = true;
+                                        }
+                                        break;
+                                    }
+                                } else {
+                                    let act = tree.nodes[cur_node].acts[cur_edge];
+                                    let child_state = tree.nodes[cur_node].state.step_tree(act);
+                                    if let Some(term) = child_state.terminal_value(max_moves, komi)
+                                    {
+                                        let tv = term as f64;
+                                        let c_idx = tree.nodes.len();
+                                        tree.nodes.push(GNode {
                                             state: child_state,
+                                            is_terminal: true,
+                                            v_raw: tv,
+                                            node_v_sum: tv,
+                                            node_n: 1,
+                                            l: tv,
+                                            u: tv,
+                                            acts: Vec::new(),
+                                            logits: Vec::new(),
+                                            pi_prior: Vec::new(),
+                                            q_sum: Vec::new(),
+                                            visits: Vec::new(),
+                                            l_child: Vec::new(),
+                                            u_child: Vec::new(),
+                                            children: Vec::new(),
                                         });
-                                        budget_left = budget_left.saturating_sub(1);
-                                        if tree.is_warm_reused {
-                                            tree.phase_budget_left =
-                                                tree.phase_budget_left.saturating_sub(1);
+                                        tree.nodes[cur_node].children[cur_edge] = Some(c_idx);
+                                        real_backup_path(tree, &mut saved_q, &path, tv);
+                                        if use_pb {
+                                            backup_bounds_path(&mut tree.nodes, &path, tv, tv);
+                                        }
+                                        tree.sims_used += 1;
+                                        if !tree.use_dag {
+                                            budget_left = budget_left.saturating_sub(1);
+                                            if tree.is_warm_reused {
+                                                tree.phase_budget_left =
+                                                    tree.phase_budget_left.saturating_sub(1);
+                                            }
+                                        } else {
+                                            wave_dag_hits += 1;
+                                        }
+                                    } else {
+                                        let mut dag_existing = None;
+                                        if tree.use_dag {
+                                            let h = state_hash(&child_state);
+                                            if let Some(bucket) = tree.tt.get(&h) {
+                                                let child_acts =
+                                                    child_state.legal_actions(max_moves);
+                                                for &cand_idx in bucket {
+                                                    if path.iter().any(|&(pn, _)| pn == cand_idx) {
+                                                        continue;
+                                                    }
+                                                    let cand = &tree.nodes[cand_idx];
+                                                    if states_dag_equiv(
+                                                        &cand.state,
+                                                        &child_state,
+                                                        &cand.acts,
+                                                        &child_acts,
+                                                    ) {
+                                                        dag_existing = Some(cand_idx);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(existing_idx) = dag_existing {
+                                            tree.nodes[cur_node].children[cur_edge] =
+                                                Some(existing_idx);
+                                            let v_est = node_real_backup_value(
+                                                &tree.nodes,
+                                                existing_idx,
+                                                &saved_q,
+                                                use_pb,
+                                            );
+                                            let el = tree.nodes[existing_idx].l;
+                                            let eu = tree.nodes[existing_idx].u;
+                                            real_backup_path(
+                                                tree,
+                                                &mut saved_q,
+                                                &path,
+                                                v_est,
+                                            );
+                                            if use_pb {
+                                                backup_bounds_path(
+                                                    &mut tree.nodes,
+                                                    &path,
+                                                    el,
+                                                    eu,
+                                                );
+                                            }
+                                            tree.sims_used += 1;
+                                            tree.dag_hits += 1;
+                                            wave_dag_hits += 1;
+                                        } else {
+                                            if multi_leaf {
+                                                queued_edges.push((cur_node, cur_edge));
+                                                per_root_queued[root_edge] += 1;
+                                                for &(pn, pe) in &path {
+                                                    snapshot_vl_node(
+                                                        &tree.nodes,
+                                                        &mut saved_q,
+                                                        pn,
+                                                    );
+                                                    let nd = &mut tree.nodes[pn];
+                                                    let base_q = if nd.visits[pe] > 0 {
+                                                        nd.q_sum[pe] / (nd.visits[pe] as f64)
+                                                    } else {
+                                                        nd.node_v_sum / (nd.node_n.max(1) as f64)
+                                                    };
+                                                    let q_virt = (base_q - 0.05).clamp(-1.0, 1.0);
+                                                    nd.visits[pe] += 1;
+                                                    nd.q_sum[pe] += q_virt;
+                                                    nd.node_n += 1;
+                                                    nd.node_v_sum += q_virt;
+                                                    vl_edges.push((pn, pe));
+                                                }
+                                            }
+                                            picks.push(GumbelPending {
+                                                tree_idx: t_idx,
+                                                path,
+                                                state: child_state,
+                                                acts: Vec::new(),
+                                            });
+                                            budget_left = budget_left.saturating_sub(1);
+                                            if tree.is_warm_reused {
+                                                tree.phase_budget_left =
+                                                    tree.phase_budget_left.saturating_sub(1);
+                                            }
                                         }
                                     }
+                                    break;
                                 }
-                                break;
+                            }
+                            if use_pb && tree.nodes[0].l >= tree.nodes[0].u - BOUND_EPS {
+                                picks.clear();
+                                tree.active_edges.clear();
+                                break 'wave;
                             }
                         }
-                        if use_pb && tree.nodes[0].l >= tree.nodes[0].u - BOUND_EPS {
-                            picks.clear();
-                            tree.active_edges.clear();
-                            break;
+                        if !multi_leaf
+                            || (picks.len() == prev_picks && budget_left == prev_budget)
+                            || picks.len() >= wave_cap
+                            || budget_left == 0
+                            || (tree.is_warm_reused && tree.phase_budget_left == 0)
+                        {
+                            break 'wave;
                         }
+                    }
+
+                    // Revert transient Virtual Loss before returning picks to GPU so zero distortion
+                    // persists regardless of whether caller evaluates all picks or inspects the tree.
+                    for (pn, pe) in vl_edges {
+                        tree.nodes[pn].visits[pe] -= 1;
+                        tree.nodes[pn].node_n -= 1;
+                    }
+                    for (pn, (_orig_n, orig_v_sum, orig_q_sum)) in saved_q {
+                        tree.nodes[pn].node_v_sum = orig_v_sum;
+                        tree.nodes[pn].q_sum = orig_q_sum;
                     }
                     (true, picks)
                 })
@@ -1750,12 +2163,12 @@ impl RustGumbelForest {
                 toks.resize(n * n_cells, 0);
                 msks.resize(n * n_acts, 0);
                 self.pending
-                    .par_iter()
+                    .par_iter_mut()
                     .zip(toks.par_chunks_mut(n_cells))
                     .zip(msks.par_chunks_mut(n_acts))
                     .for_each(|((pick, t_dst), m_dst)| {
-                        pick.state.encode_tokens_into(t_dst);
-                        pick.state.legal_mask_into(max_moves, m_dst);
+                        pick.state
+                            .encode_tokens_and_legal_into(max_moves, t_dst, m_dst, &mut pick.acts);
                     });
                 return Some(n);
             }
@@ -1767,143 +2180,161 @@ impl RustGumbelForest {
         self.pending.len()
     }
 
+    fn apply_one_eval(tree: &mut GumbelTree, pick: GumbelPending, l_row: &[f32], v_in: f32) {
+        tree.sims_used += 1;
+        tree.nn_evals_used += 1;
+        let (p_node, p_edge) = *pick.path.last().expect("non-empty Gumbel pending path");
+        let acts = pick.acts;
+        let logits: Vec<f64> = acts.iter().map(|&a| l_row[a] as f64).collect();
+        let pi_prior = softmax_slice(&logits);
+        let n_a = acts.len();
+        let v_val = if tree.use_proof_bounds {
+            (v_in as f64).clamp(-1.0, 1.0)
+        } else {
+            v_in as f64
+        };
+        let c_hash = if tree.use_dag {
+            Some(state_hash(&pick.state))
+        } else {
+            None
+        };
+        if let Some(h) = c_hash {
+            let mut existing_hit = None;
+            if let Some(bucket) = tree.tt.get(&h) {
+                for &cand_idx in bucket {
+                    if pick.path.iter().any(|&(pn, _)| pn == cand_idx) {
+                        continue;
+                    }
+                    let cand = &tree.nodes[cand_idx];
+                    if states_dag_equiv(&cand.state, &pick.state, &cand.acts, &acts) {
+                        existing_hit = Some(cand_idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(cand_idx) = existing_hit {
+                tree.nodes[p_node].children[p_edge] = Some(cand_idx);
+                let existing = &mut tree.nodes[cand_idx];
+                if !(tree.use_proof_bounds && existing.l >= existing.u - BOUND_EPS) {
+                    existing.node_v_sum += v_val;
+                    existing.node_n += 1;
+                }
+                let v_est = node_backup_value(existing, tree.use_proof_bounds);
+                let el = existing.l;
+                let eu = existing.u;
+                backup_path(tree, &pick.path, v_est);
+                if tree.use_proof_bounds {
+                    backup_bounds_path(&mut tree.nodes, &pick.path, el, eu);
+                }
+                tree.dag_hits += 1;
+                return;
+            }
+        }
+        let c_idx = tree.nodes.len();
+        let mut leaf_node = GNode {
+            state: pick.state,
+            is_terminal: false,
+            v_raw: v_val,
+            node_v_sum: v_val,
+            node_n: 1,
+            l: if n_a == 0 { v_val } else { -1.0 },
+            u: if n_a == 0 { v_val } else { 1.0 },
+            acts,
+            logits,
+            pi_prior,
+            q_sum: vec![0.0; n_a],
+            visits: vec![0; n_a],
+            l_child: vec![-1.0; n_a],
+            u_child: vec![1.0; n_a],
+            children: vec![None; n_a],
+        };
+        let mut win_proven = false;
+        let mut win_child_opt: Option<GNode> = None;
+        if tree.use_proof_bounds {
+            if let GameState::Gomoku15(ref gs) = leaf_node.state {
+                let mut probe = gs.clone();
+                let best_win = leaf_node
+                    .acts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &a)| gs.is_immediate_win_with_probe(a, &mut probe))
+                    .max_by(|&(ea, _), &(eb, _)| {
+                        leaf_node.logits[ea].total_cmp(&leaf_node.logits[eb])
+                    })
+                    .map(|(ei, &a)| (ei, a));
+                if let Some((edge_idx, win_act)) = best_win {
+                    let win_state = leaf_node.state.step_tree(win_act);
+                    win_child_opt = Some(GNode {
+                        state: win_state,
+                        is_terminal: true,
+                        v_raw: -1.0,
+                        node_v_sum: -1.0,
+                        node_n: 1,
+                        l: -1.0,
+                        u: -1.0,
+                        acts: Vec::new(),
+                        logits: Vec::new(),
+                        pi_prior: Vec::new(),
+                        q_sum: Vec::new(),
+                        visits: Vec::new(),
+                        l_child: Vec::new(),
+                        u_child: Vec::new(),
+                        children: Vec::new(),
+                    });
+                    leaf_node.children[edge_idx] = Some(c_idx + 1);
+                    leaf_node.l_child[edge_idx] = 1.0;
+                    leaf_node.u_child[edge_idx] = 1.0;
+                    leaf_node.q_sum[edge_idx] += 1.0;
+                    leaf_node.visits[edge_idx] += 1;
+                    leaf_node.node_v_sum += 1.0;
+                    leaf_node.node_n += 1;
+                    leaf_node.l = 1.0;
+                    leaf_node.u = 1.0;
+                    win_proven = true;
+                }
+            }
+        }
+        tree.nodes.push(leaf_node);
+        if let Some(wc) = win_child_opt {
+            tree.nodes.push(wc);
+        }
+        if let Some(h) = c_hash {
+            tree.tt.entry(h).or_default().push(c_idx);
+        }
+        tree.nodes[p_node].children[p_edge] = Some(c_idx);
+        if win_proven {
+            backup_path(tree, &pick.path, 1.0);
+            backup_bounds_path(&mut tree.nodes, &pick.path, 1.0, 1.0);
+        } else {
+            backup_path(tree, &pick.path, v_val);
+        }
+    }
+
     pub fn apply_evals(&mut self, logits_flat: &[f32], v_arr: &[f32]) {
         let n_acts = self.kind.n_actions();
-        let max_moves = self.max_moves;
         self.total_evals += self.pending.len();
 
         let pending = std::mem::take(&mut self.pending);
-        for (row_idx, pick) in pending.into_iter().enumerate() {
-            let tree = &mut self.trees[pick.tree_idx];
-            tree.sims_used += 1;
-            tree.nn_evals_used += 1;
-            let (p_node, p_edge) = *pick.path.last().expect("non-empty Gumbel pending path");
-            let acts = pick.state.legal_actions(max_moves);
-            let l_row = &logits_flat[row_idx * n_acts..(row_idx + 1) * n_acts];
-            let logits: Vec<f64> = acts.iter().map(|&a| l_row[a] as f64).collect();
-            let pi_prior = softmax_slice(&logits);
-            let n_a = acts.len();
-            let v_val = if tree.use_proof_bounds {
-                (v_arr[row_idx] as f64).clamp(-1.0, 1.0)
-            } else {
-                v_arr[row_idx] as f64
-            };
-            let c_hash = if tree.use_dag {
-                Some(state_hash(&pick.state))
-            } else {
-                None
-            };
-            if let Some(h) = c_hash {
-                let mut existing_hit = None;
-                if let Some(bucket) = tree.tt.get(&h) {
-                    for &cand_idx in bucket {
-                        if pick.path.iter().any(|&(pn, _)| pn == cand_idx) {
-                            continue;
-                        }
-                        let cand = &tree.nodes[cand_idx];
-                        if states_dag_equiv(&cand.state, &pick.state, &cand.acts, &acts) {
-                            existing_hit = Some(cand_idx);
-                            break;
-                        }
-                    }
-                }
-                if let Some(cand_idx) = existing_hit {
-                    tree.nodes[p_node].children[p_edge] = Some(cand_idx);
-                    let existing = &mut tree.nodes[cand_idx];
-                    if !(tree.use_proof_bounds && existing.l >= existing.u - BOUND_EPS) {
-                        existing.node_v_sum += v_val;
-                        existing.node_n += 1;
-                    }
-                    let v_est = node_backup_value(existing, tree.use_proof_bounds);
-                    let el = existing.l;
-                    let eu = existing.u;
-                    backup_path(&mut tree.nodes, &pick.path, v_est);
-                    if tree.use_proof_bounds {
-                        backup_bounds_path(&mut tree.nodes, &pick.path, el, eu);
-                    }
-                    tree.dag_hits += 1;
-                    continue;
-                }
+        if pending.len() >= 16 && self.trees.len() >= 8 {
+            let mut per_tree: Vec<Vec<(usize, GumbelPending)>> =
+                (0..self.trees.len()).map(|_| Vec::new()).collect();
+            for (row_idx, pick) in pending.into_iter().enumerate() {
+                per_tree[pick.tree_idx].push((row_idx, pick));
             }
-            let c_idx = tree.nodes.len();
-            let mut leaf_node = GNode {
-                state: pick.state,
-                is_terminal: false,
-                v_raw: v_val,
-                node_v_sum: v_val,
-                node_n: 1,
-                l: if n_a == 0 { v_val } else { -1.0 },
-                u: if n_a == 0 { v_val } else { 1.0 },
-                acts,
-                logits,
-                pi_prior,
-                q_sum: vec![0.0; n_a],
-                visits: vec![0; n_a],
-                l_child: vec![-1.0; n_a],
-                u_child: vec![1.0; n_a],
-                children: vec![None; n_a],
-            };
-            let mut win_proven = false;
-            let mut win_child_opt: Option<GNode> = None;
-            if tree.use_proof_bounds {
-                if let GameState::Gomoku15(ref gs) = leaf_node.state {
-                    let mut probe = gs.clone();
-                    let best_win = leaf_node
-                        .acts
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &a)| gs.is_immediate_win_with_probe(a, &mut probe))
-                        .max_by(|&(ea, _), &(eb, _)| {
-                            leaf_node.logits[ea].total_cmp(&leaf_node.logits[eb])
-                        })
-                        .map(|(ei, &a)| (ei, a));
-                    if let Some((edge_idx, win_act)) = best_win {
-                        {
-                            let win_state = leaf_node.state.step_tree(win_act);
-                            win_child_opt = Some(GNode {
-                                state: win_state,
-                                is_terminal: true,
-                                v_raw: -1.0,
-                                node_v_sum: -1.0,
-                                node_n: 1,
-                                l: -1.0,
-                                u: -1.0,
-                                acts: Vec::new(),
-                                logits: Vec::new(),
-                                pi_prior: Vec::new(),
-                                q_sum: Vec::new(),
-                                visits: Vec::new(),
-                                l_child: Vec::new(),
-                                u_child: Vec::new(),
-                                children: Vec::new(),
-                            });
-                            leaf_node.children[edge_idx] = Some(c_idx + 1);
-                            leaf_node.l_child[edge_idx] = 1.0;
-                            leaf_node.u_child[edge_idx] = 1.0;
-                            leaf_node.q_sum[edge_idx] += 1.0;
-                            leaf_node.visits[edge_idx] += 1;
-                            leaf_node.node_v_sum += 1.0;
-                            leaf_node.node_n += 1;
-                            leaf_node.l = 1.0;
-                            leaf_node.u = 1.0;
-                            win_proven = true;
-                        }
+            self.trees
+                .par_iter_mut()
+                .zip(per_tree.into_par_iter())
+                .for_each(|(tree, items)| {
+                    for (row_idx, pick) in items {
+                        let l_row = &logits_flat[row_idx * n_acts..(row_idx + 1) * n_acts];
+                        Self::apply_one_eval(tree, pick, l_row, v_arr[row_idx]);
                     }
-                }
-            }
-            tree.nodes.push(leaf_node);
-            if let Some(wc) = win_child_opt {
-                tree.nodes.push(wc);
-            }
-            if let Some(h) = c_hash {
-                tree.tt.entry(h).or_default().push(c_idx);
-            }
-            tree.nodes[p_node].children[p_edge] = Some(c_idx);
-            if win_proven {
-                backup_path(&mut tree.nodes, &pick.path, 1.0);
-                backup_bounds_path(&mut tree.nodes, &pick.path, 1.0, 1.0);
-            } else {
-                backup_path(&mut tree.nodes, &pick.path, v_val);
+                });
+        } else {
+            for (row_idx, pick) in pending.into_iter().enumerate() {
+                let t_idx = pick.tree_idx;
+                let l_row = &logits_flat[row_idx * n_acts..(row_idx + 1) * n_acts];
+                Self::apply_one_eval(&mut self.trees[t_idx], pick, l_row, v_arr[row_idx]);
             }
         }
     }
@@ -1976,6 +2407,15 @@ impl RustGumbelForest {
                 } else {
                     None
                 };
+                if tree.reuse_budget_mode == ReuseBudgetMode::TotalVisits
+                    && tree.active_edges.is_empty()
+                    && root.visits.iter().any(|&n| n > 0)
+                {
+                    best_actions.push(most_visited_action(root, adm.as_deref(), |k| {
+                        tree.gumbels[k] + root.logits[k] + sigma_q[k]
+                    }));
+                    continue;
+                }
                 let mut in_cands = vec![false; root.acts.len()];
                 let mut cands = Vec::new();
                 for &k in &tree.active_edges {
@@ -2312,6 +2752,9 @@ pub struct StatefulGumbelSearcher {
     pub c_scale: f64,
     pub use_proof_bounds: bool,
     pub use_dag: bool,
+    max_leaves_per_wave: usize,
+    smart_pruning_factor: f64,
+    reuse_budget_mode: ReuseBudgetMode,
     last_forest: Option<RustGumbelForest>,
     pending_actions: Vec<usize>,
     stats: ReuseStats,
@@ -2338,10 +2781,28 @@ impl StatefulGumbelSearcher {
             c_scale,
             use_proof_bounds,
             use_dag,
+            max_leaves_per_wave: 0,
+            smart_pruning_factor: 0.0,
+            reuse_budget_mode: ReuseBudgetMode::NewEvals,
             last_forest: None,
             pending_actions: Vec::new(),
             stats: ReuseStats::default(),
         }
+    }
+
+    pub fn set_ladder_fast_search(&mut self, max_leaves_per_wave: usize, smart_pruning_factor: f64) {
+        self.max_leaves_per_wave = max_leaves_per_wave;
+        self.smart_pruning_factor = smart_pruning_factor;
+    }
+
+    pub fn set_reuse_budget_mode(&mut self, mode: ReuseBudgetMode) {
+        self.reuse_budget_mode = mode;
+    }
+
+    pub fn set_search_options(&mut self, opts: SearchOptions) {
+        self.max_leaves_per_wave = opts.max_leaves_per_wave;
+        self.smart_pruning_factor = opts.smart_pruning_factor;
+        self.reuse_budget_mode = opts.reuse_budget_mode;
     }
 
     pub fn reset(&mut self) {
@@ -2398,9 +2859,22 @@ impl StatefulGumbelSearcher {
             if let Some(sub) = sub_opt {
                 self.stats.hits += 1;
                 self.stats.saved_root_evals += 1;
-                self.stats.inherited_visits += sub.root_visits_sum();
+                let visits = sub.root_visits_sum();
+                self.stats.inherited_visits += visits;
                 self.stats.inherited_nodes += sub.node_count();
-                return Ok((sub.best_admissible_logit_action(), true));
+                let action = if self.reuse_budget_mode == ReuseBudgetMode::TotalVisits
+                    && !self.use_dag && visits > 0
+                {
+                    let root = &sub.nodes[0];
+                    let (_, _, sigma_q) = compute_v_mix_and_completed(
+                        root, self.c_visit, self.c_scale, sub.use_proof_bounds,
+                    );
+                    let adm = sub.use_proof_bounds.then(|| admissible_gumbel_edges(root));
+                    most_visited_action(root, adm.as_deref(), |k| root.logits[k] + sigma_q[k])
+                } else {
+                    sub.best_admissible_logit_action()
+                };
+                return Ok((action, true));
             }
             self.stats.misses += 1;
             let n_cells = self.kind.n_cells();
@@ -2428,7 +2902,7 @@ impl StatefulGumbelSearcher {
             self.stats.inherited_visits += sub.root_visits_sum();
             self.stats.inherited_nodes += sub.node_count();
             (
-                RustGumbelForest::new_with_subtrees(
+                RustGumbelForest::new_with_subtrees_opts(
                     self.kind,
                     vec![RootInit::Warm(sub)],
                     self.max_moves,
@@ -2441,6 +2915,11 @@ impl StatefulGumbelSearcher {
                     self.use_proof_bounds,
                     self.use_dag,
                     seed,
+                    SearchOptions {
+                        reuse_budget_mode: self.reuse_budget_mode,
+                        max_leaves_per_wave: self.max_leaves_per_wave,
+                        smart_pruning_factor: self.smart_pruning_factor,
+                    },
                 ),
                 true,
             )
@@ -2455,7 +2934,7 @@ impl StatefulGumbelSearcher {
             let (lp, val) = eval_batch(1, &toks, &msks)?;
             self.stats.actual_nn_evals += 1;
             (
-                RustGumbelForest::new_with_subtrees(
+                RustGumbelForest::new_with_subtrees_opts(
                     self.kind,
                     vec![RootInit::Cold {
                         state: state.clone(),
@@ -2472,6 +2951,11 @@ impl StatefulGumbelSearcher {
                     self.use_proof_bounds,
                     self.use_dag,
                     seed,
+                    SearchOptions {
+                        reuse_budget_mode: self.reuse_budget_mode,
+                        max_leaves_per_wave: self.max_leaves_per_wave,
+                        smart_pruning_factor: self.smart_pruning_factor,
+                    },
                 ),
                 false,
             )
@@ -3271,6 +3755,205 @@ mod tests {
     }
 
     #[test]
+    fn test_warm_total_visits_budget_and_exhausted_move() {
+        let kind = GameKind::Gomoku15;
+        let n_acts = kind.n_actions();
+        let state = GameState::initial(kind);
+        let mut logits = vec![0.0; n_acts];
+        logits[0] = 4.0; // Unvisited proven draw.
+        logits[20] = -2.0;
+        let cold = RustGumbelForest::new(
+            kind,
+            vec![state],
+            &logits,
+            &[0.0],
+            225,
+            0.0,
+            65,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        let mut nodes = cold.trees.into_iter().next().unwrap().nodes;
+        let root = &mut nodes[0];
+        root.l_child[0] = 0.0;
+        root.u_child[0] = 0.0;
+        root.l = 0.0;
+        root.visits[20] = 30;
+        root.q_sum[20] = 27.0;
+        root.visits[21] = 30;
+        root.q_sum[21] = 6.0;
+        root.visits[22] = 33; // Most visited overall, but proven lost.
+        root.q_sum[22] = -33.0;
+        root.u_child[22] = -1.0;
+        root.node_v_sum = root.q_sum.iter().sum();
+        root.node_n = 1 + root.visits.iter().sum::<usize>();
+        let inherited = root.node_n;
+        let best = root.acts[20];
+        let sub = ExtractedSubtree {
+            kind,
+            max_moves: 225,
+            komi: 0.0,
+            use_proof_bounds: true,
+            use_dag: false,
+            nodes,
+        };
+        let build = |mode, budget| {
+            RustGumbelForest::new_with_subtrees_opts(
+                kind,
+                vec![RootInit::Warm(sub.clone())],
+                225,
+                0.0,
+                budget,
+                16,
+                50.0,
+                1.0,
+                false,
+                true,
+                false,
+                0,
+                SearchOptions { reuse_budget_mode: mode, ..SearchOptions::default() },
+            )
+        };
+        for budget in [inherited - 1, inherited] {
+            let mut f = build(ReuseBudgetMode::TotalVisits, budget);
+            assert!(f.trees[0].active_edges.is_empty());
+            assert!(f.next_pending_batch().is_none());
+            assert_eq!(f.tree_nn_evals_used(0), 0);
+            assert_eq!(f.trees[0].sims_used, 0);
+            let (picked, pi, v, work, evals, _) = f.finish_with_stats();
+            assert_eq!(picked, [best]);
+            let root = &f.trees[0].nodes[0];
+            assert_eq!(work[0], root_ews_log_work(root, 0, true, &pi, v[0]));
+            assert_eq!(evals, 0);
+        }
+        for rem in [1, 2, 3, 4, 5, 31] {
+            let mut f = build(ReuseBudgetMode::TotalVisits, inherited + rem);
+            assert!(f.trees[0].active_edges.contains(&20));
+            assert!(!f.trees[0].active_edges.contains(&22));
+            while let Some((n, _, _)) = f.next_pending_batch() {
+                f.apply_evals(&vec![0.0; n * n_acts], &vec![0.0; n]);
+            }
+            assert_eq!(f.trees[0].used_evals(), inherited + rem);
+            assert_eq!(f.trees[0].sims_used, rem);
+            assert_eq!(f.tree_nn_evals_used(0), rem);
+            assert_eq!(f.total_evals, rem);
+            assert_eq!(f.finish().0, [best]);
+        }
+        let mut fresh = build(ReuseBudgetMode::NewEvals, inherited);
+        assert!(!fresh.trees[0].active_edges.contains(&20));
+        while let Some((n, _, _)) = fresh.next_pending_batch() {
+            fresh.apply_evals(&vec![0.0; n * n_acts], &vec![0.0; n]);
+        }
+        assert_eq!(fresh.tree_nn_evals_used(0), inherited);
+        assert_eq!(fresh.trees[0].sims_used, inherited);
+    }
+
+    #[test]
+    fn test_total_visits_dag_keeps_new_eval_budget() {
+        let kind = GameKind::Othello8;
+        let n_acts = kind.n_actions();
+        let mut cold = RustGumbelForest::new(
+            kind,
+            vec![GameState::initial(kind)],
+            &vec![0.0; n_acts],
+            &[0.0],
+            64,
+            0.0,
+            65,
+            4,
+            50.0,
+            1.0,
+            false,
+            true,
+            true,
+            0,
+        );
+        while let Some((n, _, _)) = cold.next_pending_batch() {
+            cold.apply_evals(&vec![0.0; n * n_acts], &vec![0.0; n]);
+        }
+        let sub = cold.extract_subtree(0, &cold.finish().0, None).unwrap();
+        assert!(sub.root_visits_sum() >= 8);
+        let run = |mode| {
+            let mut f = RustGumbelForest::new_with_subtrees_opts(
+                kind,
+                vec![RootInit::Warm(sub.clone())],
+                64,
+                0.0,
+                8,
+                4,
+                50.0,
+                1.0,
+                false,
+                true,
+                true,
+                0,
+                SearchOptions { reuse_budget_mode: mode, ..Default::default() },
+            );
+            while let Some((n, _, _)) = f.next_pending_batch() {
+                f.apply_evals(&vec![0.0; n * n_acts], &vec![0.0; n]);
+            }
+            assert_eq!(f.tree_nn_evals_used(0), 8);
+            f.finish_with_stats()
+        };
+        assert_eq!(run(ReuseBudgetMode::TotalVisits), run(ReuseBudgetMode::NewEvals));
+    }
+
+    #[test]
+    fn test_stateful_one_eval_uses_inherited_visits_only_for_total_visits() {
+        let kind = GameKind::Othello8;
+        let state = GameState::initial(kind);
+        let action = state.legal_actions(0)[0];
+        let child = state.step_tree(action);
+        let replies = child.legal_actions(0);
+        for (mode, expected) in
+            [(ReuseBudgetMode::NewEvals, replies[0]), (ReuseBudgetMode::TotalVisits, replies[2])]
+        {
+            for budget in [0, 1] {
+                let mut f = RustGumbelForest::new(
+                    kind,
+                    vec![state.clone()],
+                    &vec![0.0; kind.n_actions()],
+                    &[0.0],
+                    0,
+                    0.0,
+                    17,
+                    4,
+                    50.0,
+                    1.0,
+                    false,
+                    false,
+                    false,
+                    0,
+                );
+                let (n, _, _) = f.next_pending_batch().unwrap();
+                f.apply_evals(&vec![0.0; n * kind.n_actions()], &vec![0.0; n]);
+                let child_idx = f.trees[0].nodes[0].children[0].unwrap();
+                let r = &mut f.trees[0].nodes[child_idx];
+                r.visits.copy_from_slice(&[0, 4, 4]);
+                r.q_sum.copy_from_slice(&[0.0, -3.0, 3.0]);
+                r.node_n = 9;
+                let mut searcher =
+                    StatefulGumbelSearcher::new(kind, 0, 0.0, 4, 50.0, 1.0, false, false);
+                searcher.last_forest = Some(f);
+                searcher.set_reuse_budget_mode(mode);
+                let (picked, reused) = searcher
+                    .search_turn::<()>(&child, &[action], budget, false, 0, |_, _, _| {
+                        panic!("unexpected evaluation")
+                    })
+                    .unwrap();
+                assert!(reused);
+                assert_eq!(picked, expected);
+                assert_eq!(searcher.stats().actual_nn_evals, 0);
+            }
+        }
+    }
+
+    #[test]
     fn test_reuse_init_ignores_sigma_and_blocks_single_visit_odds_blowup() {
         // Codex counterexample #1: N0 = (200, 1, 0, ...), Q = (0.0, 0.04, ...).
         // Under pure g + logit top-k selection, the 1-visit edge with lower prior logit
@@ -3384,6 +4067,9 @@ mod tests {
             phases_left: 0,
             sims_used: 0,
             nn_evals_used: 0,
+            budget_credit: 0,
+            reuse_budget_mode: ReuseBudgetMode::NewEvals,
+            root_q2: Vec::new(),
             max_considered: 16,
             c_visit: 50.0,
             c_scale: 1.0,
@@ -3396,6 +4082,9 @@ mod tests {
             phase_budget_left: 0,
             eliminated: vec![false; k_len],
             exhaustion_settled: false,
+            max_leaves_per_wave: 0,
+            smart_pruning_factor: 0.0,
+            smart_pruned: false,
         };
         init_halving_schedule(&mut tree);
         assert_eq!(tree.active_edges.len(), 16);
@@ -4123,5 +4812,518 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_multi_leaf_vl_wave_reverts_cleanly_and_batches() {
+        let kind = GameKind::Xiangqi;
+        let n_acts = kind.n_actions();
+        let state = GameState::initial(kind);
+        let mut root_logits = vec![-2.0; n_acts];
+        for (i, &a) in state.legal_actions(0).iter().enumerate() {
+            root_logits[a] = -(i as f32) * 0.05;
+        }
+        let mut forest = RustGumbelForest::new(
+            kind,
+            vec![state],
+            &root_logits,
+            &[0.1],
+            0,
+            0.0,
+            1025,
+            16,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        forest.set_ladder_fast_search(64, 0.0);
+
+        let snapshot = |node: &GNode| {
+            (
+                node.node_n,
+                node.node_v_sum.to_bits(),
+                node.visits.clone(),
+                node.q_sum.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            )
+        };
+        let mut waves = Vec::new();
+        let mut full_final_wave = false;
+        let (mut toks, mut masks) = (Vec::new(), Vec::new());
+        loop {
+            let before: Vec<_> = forest.trees[0].nodes.iter().map(snapshot).collect();
+            let Some(n) = forest.next_pending_into(&mut toks, &mut masks) else { break };
+            let tree = &forest.trees[0];
+            let root = &tree.nodes[0];
+            let after: Vec<_> = tree.nodes.iter().map(snapshot).collect();
+            assert_eq!(before, after, "virtual visits and values must revert bit-for-bit");
+            let mut queued = vec![0; root.acts.len()];
+            let mut leaves = std::collections::HashSet::new();
+            for pick in &forest.pending {
+                queued[pick.path[0].1] += 1;
+                assert!(leaves.insert(*pick.path.last().unwrap()));
+            }
+            for &k in &tree.active_edges {
+                let cap = if root.children[k].is_none() { 1 } else { (root.visits[k] / 2).max(1) };
+                assert!(queued[k] <= cap.min(64usize.div_ceil(tree.active_edges.len())));
+            }
+            if tree.active_edges.len() == 2 && n == 64 {
+                assert!(tree.active_edges.iter().all(|&k| queued[k] == 32));
+                full_final_wave = true;
+            }
+            waves.push(n);
+            let logits: Vec<_> = (0..n * n_acts).map(|i| -((i % n_acts) as f32) * 0.001).collect();
+            forest.apply_evals(&logits, &vec![0.05; n]);
+        }
+        assert_eq!(&waves[..5], &[16, 16, 16, 16, 32]);
+        assert!(full_final_wave, "{waves:?}");
+        assert!(waves.len() <= 22, "{waves:?}");
+        assert_eq!(forest.total_evals, 1025);
+    }
+
+    #[test]
+    fn test_smart_pruning_retains_winner_cold_and_warm() {
+        let state = GameState::initial(GameKind::Xiangqi);
+        let n_acts = GameKind::Xiangqi.n_actions();
+        let legal = state.legal_actions(0);
+
+        let mut searcher = StatefulGumbelSearcher::new(
+            GameKind::Xiangqi,
+            0,
+            0.0,
+            16,
+            50.0,
+            1.0,
+            false,
+            false,
+        );
+        searcher.set_ladder_fast_search(16, 1.0);
+
+        let mut cold_tok = vec![0u8; GameKind::Xiangqi.n_cells()];
+        state.encode_tokens_into(&mut cold_tok);
+        let mut child0_tok = vec![0u8; GameKind::Xiangqi.n_cells()];
+        state.step_tree(legal[0]).encode_tokens_into(&mut child0_tok);
+
+        let eval_fn = |n: usize, t: &[u8], m: &[u8]| -> Result<(Vec<f32>, Vec<f32>), ()> {
+            let n_cells = GameKind::Xiangqi.n_cells();
+            let mut lp = vec![-10.0f32; n * n_acts];
+            let mut vals = vec![0.0f32; n];
+            for b in 0..n {
+                let row_tok = &t[b * n_cells..(b + 1) * n_cells];
+                let is_root = row_tok == cold_tok.as_slice();
+                if row_tok == child0_tok.as_slice() {
+                    vals[b] = -0.95;
+                }
+                for a in 0..n_acts {
+                    if m[b * n_acts + a] != 0 {
+                        lp[b * n_acts + a] = if is_root && a == legal[0] {
+                            12.0
+                        } else if is_root && a == legal[1] {
+                            1.0
+                        } else {
+                            -(a as f32) * 0.001
+                        };
+                    }
+                }
+            }
+            Ok((lp, vals))
+        };
+        let (a0, _) = searcher.search_turn(&state, &[], 1025, false, 0, eval_fn).unwrap();
+        let used_cold = searcher.stats().actual_nn_evals;
+        assert_eq!(a0, legal[0]);
+        assert!(used_cold < 1025, "smart pruning should save evals in cold turn, used {used_cold}");
+
+        // Advance two plies to trigger warm reuse + smart pruning.
+        let mut next = state.step_tree(a0);
+        let opp = next.legal_actions(0)[0];
+        next = next.step_tree(opp);
+        let (a1, hit) = searcher
+            .search_turn(&next, &[a0, opp], 1025, false, 0, eval_fn)
+            .unwrap();
+        assert!(hit);
+        assert!(next.legal_actions(0).contains(&a1));
+
+        // Multi-root sticky stop: tree 0 prunes early and stays stopped while tree 1 finishes.
+        let root_probs = eval_fn(1, &cold_tok, &{
+            let mut m = vec![0u8; n_acts];
+            state.legal_mask_into(0, &mut m);
+            m
+        })
+        .unwrap();
+        let tied_state = state.step_tree(legal[2]);
+        let mut tied_tok = vec![0u8; GameKind::Xiangqi.n_cells()];
+        tied_state.encode_tokens_into(&mut tied_tok);
+        let mut tied_mask = vec![0u8; n_acts];
+        tied_state.legal_mask_into(0, &mut tied_mask);
+        let tied_probs = eval_fn(1, &tied_tok, &tied_mask).unwrap();
+        let mut forest = RustGumbelForest::new(
+            GameKind::Xiangqi,
+            vec![state.clone(), tied_state],
+            &[root_probs.0, tied_probs.0].concat(),
+            &[root_probs.1[0], tied_probs.1[0]],
+            0,
+            0.0,
+            1025,
+            16,
+            50.0,
+            1.0,
+            false,
+            false,
+            false,
+            0,
+        );
+        forest.set_ladder_fast_search(1, 1.0);
+        let mut t_buf = Vec::new();
+        let mut l_buf = Vec::new();
+        while let Some(n) = forest.next_pending_into(&mut t_buf, &mut l_buf) {
+            let (lp, vals) = eval_fn(n, &t_buf, &l_buf).unwrap();
+            forest.apply_evals(&lp, &vals);
+        }
+        assert!(forest.tree_nn_evals_used(0) < 1025);
+        assert_eq!(forest.tree_nn_evals_used(1), 1025);
+    }
+
+    #[test]
+    fn test_proof_bounds_prune_clear_lead_with_real_backups() {
+        let kind = GameKind::Xiangqi;
+        let state = GameState::initial(kind);
+        let n_acts = kind.n_actions();
+        let best = state.legal_actions(0)[0];
+        for factor in [0.0, 1.33] {
+            let mut forest = RustGumbelForest::new_with_subtrees_opts(
+                kind,
+                vec![RootInit::Cold {
+                    state: state.clone(),
+                    logits: &vec![0.0; n_acts],
+                    v_raw: 0.0,
+                }],
+                0,
+                0.0,
+                257,
+                2,
+                50.0,
+                1.0,
+                false,
+                true,
+                false,
+                0,
+                SearchOptions {
+                    smart_pruning_factor: factor,
+                    max_leaves_per_wave: 32,
+                    ..Default::default()
+                },
+            );
+            while let Some((n, _, _)) = forest.next_pending_batch() {
+                let values: Vec<_> = forest
+                    .pending
+                    .iter()
+                    .map(|p| {
+                        let q = if p.path[0].1 == 0 { 0.5 } else { -0.5 };
+                        if p.path.len() % 2 == 0 {
+                            q
+                        } else {
+                            -q
+                        }
+                    })
+                    .collect();
+                forest.apply_evals(&vec![0.0; n * n_acts], &values);
+            }
+            let tree = &forest.trees[0];
+            assert_eq!(forest.finish().0, [best]);
+            assert_eq!(tree.smart_pruned, factor >= 1.0);
+            if tree.smart_pruned {
+                assert!(forest.total_evals < 257);
+                for (k, &n) in tree.nodes[0].visits.iter().enumerate() {
+                    assert_eq!(tree.root_q2[k], n as f64 * 0.25);
+                }
+            } else {
+                assert_eq!(forest.total_evals, 257);
+            }
+        }
+    }
+
+    #[test]
+    fn test_final_phase_proof_bounds_and_mate_guard() {
+        let kind = GameKind::Xiangqi;
+        let xs =
+            crate::xiangqi::XiangqiState::from_fen("3k5/9/9/9/9/9/9/9/rR7/r3K4 w - - 0 1").unwrap();
+        let legal = xs.legal_actions(0);
+        let trap = legal.iter().position(|&a| a == xs.uci_to_action("b1b0").unwrap()).unwrap();
+        let safe = legal.iter().position(|&a| a == xs.uci_to_action("e0e1").unwrap()).unwrap();
+        let mut f = RustGumbelForest::new(
+            kind,
+            vec![GameState::Xiangqi(Box::new(xs))],
+            &vec![0.0; kind.n_actions()],
+            &[0.0],
+            0,
+            0.0,
+            145,
+            2,
+            50.0,
+            1.0,
+            false,
+            true,
+            false,
+            0,
+        );
+        f.set_ladder_fast_search(32, 1.33);
+        let tree = &mut f.trees[0];
+        tree.phases_left = 1;
+        tree.phase_target = 64;
+        tree.active_edges = vec![safe, trap];
+        for k in [safe, trap] {
+            tree.nodes[0].visits[k] = 32;
+            tree.root_q2[k] = 8.0;
+        }
+        tree.nodes[0].q_sum[trap] = 28.0;
+        tree.nodes[0].q_sum[safe] = -28.0;
+        assert!(!maybe_smart_prune_final_phase(tree, 64, 0));
+        assert_eq!(tree.active_edges, [safe, trap]);
+        // Narrow leads at 32/64 visits never pass the worst-case minimax bound even with zero empirical variance.
+        tree.nodes[0].q_sum[safe] = 1.0;
+        tree.nodes[0].q_sum[trap] = -1.0;
+        for k in [safe, trap] {
+            tree.root_q2[k] = 1.0 / 32.0;
+        }
+        assert!(!maybe_smart_prune_final_phase(tree, 64, 0));
+        // An insurmountable minimax lead (under remaining / smart_pruning_factor) prunes cleanly to `safe`.
+        tree.nodes[0].q_sum[safe] = 28.0;
+        tree.nodes[0].q_sum[trap] = -28.0;
+        assert!(maybe_smart_prune_final_phase(tree, 64, 0));
+        assert_eq!(f.finish().0, [legal[safe]]);
+
+        let tree = &mut f.trees[0];
+        tree.smart_pruned = false;
+        tree.active_edges = vec![trap, safe];
+        tree.nodes[0].visits.fill(0);
+        tree.nodes[0].l_child[safe] = 0.0;
+        tree.nodes[0].u_child[trap] = 0.0;
+        tree.smart_pruning_factor = 0.0;
+        assert!(!maybe_smart_prune_final_phase(tree, 64, 0));
+        tree.smart_pruning_factor = 1.33;
+        assert!(maybe_smart_prune_final_phase(tree, 64, 0));
+        assert_eq!(tree.active_edges, [safe]);
+    }
+
+    #[test]
+    fn test_non_root_collision_stalls_sharp_prior_instead_of_spraying() {
+        let kind = GameKind::Xiangqi;
+        let state = GameState::initial(kind);
+        let node = GNode {
+            state,
+            is_terminal: false,
+            v_raw: 0.0,
+            node_v_sum: 0.0,
+            node_n: 2,
+            l: -1.0,
+            u: 1.0,
+            acts: vec![0, 1, 2],
+            logits: vec![10.0, 0.0, -1.0],
+            pi_prior: vec![0.9999, 0.00005, 0.00005],
+            q_sum: vec![0.0, 0.0, 0.0],
+            visits: vec![1, 0, 0],
+            l_child: vec![-1.0; 3],
+            u_child: vec![1.0; 3],
+            children: vec![None; 3],
+        };
+        assert_eq!(
+            select_non_root_edge_excluding(&node, 1, 50.0, 1.0, true, Some(&[(1, 0)])),
+            None
+        );
+        assert_eq!(
+            select_non_root_edge_excluding(&node, 1, 50.0, 1.0, true, None),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_proof_bounds_never_smart_prunes_unproven_mate_trap() {
+        let xs = crate::xiangqi::XiangqiState::from_fen("3k5/9/9/9/9/9/9/9/rR7/r3K4 w - - 0 1")
+            .unwrap();
+        let b1b0 = xs.uci_to_action("b1b0").unwrap();
+        let e0e1 = xs.uci_to_action("e0e1").unwrap();
+        let mut after_b1b0 = xs.clone();
+        after_b1b0.step_in_place(b1b0);
+        let a0b0 = after_b1b0.uci_to_action("a0b0").unwrap();
+        let a1a9 = after_b1b0.uci_to_action("a1a9").unwrap();
+
+        let state = GameState::Xiangqi(Box::new(xs));
+        let n_acts = GameKind::Xiangqi.n_actions();
+        let n_cells = GameKind::Xiangqi.n_cells();
+        let mut root_pi = vec![-100.0f32; n_acts];
+        root_pi[b1b0] = 0.0;
+        root_pi[e0e1] = -0.01;
+
+        for factor in [0.0, 1.0, 1.33] {
+            let mut memo: HashMap<Vec<u8>, (Vec<f32>, f32)> = HashMap::new();
+            let mut f = RustGumbelForest::new(
+                GameKind::Xiangqi,
+                vec![state.clone()],
+                &root_pi,
+                &[0.0],
+                0,
+                0.0,
+                145,
+                16,
+                50.0,
+                1.0,
+                false,
+                true,
+                false,
+                0,
+            );
+            // The network favors b1b0 and hides a0b0#. Keep searching until its loss is proven.
+            f.set_ladder_fast_search(32, factor);
+            while let Some((n, _, _)) = f.next_pending_batch() {
+                let mut logits = vec![0.0f32; n * n_acts];
+                let mut vals = vec![0.0f32; n];
+                for (i, p) in f.pending.iter().enumerate() {
+                    let is_b1b0 = f.trees[0].nodes[0].acts[p.path[0].1] == b1b0;
+                    if is_b1b0 {
+                        vals[i] = if p.path.len() % 2 == 0 { 0.8 } else { -0.8 };
+                        if p.path.len() == 1 {
+                            let row = &mut logits[i * n_acts..(i + 1) * n_acts];
+                            row.fill(-100.0);
+                            row[a1a9] = 0.0;
+                            row[a0b0] = -4.9;
+                        }
+                    }
+                    let mut tok = vec![0u8; n_cells];
+                    p.state.encode_tokens_into(&mut tok);
+                    let row = &mut logits[i * n_acts..(i + 1) * n_acts];
+                    let (known, w) = memo.entry(tok).or_insert_with(|| (row.to_vec(), vals[i]));
+                    row.copy_from_slice(known);
+                    vals[i] = *w;
+                }
+                f.apply_evals(&logits, &vals);
+            }
+            let root = &f.trees[0].nodes[0];
+            let bi = root.acts.iter().position(|&a| a == b1b0).unwrap();
+            assert!(
+                root.u_child[bi] < -0.999,
+                "expected b1b0 proven lost for factor={factor}, got u={}",
+                root.u_child[bi]
+            );
+            let (chosen, _, _, _) = f.finish();
+            assert_eq!(chosen[0], e0e1, "factor={factor} should pick safe e0e1");
+        }
+    }
+
+    #[test]
+    fn test_dag_hit_ignores_queued_virtual_visits() {
+        let mut nodes = vec![GNode {
+            state: GameState::initial(GameKind::Othello8),
+            is_terminal: false,
+            v_raw: 0.25,
+            node_v_sum: 0.25,
+            node_n: 1,
+            l: -1.0,
+            u: 1.0,
+            acts: vec![0, 1],
+            logits: vec![0.0, 0.0],
+            pi_prior: vec![0.5, 0.5],
+            q_sum: vec![0.25, 0.0],
+            visits: vec![1, 0],
+            l_child: vec![-1.0, -1.0],
+            u_child: vec![1.0, 1.0],
+            children: vec![None, None],
+        }];
+        let mut saved_q: HashMap<usize, (usize, f64, Vec<f64>)> = HashMap::new();
+        snapshot_vl_node(&nodes, &mut saved_q, 0);
+        // Simulate a queued Virtual Visit on edge 0 with q_virt = -0.5.
+        nodes[0].visits[0] += 1;
+        nodes[0].q_sum[0] += -0.5;
+        nodes[0].node_n += 1;
+        nodes[0].node_v_sum += -0.5;
+        let v_est = node_real_backup_value(&nodes, 0, &saved_q, false);
+        assert!(
+            (v_est - 0.25).abs() < 1e-12,
+            "DAG/cycle value must ignore in-flight virtual visits, got {v_est}"
+        );
+    }
+
+    #[test]
+    fn test_ladder_fast_search_default_zero_bit_identical() {
+        let state = GameState::initial(GameKind::Xiangqi);
+        let n_acts = GameKind::Xiangqi.n_actions();
+        let mut root_logits = vec![-5.0f32; n_acts];
+        for (i, &a) in state.legal_actions(0).iter().enumerate() {
+            root_logits[a] = -(i as f32) * 0.1;
+        }
+        let run = |set_default: bool| {
+            let mut s = StatefulGumbelSearcher::new(
+                GameKind::Xiangqi,
+                0,
+                0.0,
+                16,
+                50.0,
+                1.0,
+                true,
+                false,
+            );
+            if set_default {
+                s.set_ladder_fast_search(0, 0.0);
+            }
+            let mut seq = Vec::new();
+            let (act, _) = s
+                .search_turn(&state, &[], 65, true, 99, |n, _, m| {
+                    seq.push(n);
+                    let mut lp = vec![-4.0f32; n * n_acts];
+                    for b in 0..n {
+                        for a in 0..n_acts {
+                            if m[b * n_acts + a] != 0 {
+                                lp[b * n_acts + a] = -(a as f32) * 0.002;
+                            }
+                        }
+                    }
+                    Ok::<_, ()>((lp, vec![0.12f32; n]))
+                })
+                .unwrap();
+            (act, seq, s.stats().actual_nn_evals)
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn test_max_leaves_per_wave_one_emits_single_leaf() {
+        let state = GameState::initial(GameKind::Xiangqi);
+        let n_acts = GameKind::Xiangqi.n_actions();
+        let mut s = StatefulGumbelSearcher::new(
+            GameKind::Xiangqi,
+            0,
+            0.0,
+            16,
+            50.0,
+            1.0,
+            true,
+            false,
+        );
+        s.set_search_options(SearchOptions {
+            reuse_budget_mode: ReuseBudgetMode::NewEvals,
+            max_leaves_per_wave: 1,
+            smart_pruning_factor: 0.0,
+        });
+        let mut wave_sizes = Vec::new();
+        let _ = s
+            .search_turn(&state, &[], 33, false, 1, |n, _, m| {
+                wave_sizes.push(n);
+                let mut lp = vec![-4.0f32; n * n_acts];
+                for b in 0..n {
+                    for a in 0..n_acts {
+                        if m[b * n_acts + a] != 0 {
+                            lp[b * n_acts + a] = -(a as f32) * 0.002;
+                        }
+                    }
+                }
+                Ok::<_, ()>((lp, vec![0.12f32; n]))
+            })
+            .unwrap();
+        assert!(
+            wave_sizes.iter().all(|&w| w == 1),
+            "max_leaves_per_wave=1 must dispatch at most 1 leaf per wave, got {wave_sizes:?}"
+        );
+        assert_eq!(wave_sizes.len(), 33);
     }
 }

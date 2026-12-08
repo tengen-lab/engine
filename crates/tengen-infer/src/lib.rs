@@ -49,6 +49,14 @@ pub struct Output {
     pub draw: Vec<f32>,
 }
 
+impl Output {
+    fn clear(&mut self) {
+        self.log_pi.clear();
+        self.value.clear();
+        self.draw.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Precision {
@@ -80,6 +88,10 @@ pub fn inspect_cuda(ordinal: usize) -> Result<Option<CudaDevice>> {
 pub trait Inference: Send {
     fn load(&mut self, weights: &Path) -> Result<()>;
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output>;
+    fn run_into(&mut self, batch: &Batch, tau: f32, out: &mut Output) -> Result<()> {
+        *out = self.run(batch, tau)?;
+        Ok(())
+    }
     fn precision(&self) -> Precision;
     fn device(&self) -> DeviceInfo;
 
@@ -119,7 +131,7 @@ pub fn open(backend: Backend, device: usize, weights: &Path) -> Result<Box<dyn I
 
 pub fn reference(weights: &Path, precision: Precision) -> Result<Box<dyn Inference>> {
     Ok(Box::new(cpu::Cpu::new(model::Model::load(
-        weights, precision, precision,
+        weights, precision, precision, false,
     )?)))
 }
 

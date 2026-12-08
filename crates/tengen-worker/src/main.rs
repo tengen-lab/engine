@@ -150,6 +150,16 @@ enum Commands {
         /// Enable horizontal-mirror canonicalization cache (opt-in)
         #[arg(long, default_value_t = false)]
         symmetry_cache: bool,
+        /// Tree-reuse budget accounting for checkpoint search (native driver only):
+        /// new-evals = up to N new evaluations per move; total-nodes = inherited visits count toward N
+        #[arg(long, env = "TENGEN_LADDER_REUSE_BUDGET_MODE", default_value = "new-evals", value_parser = parse_reuse_budget_mode_arg)]
+        reuse_budget_mode: tengen_games::ReuseBudgetMode,
+        /// Root smart-pruning factor for checkpoint search (0 disables; otherwise >= 1.0; native driver only)
+        #[arg(long, env = "TENGEN_LADDER_SMART_PRUNING_FACTOR", default_value_t = 0.0, value_parser = parse_smart_pruning_factor_arg)]
+        smart_pruning_factor: f64,
+        /// Maximum leaves gathered per search wave for checkpoint search (>= 1; native driver only)
+        #[arg(long, env = "TENGEN_LADDER_MAX_LEAVES_PER_WAVE", default_value_t = ladder_native::DEFAULT_MAX_LEAVES_PER_WAVE, value_parser = parse_max_leaves_per_wave_arg)]
+        max_leaves_per_wave: usize,
     },
     /// Register & authorize this machine with a Tengen Hub server
     Login {
@@ -246,6 +256,30 @@ enum Commands {
         #[arg(long)]
         hub: Option<String>,
     },
+}
+
+fn parse_reuse_budget_mode_arg(raw: &str) -> Result<tengen_games::ReuseBudgetMode, String> {
+    ladder_native::parse_reuse_budget_mode(raw).map_err(|e| e.to_string())
+}
+
+fn parse_smart_pruning_factor_arg(raw: &str) -> Result<f64, String> {
+    let factor: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid smart pruning factor {raw:?}"))?;
+    ladder_native::validate_smart_pruning_factor(factor).map_err(|e| e.to_string())?;
+    Ok(factor)
+}
+
+fn parse_max_leaves_per_wave_arg(raw: &str) -> Result<usize, String> {
+    let n: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid leaves-per-wave count {raw:?}"))?;
+    if n == 0 {
+        return Err("--max-leaves-per-wave must be >= 1".into());
+    }
+    Ok(n)
 }
 
 fn parse_roles(csv: &str) -> Result<Vec<WorkerRole>> {
@@ -359,13 +393,22 @@ async fn main() -> Result<()> {
             games,
             no_cuda_graphs,
             symmetry_cache,
+            reuse_budget_mode,
+            smart_pruning_factor,
+            max_leaves_per_wave,
         } => {
+            let search = ladder_native::LadderSearchParams {
+                reuse_budget_mode,
+                max_leaves_per_wave,
+                smart_pruning_factor,
+            };
             let use_native = ladder::should_use_native_driver(
                 &driver,
                 &device,
                 gpu_workers,
                 &precision,
                 symmetry_cache,
+                &search,
             )?;
             let installed =
                 !use_native && managed::managed_mode(engine_dir.as_deref(), cli.python.as_deref());
@@ -409,6 +452,7 @@ async fn main() -> Result<()> {
                 games,
                 no_cuda_graphs,
                 symmetry_cache,
+                search,
             })
             .await
         }
@@ -592,6 +636,75 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ladder_search_from(args: &[&str]) -> Result<ladder_native::LadderSearchParams, clap::Error> {
+        let mut argv = vec!["tengen", "ladder"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Ladder {
+                reuse_budget_mode,
+                smart_pruning_factor,
+                max_leaves_per_wave,
+                ..
+            } => Ok(ladder_native::LadderSearchParams {
+                reuse_budget_mode,
+                max_leaves_per_wave,
+                smart_pruning_factor,
+            }),
+            _ => panic!("expected ladder"),
+        }
+    }
+
+    #[test]
+    fn ladder_search_flags_default_and_validate() {
+        use tengen_games::ReuseBudgetMode;
+        let defaults = ladder_search_from(&[]).unwrap();
+        assert_eq!(defaults, ladder_native::LadderSearchParams::default());
+        assert!(defaults.is_default());
+        assert_eq!(defaults.reuse_budget_mode, ReuseBudgetMode::NewEvals);
+        assert_eq!(defaults.max_leaves_per_wave, 32);
+        assert_eq!(defaults.smart_pruning_factor, 0.0);
+
+        let custom = ladder_search_from(&[
+            "--reuse-budget-mode",
+            "total-nodes",
+            "--smart-pruning-factor",
+            "1.5",
+            "--max-leaves-per-wave",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(custom.reuse_budget_mode, ReuseBudgetMode::TotalVisits);
+        assert_eq!(custom.smart_pruning_factor, 1.5);
+        assert_eq!(custom.max_leaves_per_wave, 8);
+        assert!(!custom.is_default());
+        assert_eq!(
+            ladder_search_from(&["--reuse-budget-mode", "new-evals"])
+                .unwrap()
+                .reuse_budget_mode,
+            ReuseBudgetMode::NewEvals
+        );
+        assert_eq!(
+            ladder_search_from(&["--smart-pruning-factor", "1.0"])
+                .unwrap()
+                .smart_pruning_factor,
+            1.0
+        );
+
+        for bad in [
+            vec!["--reuse-budget-mode", "total-visits-ish"],
+            vec!["--smart-pruning-factor", "0.5"],
+            vec!["--smart-pruning-factor", "0.999"],
+            vec!["--smart-pruning-factor", "-1"],
+            vec!["--smart-pruning-factor", "NaN"],
+            vec!["--smart-pruning-factor", "inf"],
+            vec!["--smart-pruning-factor", "abc"],
+            vec!["--max-leaves-per-wave", "0"],
+            vec!["--max-leaves-per-wave", "-3"],
+        ] {
+            assert!(ladder_search_from(&bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     #[test]
     fn cli_parses_slot_and_machine_fingerprint_flags() {

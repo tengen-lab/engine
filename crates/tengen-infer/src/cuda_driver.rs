@@ -9,6 +9,9 @@ use std::{
 
 type Handle = *mut c_void;
 const CUDA_ERROR_NO_DEVICE: i32 = 100;
+const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
 const DRIVER_MINIMUM: &str = "CUDA 11.8 requires an NVIDIA R520 driver or later (Linux 520.61.05+); RTX 50 series requires R570 or later";
 
 fn driver_install_hint() -> &'static str {
@@ -40,7 +43,19 @@ driver! {
     load:"cuModuleLoadDataEx"(*mut Handle,*const c_void,c_uint,*mut c_uint,*mut Handle),
     function:"cuModuleGetFunction"(*mut Handle,Handle,*const c_char),
     alloc:"cuMemAlloc_v2"(*mut u64,usize), free:"cuMemFree_v2"(u64),
-    upload:"cuMemcpyHtoD_v2"(u64,*const c_void,usize), download:"cuMemcpyDtoH_v2"(*mut c_void,u64,usize),
+    upload:"cuMemcpyHtoD_v2"(u64,*const c_void,usize),
+    ctx_sync:"cuCtxSynchronize"(),
+    host_alloc:"cuMemHostAlloc"(*mut *mut c_void,usize,c_uint), host_free:"cuMemFreeHost"(*mut c_void),
+    stream_create:"cuStreamCreate"(*mut Handle,c_uint), stream_destroy:"cuStreamDestroy_v2"(Handle),
+    stream_sync:"cuStreamSynchronize"(Handle),
+    upload_async:"cuMemcpyHtoDAsync_v2"(u64,*const c_void,usize,Handle),
+    download_async:"cuMemcpyDtoHAsync_v2"(*mut c_void,u64,usize,Handle),
+    capture_begin:"cuStreamBeginCapture_v2"(Handle,c_uint),
+    capture_end:"cuStreamEndCapture"(Handle,*mut Handle),
+    graph_instantiate:"cuGraphInstantiate_v2"(*mut Handle,Handle,*mut Handle,*mut c_char,usize),
+    graph_launch:"cuGraphLaunch"(Handle,Handle),
+    graph_exec_destroy:"cuGraphExecDestroy"(Handle),
+    graph_destroy:"cuGraphDestroy"(Handle),
     launch:"cuLaunchKernel"(Handle,c_uint,c_uint,c_uint,c_uint,c_uint,c_uint,c_uint,Handle,*mut Handle,*mut Handle),
     error:"cuGetErrorName"(c_int,*mut *const c_char),
 }
@@ -247,21 +262,69 @@ impl ContextHandle {
         })
     }
     pub fn upload<T>(&self, dst: u64, data: &[T]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.api.check(
             unsafe { (self.api.upload)(dst, data.as_ptr().cast(), std::mem::size_of_val(data)) },
             "copying input to GPU",
-        )
+        )?;
+        // Default-stream pageable HtoD must be context-synced before CU_STREAM_NON_BLOCKING reads it.
+        self.api
+            .check(unsafe { (self.api.ctx_sync)() }, "synchronizing GPU upload")
     }
-    pub fn download(&self, src: u64, dst: &mut [f32]) -> Result<()> {
+    pub fn stream(self: &Arc<Self>) -> Result<Stream> {
+        let mut h = ptr::null_mut();
         self.api.check(
-            unsafe {
-                (self.api.download)(dst.as_mut_ptr().cast(), src, std::mem::size_of_val(dst))
-            },
-            "reading GPU output",
+            unsafe { (self.api.stream_create)(&mut h, CU_STREAM_NON_BLOCKING) },
+            "creating CUDA stream",
+        )?;
+        Ok(Stream {
+            context: self.clone(),
+            handle: h,
+        })
+    }
+    pub fn alloc_pinned(self: &Arc<Self>, bytes: usize) -> Result<PinnedBuffer> {
+        let mut raw = ptr::null_mut();
+        let alloc_bytes = bytes.max(1);
+        self.api.check(
+            unsafe { (self.api.host_alloc)(&mut raw, alloc_bytes, CU_MEMHOSTALLOC_PORTABLE) },
+            "allocating pinned host memory",
+        )?;
+        unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, alloc_bytes) };
+        Ok(PinnedBuffer {
+            context: self.clone(),
+            ptr: raw.cast(),
+            bytes,
+        })
+    }
+    /// Both ranges must survive every replay. The pinned source must stay immutable during transfer.
+    pub unsafe fn upload_async_raw(
+        &self, stream: &Stream, dst: u64, src: *const u8, bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.api.check(
+            unsafe { (self.api.upload_async)(dst, src.cast(), bytes, stream.handle) },
+            "async HtoD copy",
         )
     }
-    pub fn launch<const N: usize>(
+    /// Both ranges must survive every replay. The pinned destination is exclusive to the transfer.
+    pub unsafe fn download_async_raw(
+        &self, stream: &Stream, dst: *mut u8, src: u64, bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.api.check(
+            unsafe { (self.api.download_async)(dst.cast(), src, bytes, stream.handle) },
+            "async DtoH copy",
+        )
+    }
+    pub fn launch_on<const N: usize>(
         &self,
+        stream: Handle,
         name: &str,
         kernel: Handle,
         grid: [u32; 3],
@@ -284,12 +347,42 @@ impl ContextHandle {
                     block[1],
                     block[2],
                     shared as u32,
-                    ptr::null_mut(),
+                    stream,
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 )
             },
             name,
+        )
+    }
+    pub fn begin_capture(&self, stream: &Stream) -> Result<()> {
+        self.api.check(
+            unsafe { (self.api.capture_begin)(stream.handle, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
+            "beginning CUDA graph capture",
+        )
+    }
+    pub fn end_capture_and_instantiate(self: &Arc<Self>, stream: &Stream) -> Result<GraphExec> {
+        let mut graph = ptr::null_mut();
+        self.api.check(
+            unsafe { (self.api.capture_end)(stream.handle, &mut graph) },
+            "ending CUDA graph capture",
+        )?;
+        let mut exec = ptr::null_mut();
+        let inst_res = self.api.check(
+            unsafe { (self.api.graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0) },
+            "instantiating CUDA graph",
+        );
+        unsafe { (self.api.graph_destroy)(graph) };
+        inst_res?;
+        Ok(GraphExec {
+            context: self.clone(),
+            handle: exec,
+        })
+    }
+    pub fn launch_graph(&self, stream: &Stream, exec: &GraphExec) -> Result<()> {
+        self.api.check(
+            unsafe { (self.api.graph_launch)(exec.handle, stream.handle) },
+            "launching CUDA graph",
         )
     }
 }
@@ -313,6 +406,54 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         if let Ok(_bound) = self.context.enter() {
             unsafe { (self.context.api.free)(self.ptr) };
+        }
+    }
+}
+pub(crate) struct Stream {
+    context: Arc<ContextHandle>,
+    pub handle: Handle,
+}
+impl Stream {
+    pub fn sync(&self) -> Result<()> {
+        self.context
+            .api
+            .check(unsafe { (self.context.api.stream_sync)(self.handle) }, "synchronizing CUDA stream")
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Ok(_bound) = self.context.enter() {
+            unsafe { (self.context.api.stream_destroy)(self.handle) };
+        }
+    }
+}
+pub(crate) struct PinnedBuffer {
+    context: Arc<ContextHandle>,
+    pub ptr: *mut u8,
+    pub bytes: usize,
+}
+unsafe impl Send for PinnedBuffer {}
+impl PinnedBuffer {
+    pub unsafe fn as_slice_mut(&mut self) -> &mut [u8] {
+        std::slice::from_raw_parts_mut(self.ptr, self.bytes)
+    }
+}
+impl Drop for PinnedBuffer {
+    fn drop(&mut self) {
+        if let Ok(_bound) = self.context.enter() {
+            unsafe { (self.context.api.host_free)(self.ptr.cast()) };
+        }
+    }
+}
+pub(crate) struct GraphExec {
+    context: Arc<ContextHandle>,
+    handle: Handle,
+}
+unsafe impl Send for GraphExec {}
+impl Drop for GraphExec {
+    fn drop(&mut self) {
+        if let Ok(_bound) = self.context.enter() {
+            unsafe { (self.context.api.graph_exec_destroy)(self.handle) };
         }
     }
 }

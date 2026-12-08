@@ -74,6 +74,7 @@ pub(crate) enum Op {
     },
     Ray {
         groups: usize,
+        start: usize,
     },
     Pool,
     Policy,
@@ -102,12 +103,23 @@ pub(crate) struct Model {
 struct Builder<'a> {
     tensors: SafeTensors<'a>,
     model: Model,
+    project_full_ray: bool,
+}
+
+#[derive(Clone)]
+enum ConcatPart {
+    Tensor { key: String, shape: Vec<usize> },
+    Zeros(usize),
 }
 
 enum Parameter {
     Tensor {
         key: String,
         shape: Vec<usize>,
+        linear: bool,
+    },
+    Concat {
+        parts: Vec<ConcatPart>,
         linear: bool,
     },
     Position {
@@ -151,6 +163,25 @@ impl Parameter {
                     for v in &mut data {
                         *v = rounded(*v, linear_precision);
                         ensure!(v.is_finite(), "weight {key} overflows float16");
+                    }
+                }
+                data
+            }
+            Self::Concat { parts, linear } => {
+                let mut data = Vec::new();
+                for part in parts {
+                    match part {
+                        ConcatPart::Tensor { key, shape } => {
+                            let mut chunk = read(tensors, key, shape)?;
+                            if *linear && linear_precision == Precision::Float16 {
+                                for v in &mut chunk {
+                                    *v = rounded(*v, linear_precision);
+                                    ensure!(v.is_finite(), "weight {key} overflows float16");
+                                }
+                            }
+                            data.extend(chunk);
+                        }
+                        ConcatPart::Zeros(len) => data.resize(data.len() + len, 0.0),
                     }
                 }
                 data
@@ -310,10 +341,12 @@ impl Builder<'_> {
     }
 
     fn ray(&mut self, x: usize, key: &str) -> Result<usize> {
-        let d = self.shape(x).1;
-        let cells = self.slice(x, 1, N_CELLS);
-        let v = self.linear(cells, &format!("{key}.v_proj"), d, false)?;
-        let gate = self.linear(cells, &format!("{key}.out_gate"), d, false)?;
+        let (source, start) = if self.project_full_ray {
+            (x, 1)
+        } else {
+            (self.slice(x, 1, N_CELLS), 0)
+        };
+        let (rows, d) = self.shape(source);
         let width = self
             .tensors
             .tensor(&format!("{key}.w_a.bias"))?
@@ -324,8 +357,52 @@ impl Builder<'_> {
             width > 0 && width % 8 == 0 && d % width == 0,
             "invalid ray gate width {width}"
         );
-        let decay = self.linear(cells, &format!("{key}.w_a"), width, true)?;
-        let mixed = self.op(Op::Ray { groups: width / 8 }, &[v, gate, decay], N_CELLS, d);
+        // Fuse v_proj [d, d], out_gate [d, d], and w_a [width, d] into one TensorCore GEMM.
+        let w = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Tensor {
+                    key: format!("{key}.v_proj.weight"),
+                    shape: vec![d, d],
+                },
+                ConcatPart::Tensor {
+                    key: format!("{key}.out_gate.weight"),
+                    shape: vec![d, d],
+                },
+                ConcatPart::Tensor {
+                    key: format!("{key}.w_a.weight"),
+                    shape: vec![width, d],
+                },
+            ],
+            linear: true,
+        })?;
+        let bias = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Zeros(2 * d),
+                ConcatPart::Tensor {
+                    key: format!("{key}.w_a.bias"),
+                    shape: vec![width],
+                },
+            ],
+            linear: true,
+        })?;
+        let vgd = self.op(
+            Op::Linear {
+                w,
+                bias: Some(bias),
+            },
+            &[source],
+            rows,
+            2 * d + width,
+        );
+        let mixed = self.op(
+            Op::Ray {
+                groups: width / 8,
+                start,
+            },
+            &[vgd],
+            N_CELLS,
+            d,
+        );
         self.linear(mixed, &format!("{key}.o_proj"), d, false)
     }
 
@@ -420,9 +497,43 @@ impl Builder<'_> {
         let cls = self.norm(cls, "final_norm", false)?;
         self.model.wdl = self.linear(cls, "v_head", 3, true)?;
         let cells = self.norm(cells, "final_norm", false)?;
-        let q = self.linear(cells, "move_q", d, true)?;
-        let k = self.linear(cells, "move_k", d, true)?;
-        self.model.logits = self.op(Op::Policy, &[q, k], 1, N_ACTIONS);
+        // Fuse move_q [d, d] and move_k [d, d] into one [2*d, d] TensorCore GEMM.
+        let qk_w = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Tensor {
+                    key: "move_q.weight".into(),
+                    shape: vec![d, d],
+                },
+                ConcatPart::Tensor {
+                    key: "move_k.weight".into(),
+                    shape: vec![d, d],
+                },
+            ],
+            linear: true,
+        })?;
+        let qk_b = self.parameter(Parameter::Concat {
+            parts: vec![
+                ConcatPart::Tensor {
+                    key: "move_q.bias".into(),
+                    shape: vec![d],
+                },
+                ConcatPart::Tensor {
+                    key: "move_k.bias".into(),
+                    shape: vec![d],
+                },
+            ],
+            linear: true,
+        })?;
+        let qk = self.op(
+            Op::Linear {
+                w: qk_w,
+                bias: Some(qk_b),
+            },
+            &[cells],
+            N_CELLS,
+            2 * d,
+        );
+        self.model.logits = self.op(Op::Policy, &[qk], 1, N_ACTIONS);
         Ok(())
     }
 }
@@ -542,7 +653,12 @@ impl Model {
         }
         Ok(weights)
     }
-    pub fn load(path: &Path, precision: Precision, angle_precision: Precision) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        precision: Precision,
+        angle_precision: Precision,
+        project_full_ray: bool,
+    ) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
         let (cfg, tensors) = read_checkpoint(&bytes)?;
@@ -577,6 +693,7 @@ impl Model {
         );
         let mut builder = Builder {
             tensors,
+            project_full_ray,
             model: Self {
                 config: cfg,
                 precision,
@@ -599,6 +716,14 @@ impl Model {
                 last[arg] = i;
             }
         }
+        // Both writes in the fused launch overlap every read, including shorter ray deltas.
+        for (i, node) in m.nodes.iter().enumerate() {
+            if m.residual_norm_gain(i).is_some() {
+                for &arg in &node.inputs {
+                    last[arg] = last[arg].max(i + 1);
+                }
+            }
+        }
         last[m.wdl] = len;
         let mut busy = Vec::<usize>::new();
         for (i, node) in m.nodes.iter().enumerate() {
@@ -619,6 +744,52 @@ impl Model {
             m.slots.push(slot);
         }
         Ok(m)
+    }
+
+    pub fn residual_norm_gain(&self, i: usize) -> Option<usize> {
+        let res = &self.nodes[i];
+        let norm = self.nodes.get(i + 1)?;
+        match (&res.op, &norm.op) {
+            (
+                Op::Residual {
+                    low: true,
+                    modulated: false,
+                    ..
+                },
+                Op::Norm { low: true, gain },
+            ) if norm.inputs == [i]
+                && (res.rows, res.cols) == (norm.rows, norm.cols)
+                && res.cols % 2 == 0 =>
+            {
+                Some(*gain)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn rope_attention_depthwise_weight(&self, i: usize) -> Option<usize> {
+        let rope = &self.nodes[i];
+        let Op::Rope { heads, .. } = rope.op else {
+            return None;
+        };
+        let &[qkv] = rope.inputs.as_slice() else {
+            return None;
+        };
+        let att = self.nodes.get(i + 1)?;
+        let dw = self.nodes.get(i + 2)?;
+        let Op::Depthwise { w } = dw.op else {
+            return None;
+        };
+        // QKV is already live through the depthwise node, so its output cannot alias our input.
+        (matches!(att.op, Op::Attention { heads: h } if h == heads)
+            && att.inputs == [i]
+            && dw.inputs == [i + 1, qkv]
+            && (rope.rows, rope.cols) == (att.rows, 3 * att.cols)
+            && (att.rows, att.cols) == (dw.rows, dw.cols)
+            && !self.nodes[i + 3..]
+                .iter()
+                .any(|n| n.inputs.contains(&i) || n.inputs.contains(&(i + 1))))
+        .then_some(w)
     }
 }
 
@@ -648,22 +819,22 @@ pub(crate) fn finish(mut logits: Vec<f32>, wdl: &[f32], mask: &[u8], tau: f32) -
         .chunks_exact_mut(N_ACTIONS)
         .zip(mask.chunks_exact(N_ACTIONS))
     {
-        let max = row
+        let raw_max = row
             .iter()
             .zip(legal)
             .filter(|(_, m)| **m != 0)
-            .map(|(v, _)| *v / tau)
+            .map(|(v, _)| *v)
             .fold(f32::NEG_INFINITY, f32::max);
         let sum: f32 = row
             .iter()
             .zip(legal)
             .filter(|(_, m)| **m != 0)
-            .map(|(v, _)| (*v / tau - max).exp())
+            .map(|(v, _)| ((*v - raw_max) / tau).exp())
             .sum();
-        let lse = tau * (max + sum.ln());
+        let log_z = sum.ln();
         for (v, &m) in row.iter_mut().zip(legal) {
             *v = if m != 0 {
-                (*v - lse) / tau
+                (*v - raw_max) / tau - log_z
             } else {
                 f32::NEG_INFINITY
             };
