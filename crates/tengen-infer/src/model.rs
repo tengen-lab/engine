@@ -1,11 +1,74 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use half::{bf16, f16};
 use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 use std::path::Path;
-use tengen_games::xiangqi::{COLS, N_ACTIONS, N_CELLS, ROWS};
+use tengen_games::{gomoku15, xiangqi};
 
 use crate::{Batch, Output, Precision, UnsupportedNetwork};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyHead {
+    MoveTable,
+    Place,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BoardSpec {
+    pub name: &'static str,
+    pub rows: usize,
+    pub cols: usize,
+    pub n_cells: usize,
+    pub n_actions: usize,
+    pub n_piece_types: usize,
+    /// `0` for single-rule games without `rule_cls_emb` (accepting config `0` or `1`); `> 1` for
+    /// multi-rule games with `rule_cls_emb.weight` of shape `[rule_cond_modes, d_model]`.
+    pub rule_cond_modes: usize,
+    pub policy_head: PolicyHead,
+}
+
+impl BoardSpec {
+    pub const XIANGQI: Self = Self {
+        name: "xiangqi",
+        rows: xiangqi::ROWS,
+        cols: xiangqi::COLS,
+        n_cells: xiangqi::N_CELLS,
+        n_actions: xiangqi::N_ACTIONS,
+        n_piece_types: 15,
+        rule_cond_modes: 0,
+        policy_head: PolicyHead::MoveTable,
+    };
+
+    pub const GOMOKU15_MULTIRULE: Self = Self {
+        name: "gomoku15_multirule",
+        rows: gomoku15::ROWS,
+        cols: gomoku15::COLS,
+        n_cells: gomoku15::N_CELLS,
+        n_actions: gomoku15::N_ACTIONS,
+        n_piece_types: 3,
+        rule_cond_modes: 4,
+        policy_head: PolicyHead::Place,
+    };
+
+    pub fn from_game(game: &str) -> Result<Self> {
+        match game {
+            "xiangqi" => Ok(Self::XIANGQI),
+            "gomoku15_multirule" => Ok(Self::GOMOKU15_MULTIRULE),
+            other => bail!("unsupported game={other} (expected xiangqi or gomoku15_multirule)"),
+        }
+    }
+
+    pub fn max_token(self) -> usize {
+        self.n_piece_types * self.rule_cond_modes.max(1)
+    }
+
+    pub fn action_mode_name(self) -> &'static str {
+        match self.policy_head {
+            PolicyHead::MoveTable => "move_table",
+            PolicyHead::Place => "place",
+        }
+    }
+}
 
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Config {
@@ -38,6 +101,7 @@ pub(crate) enum Op {
     Embed {
         token: usize,
         pos: usize,
+        rule_cls: Option<usize>,
     },
     Norm {
         gain: usize,
@@ -78,6 +142,7 @@ pub(crate) enum Op {
     },
     Pool,
     Policy,
+    PlacePolicy,
 }
 
 pub(crate) struct Node {
@@ -88,7 +153,9 @@ pub(crate) struct Node {
 }
 
 pub(crate) struct Model {
+    pub spec: BoardSpec,
     pub config: Config,
+    registers: usize,
     pub precision: Precision,
     angle_precision: Precision,
     pub weights: Vec<f32>,
@@ -123,11 +190,13 @@ enum Parameter {
         linear: bool,
     },
     Position {
+        spec: BoardSpec,
         d: usize,
         max: usize,
         registers: usize,
     },
     Angles {
+        spec: BoardSpec,
         key: String,
         heads: usize,
         dh: usize,
@@ -186,16 +255,21 @@ impl Parameter {
                 }
                 data
             }
-            &Self::Position { d, max, registers } => {
+            &Self::Position {
+                spec,
+                d,
+                max,
+                registers,
+            } => {
                 let mut pos = read(tensors, "cls_token", &[1, 1, d])?;
                 let edges = ["top", "bot", "left", "right"]
                     .map(|s| read(tensors, &format!("pos_emb.e_{s}.weight"), &[max + 1, d]))
                     .into_iter()
                     .collect::<Result<Vec<_>>>()?;
-                for i in 0..N_CELLS {
-                    let r = i / COLS;
-                    let c = i % COLS;
-                    let idx = [r, ROWS - 1 - r, c, COLS - 1 - c].map(|v| v.min(max) * d);
+                for i in 0..spec.n_cells {
+                    let r = i / spec.cols;
+                    let c = i % spec.cols;
+                    let idx = [r, spec.rows - 1 - r, c, spec.cols - 1 - c].map(|v| v.min(max) * d);
                     pos.extend((0..d).map(|j| {
                         edges[0][idx[0] + j]
                             + edges[1][idx[1] + j]
@@ -206,20 +280,27 @@ impl Parameter {
                 pos.extend(read(tensors, "registers", &[1, registers, d])?);
                 pos
             }
-            Self::Angles { key, heads, dh } => {
+            Self::Angles {
+                spec,
+                key,
+                heads,
+                dh,
+            } => {
                 let p = angle_precision;
                 let (heads, dh) = (*heads, *dh);
                 let d = heads * dh;
                 let freqs = read(tensors, key, &[heads, dh / 2, 2])?;
-                let mut angles = Vec::with_capacity(N_CELLS * d);
+                let mut angles = Vec::with_capacity(spec.n_cells * d);
+                let r_center = 0.5 * (spec.rows - 1) as f32;
+                let c_center = 0.5 * (spec.cols - 1) as f32;
 
-                for cell in 0..N_CELLS {
-                    let r = cell as i32 / COLS as i32;
-                    let c = cell % COLS;
+                for cell in 0..spec.n_cells {
+                    let r = cell / spec.cols;
+                    let c = cell % spec.cols;
                     for pair in freqs.chunks_exact(2) {
                         let a = rounded(
-                            (r as f32 - 4.5) * rounded(pair[0], p)
-                                + (c as f32 - 4.0) * rounded(pair[1], p),
+                            (r as f32 - r_center) * rounded(pair[0], p)
+                                + (c as f32 - c_center) * rounded(pair[1], p),
                             p,
                         );
                         angles.extend([rounded(a.cos(), p), rounded(a.sin(), p)]);
@@ -297,21 +378,29 @@ impl Builder<'_> {
     }
 
     fn embedding(&mut self) -> Result<usize> {
+        let spec = self.model.spec;
         let d = self.model.config.d_model;
         let max = self.model.config.edge_dist_k;
-        let token = self.weight("token_emb.weight", &[15, d])?;
+        let token = self.weight("token_emb.weight", &[spec.n_piece_types, d])?;
+        let rule_cls = if spec.rule_cond_modes > 1 {
+            Some(self.weight("rule_cls_emb.weight", &[spec.rule_cond_modes, d])?)
+        } else {
+            None
+        };
         let regs = self.tensors.tensor("registers")?.shape().to_vec();
         ensure!(regs.len() == 3, "invalid register shape {regs:?}");
-        let rows = 1 + N_CELLS + regs[1];
+        let rows = 1 + spec.n_cells + regs[1];
         let pos = self.parameter(Parameter::Position {
+            spec,
             d,
             max,
             registers: regs[1],
         })?;
-        Ok(self.op(Op::Embed { token, pos }, &[], rows, d))
+        Ok(self.op(Op::Embed { token, pos, rule_cls }, &[], rows, d))
     }
 
     fn attention(&mut self, x: usize, key: &str) -> Result<usize> {
+        let spec = self.model.spec;
         let (rows, d) = self.shape(x);
         let heads = self.model.config.n_heads;
         let dh = d / heads;
@@ -319,6 +408,7 @@ impl Builder<'_> {
         let q = self.weight(&format!("{key}.q_norm.weight"), &[dh])?;
         let k = self.weight(&format!("{key}.k_norm.weight"), &[dh])?;
         let angles = self.parameter(Parameter::Angles {
+            spec,
             key: format!("{key}.freqs"),
             heads,
             dh,
@@ -341,10 +431,11 @@ impl Builder<'_> {
     }
 
     fn ray(&mut self, x: usize, key: &str) -> Result<usize> {
+        let n_cells = self.model.spec.n_cells;
         let (source, start) = if self.project_full_ray {
             (x, 1)
         } else {
-            (self.slice(x, 1, N_CELLS), 0)
+            (self.slice(x, 1, n_cells), 0)
         };
         let (rows, d) = self.shape(source);
         let width = self
@@ -400,7 +491,7 @@ impl Builder<'_> {
                 start,
             },
             &[vgd],
-            N_CELLS,
+            n_cells,
             d,
         );
         self.linear(mixed, &format!("{key}.o_proj"), d, false)
@@ -476,7 +567,8 @@ impl Builder<'_> {
                 d,
             );
         }
-        let cells = self.slice(x, 1, N_CELLS);
+        let spec = self.model.spec;
+        let cells = self.slice(x, 1, spec.n_cells);
         let pool = self.op(Op::Pool, &[cells], 1, 2 * d);
         let pool = self.norm(pool, "cls_pool.norm", false)?;
         let hidden = (d / 4).max(16);
@@ -497,48 +589,56 @@ impl Builder<'_> {
         let cls = self.norm(cls, "final_norm", false)?;
         self.model.wdl = self.linear(cls, "v_head", 3, true)?;
         let cells = self.norm(cells, "final_norm", false)?;
-        // Fuse move_q [d, d] and move_k [d, d] into one [2*d, d] TensorCore GEMM.
-        let qk_w = self.parameter(Parameter::Concat {
-            parts: vec![
-                ConcatPart::Tensor {
-                    key: "move_q.weight".into(),
-                    shape: vec![d, d],
-                },
-                ConcatPart::Tensor {
-                    key: "move_k.weight".into(),
-                    shape: vec![d, d],
-                },
-            ],
-            linear: true,
-        })?;
-        let qk_b = self.parameter(Parameter::Concat {
-            parts: vec![
-                ConcatPart::Tensor {
-                    key: "move_q.bias".into(),
-                    shape: vec![d],
-                },
-                ConcatPart::Tensor {
-                    key: "move_k.bias".into(),
-                    shape: vec![d],
-                },
-            ],
-            linear: true,
-        })?;
-        let qk = self.op(
-            Op::Linear {
-                w: qk_w,
-                bias: Some(qk_b),
-            },
-            &[cells],
-            N_CELLS,
-            2 * d,
-        );
-        self.model.logits = self.op(Op::Policy, &[qk], 1, N_ACTIONS);
+        match spec.policy_head {
+            PolicyHead::MoveTable => {
+                // Fuse move_q [d, d] and move_k [d, d] into one [2*d, d] TensorCore GEMM.
+                let qk_w = self.parameter(Parameter::Concat {
+                    parts: vec![
+                        ConcatPart::Tensor {
+                            key: "move_q.weight".into(),
+                            shape: vec![d, d],
+                        },
+                        ConcatPart::Tensor {
+                            key: "move_k.weight".into(),
+                            shape: vec![d, d],
+                        },
+                    ],
+                    linear: true,
+                })?;
+                let qk_b = self.parameter(Parameter::Concat {
+                    parts: vec![
+                        ConcatPart::Tensor {
+                            key: "move_q.bias".into(),
+                            shape: vec![d],
+                        },
+                        ConcatPart::Tensor {
+                            key: "move_k.bias".into(),
+                            shape: vec![d],
+                        },
+                    ],
+                    linear: true,
+                })?;
+                let qk = self.op(
+                    Op::Linear {
+                        w: qk_w,
+                        bias: Some(qk_b),
+                    },
+                    &[cells],
+                    spec.n_cells,
+                    2 * d,
+                );
+                self.model.logits = self.op(Op::Policy, &[qk], 1, spec.n_actions);
+            }
+            PolicyHead::Place => {
+                let raw_u = self.linear(cells, "place_head", 1, true)?;
+                self.model.logits = self.op(Op::PlacePolicy, &[raw_u], 1, spec.n_actions);
+            }
+        }
         Ok(())
     }
 }
 
-fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
+fn read_checkpoint(bytes: &[u8]) -> Result<(BoardSpec, Config, usize, SafeTensors<'_>)> {
     let (_, meta) = SafeTensors::read_metadata(bytes)?;
     let meta = meta.metadata().as_ref().context("missing actor metadata")?;
     ensure!(
@@ -546,10 +646,7 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
         "unsupported weight format"
     );
     let game = meta.get("game").context("missing game")?;
-    ensure!(
-        game == "xiangqi",
-        "unsupported game={game} (expected xiangqi)"
-    );
+    let spec = BoardSpec::from_game(game)?;
     let raw: serde_json::Value =
         serde_json::from_str(meta.get("config").context("missing config")?)?;
     // PBBVWConfig omits optional BoardTransformer constructor arguments when the defaults apply.
@@ -569,7 +666,7 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
         ("slot2", json!("ray")),
         ("inner_v_dwconv", json!(true)),
         ("static_decay", json!(false)),
-        ("action_mode", json!("move_table")),
+        ("action_mode", json!(spec.action_mode_name())),
     ] {
         if let Some(actual) = raw.get(key).filter(|v| !v.is_null()) {
             ensure!(
@@ -579,10 +676,20 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
         }
     }
     if let Some(v) = raw.get("rule_cond_modes").filter(|v| !v.is_null()) {
-        ensure!(
-            matches!(v.as_u64(), Some(0 | 1)),
-            UnsupportedNetwork(format!("unsupported rule_cond_modes={v} (expected 0 or 1)"))
-        );
+        if spec.rule_cond_modes <= 1 {
+            ensure!(
+                matches!(v.as_u64(), Some(0 | 1)),
+                UnsupportedNetwork(format!("unsupported rule_cond_modes={v} (expected 0 or 1)"))
+            );
+        } else {
+            ensure!(
+                v.as_u64() == Some(spec.rule_cond_modes as u64),
+                UnsupportedNetwork(format!(
+                    "unsupported rule_cond_modes={v} (expected {})",
+                    spec.rule_cond_modes
+                ))
+            );
+        }
     }
     for (key, base) in [
         ("d_outer_override", "d_model"),
@@ -639,14 +746,17 @@ fn read_checkpoint(bytes: &[u8]) -> Result<(Config, SafeTensors<'_>)> {
             );
         }
     }
-    Ok((cfg, tensors))
+    Ok((spec, cfg, stored, tensors))
 }
 impl Model {
     pub fn replacement_weights(&self, path: &Path) -> Result<Vec<f32>> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
-        let (cfg, tensors) = read_checkpoint(&bytes)?;
-        ensure!(cfg == self.config, crate::NetworkChanged);
+        let (spec, cfg, registers, tensors) = read_checkpoint(&bytes)?;
+        ensure!(
+            spec == self.spec && cfg == self.config && registers == self.registers,
+            crate::NetworkChanged
+        );
         let mut weights = Vec::new();
         for param in &self.parameters {
             param.append(&tensors, self.precision, self.angle_precision, &mut weights)?;
@@ -661,7 +771,7 @@ impl Model {
     ) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
-        let (cfg, tensors) = read_checkpoint(&bytes)?;
+        let (spec, cfg, registers, tensors) = read_checkpoint(&bytes)?;
         ensure!(
             cfg.n_outer_override > 0 && cfg.depth > 0,
             "invalid depth or n_outer_override"
@@ -695,7 +805,9 @@ impl Model {
             tensors,
             project_full_ray,
             model: Self {
+                spec,
                 config: cfg,
+                registers,
                 precision,
                 angle_precision,
                 weights: vec![],
@@ -793,31 +905,40 @@ impl Model {
     }
 }
 
-pub(crate) fn validate(batch: &Batch, tau: f32) -> Result<()> {
+pub(crate) fn validate(spec: BoardSpec, batch: &Batch, tau: f32) -> Result<()> {
     ensure!(tau.is_finite() && tau > 0.0, "temperature must be positive");
     ensure!(
-        batch.n.checked_mul(N_CELLS) == Some(batch.tokens.len())
-            && batch.n.checked_mul(N_ACTIONS) == Some(batch.legal.len()),
-        "invalid Xiangqi batch dimensions"
+        batch.n.checked_mul(spec.n_cells) == Some(batch.tokens.len())
+            && batch.n.checked_mul(spec.n_actions) == Some(batch.legal.len()),
+        "invalid {} batch dimensions",
+        spec.name
     );
+    let max_token = spec.max_token();
     ensure!(
-        batch.tokens.iter().all(|&x| x < 15),
-        "invalid Xiangqi piece token"
+        batch.tokens.iter().all(|&x| (x as usize) < max_token),
+        "invalid {} piece token",
+        spec.name
     );
     ensure!(
         batch
             .legal
-            .chunks_exact(N_ACTIONS)
+            .chunks_exact(spec.n_actions)
             .all(|row| row.iter().any(|&v| v != 0)),
         "position has no legal moves"
     );
     Ok(())
 }
 
-pub(crate) fn finish(mut logits: Vec<f32>, wdl: &[f32], mask: &[u8], tau: f32) -> Output {
+pub(crate) fn finish(
+    spec: BoardSpec,
+    mut logits: Vec<f32>,
+    wdl: &[f32],
+    mask: &[u8],
+    tau: f32,
+) -> Output {
     for (row, legal) in logits
-        .chunks_exact_mut(N_ACTIONS)
-        .zip(mask.chunks_exact(N_ACTIONS))
+        .chunks_exact_mut(spec.n_actions)
+        .zip(mask.chunks_exact(spec.n_actions))
     {
         let raw_max = row
             .iter()

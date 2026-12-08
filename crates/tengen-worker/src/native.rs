@@ -14,8 +14,8 @@ use tengen_infer::{Backend, DeviceInfo, Inference, Precision, UnsupportedNetwork
 use tengen_protocol::{CompletionReport, TaskLease, TaskPayload};
 use tengen_selfplay::{
     eval::{
-        default_xiangqi_eval_budget, play_budget_probe, play_internal_eval,
-        xiangqi_skips_external_with_pairs, BudgetProbeTask, EvalOpponentSpec, InternalEvalTask,
+        default_eval_budget, play_budget_probe, play_internal_eval, skips_external_with_pairs,
+        BudgetProbeTask, EvalOpponentSpec, InternalEvalTask,
     },
     play, RegretPool, RootSample, Task,
 };
@@ -69,7 +69,7 @@ pub fn detect(device: &str) -> Result<(Backend, usize, DeviceInfo)> {
 
 #[derive(Default)]
 struct Session {
-    model: Option<(String, String, Box<dyn Inference>)>,
+    model: Option<((String, String), String, Box<dyn Inference>)>,
     history: HashMap<String, History>,
 }
 
@@ -81,7 +81,11 @@ struct History {
     sequence: u64,
 }
 
-pub const GAME: &str = "xiangqi";
+pub const GAMES: &[&str] = &["xiangqi", "gomoku15_multirule"];
+
+pub fn supports_game(game: &str) -> bool {
+    GAMES.contains(&game)
+}
 
 pub struct Native {
     backend: Backend,
@@ -98,7 +102,7 @@ type ReferenceLoader = dyn Fn(&Path, Precision) -> Result<Box<dyn Inference>> + 
 
 /// CPU reference networks of the weights checked last. Consecutive shards of one round reuse them.
 struct References {
-    key: (String, String, Precision),
+    key: (String, String, String, Precision),
     high: Box<dyn Inference>,
     low: Option<Box<dyn Inference>>,
 }
@@ -123,6 +127,7 @@ pub struct PlayedShard {
     depth: usize,
     logs: PathBuf,
     evidence: Value,
+    game: String,
     arm: String,
     digest: String,
     result: Value,
@@ -151,6 +156,7 @@ struct PlayedEval {
     width: usize,
     depth: usize,
     logs: PathBuf,
+    game: String,
     arm: String,
     milestone: i64,
     started: Instant,
@@ -168,6 +174,7 @@ impl SelfChecker {
     #[allow(clippy::too_many_arguments)]
     fn run_one_check(
         &self,
+        game: &str,
         arm: &str,
         digest: &str,
         weights: &Path,
@@ -179,7 +186,7 @@ impl SelfChecker {
         evidence: Value,
         total_outliers: &mut usize,
     ) -> Result<f64> {
-        let key = (arm.to_owned(), digest.to_owned(), precision);
+        let key = (game.to_owned(), arm.to_owned(), digest.to_owned(), precision);
         let mut cached = self.references.lock().unwrap();
         if cached.as_ref().is_none_or(|r| r.key != key) {
             // Free the previous networks before loading the next ones.
@@ -229,6 +236,7 @@ impl SelfChecker {
     fn check_blocking(&self, played: PlayedShard) -> Result<Value> {
         let mut total_outliers = 0usize;
         let self_check = self.run_one_check(
+            &played.game,
             &played.arm,
             &played.digest,
             &played.weights,
@@ -266,6 +274,7 @@ impl SelfChecker {
                         continue;
                     }
                     self_check += this.run_one_check(
+                        &played.game,
                         &played.arm,
                         &model.digest,
                         &model.weights,
@@ -298,6 +307,7 @@ impl SelfChecker {
     }
 }
 
+#[derive(Debug)]
 struct Recipe {
     width: usize,
     depth: usize,
@@ -313,7 +323,7 @@ struct EvalRecipe {
 }
 
 fn read_actor_header(path: &Path, game: &str, arm: &str) -> Result<Value> {
-    if game != GAME {
+    if !supports_game(game) {
         return Err(Unsupported(format!(
             "Native backend does not support game={game}, arm={arm}"
         ))
@@ -377,8 +387,8 @@ fn parse_i64_arg(v: &Value, k: &str) -> Result<i64> {
 
 /// Validates `config_overrides` identically to `scripts/run_hub_task.py:resolve_run_setup` and
 /// `run_ladder` so native eval never silently accepts malformed overrides that Python would reject.
-fn validate_eval_overrides(overrides: &Value, allow_eval_budget: bool) -> Result<usize> {
-    let mut our_evals = default_xiangqi_eval_budget();
+fn validate_eval_overrides(game: &str, overrides: &Value, allow_eval_budget: bool) -> Result<usize> {
+    let mut our_evals = default_eval_budget(game)?;
     if overrides.is_null() {
         return Ok(our_evals);
     }
@@ -462,7 +472,7 @@ fn read_eval_recipe(
             }
         }
     }
-    let our_evals = validate_eval_overrides(overrides, allow_eval_budget)?;
+    let our_evals = validate_eval_overrides(game, overrides, allow_eval_budget)?;
     Ok(EvalRecipe {
         width: parse_pos_int(&cfg["d_model"], "d_model")?,
         depth: parse_pos_int(&cfg["depth"], "depth")?,
@@ -477,11 +487,34 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
         "use_proof_bounds":true,"use_dag":false,"intra_tree_policy":true,"intra_tree_min_visits":2,"intra_scale_mode":"prop",
         "tau_play_start":0.25,"tau_play_end":0.25,"fast_move_temp_early":0.,"fast_move_temp_end":0.,
         "promote_voluntary_end_fast":false,"train_fast_value_field":false,
-        "balanced_opening_prob":0.35,"balanced_opening_candidates":8,"balanced_opening_draw_penalty":0.30,
-        "balanced_opening_temp":0.15,"balanced_opening_eps":0.15,"random_opening_prob":0.15,
-        "random_opening_max_plies":2,"rgsc_prob":0.15,"adaptive_loop_root_iters":null,"adaptive_loop_leaf_iters":null
+        "balanced_opening_candidates":8,"balanced_opening_draw_penalty":0.30,
+        "balanced_opening_temp":0.15,"balanced_opening_eps":0.15,
+        "rgsc_prob":0.15,"adaptive_loop_root_iters":null,"adaptive_loop_leaf_iters":null
     });
     for (key, val) in expected.as_object().unwrap() {
+        if cfg.get(key) != Some(val) {
+            return Err(
+                Unsupported(format!("Unsupported self-play config {key}={}", cfg[key])).into(),
+            );
+        }
+    }
+    let opening_expected = match game {
+        "xiangqi" => json!({
+            "balanced_opening_prob": 0.35,
+            "random_opening_prob": 0.15,
+            "random_opening_max_plies": 2,
+        }),
+        "gomoku15_multirule" => json!({
+            "balanced_opening_prob": 0.6,
+            "random_opening_prob": 0.,
+            "random_opening_max_plies": 4,
+            "random_opening_box_margin": 3,
+        }),
+        other => {
+            return Err(Unsupported(format!("Native backend does not support game={other}")).into());
+        }
+    };
+    for (key, val) in opening_expected.as_object().unwrap() {
         if cfg.get(key) != Some(val) {
             return Err(
                 Unsupported(format!("Unsupported self-play config {key}={}", cfg[key])).into(),
@@ -616,6 +649,7 @@ impl Native {
                     depth: played.depth,
                     logs,
                     evidence: played.evidence,
+                    game: played.game,
                     arm: played.arm,
                     digest: played.digest,
                     result: played.result,
@@ -699,7 +733,7 @@ impl Native {
         done
     }
 
-    /// Play a Xiangqi horizontal budget probe (`to_evals` vs `from_evals`) natively on the GPU.
+    /// Play a horizontal budget probe (`to_evals` vs `from_evals`) natively on the GPU.
     pub async fn eval_budget_probe(
         &self,
         lease: &TaskLease,
@@ -751,6 +785,7 @@ struct Played {
     width: usize,
     depth: usize,
     evidence: Value,
+    game: String,
     arm: String,
     digest: String,
     result: Value,
@@ -762,13 +797,14 @@ impl Session {
         &mut self,
         backend: Backend,
         index: usize,
+        game: &str,
         arm: &str,
         digest: &str,
         weights: &Path,
     ) -> Result<&mut Box<dyn Inference>> {
         let load = crate::telemetry::timer("load_model");
-        if let Some((cached_arm, current, model)) = self.model.as_mut() {
-            if cached_arm != arm {
+        if let Some(((cached_game, cached_arm), current, model)) = self.model.as_mut() {
+            if cached_game != game || cached_arm != arm {
                 self.model = None;
             } else if current != digest {
                 match model.load(weights) {
@@ -786,7 +822,7 @@ impl Session {
                 let message = format!("Cannot initialize {}: {e:#}", name(backend));
                 e.context(Unsupported(message))
             })?;
-            self.model = Some((arm.to_owned(), digest.to_owned(), model));
+            self.model = Some(((game.to_owned(), arm.to_owned()), digest.to_owned(), model));
         }
         drop(load);
         Ok(&mut self.model.as_mut().unwrap().2)
@@ -826,7 +862,7 @@ impl Session {
             .sha256
             .as_deref()
             .context("Missing actor digest")?;
-        self.ensure_primary(backend, index, &run.arm, digest, weights)?;
+        self.ensure_primary(backend, index, &run.game, &run.arm, digest, weights)?;
         let history = self.history.entry(run.id.clone()).or_default();
         if history.epoch != run.epoch {
             *history = History {
@@ -842,6 +878,7 @@ impl Session {
         let key = format!("{}|{}|{}|{}", run.id, run.seed, model_round, lease.lease_id);
         let seed = u64::from_be_bytes(Sha256::digest(key.as_bytes())[..8].try_into().unwrap());
         let task = Task {
+            game: &run.game,
             actor,
             epoch: run.epoch,
             round: *model_round,
@@ -913,6 +950,7 @@ impl Session {
             depth: recipe.depth,
             evidence: json!({"lease_id":lease.lease_id,"run_id":run.id,
                     "round":model_round,"kind":"self_play_batch","game":run.game,"arm":run.arm,"model_artifact_sha256":digest}),
+            game: run.game.clone(),
             arm: run.arm.clone(),
             digest: digest.to_owned(),
             result: json!({"model_rounds":[model_round],"evals_spent":evals,"games_count":games,"rows_count":m["rows"],
@@ -946,7 +984,8 @@ impl Session {
             bail!("Expected EvalMilestone lease");
         };
         ensure!(cancel.has_changed().is_ok(), "Eval lease cancelled");
-        if !xiangqi_skips_external_with_pairs()
+        if run.game != "xiangqi"
+            || !skips_external_with_pairs(&run.game)
             || opponents.is_empty()
             || !opponents.iter().any(|o| o.pairs.is_some())
         {
@@ -964,7 +1003,7 @@ impl Session {
             .sha256
             .as_deref()
             .context("Missing eval checkpoint digest")?;
-        let model = self.ensure_primary(backend, index, &run.arm, digest, weights)?;
+        let model = self.ensure_primary(backend, index, &run.game, &run.arm, digest, weights)?;
         model.clear_slots();
         let guard = SlotGuard(&mut **model);
 
@@ -1105,6 +1144,7 @@ impl Session {
             width: recipe.width,
             depth: recipe.depth,
             logs: logs.to_path_buf(),
+            game: run.game.clone(),
             arm: run.arm.clone(),
             milestone: *milestone,
             started,
@@ -1140,10 +1180,11 @@ impl Session {
             .sha256
             .as_deref()
             .context("Missing budget probe checkpoint digest")?;
-        let model = self.ensure_primary(backend, index, &run.arm, digest, weights)?;
+        let model = self.ensure_primary(backend, index, &run.game, &run.arm, digest, weights)?;
         model.clear_slots();
 
         let task = BudgetProbeTask {
+            game: &run.game,
             from_evals: usize::try_from(*from_evals).context("Invalid from_evals")?,
             to_evals: usize::try_from(*to_evals).context("Invalid to_evals")?,
             pairs: usize::try_from(*pairs).context("Invalid pairs")?,
@@ -1212,7 +1253,7 @@ mod tests {
         {
             let mut session = native.session.lock().await;
             session.model = Some((
-                "XQ_b4c384".into(),
+                ("xiangqi".into(), "XQ_b4c384".into()),
                 "digest".into(),
                 Box::new(tengen_infer::Uniform),
             ));
@@ -1251,6 +1292,7 @@ mod tests {
             depth: 2,
             logs: dir.join("logs"),
             evidence: json!({}),
+            game: "xiangqi".into(),
             arm: "XQ_b4c384".into(),
             digest: digest.into(),
             result: json!({"model_rounds": [7], "evals_spent": 4096, "games_count": 3, "rows_count": 90, "signature_json": "{}"}),
@@ -1543,6 +1585,7 @@ mod tests {
             width: 512,
             depth: 18,
             logs: dir.path().join("logs"),
+            game: "xiangqi".into(),
             arm: "XQ_b6c512".into(),
             milestone: 300,
             started: Instant::now(),
@@ -1603,6 +1646,7 @@ mod tests {
             width: 512,
             depth: 18,
             logs: dir.path().join("logs"),
+            game: "xiangqi".into(),
             arm: "XQ_b6c512".into(),
             milestone: 300,
             started: Instant::now(),
@@ -1632,6 +1676,7 @@ mod tests {
             width: 512,
             depth: 18,
             logs: dir.path().join("logs"),
+            game: "xiangqi".into(),
             arm: "XQ_b6c512".into(),
             milestone: 300,
             started: Instant::now(),
@@ -1640,5 +1685,87 @@ mod tests {
         drop(a3);
         let err = checker.check_eval(cancelled, c3).await.unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn gomoku15_multirule_recipes_and_game_support() {
+        assert!(supports_game("xiangqi"));
+        assert!(supports_game("gomoku15_multirule"));
+        assert!(!supports_game("go9"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_header = |name: &str, game: &str, arm: &str, cfg: &Value| {
+            let path = dir.path().join(name);
+            let header = serde_json::to_vec(&json!({
+                "__metadata__": {
+                    "format": "tengen-actor-1",
+                    "game": game,
+                    "arm": arm,
+                    "config": cfg.to_string(),
+                }
+            }))
+            .unwrap();
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&header);
+            std::fs::write(&path, &bytes).unwrap();
+            path
+        };
+
+        let mut cfg = json!({
+            "arch": "u_dw_ray",
+            "d_model": 320,
+            "depth": 9,
+            "value_bins": 3,
+            "n_evals_full": 32,
+            "replay_window_enabled": true,
+            "p_full_mode": "uniform",
+            "p_full_search": 0.25,
+            "n_evals_fast": 1,
+            "max_considered_actions": 16,
+            "c_visit": 50.0,
+            "c_scale": 1.0,
+            "use_proof_bounds": true,
+            "use_dag": false,
+            "intra_tree_policy": true,
+            "intra_tree_min_visits": 2,
+            "intra_scale_mode": "prop",
+            "tau_play_start": 0.25,
+            "tau_play_end": 0.25,
+            "fast_move_temp_early": 0.0,
+            "fast_move_temp_end": 0.0,
+            "promote_voluntary_end_fast": false,
+            "train_fast_value_field": false,
+            "balanced_opening_prob": 0.6,
+            "balanced_opening_candidates": 8,
+            "balanced_opening_draw_penalty": 0.30,
+            "balanced_opening_temp": 0.15,
+            "balanced_opening_eps": 0.15,
+            "random_opening_prob": 0.0,
+            "random_opening_max_plies": 4,
+            "random_opening_box_margin": 3,
+            "rgsc_prob": 0.15,
+            "adaptive_loop_root_iters": null,
+            "adaptive_loop_leaf_iters": null,
+        });
+        let ok_path = write_header("gm.safetensors", "gomoku15_multirule", "GM15_b3c320", &cfg);
+        let recipe = read_recipe(&ok_path, "gomoku15_multirule", "GM15_b3c320", &json!({})).unwrap();
+        assert_eq!(
+            (recipe.width, recipe.depth, recipe.full_evals, recipe.parallel),
+            (320, 9, 32, 256)
+        );
+
+        let eval_r =
+            read_eval_recipe(&ok_path, "gomoku15_multirule", "GM15_b3c320", &json!({}), false)
+                .unwrap();
+        assert_eq!((eval_r.width, eval_r.depth, eval_r.our_evals), (320, 9, 64));
+
+        // Wrong box margin must be rejected as Unsupported.
+        cfg["random_opening_box_margin"] = json!(0);
+        let bad_margin = write_header("gm_bad.safetensors", "gomoku15_multirule", "GM15_b3c320", &cfg);
+        assert!(
+            read_recipe(&bad_margin, "gomoku15_multirule", "GM15_b3c320", &json!({}))
+                .unwrap_err()
+                .is::<Unsupported>()
+        );
     }
 }

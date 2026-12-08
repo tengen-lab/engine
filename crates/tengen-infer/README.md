@@ -1,8 +1,12 @@
-# 原生象棋推理
+# 原生多棋种推理
 
 `open(Backend::Cuda, device, weights)` 读取一份 BF16 safetensors 权重，通过 Linux NVIDIA 驱动加载随程序编入的 PTX。`device` 按进程可见的 CUDA 设备编号。下棋程序只需驱动。CPU 参考前向使用 Rust 的 float32 矩阵乘，支持按 PyTorch autocast 的运算位置加入 float16 或 bfloat16 舍入，供设备自查标定。
 
-输入是象棋规则核心的 90 个棋子编号和 2,062 个动作的合法掩码。输出是给定温度下的合法动作对数概率、行棋方价值和和棋概率。非法动作返回负无穷。每份权重的 `config` 决定通道数、层数、注意力头和前馈层宽度。客户端根据张量形状校验网络。XQ_b4c384 和 XQ_b6c512 使用同一份程序。
+当前原生支持两个棋种：
+- `xiangqi`：输入为 90 格棋子编号（0..15）与 2,062 个动作的合法掩码，`move_table` 策略头；`XQ_b4c384`、`XQ_b6c512` 共用同一套核。
+- `gomoku15_multirule`：输入为 225 格棋子与规则编码（`base + 3 * rule_mode`，`rule_mode ∈ 0..4` 对应无禁/标准/连珠黑/连珠白）与 225 个落子合法掩码，`rule_cls_emb` 条件注入 CLS token，`place` 策略头与长序列 `tiled_attention_256` 核；`GM15_b3c320`、`GM15_b4c384`、`GM15_b6c512` 共用同一套核。
+
+输出是给定温度下的合法动作对数概率、行棋方价值和和棋概率。非法动作返回负无穷。每份权重的 `config` 决定通道数、层数、注意力头和前馈层宽度。客户端根据张量形状校验网络。
 
 同一规格在 `load` 时读取新张量，更新位置编码与旋转角度，上传权重后切换到新版本。失败会保留原权重。改变层数或宽度时，发布包含新规格的权重并重新 `open`。新增算子时发布包含该算子和参考实现的新客户端。
 
@@ -12,14 +16,14 @@
 
 | 配置字段 | 支持的值或约束 |
 |---|---|
-| `game`、`arch` | `xiangqi`、`u_dw_ray` |
+| `game`、`arch` | `xiangqi` 或 `gomoku15_multirule`；`u_dw_ray` |
 | `pos_mode`、`stem_mode` | `edge_dist`、`none` |
 | `cond_mode`、`cond_norm` | `sc_ada`、`false`。`cond_start_layer` 决定从哪个外层块开始使用条件调制。 |
 | `value_bins`、`loop_mid_iters` | `3`、`1` |
 | `agg_mode`、`geom_mode` | `softmax`、`rope_2d` |
 | `use_cls_pool`、`slot2_full_tokens` | `true`、`false` |
 | `slot2`、`static_decay`、`inner_v_dwconv` | `ray`、`false`、`true` |
-| `action_mode`、`rule_cond_modes` | `move_table`；规则条件数为 0 或 1，对应单一规则且没有规则嵌入。 |
+| `action_mode`、`rule_cond_modes` | `xiangqi` 为 `move_table` 且规则条件数为 0 或 1；`gomoku15_multirule` 为 `place` 且规则条件数为 4（附 `rule_cls_emb.weight` `[4, d_model]`）。 |
 | `d_outer_override`、`n_heads_override` | 显式声明时分别等于 `d_model`、`n_heads`。 |
 | `n_registers` | 显式声明时等于 `registers` 张量中的注册标记数，最多 16 个。 |
 | `n_outer_override`、`depth` | 每个外层块含三个内层块，`depth = 3 × n_outer_override`。 |
@@ -29,7 +33,7 @@
 
 ## 设备与构建
 
-PTX 7.8 由 CUDA 11.8 生成。Linux 驱动要求 520.61.05 或更新，RTX 50 系列要求 R570 或更新。WSL2 使用 Windows 主机上的 NVIDIA 驱动。`probe` 在领单前让驱动加载公共 PTX 和所选显卡使用的矩阵乘模块，并解析实际运行需要的核入口。SM 6.0 起可用平铺矩阵乘，SM 7.5 起使用张量核心。两个型号的象棋注意力头宽度都是 32。PTX 的跨代装载依据是 CUDA 驱动的向前兼容机制。[CUDA 11.8 发布说明](https://docs.nvidia.com/cuda/archive/11.8.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Turing 兼容性说明](https://docs.nvidia.com/cuda/archive/12.3.0/turing-compatibility-guide/index.html) · [RTX 50 系列驱动](https://www.nvidia.com/en-us/drivers/details/240524/) · [CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)
+PTX 7.8 由 CUDA 11.8 生成。Linux 驱动要求 520.61.05 或更新，RTX 50 系列要求 R570 或更新。WSL2 使用 Windows 主机上的 NVIDIA 驱动。`probe` 在领单前让驱动加载公共 PTX 和所选显卡使用的矩阵乘模块，并解析实际运行需要的核入口。SM 6.0 起可用平铺矩阵乘，SM 7.5 起使用张量核心。象棋与五子棋的注意力头宽度均为 32（序列长度 ≤ 112 走 `tiled_attention_full` / `tiled_attention`，113..=256 走 `tiled_attention_256`）。PTX 的跨代装载依据是 CUDA 驱动的向前兼容机制。[CUDA 11.8 发布说明](https://docs.nvidia.com/cuda/archive/11.8.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Turing 兼容性说明](https://docs.nvidia.com/cuda/archive/12.3.0/turing-compatibility-guide/index.html) · [RTX 50 系列驱动](https://www.nvidia.com/en-us/drivers/details/240524/) · [CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)
 
 常规 Rust 构建直接使用仓库中的 PTX。修改核后，在有 Python 3 和 pip 的 Linux x86_64 开发机上，从仓库根目录运行以下命令。脚本在临时目录安装固定版本的 NVRTC、CUDA 头文件与 CUTLASS，编译三个模块后清理工具。构建机可以没有显卡。
 

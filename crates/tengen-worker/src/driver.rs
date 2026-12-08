@@ -1508,10 +1508,11 @@ impl RuntimeDriver for NetworkDriver {
         let opponents = download_eval_opponents(client, hub_url, cache_dir, &input_dir, opponents).await?;
 
         let report_out = output_dir.join("eval_report.json");
-        let native_internal_xiangqi = run.game == crate::native::GAME
+        let native_internal_xiangqi = run.game == "xiangqi"
+            && crate::native::supports_game(&run.game)
             && !opponents.is_empty()
             && opponents.iter().any(|o| o.pairs.is_some())
-            && tengen_selfplay::eval::xiangqi_skips_external_with_pairs();
+            && tengen_selfplay::eval::skips_external_with_pairs(&run.game);
         if native_internal_xiangqi {
             if let Some(native) = &self.native {
                 crate::telemetry::actor_backend(native.backend_name());
@@ -1618,7 +1619,7 @@ impl RuntimeDriver for NetworkDriver {
         let ckpt_path = input_dir.join(&checkpoint_download.filename);
         download_model(client, hub_url, cache_dir, checkpoint_download, &ckpt_path).await?;
 
-        if run.game == crate::native::GAME {
+        if crate::native::supports_game(&run.game) {
             if let Some(native) = &self.native {
                 crate::telemetry::actor_backend(native.backend_name());
                 match native.eval_budget_probe(lease, &ckpt_path, progress).await {

@@ -1,11 +1,11 @@
 use anyhow::{ensure, Result};
 use half::f16;
 use std::{collections::HashMap, ffi::c_void, path::Path, sync::Arc};
-use tengen_games::xiangqi::{get_move_table, N_ACTIONS, N_CELLS};
+use tengen_games::xiangqi::get_move_table;
 
 use crate::{
     cuda_driver::{Buffer, ContextHandle, GraphExec, PinnedBuffer, Stream},
-    model::{validate, Model, Op},
+    model::{validate, BoardSpec, Model, Op, PolicyHead},
     Batch, DeviceInfo, Inference, Output, Precision,
 };
 
@@ -62,8 +62,8 @@ impl Scratch {
             sizes[m.slots[i]] = sizes[m.slots[i]].max(node_bytes);
         }
         let offsets: Vec<_> = sizes.into_iter().map(&mut reserve_per_row).collect();
-        let tokens_off = reserve_per_row(N_CELLS);
-        let legal_off = reserve_per_row(N_ACTIONS);
+        let tokens_off = reserve_per_row(m.spec.n_cells);
+        let legal_off = reserve_per_row(m.spec.n_actions);
         let out_value_off = reserve_per_row(4);
         let out_draw_off = reserve_per_row(4);
         let tau_off = {
@@ -96,17 +96,17 @@ struct PinnedIo {
     draw_off: usize,
 }
 impl PinnedIo {
-    fn new(ctx: &Arc<ContextHandle>, capacity: usize) -> Result<Self> {
+    fn new(ctx: &Arc<ContextHandle>, spec: BoardSpec, capacity: usize) -> Result<Self> {
         let mut off = 0usize;
         let mut alloc = |bytes: usize| {
             let start = off;
             off += bytes.next_multiple_of(64);
             start
         };
-        let tokens_off = alloc(capacity * N_CELLS);
-        let legal_off = alloc(capacity * N_ACTIONS);
+        let tokens_off = alloc(capacity * spec.n_cells);
+        let legal_off = alloc(capacity * spec.n_actions);
         let tau_off = alloc(4);
-        let log_pi_off = alloc(capacity * N_ACTIONS * 4);
+        let log_pi_off = alloc(capacity * spec.n_actions * 4);
         let value_off = alloc(capacity * 4);
         let draw_off = alloc(capacity * 4);
         let buf = ctx.alloc_pinned(off)?;
@@ -140,7 +140,7 @@ pub(crate) struct Cuda {
     weights: Vec<DeviceWeights>,
     active: usize,
     half: Vec<bool>,
-    moves: Buffer,
+    moves: Option<Buffer>,
     kernels: HashMap<&'static str, *mut c_void>,
     stream: Stream,
     io: PinnedIo,
@@ -172,6 +172,7 @@ fn load_kernels(ctx: &ContextHandle) -> Result<HashMap<&'static str, *mut c_void
         "ray",
         "pool",
         "policy_log_softmax",
+        "place_policy_log_softmax",
         "wdl_finish",
     ] {
         kernels.insert(name, ctx.kernel(common, name)?);
@@ -188,11 +189,18 @@ fn load_kernels(ctx: &ContextHandle) -> Result<HashMap<&'static str, *mut c_void
             kernels.insert(name, ctx.kernel(m80, name)?);
         }
         let m75 = ctx.module("gemm", include_str!("../kernels/gemm.ptx"))?;
-        kernels.insert("tiled_attention", ctx.kernel(m75, "tiled_attention")?);
-        kernels.insert("tiled_attention_full", ctx.kernel(m75, "tiled_attention_full")?);
+        for name in ["tiled_attention", "tiled_attention_full", "tiled_attention_256"] {
+            kernels.insert(name, ctx.kernel(m75, name)?);
+        }
     } else if ctx.sm >= 75 {
         let m75 = ctx.module("gemm", include_str!("../kernels/gemm.ptx"))?;
-        for name in ["gemm", "wide_gemm", "tiled_attention", "tiled_attention_full"] {
+        for name in [
+            "gemm",
+            "wide_gemm",
+            "tiled_attention",
+            "tiled_attention_full",
+            "tiled_attention_256",
+        ] {
             kernels.insert(name, ctx.kernel(m75, name)?);
         }
     } else {
@@ -227,15 +235,21 @@ impl Cuda {
         let kernels = load_kernels(&ctx)?;
         let weights = DeviceWeights::new(&ctx, &model.weights)?;
         model.weights = Vec::new();
-        let table = get_move_table();
-        let indices: Vec<_> = table
-            .src
-            .iter()
-            .zip(&table.dst)
-            .flat_map(|(&s, &d)| [s, d])
-            .collect();
-        let moves = ctx.allocate(2 * indices.len())?;
-        ctx.upload(moves.ptr, &indices)?;
+        let moves = match model.spec.policy_head {
+            PolicyHead::MoveTable => {
+                let table = get_move_table();
+                let indices: Vec<_> = table
+                    .src
+                    .iter()
+                    .zip(&table.dst)
+                    .flat_map(|(&s, &d)| [s, d])
+                    .collect();
+                let buf = ctx.allocate(2 * indices.len())?;
+                ctx.upload(buf.ptr, &indices)?;
+                Some(buf)
+            }
+            PolicyHead::Place => None,
+        };
         let mut linear_only = vec![true; model.nodes.len()];
         for node in &model.nodes {
             if !matches!(node.op, Op::Linear { .. }) {
@@ -251,12 +265,12 @@ impl Cuda {
                 Op::Norm { low, .. } => low || linear_only[i],
                 Op::Slice { .. } => half[node.inputs[0]] || linear_only[i],
                 Op::Residual { low, .. } => low,
-                Op::Embed { .. } | Op::Pool | Op::Policy => false,
+                Op::Embed { .. } | Op::Pool | Op::Policy | Op::PlacePolicy => false,
                 _ => i != model.wdl,
             });
         }
         let stream = ctx.stream()?;
-        let io = PinnedIo::new(&ctx, MAX_CHUNK)?;
+        let io = PinnedIo::new(&ctx, model.spec, MAX_CHUNK)?;
         let scratch = Some(Scratch::new(&ctx, &model, &half, INITIAL_SCRATCH_CHUNK)?);
         drop(bound);
         Ok(Self {
@@ -279,6 +293,7 @@ impl Cuda {
     fn record_graph(&self, s: &Scratch, slot: usize, b_n: usize) -> Result<GraphExec> {
         let ctx = &self.ctx;
         let model = &self.model;
+        let spec = model.spec;
         let active = &self.weights[slot];
         let f = |idx: usize| active.float.ptr + 4 * idx as u64;
         let h = |idx: usize| active.half.ptr + 2 * idx as u64;
@@ -302,16 +317,18 @@ impl Cuda {
              -> Result<()> {
                 let (name, tiles) = if b_n >= 8 && r <= 96 {
                     ("tiled_attention_full", 1)
-                } else {
+                } else if r <= 112 {
                     ("tiled_attention", r.div_ceil(32))
+                } else {
+                    ("tiled_attention_256", r.div_ceil(16))
                 };
                 let [q, k, angles, dw] = weights;
-                launch!(name,[b_n as u32,heads as u32, tiles as u32],[256,1,1],0;dest,input,b_n,r,c,heads,q,k,angles,dw);
+                launch!(name,[b_n as u32,heads as u32, tiles as u32],[256,1,1],0;dest,input,b_n,r,c,heads,q,k,angles,dw,spec.rows,spec.cols);
                 Ok(())
             };
             for (dst, offset, bytes) in [
-                (s.tokens, self.io.tokens_off, b_n * N_CELLS),
-                (s.legal, self.io.legal_off, b_n * N_ACTIONS),
+                (s.tokens, self.io.tokens_off, b_n * spec.n_cells),
+                (s.legal, self.io.legal_off, b_n * spec.n_actions),
                 (s.tau, self.io.tau_off, 4),
             ] {
                 // PinnedIo has a fixed address. Scratch replacements discard the captured graph.
@@ -327,8 +344,12 @@ impl Cuda {
                 let len = rows * c;
                 let g = grid(len, 256);
                 match node.op {
-                    Op::Embed { token, pos } => {
-                        launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),b_n,r,c)
+                    Op::Embed {
+                        token,
+                        pos,
+                        rule_cls,
+                    } => {
+                        launch!("embed",g,THREADS,0;out,s.tokens,f(token),f(pos),rule_cls.map_or(0,f),b_n,r,c,spec.n_cells,spec.n_piece_types)
                     }
                     Op::Norm { gain, low } => {
                         launch!("rms",grid(rows,4),WARPS,0;out,inp(0),f(gain),rows,c,low,self.half[i])
@@ -407,25 +428,31 @@ impl Cuda {
                                 [f(q), f(k), f(angles), f(dw)],
                             )?;
                         } else {
-                            launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads);
+                            launch!("rope",grid(rows*heads,4),WARPS,0;out,inp(0),f(q),f(k),f(angles),rows,r,c/3,heads,spec.n_cells);
                         }
                     }
                     Op::Attention { heads } if ctx.sm >= 75 => {
                         tiled_attention(out, inp(0), r, c, heads, [0; 4])?;
                     }
                     Op::Attention { heads } => {
-                        launch!("attention",[b_n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*4;out,inp(0),b_n,r,c,heads)
+                        launch!("attention",[b_n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*2;out,inp(0),b_n,r,c,heads)
                     }
                     Op::Depthwise { w } => {
-                        launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c)
+                        launch!("depthwise",g,THREADS,0;out,inp(0),inp(1),f(w),len,r,c,spec.rows,spec.cols)
                     }
                     Op::Ray { groups, start } => {
-                        launch!("ray",grid(b_n*18*c,256),THREADS,0;out,inp(0),b_n*18*c,c,groups,src(0).rows,start)
+                        let lines = spec.rows + spec.cols - 1;
+                        let scan_len = b_n * lines * c;
+                        launch!("ray",grid(scan_len,256),THREADS,0;out,inp(0),scan_len,c,groups,src(0).rows,start,spec.rows,spec.cols)
                     }
-                    Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2),
+                    Op::Pool => launch!("pool",g,THREADS,0;out,inp(0),len,c/2,spec.n_cells),
                     Op::Policy => {
                         let d_head = src(0).cols / 2;
-                        launch!("policy_log_softmax",[b_n as u32,1,1],THREADS,0;out,inp(0),s.legal,self.moves.ptr,s.tau,c,d_head)
+                        let moves_ptr = self.moves.as_ref().expect("move table buffer").ptr;
+                        launch!("policy_log_softmax",[b_n as u32,1,1],THREADS,0;out,inp(0),s.legal,moves_ptr,s.tau,c,d_head,spec.n_cells)
+                    }
+                    Op::PlacePolicy => {
+                        launch!("place_policy_log_softmax",[b_n as u32,1,1],THREADS,0;out,inp(0),s.legal,s.tau,c)
                     }
                 }
             }
@@ -434,7 +461,7 @@ impl Cuda {
                 (
                     self.io.log_pi_off,
                     s.slots[model.slots[model.logits]],
-                    b_n * N_ACTIONS,
+                    b_n * spec.n_actions,
                 ),
                 (self.io.value_off, s.out_value, b_n),
                 (self.io.draw_off, s.out_draw, b_n),
@@ -491,11 +518,12 @@ impl Cuda {
             self.graphs.insert((active_slot, b_n), exec);
         }
 
+        let spec = self.model.spec;
         let buf = unsafe { self.io.buf.as_slice_mut() };
-        let staged_tokens = &mut buf[self.io.tokens_off..self.io.tokens_off + b_n * N_CELLS];
+        let staged_tokens = &mut buf[self.io.tokens_off..self.io.tokens_off + b_n * spec.n_cells];
         staged_tokens[..tokens.len()].copy_from_slice(tokens);
         staged_tokens[tokens.len()..].fill(0);
-        let staged_legal = &mut buf[self.io.legal_off..self.io.legal_off + b_n * N_ACTIONS];
+        let staged_legal = &mut buf[self.io.legal_off..self.io.legal_off + b_n * spec.n_actions];
         staged_legal[..legal.len()].copy_from_slice(legal);
         staged_legal[legal.len()..].fill(0);
         buf[self.io.tau_off..self.io.tau_off + 4].copy_from_slice(&tau.to_ne_bytes());
@@ -528,6 +556,13 @@ fn require_supported(m: &Model) -> Result<()> {
             ensure!(
                 n.cols / heads == 32,
                 crate::UnsupportedNetwork("CUDA attention requires a 32-channel head".into())
+            );
+            ensure!(
+                n.rows <= 256,
+                crate::UnsupportedNetwork(format!(
+                    "CUDA attention supports sequence length up to 256, got {}",
+                    n.rows
+                ))
             );
         }
     }
@@ -580,8 +615,9 @@ impl Inference for Cuda {
         Ok(out)
     }
     fn run_into(&mut self, batch: &Batch, tau: f32, out: &mut Output) -> Result<()> {
+        let spec = self.model.spec;
         out.clear();
-        validate(batch, tau)?;
+        validate(spec, batch, tau)?;
         let ctx = self.ctx.clone();
         let _bound = ctx.enter()?;
         out.log_pi.reserve(batch.legal.len());
@@ -592,8 +628,8 @@ impl Inference for Cuda {
             let end = start + n;
             if let Err(err) = self.forward_into(
                 n,
-                &batch.tokens[start * N_CELLS..end * N_CELLS],
-                &batch.legal[start * N_ACTIONS..end * N_ACTIONS],
+                &batch.tokens[start * spec.n_cells..end * spec.n_cells],
+                &batch.legal[start * spec.n_actions..end * spec.n_actions],
                 tau,
                 out,
             ) {

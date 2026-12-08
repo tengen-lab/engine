@@ -1,10 +1,11 @@
-use super::{encode, sample, Evaluator, Game, Slot, LIMIT};
+use super::{encode, sample, Evaluator, Game, GameSpec, Slot};
 use anyhow::{Context, Result};
 use fastrand::Rng;
-use tengen_games::{GameKind, GameState};
+use tengen_games::GameState;
 use tengen_infer::Batch;
 
 struct Entry {
+    rule: u8,
     prefix: Vec<u16>,
     regret: f64,
     added: u64,
@@ -12,15 +13,26 @@ struct Entry {
 
 #[derive(Default)]
 pub struct RegretPool {
+    game: Option<&'static str>,
     entries: Vec<Entry>,
     cursor: usize,
     sequence: u64,
 }
 
 impl RegretPool {
-    fn add(&mut self, prefix: &[u16], regret: f64) {
+    pub(super) fn ensure_game(&mut self, game: &'static str) {
+        if self.game != Some(game) {
+            self.game = Some(game);
+            self.entries.clear();
+            self.cursor = 0;
+            self.sequence = 0;
+        }
+    }
+
+    fn add(&mut self, rule: u8, prefix: &[u16], regret: f64) {
         self.sequence += 1;
         let entry = || Entry {
+            rule,
             prefix: prefix.to_vec(),
             regret,
             added: self.sequence,
@@ -70,13 +82,13 @@ impl RegretPool {
                     0.0
                 };
             if regret >= 0.35 {
-                self.add(&g.moves[..ply], regret);
+                self.add(g.rule, &g.moves[..ply], regret);
             }
         }
     }
 
-    fn restart(&mut self, rng: &mut Rng) -> Option<Vec<u16>> {
-        if self.entries.len() < 32 || rng.f64() >= 0.15 {
+    fn restart(&mut self, spec: GameSpec, rng: &mut Rng) -> Option<(u8, Vec<u16>)> {
+        if self.entries.len() < 32 || rng.f64() >= spec.opening.rgsc_prob {
             return None;
         }
         let weights: Vec<_> = self
@@ -92,45 +104,91 @@ impl RegretPool {
             .collect();
         let i = sample(weights.iter().copied(), rng)?;
         self.entries[i].regret *= 0.5;
-        Some(self.entries[i].prefix.clone())
+        Some((self.entries[i].rule, self.entries[i].prefix.clone()))
     }
 }
 
 type Candidate = (usize, GameState);
 
-fn prepare(pool: &mut RegretPool, rng: &mut Rng) -> (Slot, Vec<Candidate>) {
-    let mut state = GameState::initial(GameKind::Xiangqi);
+fn filter_candidates(spec: GameSpec, acts: Vec<usize>) -> Vec<usize> {
+    let margin = spec.opening.box_margin;
+    if margin > 0 && spec.rows > 2 * margin && spec.cols > 2 * margin {
+        let boxed: Vec<usize> = acts
+            .iter()
+            .copied()
+            .filter(|&a| {
+                if a >= spec.n_cells {
+                    return false;
+                }
+                let r = a / spec.cols;
+                let c = a % spec.cols;
+                r >= margin && r < spec.rows - margin && c >= margin && c < spec.cols - margin
+            })
+            .collect();
+        if !boxed.is_empty() {
+            return boxed;
+        }
+    }
+    acts
+}
+
+fn prepare(spec: GameSpec, pool: &mut RegretPool, rng: &mut Rng) -> (Slot, Vec<Candidate>) {
     let mut moves = Vec::new();
     let mut candidates = Vec::new();
-    let source = if let Some(prefix) = pool.restart(rng) {
+    let (rule, state, source) = if let Some((rule, prefix)) = pool.restart(spec, rng) {
+        let mut state = GameState::initial_with_rule(spec.kind, rule);
         for &action in &prefix {
             state.step_in_place(action as usize);
         }
         moves = prefix;
-        4
+        (rule, state, 4)
     } else {
-        let u = rng.f64();
-        if u < 0.5 {
-            let balanced = u < 0.35;
-            let length = rng.usize(1..=2);
+        let rule = if spec.opening.n_rules > 1 {
+            rng.u8(0..spec.opening.n_rules)
+        } else {
+            0
+        };
+        let mut state = GameState::initial_with_rule(spec.kind, rule);
+        let op = spec.opening;
+        let eff_bal = if op.balanced_prob > 0.0 && op.max_plies > 0 {
+            op.balanced_prob
+        } else {
+            0.0
+        };
+        let eff_rand = if op.random_prob > 0.0 && op.max_plies > 0 {
+            op.random_prob
+        } else {
+            0.0
+        };
+        let u = if eff_bal > 0.0 || eff_rand > 0.0 {
+            rng.f64()
+        } else {
+            1.0
+        };
+        let source = if u < eff_bal + eff_rand {
+            let balanced = u < eff_bal;
+            let length = rng.usize(1..=op.max_plies);
             for _ in 0..length - usize::from(balanced) {
-                let legal = state.legal_actions(LIMIT);
+                let legal = filter_candidates(spec, state.legal_actions(spec.limit));
+                if legal.is_empty() {
+                    break;
+                }
                 let a = legal[rng.usize(..legal.len())];
                 let next = state.step_tree(a);
-                if next.terminal_value(LIMIT, 7.).is_some() {
+                if next.terminal_value(spec.limit, spec.komi).is_some() {
                     break;
                 }
                 moves.push(a as u16);
                 state = next;
             }
             if balanced {
-                let mut legal = state.legal_actions(LIMIT);
+                let mut legal = filter_candidates(spec, state.legal_actions(spec.limit));
                 rng.shuffle(&mut legal);
                 candidates = legal
                     .into_iter()
                     .take(8)
                     .map(|a| (a, state.step_tree(a)))
-                    .filter(|(_, s)| s.terminal_value(LIMIT, 7.).is_none())
+                    .filter(|(_, s)| s.terminal_value(spec.limit, spec.komi).is_none())
                     .collect();
                 2
             } else {
@@ -138,13 +196,15 @@ fn prepare(pool: &mut RegretPool, rng: &mut Rng) -> (Slot, Vec<Candidate>) {
             }
         } else {
             0
-        }
+        };
+        (rule, state, source)
     };
     let start = moves.len();
     (
         Slot {
             state,
             game: Game {
+                rule,
                 source,
                 start,
                 moves,
@@ -158,13 +218,15 @@ fn prepare(pool: &mut RegretPool, rng: &mut Rng) -> (Slot, Vec<Candidate>) {
 }
 
 pub(super) fn cohort(
+    spec: GameSpec,
     count: usize,
     pool: &mut RegretPool,
     model: &mut Evaluator,
     round: i64,
     rng: &mut Rng,
 ) -> Result<(Vec<Slot>, usize)> {
-    let openings: Vec<_> = (0..count).map(|_| prepare(pool, rng)).collect();
+    pool.ensure_game(spec.name);
+    let openings: Vec<_> = (0..count).map(|_| prepare(spec, pool, rng)).collect();
     let candidates: Vec<_> = openings
         .iter()
         .filter(|(_, c)| c.len() > 1)
@@ -173,7 +235,7 @@ pub(super) fn cohort(
     let cost = candidates.len();
     let mut weights = Vec::with_capacity(cost);
     for chunk in candidates.chunks(super::MAX_INFERENCE_BATCH) {
-        let (tokens, legal) = encode(chunk);
+        let (tokens, legal) = encode(spec, chunk);
         let out = model.run(
             &Batch {
                 n: chunk.len(),

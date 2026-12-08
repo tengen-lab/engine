@@ -68,13 +68,23 @@ fn main() -> Result<()> {
     } else {
         Box::new(Uniform)
     };
+    let game = std::env::var("TENGEN_GAME").unwrap_or_else(|_| "xiangqi".into());
+    let width: usize = std::env::var("TENGEN_WIDTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(384);
+    let depth: usize = std::env::var("TENGEN_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
     let t = Task {
+        game: &game,
         actor: "native-cpu-fixture",
         epoch: 0,
         round: 1,
         seq: 1,
-        width: 384,
-        depth: 12,
+        width,
+        depth,
         parallel: 256,
         full_evals: args[2].parse()?,
         target: args[1].parse()?,

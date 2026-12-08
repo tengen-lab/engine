@@ -23,6 +23,7 @@ pub(crate) struct Step {
 }
 
 pub(crate) struct Game {
+    pub rule: u8,
     pub source: u8,
     pub start: usize,
     pub moves: Vec<u16>,
@@ -48,7 +49,7 @@ const ROOT_OUTPUTS: (&str, &str, usize) = ("root_outputs", "'<f4'", 4);
 fn pack(game: Game, precision: Precision, root_outputs: bool) -> [Vec<u8>; 8] {
     let [mut header, mut moves, mut rounds, mut steps, mut edges, mut q, mut policies, mut outputs] =
         [const { Vec::new() }; 8];
-    header.extend([0, game.source]);
+    header.extend([game.rule, game.source]);
     header.extend((game.start as u32).to_le_bytes());
     header.extend((game.moves.len() as u32).to_le_bytes());
     header.push(game.result as u8);

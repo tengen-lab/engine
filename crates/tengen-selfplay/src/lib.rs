@@ -1,13 +1,10 @@
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use fastrand::Rng;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Instant;
-use tengen_games::{
-    xiangqi::{N_ACTIONS, N_CELLS},
-    GameKind, GameState, RustGumbelForest,
-};
+use tengen_games::{gomoku15, xiangqi, GameKind, GameState, RustGumbelForest};
 use tengen_infer::{Batch, Inference, Output};
 
 pub mod eval;
@@ -17,8 +14,78 @@ mod records;
 pub use opening::RegretPool;
 use records::{Game, Step};
 
-const LIMIT: u16 = 400;
 const MAX_INFERENCE_BATCH: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpeningConfig {
+    pub n_rules: u8,
+    pub balanced_prob: f64,
+    pub random_prob: f64,
+    pub max_plies: usize,
+    pub box_margin: usize,
+    pub rgsc_prob: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GameSpec {
+    pub name: &'static str,
+    pub kind: GameKind,
+    pub rows: usize,
+    pub cols: usize,
+    pub n_cells: usize,
+    pub n_actions: usize,
+    pub limit: u16,
+    pub komi: f64,
+    pub opening: OpeningConfig,
+}
+
+impl GameSpec {
+    pub const XIANGQI: Self = Self {
+        name: "xiangqi",
+        kind: GameKind::Xiangqi,
+        rows: xiangqi::ROWS,
+        cols: xiangqi::COLS,
+        n_cells: xiangqi::N_CELLS,
+        n_actions: xiangqi::N_ACTIONS,
+        limit: 400,
+        komi: 0.0,
+        opening: OpeningConfig {
+            n_rules: 1,
+            balanced_prob: 0.35,
+            random_prob: 0.15,
+            max_plies: 2,
+            box_margin: 0,
+            rgsc_prob: 0.15,
+        },
+    };
+
+    pub const GOMOKU15_MULTIRULE: Self = Self {
+        name: "gomoku15_multirule",
+        kind: GameKind::Gomoku15,
+        rows: gomoku15::ROWS,
+        cols: gomoku15::COLS,
+        n_cells: gomoku15::N_CELLS,
+        n_actions: gomoku15::N_ACTIONS,
+        limit: 225,
+        komi: 0.0,
+        opening: OpeningConfig {
+            n_rules: 3,
+            balanced_prob: 0.60,
+            random_prob: 0.0,
+            max_plies: 4,
+            box_margin: 3,
+            rgsc_prob: 0.15,
+        },
+    };
+
+    pub fn from_name(game: &str) -> Result<Self> {
+        match game {
+            "xiangqi" => Ok(Self::XIANGQI),
+            "gomoku15_multirule" => Ok(Self::GOMOKU15_MULTIRULE),
+            other => bail!("unsupported native selfplay game={other}"),
+        }
+    }
+}
 
 #[derive(serde::Deserialize)]
 pub struct DeviceCheckRule {
@@ -32,6 +99,7 @@ pub static DEVICE_CHECK: std::sync::LazyLock<DeviceCheckRule> = std::sync::LazyL
 });
 
 pub struct Task<'a> {
+    pub game: &'a str,
     pub actor: &'a str,
     pub epoch: i64,
     pub round: i64,
@@ -68,6 +136,7 @@ pub struct RootSample {
 }
 
 struct Evaluator<'a> {
+    spec: GameSpec,
     model: &'a mut dyn Inference,
     calls: usize,
     rows: usize,
@@ -98,8 +167,8 @@ impl Evaluator<'_> {
                 self.run_into(
                     &Batch {
                         n: end - first,
-                        tokens: &batch.tokens[first * N_CELLS..end * N_CELLS],
-                        legal: &batch.legal[first * N_ACTIONS..end * N_ACTIONS],
+                        tokens: &batch.tokens[first * self.spec.n_cells..end * self.spec.n_cells],
+                        legal: &batch.legal[first * self.spec.n_actions..end * self.spec.n_actions],
                     },
                     tau,
                     stage,
@@ -143,6 +212,7 @@ impl Evaluator<'_> {
 }
 
 struct Reservoir {
+    spec: GameSpec,
     rows: Vec<RootSample>,
     seen: usize,
     rng: Rng,
@@ -150,6 +220,8 @@ struct Reservoir {
 
 impl Reservoir {
     fn observe(&mut self, batch: &Batch, tau: f32, out: &Output) {
+        let n_cells = self.spec.n_cells;
+        let n_actions = self.spec.n_actions;
         for i in 0..batch.n {
             self.seen += 1;
             let j = if self.seen <= DEVICE_CHECK.sample_count {
@@ -160,9 +232,9 @@ impl Reservoir {
             if j >= DEVICE_CHECK.sample_count {
                 continue;
             }
-            let actions = i * N_ACTIONS..(i + 1) * N_ACTIONS;
+            let actions = i * n_actions..(i + 1) * n_actions;
             let row = RootSample {
-                tokens: batch.tokens[i * N_CELLS..(i + 1) * N_CELLS].to_vec(),
+                tokens: batch.tokens[i * n_cells..(i + 1) * n_cells].to_vec(),
                 legal: batch.legal[actions.clone()].to_vec(),
                 tau,
                 log_pi: out.log_pi[actions].to_vec(),
@@ -186,16 +258,16 @@ fn sample(weights: impl Iterator<Item = f64> + Clone, rng: &mut Rng) -> Option<u
     })
 }
 
-fn encode(states: &[&GameState]) -> (Vec<u8>, Vec<u8>) {
-    let mut tokens = vec![0; states.len() * N_CELLS];
-    let mut legal = vec![0; states.len() * N_ACTIONS];
+fn encode(spec: GameSpec, states: &[&GameState]) -> (Vec<u8>, Vec<u8>) {
+    let mut tokens = vec![0; states.len() * spec.n_cells];
+    let mut legal = vec![0; states.len() * spec.n_actions];
     tokens
-        .par_chunks_mut(N_CELLS)
-        .zip(legal.par_chunks_mut(N_ACTIONS))
+        .par_chunks_mut(spec.n_cells)
+        .zip(legal.par_chunks_mut(spec.n_actions))
         .zip(states)
         .for_each(|((t, m), s)| {
             s.encode_tokens_into(t);
-            s.legal_mask_into(LIMIT, m);
+            s.legal_mask_into(spec.limit, m);
         });
     (tokens, legal)
 }
@@ -210,8 +282,8 @@ struct Turn {
     step: Step,
 }
 
-fn sparse<T: Copy>(values: &[T], legal: &[u8], i: usize) -> Vec<T> {
-    let range = i * N_ACTIONS..(i + 1) * N_ACTIONS;
+fn sparse<T: Copy>(n_actions: usize, values: &[T], legal: &[u8], i: usize) -> Vec<T> {
+    let range = i * n_actions..(i + 1) * n_actions;
     values[range.clone()]
         .iter()
         .zip(&legal[range])
@@ -221,6 +293,7 @@ fn sparse<T: Copy>(values: &[T], legal: &[u8], i: usize) -> Vec<T> {
 
 #[allow(clippy::too_many_arguments)]
 fn turns(
+    spec: GameSpec,
     model: &mut Evaluator,
     buffers: &mut TurnBuffers,
     states: &[&GameState],
@@ -234,7 +307,7 @@ fn turns(
     if states.is_empty() {
         return Ok(vec![]);
     }
-    let (tokens, legal) = encode(states);
+    let (tokens, legal) = encode(spec, states);
     let root = Batch {
         n: states.len(),
         tokens: &tokens,
@@ -257,8 +330,8 @@ fn turns(
         let seeds: Vec<_> = states.iter().map(|_| rng.u64(..)).collect();
         return output
             .log_pi
-            .par_chunks_exact(N_ACTIONS)
-            .zip(legal.par_chunks_exact(N_ACTIONS))
+            .par_chunks_exact(spec.n_actions)
+            .zip(legal.par_chunks_exact(spec.n_actions))
             .zip(seeds)
             .zip(output.value.par_iter().copied())
             .map(|(((lp, mask), seed), raw)| {
@@ -284,12 +357,12 @@ fn turns(
     }
     let roots = states.iter().map(|s| (*s).clone()).collect();
     let mut forest = RustGumbelForest::new(
-        GameKind::Xiangqi,
+        spec.kind,
         roots,
         &output.log_pi,
         &output.value,
-        LIMIT,
-        7.,
+        spec.limit,
+        spec.komi,
         full_evals,
         16,
         50.,
@@ -328,7 +401,7 @@ fn turns(
                     edges,
                     root_q,
                     intra: node,
-                    policy: sparse(&pi, &legal, i)
+                    policy: sparse(spec.n_actions, &pi, &legal, i)
                         .into_iter()
                         .map(|p| p as f32)
                         .collect(),
@@ -338,7 +411,11 @@ fn turns(
                     raw: output.value[i],
                     // Copied only for a format-4 shard, the one place they are written.
                     draw: if root_outputs { output.draw[i] } else { 0. },
-                    log_pi: if root_outputs { sparse(&output.log_pi, &legal, i) } else { Vec::new() },
+                    log_pi: if root_outputs {
+                        sparse(spec.n_actions, &output.log_pi, &legal, i)
+                    } else {
+                        Vec::new()
+                    },
                 },
             },
         )
@@ -361,6 +438,7 @@ struct ActiveSlot {
 
 #[allow(clippy::too_many_arguments)]
 fn step_and_collect(
+    spec: GameSpec,
     mut active: Vec<ActiveSlot>,
     indices: &[usize],
     chosen: Vec<Turn>,
@@ -386,7 +464,7 @@ fn step_and_collect(
             a.slot.game.moves.push(turn.action as u16);
             a.slot.game.rounds.push(task.round);
             a.slot.game.steps.push(turn.step);
-            a.slot.state.terminal_value(LIMIT, 7.)
+            a.slot.state.terminal_value(spec.limit, spec.komi)
         })
         .collect();
 
@@ -417,12 +495,14 @@ pub fn play(
     pool: &mut RegretPool,
     mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Shard> {
+    let spec = GameSpec::from_name(task.game)?;
     ensure!(
         task.parallel > 0 && task.target > 0 && task.full_evals > 0,
         "self-play budgets must be positive"
     );
     let precision = model.precision();
     let mut model = Evaluator {
+        spec,
         model,
         calls: 0,
         rows: 0,
@@ -430,6 +510,7 @@ pub fn play(
     };
     let mut rng = Rng::with_seed(task.seed);
     let mut reservoir = Reservoir {
+        spec,
         rows: vec![],
         seen: 0,
         rng: Rng::new(),
@@ -437,10 +518,10 @@ pub fn play(
     let mut buffers = TurnBuffers::default();
     let mut cost = task.estimated_cost.filter(|v| *v > 0.);
     let cold = cost.is_none();
-    // Conservative 400-ply upper bound per cold game prevents a short lucky first game from
+    // Conservative full-game ply upper bound per cold game prevents a short lucky first game from
     // exploding Cohort 2 before 4+ completed games stabilize the empirical mean.
     let worst_game_evals =
-        ((f64::from(LIMIT) * (1.0 + 0.30 * task.full_evals as f64)) + 44.0).ceil() as usize;
+        ((f64::from(spec.limit) * (1.0 + 0.30 * task.full_evals as f64)) + 44.0).ceil() as usize;
     let (mut evals, mut roots, mut steps, mut batches, mut rows, mut plies) = (0, 0, 0, 0, 0, 0);
     let mut games = Vec::new();
     while evals < task.target {
@@ -454,13 +535,13 @@ pub fn play(
         }
         let count = wanted
             .min(task.parallel)
-            .min((65_536usize.saturating_sub(rows)) / usize::from(LIMIT));
+            .min((65_536usize.saturating_sub(rows)) / usize::from(spec.limit));
         if count == 0 {
             break;
         }
         progress(evals, games.len())?;
         let (opened, opening_cost) =
-            opening::cohort(count, pool, &mut model, task.round, &mut rng)?;
+            opening::cohort(spec, count, pool, &mut model, task.round, &mut rng)?;
         evals += opening_cost;
         roots += opening_cost;
         let mut slots: Vec<ActiveSlot> = opened
@@ -491,6 +572,7 @@ pub fn play(
                 roots += fast_idx.len();
                 let states: Vec<_> = fast_idx.iter().map(|&i| &slots[i].slot.state).collect();
                 let chosen = turns(
+                    spec,
                     &mut model,
                     &mut buffers,
                     &states,
@@ -505,6 +587,7 @@ pub fn play(
                     },
                 )?;
                 slots = step_and_collect(
+                    spec,
                     slots,
                     &fast_idx,
                     chosen,
@@ -531,6 +614,7 @@ pub fn play(
                 roots += full_idx.len();
                 let states: Vec<_> = full_idx.iter().map(|&i| &slots[i].slot.state).collect();
                 let chosen = turns(
+                    spec,
                     &mut model,
                     &mut buffers,
                     &states,
@@ -545,6 +629,7 @@ pub fn play(
                     },
                 )?;
                 slots = step_and_collect(
+                    spec,
                     slots,
                     &full_idx,
                     chosen,
@@ -567,7 +652,7 @@ pub fn play(
     // Schema 4 is schema 3 plus the `root_outputs` member; readers that only know 3 must not be given it.
     let schema = if task.root_outputs { 4 } else { 3 };
     let meta = json!({"schema_version":schema,"epoch":task.epoch,"actor_id":task.actor,"seq":task.seq,
-        "model_round":task.round,"model_rounds":[task.round],"game_name":"xiangqi","arch":"u_dw_ray",
+        "model_round":task.round,"model_rounds":[task.round],"game_name":spec.name,"arch":"u_dw_ray",
         "d_model":task.width,"depth":task.depth,"continual":true,"tau_play":0.25,"evals":evals,
         "root_evals":roots,"rows":rows,"n_trajs_added":games.len()});
     let average_length = plies as f64 / games.len() as f64;
@@ -591,20 +676,21 @@ mod tests {
 
     #[test]
     fn run_into_reuses_buffers_and_matches_run_across_chunks() -> Result<()> {
+        let spec = GameSpec::XIANGQI;
         let mut states = vec![GameState::Xiangqi(Box::new(
             tengen_games::xiangqi::XiangqiState::initial(),
         ))];
         while states.len() < MAX_INFERENCE_BATCH + 45 {
             let mut next = states[states.len() - 1].clone();
-            let acts = next.legal_actions(LIMIT);
+            let acts = next.legal_actions(spec.limit);
             next.step_in_place(acts[states.len() % acts.len()]);
-            if next.terminal_value(LIMIT, 7.).is_some() {
+            if next.terminal_value(spec.limit, spec.komi).is_some() {
                 next = states[0].clone();
             }
             states.push(next);
         }
         let refs: Vec<&GameState> = states.iter().collect();
-        let (tokens, legal) = encode(&refs);
+        let (tokens, legal) = encode(spec, &refs);
         let batch = Batch {
             n: refs.len(),
             tokens: &tokens,
@@ -612,6 +698,7 @@ mod tests {
         };
         let mut uniform = Uniform;
         let mut model = Evaluator {
+            spec,
             model: &mut uniform,
             calls: 0,
             rows: 0,
@@ -632,12 +719,12 @@ mod tests {
         assert_eq!(reused.draw, fresh.draw);
         let small = Batch {
             n: 3,
-            tokens: &tokens[..3 * N_CELLS],
-            legal: &legal[..3 * N_ACTIONS],
+            tokens: &tokens[..3 * spec.n_cells],
+            legal: &legal[..3 * spec.n_actions],
         };
         model.run_into(&small, 1., "leaf", &mut reused)?;
-        assert_eq!(reused.log_pi.len(), 3 * N_ACTIONS);
-        assert_eq!(reused.log_pi[..], fresh.log_pi[..3 * N_ACTIONS]);
+        assert_eq!(reused.log_pi.len(), 3 * spec.n_actions);
+        assert_eq!(reused.log_pi[..], fresh.log_pi[..3 * spec.n_actions]);
         assert_eq!(reused.value.len(), 3);
         Ok(())
     }
@@ -648,6 +735,7 @@ mod tests {
         for full_evals in [4usize, 16usize] {
             let shard_path = dir.path().join(format!("cold_{full_evals}.npz"));
             let task = Task {
+                game: "xiangqi",
                 actor: "test",
                 epoch: 0,
                 round: 0,
@@ -670,6 +758,83 @@ mod tests {
                 used < 6500,
                 "full_evals={full_evals}: cold calibration should prevent large overshoot on target=4096, got {used}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gomoku_openings_cover_all_rules_and_respect_box_margin() -> Result<()> {
+        let spec = GameSpec::GOMOKU15_MULTIRULE;
+        let mut uniform = Uniform;
+        let mut model = Evaluator {
+            spec,
+            model: &mut uniform,
+            calls: 0,
+            rows: 0,
+            elapsed: Default::default(),
+        };
+        let mut pool = RegretPool::default();
+        let mut rng = Rng::with_seed(99);
+        let (slots, cost) = opening::cohort(spec, 60, &mut pool, &mut model, 1, &mut rng)?;
+        assert!(cost > 0);
+        let mut seen_rules = [false; 3];
+        let mut seen_initial = false;
+        let mut seen_balanced = false;
+        for slot in &slots {
+            assert!(slot.game.rule < 3, "invalid rule {}", slot.game.rule);
+            seen_rules[slot.game.rule as usize] = true;
+            assert_ne!(slot.game.source, 1, "gomoku random_prob is 0");
+            if slot.game.source == 0 {
+                seen_initial = true;
+                assert!(slot.game.moves.is_empty());
+            } else if slot.game.source == 2 {
+                seen_balanced = true;
+                assert!((1..=4).contains(&slot.game.moves.len()));
+                for &mv in &slot.game.moves {
+                    let r = usize::from(mv) / spec.cols;
+                    let c = usize::from(mv) % spec.cols;
+                    assert!(
+                        (3..12).contains(&r) && (3..12).contains(&c),
+                        "opening move ({r},{c}) fell outside box_margin=3"
+                    );
+                }
+            }
+        }
+        assert!(seen_rules.iter().all(|&x| x), "expected all 3 rules sampled: {seen_rules:?}");
+        assert!(seen_initial && seen_balanced);
+        Ok(())
+    }
+
+    #[test]
+    fn gomoku_selfplay_produces_valid_shard_and_reservoir_samples() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shard_path = dir.path().join("gomoku_sp.npz");
+        let task = Task {
+            game: "gomoku15_multirule",
+            actor: "test",
+            epoch: 0,
+            round: 2,
+            seq: 7,
+            width: 320,
+            depth: 9,
+            parallel: 8,
+            full_evals: 8,
+            target: 600,
+            estimated_cost: None,
+            seed: 42,
+            root_outputs: true,
+        };
+        let mut pool = RegretPool::default();
+        let mut model = Uniform;
+        let shard = play(&shard_path, &task, &mut model, &mut pool, |_, _| Ok(()))?;
+        assert_eq!(shard.meta["game_name"], "gomoku15_multirule");
+        assert_eq!(shard.meta["schema_version"], 4);
+        assert!(shard.meta["n_trajs_added"].as_u64().unwrap() > 0);
+        assert!(!shard.samples.is_empty());
+        for s in &shard.samples {
+            assert_eq!(s.tokens.len(), gomoku15::N_CELLS);
+            assert_eq!(s.legal.len(), gomoku15::N_ACTIONS);
+            assert_eq!(s.log_pi.len(), gomoku15::N_ACTIONS);
         }
         Ok(())
     }

@@ -1,8 +1,9 @@
 mod common;
 
 use anyhow::Result;
-use common::fixture;
+use common::{fixture, fixture_for_game};
 use serde_json::json;
+use tengen_games::gomoku15;
 use tengen_games::xiangqi::{N_ACTIONS, N_CELLS};
 use tengen_infer::{reference, Batch, Precision};
 
@@ -192,6 +193,112 @@ fn extreme_temperatures_produce_finite_legal_log_policy() -> Result<()> {
             assert!((out.log_pi[a] + 2f32.ln()).abs() < 1e-6);
         }
         assert!(out.log_pi[2].is_infinite() && out.log_pi[2].is_sign_negative());
+    }
+    Ok(())
+}
+
+#[test]
+fn gomoku_rule_conditioning_reload_and_validation() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("gomoku.safetensors");
+    fixture_for_game(&path, "gomoku15_multirule", None, false, json!({}))?;
+    let mut engine = reference(&path, Precision::Float32)?;
+
+    let mut tokens = Vec::with_capacity(4 * gomoku15::N_CELLS);
+    let mut legal = vec![0u8; 4 * gomoku15::N_ACTIONS];
+    for rule_mode in 0..4u8 {
+        for cell in 0..gomoku15::N_CELLS {
+            let base = if cell == 112 {
+                1
+            } else if cell == 113 {
+                2
+            } else {
+                0
+            };
+            tokens.push(base + 3 * rule_mode);
+        }
+        let row = &mut legal[rule_mode as usize * gomoku15::N_ACTIONS
+            ..(rule_mode as usize + 1) * gomoku15::N_ACTIONS];
+        for (a, slot) in row.iter_mut().enumerate() {
+            *slot = u8::from(a != 112 && a != 113);
+        }
+    }
+    let batch = Batch {
+        n: 4,
+        tokens: &tokens,
+        legal: &legal,
+    };
+    let out = engine.run(&batch, 1.0)?;
+    assert_eq!(out.value.len(), 4);
+    assert_eq!(out.draw.len(), 4);
+    assert_eq!(out.log_pi.len(), 4 * gomoku15::N_ACTIONS);
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            assert_ne!(
+                out.value[i].to_bits(),
+                out.value[j].to_bits(),
+                "rule_mode {i} and {j} produced identical values"
+            );
+        }
+        let row = &out.log_pi[i * gomoku15::N_ACTIONS..(i + 1) * gomoku15::N_ACTIONS];
+        assert_eq!(row[112], f32::NEG_INFINITY);
+        assert_eq!(row[113], f32::NEG_INFINITY);
+        let prob_sum: f32 = row
+            .iter()
+            .enumerate()
+            .filter(|&(a, _)| a != 112 && a != 113)
+            .map(|(_, &lp)| lp.exp())
+            .sum();
+        assert!((prob_sum - 1.0).abs() < 1e-5, "prob_sum={prob_sum}");
+    }
+
+    // Token >= 12 is rejected.
+    let mut bad_tokens = tokens[..gomoku15::N_CELLS].to_vec();
+    bad_tokens[0] = 12;
+    assert!(engine
+        .run(
+            &Batch {
+                n: 1,
+                tokens: &bad_tokens,
+                legal: &legal[..gomoku15::N_ACTIONS],
+            },
+            1.0,
+        )
+        .is_err());
+
+    // Missing place_head.bias fails and preserves previous model.
+    fixture_for_game(&path, "gomoku15_multirule", Some(0), true, json!({}))?;
+    let err = engine.load(&path).unwrap_err();
+    assert!(err.to_string().contains("place_head.bias"), "{err}");
+    assert!(!err.is::<tengen_infer::UnsupportedNetwork>());
+    let after = engine.run(&batch, 1.0)?;
+    assert_eq!(after.value, out.value);
+
+    // Cross-game reload reports NetworkChanged.
+    let xq = files.path().join("xiangqi.safetensors");
+    fixture(&xq, Some(0), false, json!({}))?;
+    assert!(engine
+        .load(&xq)
+        .unwrap_err()
+        .is::<tengen_infer::NetworkChanged>());
+
+    // Invalid Gomoku config fields report UnsupportedNetwork.
+    for (field, value) in [
+        ("action_mode", json!("move_table")),
+        ("rule_cond_modes", json!(1)),
+        ("rule_cond_modes", json!(2)),
+    ] {
+        fixture_for_game(
+            &path,
+            "gomoku15_multirule",
+            Some(0),
+            false,
+            json!({field: value.clone()}),
+        )?;
+        let err = reference(&path, Precision::Float32).err().unwrap();
+        assert!(err.is::<tengen_infer::UnsupportedNetwork>(), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains(field) && msg.contains(&value.to_string()), "{msg}");
     }
     Ok(())
 }
