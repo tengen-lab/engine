@@ -1386,3 +1386,141 @@ class ShardChecks(unittest.TestCase):
         self.assertEqual(agent.select_action(st_xq), a_hi)
         agent._cache.clear()
         self.assertEqual(agent.select_actions_batch([st_xq]), [a_hi])
+
+    def test_fast_1ply_zero_temp_device_check_and_train_pbbvw_parity(self):
+        from minimax_flow.device_check import check_device, sample_roots
+        from minimax_flow.games import GAMES
+        from minimax_flow.go9 import Go9Game, _PASS_ACTION
+        from minimax_flow.model import BoardTransformer
+        from minimax_flow.pb_bvw import (
+            PBBVWConfig,
+            _new_sp_slot,
+            collect_gumbel_selfplay_batch,
+            train_pbbvw,
+        )
+        from minimax_flow.shard_records import encode
+        from minimax_flow.shard_verification import verify_games
+
+        # P1 regression: scalar tau_play=0.0 with use_fast_temp=False must forward/observe at finite
+        # tau=1.0 (passing check_device without NaN) while selecting greedy moves on D(s) and passing fast_p.
+        oth4 = GAMES["othello4"]
+        cfg_z = PBBVWConfig(
+            use_proof_bounds=True,
+            p_full_search=0.0,
+            n_evals_fast=1,
+            n_evals_full=4,
+            fast_move_temp_early=0.0,
+            fast_move_temp_end=0.0,
+            tau_play_start=0.0,
+            tau_play_end=0.0,
+            d_model=32,
+            depth=2,
+            n_heads=2,
+            arch="u_dw_ray",
+            value_bins=3,
+        )
+        torch.manual_seed(7)
+        model_z = BoardTransformer(oth4, d_model=32, n_heads=2, depth=2, arch="u_dw_ray", value_bins=3).eval()
+        slots = [_new_sp_slot(oth4.initial_state(), 0)]
+        records = []
+        rng = np.random.default_rng(7)
+        with sample_roots() as samples:
+            while not records:
+                collect_gumbel_selfplay_batch(
+                    oth4,
+                    cfg_z,
+                    model_z,
+                    torch.device("cpu"),
+                    None,
+                    slots,
+                    target_evals=32,
+                    tau_play=0.0,
+                    tau_m=1.0,
+                    model_round=0,
+                    rng=rng,
+                    out_records=records,
+                    emit_trajectory=lambda _: None,
+                )
+        self.assertGreater(len(samples), 0)
+        check_device(samples, model_z, cfg_z)
+        enc_z = encode(
+            dict(
+                schema_version=3,
+                model_round=0,
+                evals=len(records[0]["steps"]),
+                actor_id="zero-temp-test",
+                game_name=oth4.name,
+                arch=cfg_z.arch,
+                tau_play=0.0,
+                model_rounds=[0],
+                rows=0,
+                n_trajs_added=1,
+            ),
+            records[:1],
+        )
+        _, _, verdict_z, stats_z = verify_games(
+            enc_z,
+            oth4,
+            cfg_z,
+            lambda _: model_z,
+            {},
+            check_level="high",
+            tau_play=0.0,
+            rng=np.random.default_rng(13),
+        )
+        self.assertIsNone(stats_z["numeric_error"])
+        self.assertEqual(verdict_z["games_verified"], 1)
+
+        # P2 regression: train_pbbvw with explicit use_proof_bounds=True must apply D(s) on fast moves
+        # while still recording the full original legal mask A in the trajectory buffer.
+        class _StartAfterBlackPassGo9(Go9Game):
+            def __init__(self):
+                super().__init__(komi=7.5, max_moves=162)
+                self._start = super().step(super().initial_state(), _PASS_ACTION)
+                self._probing = False
+                self.played_first_actions = []
+
+            def initial_state(self):
+                return self._start
+
+            def admissible_fast_masks(self, states, legal_masks):
+                self._probing = True
+                try:
+                    return super().admissible_fast_masks(states, legal_masks)
+                finally:
+                    self._probing = False
+
+            def step(self, state, action):
+                if not self._probing and state == self._start:
+                    self.played_first_actions.append(int(action))
+                return super().step(state, action)
+
+        go9_pb = _StartAfterBlackPassGo9()
+        cfg_pb = PBBVWConfig(
+            use_proof_bounds=True,
+            p_full_search=0.0,
+            n_evals_fast=1,
+            n_evals_full=4,
+            n_parallel_sp=1,
+            d_model=32,
+            depth=1,
+            n_heads=2,
+            arch="u_dw_ray",
+            tau_play_start=1.0,
+            tau_play_end=1.0,
+            use_d4=False,
+        )
+        train_pbbvw(
+            go9_pb,
+            cfg_pb,
+            seed=42,
+            rounds=1,
+            evals_per_round=2,
+            train_steps_per_round=1,
+            device=torch.device("cpu"),
+        )
+        self.assertGreater(len(go9_pb.played_first_actions), 0)
+        self.assertTrue(
+            all(a == _PASS_ACTION for a in go9_pb.played_first_actions),
+            f"expected winning 2nd PASS ({_PASS_ACTION}) under use_proof_bounds=True, got {go9_pb.played_first_actions}",
+        )

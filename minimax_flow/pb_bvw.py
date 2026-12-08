@@ -1671,18 +1671,28 @@ def train_pbbvw(
             if fast_idxs:
                 f_toks = np.stack([game.encode_tokens(cur_states[i]) for i in fast_idxs], axis=0)
                 f_msks = np.stack([game.legal_mask(cur_states[i]) for i in fast_idxs], axis=0)
+                fast_net_tau = 1.0 if float(tau_play) <= 1e-4 else float(tau_play)
+                msk_dev = torch.from_numpy(f_msks).to(device)
                 with torch.no_grad():
                     out_fast = _forward_model(
-                        model, torch.from_numpy(f_toks).to(device), torch.from_numpy(f_msks).to(device),
-                        tau=tau_play, amp_dtype=amp_dtype,
+                        model, torch.from_numpy(f_toks).to(device), msk_dev,
+                        tau=fast_net_tau, amp_dtype=amp_dtype,
                     )
-                    probs_t = out_fast["pi"].float().masked_fill(~torch.from_numpy(f_msks).to(device), 0.0)
-                    row_s = probs_t.sum(dim=-1, keepdim=True)
-                    bad = row_s <= 0.0
-                    if bool(bad.any().item()):
-                        m_f = torch.from_numpy(f_msks).to(device).float()
-                        probs_t = torch.where(bad, m_f / m_f.sum(dim=-1, keepdim=True).clamp(min=1.0), probs_t)
-                    sampled = torch.multinomial(probs_t, 1).squeeze(1).cpu().tolist()
+                    sampled, _, _ = _sample_fast_moves_from_out(
+                        out_fast,
+                        msk_dev,
+                        [batch_slots[i] for i in fast_idxs],
+                        game,
+                        use_fast_temp=False,
+                        temp_early=0.0,
+                        temp_end=0.0,
+                        temp_halflife=1.0,
+                        track_draw_raw=False,
+                        states=[cur_states[i] for i in fast_idxs],
+                        legal_masks_np=f_msks,
+                        tau_play=tau_play,
+                        use_proof_bounds=bool(cfg.use_proof_bounds),
+                    )
                 round_evals += len(fast_idxs)
                 for row_k, i in enumerate(fast_idxs):
                     chosen_acts[i] = int(sampled[row_k])
@@ -5949,8 +5959,8 @@ def _sample_fast_moves_from_out(
     temp_end: float,
     temp_halflife: float,
     track_draw_raw: bool,
-    states: list | None = None,
-    legal_masks_np: np.ndarray | None = None,
+    states: list,
+    legal_masks_np: np.ndarray,
     tau_play: float = 1.0,
     use_proof_bounds: bool = False,
 ) -> tuple[list[int], list[float], list[float] | None]:
@@ -5961,9 +5971,8 @@ def _sample_fast_moves_from_out(
         if (track_draw_raw and "v_logits" in out_fast)
         else None
     )
-    if use_proof_bounds and states is not None:
-        leg_np = legal_masks_np if legal_masks_np is not None else msk_dev.cpu().numpy()
-        d_msk_dev = torch.from_numpy(game.admissible_fast_masks(states, leg_np)).to(msk_dev.device)
+    if use_proof_bounds:
+        d_msk_dev = torch.from_numpy(game.admissible_fast_masks(states, legal_masks_np)).to(msk_dev.device)
     else:
         d_msk_dev = msk_dev
     if use_fast_temp:
@@ -6667,6 +6676,7 @@ def collect_gumbel_selfplay_batch(
                     ipi_map[i] = zero_ipi
                     iw_map[i] = 0.0
             else:
+                fast_net_tau = 1.0 if (use_fast_temp or float(tau_play) <= 1e-4) else float(tau_play)
                 if use_unc:
                     fast_t = torch.tensor(fast_idxs, dtype=torch.long, device=device)
                     sub_fast_out = {
@@ -6675,8 +6685,8 @@ def collect_gumbel_selfplay_batch(
                         if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
                     }
                     msk_dev = msk_all_dev.index_select(0, fast_t)
-                    if not use_fast_temp:
-                        sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, tau_play)
+                    if fast_net_tau != 1.0:
+                        sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, fast_net_tau)
                     f_toks = all_toks[fast_idxs]
                     f_msks = all_msks[fast_idxs]
                 else:
@@ -6690,11 +6700,11 @@ def collect_gumbel_selfplay_batch(
                             eval_model,
                             tok_dev,
                             msk_dev,
-                            tau=(1.0 if use_fast_temp else tau_play),
+                            tau=fast_net_tau,
                             amp_dtype=amp_dtype,
                             n_iters=root_it_fast,
                         )
-                observe(game, [cur_states[i] for i in fast_idxs], sub_fast_out, 1.0 if use_fast_temp else tau_play, amp_dtype)
+                observe(game, [cur_states[i] for i in fast_idxs], sub_fast_out, fast_net_tau, amp_dtype)
                 sampled, v_fast_list, dr_fast_list = _sample_fast_moves_from_out(
                     sub_fast_out,
                     msk_dev,
