@@ -4,7 +4,8 @@
 use crate::config::WorkerConfig;
 use crate::driver::NetworkDriver;
 use crate::ladder_native::{
-    parse_cuda_device_ordinal, probe_native_cuda_index, run_native_ladder, NativeLadderConfig,
+    parse_cuda_device_ordinal, probe_native_cuda_index, reuse_budget_mode_label,
+    run_native_ladder, LadderSearchParams, NativeLadderConfig,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,34 @@ const IDLE_LADDER_COOLDOWN: Duration = Duration::from_secs(60);
 const IDLE_LADDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Decide whether `tengen ladder` should execute via the pure-Rust `native-cuda` runner.
+///
+/// Non-default search options (`--reuse-budget-mode`, `--smart-pruning-factor`,
+/// `--max-leaves-per-wave`) exist only in the native searcher, so they fail fast whenever the
+/// resolved driver is the Python/PyTorch runner instead of being silently dropped.
 pub fn should_use_native_driver(
+    driver: &str,
+    device: &str,
+    gpu_workers: usize,
+    precision: &str,
+    symmetry_cache: bool,
+    search: &LadderSearchParams,
+) -> Result<bool> {
+    search.validate()?;
+    let use_native = resolve_native_driver(driver, device, gpu_workers, precision, symmetry_cache)?;
+    if !use_native && !search.is_default() {
+        bail!(
+            "--reuse-budget-mode {} / --smart-pruning-factor {} / --max-leaves-per-wave {} are only supported by the native ladder driver, \
+             but the PyTorch driver was {} (use --driver native, or keep the defaults new-evals / 0.0 / 32)",
+            reuse_budget_mode_label(search.reuse_budget_mode),
+            search.smart_pruning_factor,
+            search.max_leaves_per_wave,
+            if driver == "pytorch" { "requested" } else { "selected" },
+        );
+    }
+    Ok(use_native)
+}
+
+fn resolve_native_driver(
     driver: &str,
     device: &str,
     gpu_workers: usize,
@@ -77,6 +105,7 @@ pub struct LadderOptions<'a> {
     pub games: Option<u64>,
     pub no_cuda_graphs: bool,
     pub symmetry_cache: bool,
+    pub search: LadderSearchParams,
 }
 
 fn parse_evals(raw: &str) -> Result<Vec<u32>> {
@@ -398,6 +427,8 @@ impl IdleLadderRunner {
                 idle_poll_seconds: 0,
                 idle_fill: true,
                 symmetry_cache: false,
+                // Idle fill always runs the default (Hub-identical) ladder search.
+                search: LadderSearchParams::default(),
             };
             return Ok(Self {
                 backend: IdleBackend::Native {
@@ -705,6 +736,7 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
         opts.gpu_workers,
         opts.precision,
         opts.symmetry_cache,
+        &opts.search,
     )?;
 
     if use_native {
@@ -749,6 +781,7 @@ pub async fn command(opts: LadderOptions<'_>) -> Result<()> {
             idle_poll_seconds: 60,
             idle_fill: false,
             symmetry_cache: false,
+            search: opts.search,
         };
         let (stop_tx, stop_rx) = watch::channel(false);
         let abort = Arc::new(AtomicBool::new(false));
@@ -902,13 +935,64 @@ mod tests {
         assert!(device_env_and_gpu("cuda:foo", 4, None).is_err());
 
         // Driver selection & precision / symmetry_cache compatibility checks.
-        assert!(!should_use_native_driver("pytorch", "cpu", 0, "auto", false).unwrap());
-        assert!(should_use_native_driver("auto", "cpu", 0, "auto", false).unwrap());
-        assert!(!should_use_native_driver("auto", "cpu", 0, "fp32", false).unwrap());
-        assert!(!should_use_native_driver("auto", "cpu", 0, "auto", true).unwrap());
-        assert!(should_use_native_driver("native", "cpu", 0, "fp32", false).is_err());
-        assert!(should_use_native_driver("native", "cpu", 0, "auto", true).is_err());
-        assert!(should_use_native_driver("native", "cpu", 0, "auto", false).unwrap());
+        let d = LadderSearchParams::default();
+        assert!(!should_use_native_driver("pytorch", "cpu", 0, "auto", false, &d).unwrap());
+        assert!(should_use_native_driver("auto", "cpu", 0, "auto", false, &d).unwrap());
+        assert!(!should_use_native_driver("auto", "cpu", 0, "fp32", false, &d).unwrap());
+        assert!(!should_use_native_driver("auto", "cpu", 0, "auto", true, &d).unwrap());
+        assert!(should_use_native_driver("native", "cpu", 0, "fp32", false, &d).is_err());
+        assert!(should_use_native_driver("native", "cpu", 0, "auto", true, &d).is_err());
+        assert!(should_use_native_driver("native", "cpu", 0, "auto", false, &d).unwrap());
+    }
+
+    #[test]
+    fn test_non_default_search_options_require_native_driver() {
+        use tengen_games::ReuseBudgetMode;
+        let variants = [
+            LadderSearchParams {
+                reuse_budget_mode: ReuseBudgetMode::TotalVisits,
+                ..LadderSearchParams::default()
+            },
+            LadderSearchParams {
+                smart_pruning_factor: 1.25,
+                ..LadderSearchParams::default()
+            },
+            LadderSearchParams {
+                max_leaves_per_wave: 16,
+                ..LadderSearchParams::default()
+            },
+        ];
+        for search in variants {
+            let err = should_use_native_driver("pytorch", "cpu", 0, "auto", false, &search)
+                .expect_err("pytorch + non-default search options must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("only supported by the native ladder driver"), "{msg}");
+            assert!(msg.contains("requested"), "{msg}");
+            // `auto` falling back to PyTorch (fp32 precision / symmetry cache) must fail too.
+            assert!(should_use_native_driver("auto", "cpu", 0, "fp32", false, &search).is_err());
+            assert!(should_use_native_driver("auto", "cpu", 0, "auto", true, &search).is_err());
+            // Native accepts them.
+            assert!(should_use_native_driver("native", "cpu", 0, "auto", false, &search).unwrap());
+            assert!(should_use_native_driver("auto", "cpu", 0, "auto", false, &search).unwrap());
+        }
+        // Invalid values are rejected regardless of driver.
+        for bad in [
+            LadderSearchParams {
+                max_leaves_per_wave: 0,
+                ..LadderSearchParams::default()
+            },
+            LadderSearchParams {
+                smart_pruning_factor: 0.5,
+                ..LadderSearchParams::default()
+            },
+            LadderSearchParams {
+                smart_pruning_factor: f64::NAN,
+                ..LadderSearchParams::default()
+            },
+        ] {
+            assert!(should_use_native_driver("native", "cpu", 0, "auto", false, &bad).is_err());
+            assert!(should_use_native_driver("pytorch", "cpu", 0, "auto", false, &bad).is_err());
+        }
     }
 
     #[test]
@@ -932,6 +1016,7 @@ mod tests {
             games: Some(10),
             no_cuda_graphs: true,
             symmetry_cache: false,
+            search: LadderSearchParams::default(),
         };
         let args = build_python_args(
             Path::new("scripts/public_ladder.py"),

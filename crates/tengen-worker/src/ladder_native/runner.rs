@@ -1,7 +1,10 @@
 //! Stateless distributed public ladder runner driven by Hub leases, `InferPool`, and crash-safe
 //! `PendingUploadQueue` JSONL persistence (wire-compatible with `scripts/public_ladder.py`).
 
-use super::infer_pool::{InferPool, NativeNetworkPlayer};
+use super::infer_pool::{
+    reuse_budget_mode_label, InferPool, LadderSearchParams, NativeNetworkPlayer,
+    PoolStatsSnapshot,
+};
 use super::packs::{
     default_ladder_cache_dir, load_engines, load_openings_124, FileLock, LadderPlayerMeta,
 };
@@ -19,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use tengen_games::SearchOptions;
 use tengen_protocol::ArtifactKind;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -27,6 +31,8 @@ const GAME: &str = "xiangqi";
 const UPLOAD_GAMES: usize = 40;
 const CKPT_POLL_SECS: u64 = 300;
 const RENEW_SECS: u64 = 300;
+/// Log an `InferPool` telemetry summary after this many completed checkpoint (network) games.
+const POOL_STATS_LOG_GAMES: u64 = 200;
 
 #[derive(Debug, Clone)]
 pub struct NativeLadderConfig {
@@ -47,6 +53,8 @@ pub struct NativeLadderConfig {
     pub idle_poll_seconds: u64,
     pub idle_fill: bool,
     pub symmetry_cache: bool,
+    /// Checkpoint search controls (defaults reproduce the Hub-identical Wave 1 ladder search).
+    pub search: LadderSearchParams,
 }
 
 #[derive(Debug)]
@@ -865,6 +873,7 @@ fn open_player(
     player_id: &str,
     engine_pool: &EnginePool,
     pool: Option<&Arc<InferPool>>,
+    search: SearchOptions,
 ) -> Result<Box<dyn LadderPlayer>> {
     if engine_pool.contains(player_id) {
         return Ok(Box::new(engine_pool.checkout(player_id)?));
@@ -872,10 +881,12 @@ fn open_player(
     let pool = pool.ok_or_else(|| anyhow!("No GPU pool available for network player {player_id}"))?;
     let ckpt = checkpoint_key(player_id).to_string();
     let evals = checkpoint_evals(player_id)?;
-    Ok(Box::new(NativeNetworkPlayer::new(
+    Ok(Box::new(NativeNetworkPlayer::with_search_options(
         Arc::clone(pool),
         ckpt,
         evals,
+        true,
+        search,
     )))
 }
 
@@ -884,6 +895,7 @@ fn play_leased_group_blocking(
     opening: Vec<String>,
     engine_pool: Arc<EnginePool>,
     pool: Option<Arc<InferPool>>,
+    search: SearchOptions,
     abort: Arc<AtomicBool>,
 ) -> (LeasedGroup, Vec<GameRecord>, Option<String>) {
     let mut out = Vec::with_capacity(group.sides.len());
@@ -894,8 +906,8 @@ fn play_leased_group_blocking(
                 (Box::new(pa), Box::new(pb))
             } else {
                 (
-                    open_player(&group.pair.0, &engine_pool, pool.as_ref())?,
-                    open_player(&group.pair.1, &engine_pool, pool.as_ref())?,
+                    open_player(&group.pair.0, &engine_pool, pool.as_ref(), search)?,
+                    open_player(&group.pair.1, &engine_pool, pool.as_ref(), search)?,
                 )
             };
         for (red_name, black_name) in &group.sides {
@@ -1027,6 +1039,30 @@ pub fn detect_cpu_name() -> String {
     std::env::consts::ARCH.to_string()
 }
 
+fn log_pool_stats(
+    reason: &str,
+    net_games: u64,
+    window: &PoolStatsSnapshot,
+    total: &PoolStatsSnapshot,
+) {
+    tracing::info!(
+        reason,
+        net_games,
+        window_cache_hit_rate = format!("{:.3}", window.cache_hit_rate()),
+        window_avg_gpu_batch = format!("{:.1}", window.avg_gpu_batch()),
+        window_avg_gpu_batch_us = format!("{:.0}", window.avg_gpu_batch_us()),
+        window_gpu_batches = window.gpu_batches,
+        window_gpu_rows = window.gpu_rows,
+        window_dedup_hits = window.dedup_hits,
+        window_coalesce_wait_ms = window.coalesce_wait_us / 1000,
+        window_gpu_busy_ms = window.gpu_busy_us / 1000,
+        total_cache_hit_rate = format!("{:.3}", total.cache_hit_rate()),
+        total_avg_gpu_batch = format!("{:.1}", total.avg_gpu_batch()),
+        total_gpu_batches = total.gpu_batches,
+        "Native ladder InferPool stats"
+    );
+}
+
 pub async fn run_native_ladder(
     cfg: NativeLadderConfig,
     mut stop_rx: watch::Receiver<bool>,
@@ -1044,6 +1080,8 @@ pub async fn run_native_ladder(
         cfg.cpu_workers > 0 || cfg.gpu_workers > 0 || cfg.gpu_engine_workers > 0,
         "At least one CPU or GPU ladder worker must be enabled"
     );
+    cfg.search.validate()?;
+    let search_opts = cfg.search.search_options();
 
     let worker_cfg = WorkerConfig::load_or_init(&cfg.config_path, None)?;
     let http = reqwest::Client::builder()
@@ -1115,6 +1153,9 @@ pub async fn run_native_ladder(
             "openings": openings.len(),
             "precision": prec,
             "symmetry_cache": cfg.symmetry_cache,
+            "reuse_budget_mode": reuse_budget_mode_label(cfg.search.reuse_budget_mode),
+            "smart_pruning_factor": cfg.search.smart_pruning_factor,
+            "max_leaves_per_wave": cfg.search.max_leaves_per_wave,
         })
     };
 
@@ -1126,8 +1167,14 @@ pub async fn run_native_ladder(
         cpu_workers = cfg.cpu_workers,
         engines = cpu_engine_names.len() + if has_gpu_engines { gpu_engine_names.len() } else { 0 },
         idle_fill = cfg.idle_fill,
+        reuse_budget_mode = reuse_budget_mode_label(cfg.search.reuse_budget_mode),
+        smart_pruning_factor = cfg.search.smart_pruning_factor,
+        max_leaves_per_wave = cfg.search.max_leaves_per_wave,
         "Starting native-cuda public ladder runner"
     );
+    let mut net_games_finished = 0u64;
+    let mut net_games_at_last_log = 0u64;
+    let mut stats_at_last_log = PoolStatsSnapshot::default();
 
     let mut queue = PendingUploadQueue::open(&cache_dir, &hub.node_id);
     let mut active_ckpts: HashMap<String, ActiveCheckpoint> = HashMap::new();
@@ -1281,7 +1328,7 @@ pub async fn run_native_ladder(
             let ab = Arc::clone(&abort);
             job_meta.insert(jid, group.clone());
             active_jobs.spawn_blocking(move || {
-                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, ab);
+                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, search_opts, ab);
                 (jid, g, recs, err)
             });
         }
@@ -1301,7 +1348,7 @@ pub async fn run_native_ladder(
             let ab = Arc::clone(&abort);
             job_meta.insert(jid, group.clone());
             active_jobs.spawn_blocking(move || {
-                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, ab);
+                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, search_opts, ab);
                 (jid, g, recs, err)
             });
         }
@@ -1487,7 +1534,7 @@ pub async fn run_native_ladder(
                         let ab = Arc::clone(&abort);
                         job_meta.insert(jid, g.clone());
                         active_jobs.spawn_blocking(move || {
-                            let (grp, recs, err) = play_leased_group_blocking(g, op, ep, pl, ab);
+                            let (grp, recs, err) = play_leased_group_blocking(g, op, ep, pl, search_opts, ab);
                             (jid, grp, recs, err)
                         });
                     }
@@ -1601,10 +1648,27 @@ pub async fn run_native_ladder(
                         rec.black_ms
                     );
                 }
+                let n_recs = recs.len() as u64;
                 batch_finished.extend(recs);
 
                 let is_net_pair =
                     !specs.contains_key(&group.pair.0) || !specs.contains_key(&group.pair.1);
+                if is_net_pair {
+                    net_games_finished += n_recs;
+                    if let Some(p) = &pool {
+                        if net_games_finished - net_games_at_last_log >= POOL_STATS_LOG_GAMES {
+                            let now_stats = p.stats();
+                            log_pool_stats(
+                                "periodic",
+                                net_games_finished,
+                                &now_stats.since(&stats_at_last_log),
+                                &now_stats,
+                            );
+                            stats_at_last_log = now_stats;
+                            net_games_at_last_log = net_games_finished;
+                        }
+                    }
+                }
                 if let Some(err_msg) = err {
                     failed_in_a_row += 1;
                     if is_net_pair {
@@ -1704,6 +1768,13 @@ pub async fn run_native_ladder(
     engine_pool.shutdown();
     if let Some(p) = pool {
         p.shutdown();
+        let total = p.stats();
+        log_pool_stats(
+            "shutdown",
+            net_games_finished,
+            &total.since(&stats_at_last_log),
+            &total,
+        );
     }
 
     if let Some(err) = loop_error {

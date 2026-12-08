@@ -76,15 +76,26 @@ struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     fn run(&mut self, batch: &Batch, tau: f32, stage: &str) -> Result<Output> {
+        let mut out = Output::default();
+        self.run_into(batch, tau, stage, &mut out)?;
+        Ok(out)
+    }
+
+    /// Evaluate `batch` into `out`, reusing its buffers (backends that implement
+    /// `Inference::run_into` write in place). Chunking, call accounting, shape and finiteness
+    /// checks are identical to `run`.
+    fn run_into(&mut self, batch: &Batch, tau: f32, stage: &str, out: &mut Output) -> Result<()> {
         if batch.n > MAX_INFERENCE_BATCH {
-            let mut combined = Output {
-                log_pi: Vec::with_capacity(batch.legal.len()),
-                value: Vec::with_capacity(batch.n),
-                draw: Vec::with_capacity(batch.n),
-            };
+            out.log_pi.clear();
+            out.value.clear();
+            out.draw.clear();
+            out.log_pi.reserve(batch.legal.len());
+            out.value.reserve(batch.n);
+            out.draw.reserve(batch.n);
+            let mut part = Output::default();
             for first in (0..batch.n).step_by(MAX_INFERENCE_BATCH) {
                 let end = (first + MAX_INFERENCE_BATCH).min(batch.n);
-                let out = self.run(
+                self.run_into(
                     &Batch {
                         n: end - first,
                         tokens: &batch.tokens[first * N_CELLS..end * N_CELLS],
@@ -92,17 +103,18 @@ impl Evaluator<'_> {
                     },
                     tau,
                     stage,
+                    &mut part,
                 )?;
-                combined.log_pi.extend(out.log_pi);
-                combined.value.extend(out.value);
-                combined.draw.extend(out.draw);
+                out.log_pi.extend_from_slice(&part.log_pi);
+                out.value.extend_from_slice(&part.value);
+                out.draw.extend_from_slice(&part.draw);
             }
-            return Ok(combined);
+            return Ok(());
         }
         self.calls += 1;
         self.rows += batch.n;
         let start = Instant::now();
-        let out = self.model.run(batch, tau)?;
+        self.model.run_into(batch, tau, out)?;
         self.elapsed += start.elapsed();
         ensure!(
             out.log_pi.len() == batch.legal.len()
@@ -126,7 +138,7 @@ impl Evaluator<'_> {
                 anyhow::bail!("device_self_check_failed nonfinite {field} in {stage} batch {} ({} rows, index {index})",self.calls,batch.n);
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -210,6 +222,7 @@ fn sparse<T: Copy>(values: &[T], legal: &[u8], i: usize) -> Vec<T> {
 #[allow(clippy::too_many_arguments)]
 fn turns(
     model: &mut Evaluator,
+    buffers: &mut TurnBuffers,
     states: &[&GameState],
     full: bool,
     full_evals: usize,
@@ -228,8 +241,17 @@ fn turns(
         legal: &legal,
     };
     let tau = if full { 1. } else { 0.25 };
-    let output = model.run(&root, tau, if full { "full root" } else { "fast root" })?;
-    samples.observe(&root, tau, &output);
+    // Root and leaf outputs live in separate persistent buffers: the root output must stay
+    // intact through every leaf wave below (it seeds the forest and feeds the shard targets).
+    let TurnBuffers {
+        out_root,
+        out_leaf,
+        leaf_tokens,
+        leaf_legal,
+    } = buffers;
+    model.run_into(&root, tau, if full { "full root" } else { "fast root" }, out_root)?;
+    let output: &Output = out_root;
+    samples.observe(&root, tau, output);
     tick(states.len())?;
     if !full {
         let seeds: Vec<_> = states.iter().map(|_| rng.u64(..)).collect();
@@ -238,7 +260,7 @@ fn turns(
             .par_chunks_exact(N_ACTIONS)
             .zip(legal.par_chunks_exact(N_ACTIONS))
             .zip(seeds)
-            .zip(output.value)
+            .zip(output.value.par_iter().copied())
             .map(|(((lp, mask), seed), raw)| {
                 let mut rng = Rng::with_seed(seed);
                 let mut legal_weights = lp
@@ -277,18 +299,18 @@ fn turns(
         false,
         rng.u64(..),
     );
-    let (mut tokens, mut leaf_legal) = (Vec::new(), Vec::new());
-    while let Some(n) = forest.next_pending_into(&mut tokens, &mut leaf_legal) {
-        let leaf = model.run(
+    while let Some(n) = forest.next_pending_into(leaf_tokens, leaf_legal) {
+        model.run_into(
             &Batch {
                 n,
-                tokens: &tokens,
-                legal: &leaf_legal,
+                tokens: leaf_tokens,
+                legal: leaf_legal,
             },
             1.,
             "leaf",
+            out_leaf,
         )?;
-        forest.apply_evals(&leaf.log_pi, &leaf.value);
+        forest.apply_evals(&out_leaf.log_pi, &out_leaf.value);
         tick(n)?;
     }
     let intra = forest.intra_for_shard(rng.u64(..));
@@ -321,6 +343,15 @@ fn turns(
             },
         )
         .collect())
+}
+
+/// Inference buffers reused across every `turns` call of one `play` run.
+#[derive(Default)]
+struct TurnBuffers {
+    out_root: Output,
+    out_leaf: Output,
+    leaf_tokens: Vec<u8>,
+    leaf_legal: Vec<u8>,
 }
 
 struct ActiveSlot {
@@ -403,6 +434,7 @@ pub fn play(
         seen: 0,
         rng: Rng::new(),
     };
+    let mut buffers = TurnBuffers::default();
     let mut cost = task.estimated_cost.filter(|v| *v > 0.);
     let cold = cost.is_none();
     // Conservative 400-ply upper bound per cold game prevents a short lucky first game from
@@ -460,6 +492,7 @@ pub fn play(
                 let states: Vec<_> = fast_idx.iter().map(|&i| &slots[i].slot.state).collect();
                 let chosen = turns(
                     &mut model,
+                    &mut buffers,
                     &states,
                     false,
                     task.full_evals,
@@ -499,6 +532,7 @@ pub fn play(
                 let states: Vec<_> = full_idx.iter().map(|&i| &slots[i].slot.state).collect();
                 let chosen = turns(
                     &mut model,
+                    &mut buffers,
                     &states,
                     true,
                     task.full_evals,
@@ -554,6 +588,59 @@ pub fn play(
 mod tests {
     use super::*;
     use tengen_infer::Uniform;
+
+    #[test]
+    fn run_into_reuses_buffers_and_matches_run_across_chunks() -> Result<()> {
+        let mut states = vec![GameState::Xiangqi(Box::new(
+            tengen_games::xiangqi::XiangqiState::initial(),
+        ))];
+        while states.len() < MAX_INFERENCE_BATCH + 45 {
+            let mut next = states[states.len() - 1].clone();
+            let acts = next.legal_actions(LIMIT);
+            next.step_in_place(acts[states.len() % acts.len()]);
+            if next.terminal_value(LIMIT, 7.).is_some() {
+                next = states[0].clone();
+            }
+            states.push(next);
+        }
+        let refs: Vec<&GameState> = states.iter().collect();
+        let (tokens, legal) = encode(&refs);
+        let batch = Batch {
+            n: refs.len(),
+            tokens: &tokens,
+            legal: &legal,
+        };
+        let mut uniform = Uniform;
+        let mut model = Evaluator {
+            model: &mut uniform,
+            calls: 0,
+            rows: 0,
+            elapsed: Default::default(),
+        };
+        let fresh = model.run(&batch, 1., "leaf")?;
+        assert_eq!((model.calls, model.rows), (2, batch.n));
+        // A dirty, larger buffer is fully overwritten (cleared, then refilled chunk by chunk).
+        let mut reused = Output {
+            log_pi: vec![7.0; 3 * batch.legal.len()],
+            value: vec![7.0; 3 * batch.n],
+            draw: vec![7.0; 3 * batch.n],
+        };
+        model.run_into(&batch, 1., "leaf", &mut reused)?;
+        assert_eq!((model.calls, model.rows), (4, 2 * batch.n));
+        assert_eq!(reused.log_pi, fresh.log_pi);
+        assert_eq!(reused.value, fresh.value);
+        assert_eq!(reused.draw, fresh.draw);
+        let small = Batch {
+            n: 3,
+            tokens: &tokens[..3 * N_CELLS],
+            legal: &legal[..3 * N_ACTIONS],
+        };
+        model.run_into(&small, 1., "leaf", &mut reused)?;
+        assert_eq!(reused.log_pi.len(), 3 * N_ACTIONS);
+        assert_eq!(reused.log_pi[..], fresh.log_pi[..3 * N_ACTIONS]);
+        assert_eq!(reused.value.len(), 3);
+        Ok(())
+    }
 
     #[test]
     fn cold_start_bounds_cohort_overshoot_across_budgets() -> Result<()> {
