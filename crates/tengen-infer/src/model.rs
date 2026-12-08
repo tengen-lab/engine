@@ -828,9 +828,9 @@ impl Model {
                 last[arg] = i;
             }
         }
-        // Both writes in the fused launch overlap every read, including shorter ray deltas.
+        // Both writes in a fused launch overlap every read, including shorter ray deltas.
         for (i, node) in m.nodes.iter().enumerate() {
-            if m.residual_norm_gain(i).is_some() {
+            if m.residual_norm_gain(i).is_some() || m.attention_depthwise_weight(i).is_some() {
                 for &arg in &node.inputs {
                     last[arg] = last[arg].max(i + 1);
                 }
@@ -901,6 +901,35 @@ impl Model {
             && !self.nodes[i + 3..]
                 .iter()
                 .any(|n| n.inputs.contains(&i) || n.inputs.contains(&(i + 1))))
+        .then_some(w)
+    }
+
+    pub fn attention_depthwise_weight(&self, i: usize) -> Option<usize> {
+        let att = &self.nodes[i];
+        let Op::Attention { heads } = att.op else {
+            return None;
+        };
+        let &[rot] = att.inputs.as_slice() else {
+            return None;
+        };
+        let rope = self.nodes.get(rot)?;
+        let Op::Rope { heads: rope_heads, .. } = rope.op else {
+            return None;
+        };
+        let &[qkv] = rope.inputs.as_slice() else {
+            return None;
+        };
+        let dw = self.nodes.get(i + 1)?;
+        let Op::Depthwise { w } = dw.op else {
+            return None;
+        };
+        // `rope` copies V untouched into `rot`, so `tiled_attention_256` can read V from `rot`
+        // directly when fusing Attention + Depthwise without repeating K RoPE across Q tiles.
+        (rope_heads == heads
+            && dw.inputs == [i, qkv]
+            && (rope.rows, rope.cols) == (att.rows, 3 * att.cols)
+            && (att.rows, att.cols) == (dw.rows, dw.cols)
+            && !self.nodes[i + 2..].iter().any(|n| n.inputs.contains(&i)))
         .then_some(w)
     }
 }

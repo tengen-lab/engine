@@ -14,6 +14,17 @@ mod tests;
 
 const INITIAL_SCRATCH_CHUNK: usize = 16;
 const MAX_CHUNK: usize = 256;
+// Long-sequence boards (e.g. 15x15 Gomoku, seq ~230) already saturate SMs at B=64 (~14.7k tokens,
+// above Xiangqi B=128 ~12.2k tokens); larger chunks spill activations out of L2 and 4x scratch VRAM.
+const MAX_LONG_SEQ_CHUNK: usize = 64;
+
+fn max_chunk(spec: BoardSpec) -> usize {
+    if spec.n_cells > 112 {
+        MAX_LONG_SEQ_CHUNK
+    } else {
+        MAX_CHUNK
+    }
+}
 
 struct DeviceWeights {
     float: Buffer,
@@ -270,7 +281,7 @@ impl Cuda {
             });
         }
         let stream = ctx.stream()?;
-        let io = PinnedIo::new(&ctx, model.spec, MAX_CHUNK)?;
+        let io = PinnedIo::new(&ctx, model.spec, max_chunk(model.spec))?;
         let scratch = Some(Scratch::new(&ctx, &model, &half, INITIAL_SCRATCH_CHUNK)?);
         drop(bound);
         Ok(Self {
@@ -315,15 +326,23 @@ impl Cuda {
                                    heads: usize,
                                    weights: [u64; 4]|
              -> Result<()> {
-                let (name, tiles) = if b_n >= 8 && r <= 96 {
-                    ("tiled_attention_full", 1)
+                let (name, grid) = if b_n >= 8 && r <= 96 {
+                    ("tiled_attention_full", [b_n as u32, heads as u32, 1])
                 } else if r <= 112 {
-                    ("tiled_attention", r.div_ceil(32))
+                    (
+                        "tiled_attention",
+                        [b_n as u32, heads as u32, r.div_ceil(32) as u32],
+                    )
                 } else {
-                    ("tiled_attention_256", r.div_ceil(16))
+                    // Put Q-tiles on blockIdx.x and batch on blockIdx.z so all Q-tiles of a board
+                    // co-schedule while that board's QKV tensor is hot in L2 cache.
+                    (
+                        "tiled_attention_256",
+                        [r.div_ceil(16) as u32, heads as u32, b_n as u32],
+                    )
                 };
                 let [q, k, angles, dw] = weights;
-                launch!(name,[b_n as u32,heads as u32, tiles as u32],[256,1,1],0;dest,input,b_n,r,c,heads,q,k,angles,dw,spec.rows,spec.cols);
+                launch!(name,grid,[256,1,1],0;dest,input,b_n,r,c,heads,q,k,angles,dw,spec.rows,spec.cols);
                 Ok(())
             };
             for (dst, offset, bytes) in [
@@ -416,7 +435,7 @@ impl Cuda {
                     } => {
                         if let Some(dw) = model
                             .rope_attention_depthwise_weight(i)
-                            .filter(|_| self.fuse && ctx.sm >= 75)
+                            .filter(|_| self.fuse && ctx.sm >= 75 && r <= 112)
                         {
                             let (last, _) = nodes.nth(1).unwrap();
                             tiled_attention(
@@ -432,7 +451,22 @@ impl Cuda {
                         }
                     }
                     Op::Attention { heads } if ctx.sm >= 75 => {
-                        tiled_attention(out, inp(0), r, c, heads, [0; 4])?;
+                        if let Some(dw) = model
+                            .attention_depthwise_weight(i)
+                            .filter(|_| self.fuse)
+                        {
+                            let (last, _) = nodes.next().unwrap();
+                            tiled_attention(
+                                s.slots[model.slots[last]],
+                                inp(0),
+                                r,
+                                c,
+                                heads,
+                                [0, 0, 0, f(dw)],
+                            )?;
+                        } else {
+                            tiled_attention(out, inp(0), r, c, heads, [0; 4])?;
+                        }
                     }
                     Op::Attention { heads } => {
                         launch!("attention",[b_n as u32,heads as u32,1],[32,8,1],2*r*(c/heads)*2;out,inp(0),b_n,r,c,heads)
@@ -491,8 +525,9 @@ impl Cuda {
             !self.stream_poisoned,
             "CUDA stream poisoned by prior unsynchronized error"
         );
+        let chunk_cap = max_chunk(self.model.spec);
         let b_n = bucket_n(n);
-        debug_assert!(b_n <= MAX_CHUNK);
+        debug_assert!(b_n <= chunk_cap);
         if self.scratch.as_ref().map_or(true, |s| b_n > s.capacity) {
             if self.scratch.is_some() {
                 if let Err(err) = self.stream.sync() {
@@ -504,7 +539,7 @@ impl Cuda {
                 self.graphs.clear();
                 self.scratch = None;
             }
-            let cap = b_n.max(INITIAL_SCRATCH_CHUNK).min(MAX_CHUNK);
+            let cap = b_n.max(INITIAL_SCRATCH_CHUNK).min(chunk_cap);
             self.scratch = Some(Scratch::new(&self.ctx, &self.model, &self.half, cap)?);
         }
 
@@ -623,8 +658,9 @@ impl Inference for Cuda {
         out.log_pi.reserve(batch.legal.len());
         out.value.reserve(batch.n);
         out.draw.reserve(batch.n);
-        for start in (0..batch.n).step_by(MAX_CHUNK) {
-            let n = (batch.n - start).min(MAX_CHUNK);
+        let chunk_cap = max_chunk(spec);
+        for start in (0..batch.n).step_by(chunk_cap) {
+            let n = (batch.n - start).min(chunk_cap);
             let end = start + n;
             if let Err(err) = self.forward_into(
                 n,

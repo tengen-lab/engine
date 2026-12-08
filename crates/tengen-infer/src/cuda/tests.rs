@@ -43,6 +43,11 @@ fn six_blocks_have_disjoint_residual_outputs_and_strided_rays() -> Result<()> {
             attention_triples += 1;
             assert_ne!(m.slots[i + 2], m.slots[node.inputs[0]]);
         }
+        if m.attention_depthwise_weight(i).is_some() {
+            let rot = node.inputs[0];
+            assert_ne!(m.slots[i + 1], m.slots[rot]);
+            assert_ne!(m.slots[i + 1], m.slots[m.nodes[rot].inputs[0]]);
+        }
         if m.residual_norm_gain(i).is_some() {
             pairs += 1;
             assert_ne!(m.slots[i], m.slots[i + 1]);
@@ -98,8 +103,13 @@ fn attention_with_other_readers_or_different_values_runs_separately() -> Result<
         assert!(m.rope_attention_depthwise_weight(i).is_none());
         m.nodes[i + 3].inputs.pop();
     }
+    assert!(m.attention_depthwise_weight(i + 1).is_some());
+    m.nodes[i + 3].inputs.push(i + 1);
+    assert!(m.attention_depthwise_weight(i + 1).is_none());
+    m.nodes[i + 3].inputs.pop();
     m.nodes[i + 2].inputs[1] = i;
     assert!(m.rope_attention_depthwise_weight(i).is_none());
+    assert!(m.attention_depthwise_weight(i + 1).is_none());
     Ok(())
 }
 
@@ -124,7 +134,10 @@ fn fused_and_unfused_cuda_outputs_match_byte_for_byte() -> Result<()> {
     };
     let buffers = |o: &Output| [o.log_pi.as_ptr(), o.value.as_ptr(), o.draw.as_ptr()];
     let original = buffers(&out);
-    for (iteration, n) in [1, 7, 8, 20, 17, 19, cap, 1, 0].into_iter().enumerate() {
+    for (iteration, n) in [1, 7, 8, 20, 17, 19, MAX_LONG_SEQ_CHUNK + 1, cap, 1, 0]
+        .into_iter()
+        .enumerate()
+    {
         let tokens: Vec<_> = (0..n * N_CELLS)
             .map(|i| ((i * 7 + i / 8 + iteration) % 15) as u8)
             .collect();
@@ -249,6 +262,11 @@ fn gomoku_six_blocks_have_disjoint_residual_outputs_and_strided_rays() -> Result
             attention_triples += 1;
             assert_ne!(m.slots[i + 2], m.slots[node.inputs[0]]);
         }
+        if m.attention_depthwise_weight(i).is_some() {
+            let rot = node.inputs[0];
+            assert_ne!(m.slots[i + 1], m.slots[rot]);
+            assert_ne!(m.slots[i + 1], m.slots[m.nodes[rot].inputs[0]]);
+        }
         if m.residual_norm_gain(i).is_some() {
             pairs += 1;
             assert_ne!(m.slots[i], m.slots[i + 1]);
@@ -319,7 +337,10 @@ fn gomoku_fused_and_unfused_cuda_outputs_match_byte_for_byte() -> Result<()> {
     };
     let buffers = |o: &Output| [o.log_pi.as_ptr(), o.value.as_ptr(), o.draw.as_ptr()];
     let original = buffers(&out);
-    for (iteration, n) in [1, 7, 8, 20, 17, 19, cap, 1, 0].into_iter().enumerate() {
+    for (iteration, n) in [1, 7, 8, 20, 17, 19, MAX_LONG_SEQ_CHUNK + 1, cap, 1, 0]
+        .into_iter()
+        .enumerate()
+    {
         let tokens: Vec<_> = (0..n * gomoku15::N_CELLS)
             .map(|i| {
                 let row = i / gomoku15::N_CELLS;
