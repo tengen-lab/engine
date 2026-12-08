@@ -74,6 +74,7 @@ pub(crate) enum Op {
     },
     Ray {
         groups: usize,
+        start: usize,
     },
     Pool,
     Policy,
@@ -102,6 +103,7 @@ pub(crate) struct Model {
 struct Builder<'a> {
     tensors: SafeTensors<'a>,
     model: Model,
+    project_full_ray: bool,
 }
 
 #[derive(Clone)]
@@ -339,9 +341,12 @@ impl Builder<'_> {
     }
 
     fn ray(&mut self, x: usize, key: &str) -> Result<usize> {
-        let (rows, d) = self.shape(x);
-        let cells = self.slice(x, 1, N_CELLS);
-        let _ = rows;
+        let (source, start) = if self.project_full_ray {
+            (x, 1)
+        } else {
+            (self.slice(x, 1, N_CELLS), 0)
+        };
+        let (rows, d) = self.shape(source);
         let width = self
             .tensors
             .tensor(&format!("{key}.w_a.bias"))?
@@ -385,12 +390,15 @@ impl Builder<'_> {
                 w,
                 bias: Some(bias),
             },
-            &[cells],
-            N_CELLS,
+            &[source],
+            rows,
             2 * d + width,
         );
         let mixed = self.op(
-            Op::Ray { groups: width / 8 },
+            Op::Ray {
+                groups: width / 8,
+                start,
+            },
             &[vgd],
             N_CELLS,
             d,
@@ -645,7 +653,12 @@ impl Model {
         }
         Ok(weights)
     }
-    pub fn load(path: &Path, precision: Precision, angle_precision: Precision) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        precision: Precision,
+        angle_precision: Precision,
+        project_full_ray: bool,
+    ) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("reading weights {}", path.display()))?;
         let (cfg, tensors) = read_checkpoint(&bytes)?;
@@ -680,6 +693,7 @@ impl Model {
         );
         let mut builder = Builder {
             tensors,
+            project_full_ray,
             model: Self {
                 config: cfg,
                 precision,
@@ -702,6 +716,14 @@ impl Model {
                 last[arg] = i;
             }
         }
+        // Both writes in the fused launch overlap every read, including shorter ray deltas.
+        for (i, node) in m.nodes.iter().enumerate() {
+            if m.residual_norm_gain(i).is_some() {
+                for &arg in &node.inputs {
+                    last[arg] = last[arg].max(i + 1);
+                }
+            }
+        }
         last[m.wdl] = len;
         let mut busy = Vec::<usize>::new();
         for (i, node) in m.nodes.iter().enumerate() {
@@ -722,6 +744,52 @@ impl Model {
             m.slots.push(slot);
         }
         Ok(m)
+    }
+
+    pub fn residual_norm_gain(&self, i: usize) -> Option<usize> {
+        let res = &self.nodes[i];
+        let norm = self.nodes.get(i + 1)?;
+        match (&res.op, &norm.op) {
+            (
+                Op::Residual {
+                    low: true,
+                    modulated: false,
+                    ..
+                },
+                Op::Norm { low: true, gain },
+            ) if norm.inputs == [i]
+                && (res.rows, res.cols) == (norm.rows, norm.cols)
+                && res.cols % 2 == 0 =>
+            {
+                Some(*gain)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn rope_attention_depthwise_weight(&self, i: usize) -> Option<usize> {
+        let rope = &self.nodes[i];
+        let Op::Rope { heads, .. } = rope.op else {
+            return None;
+        };
+        let &[qkv] = rope.inputs.as_slice() else {
+            return None;
+        };
+        let att = self.nodes.get(i + 1)?;
+        let dw = self.nodes.get(i + 2)?;
+        let Op::Depthwise { w } = dw.op else {
+            return None;
+        };
+        // QKV is already live through the depthwise node, so its output cannot alias our input.
+        (matches!(att.op, Op::Attention { heads: h } if h == heads)
+            && att.inputs == [i]
+            && dw.inputs == [i + 1, qkv]
+            && (rope.rows, rope.cols) == (att.rows, 3 * att.cols)
+            && (att.rows, att.cols) == (dw.rows, dw.cols)
+            && !self.nodes[i + 3..]
+                .iter()
+                .any(|n| n.inputs.contains(&i) || n.inputs.contains(&(i + 1))))
+        .then_some(w)
     }
 }
 

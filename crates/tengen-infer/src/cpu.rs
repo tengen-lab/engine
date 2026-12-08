@@ -228,10 +228,10 @@ impl Cpu {
                         }
                     }
                 }
-                Op::Ray { groups } => {
-                    let vgd = input(0);
+                Op::Ray { groups, start } => {
                     let width = groups * 8;
                     let stride = 2 * c + width;
+                    let vgd = &input(0)[start * stride..];
                     let dirs = [
                         (0, 1),
                         (0, -1),

@@ -2,16 +2,12 @@
 // client.
 #include <cuda_fp16.h>
 #include <math_constants.h>
+#include "attention.cuh"
 
 #define KERNEL extern "C" __global__
 __device__ inline float low(float v) { return __half2float(__float2half_rn(v)); }
 __device__ inline float siluf(float v) { return v * __frcp_rn(1.f + __expf(-v)); }
 __device__ inline int index1() { return blockIdx.x * blockDim.x + threadIdx.x; }
-__device__ inline float warp_sum(float v) {
-    for (int s = 16; s; s >>= 1)
-        v += __shfl_down_sync(0xffffffff, v, s);
-    return __shfl_sync(0xffffffff, v, 0);
-}
 __device__ inline float read_value(const void *p, int i, bool fp16) {
     return fp16 ? __half2float(static_cast<const half *>(p)[i]) : static_cast<const float *>(p)[i];
 }
@@ -30,42 +26,83 @@ KERNEL void embed(float *y, const unsigned char *tokens, const float *table, con
     y[i] = pos[row * d + ch] +
            ((row >= 1 && row <= 90) ? table[tokens[(i / d / rows) * 90 + row - 1] * d + ch] : 0);
 }
+__device__ __forceinline__ float2 read_pair(const void *x, int i, bool fp16) {
+    return fp16 ? __half22float2(*reinterpret_cast<const half2 *>(static_cast<const half *>(x) + i))
+                : *reinterpret_cast<const float2 *>(static_cast<const float *>(x) + i);
+}
+
+// With a residual, retain the rounded pairs across the warp reduction. Fixed bounds let NVRTC
+// unroll their indices into registers. The ordinary RMS path can reread its immutable input.
+template <int Pairs = 0>
+__device__ __forceinline__ void rms_row(void *y, const void *x, const float *w, int base, int d,
+                                        bool half_input, bool half_output, half *res = nullptr,
+                                        const half *delta_row = nullptr) {
+    half2 saved[Pairs ? Pairs : 1];
+    int count = Pairs ? Pairs : (d + 63) / 64;
+    float sum = 0.f;
+#pragma unroll
+    for (int t = 0; t < count; ++t) {
+        int j = threadIdx.x * 2 + t * 64;
+        if (j < d) {
+            float2 v = read_pair(x, base + j, half_input);
+            if constexpr (Pairs != 0) {
+                if (delta_row) {
+                    float2 z = read_pair(delta_row, j, true);
+                    v.x += z.x;
+                    v.y += z.y;
+                }
+                saved[t] = __floats2half2_rn(v.x, v.y);
+                *reinterpret_cast<half2 *>(res + base + j) = saved[t];
+                v = __half22float2(saved[t]);
+            }
+            sum += v.x * v.x + v.y * v.y;
+        }
+    }
+    float inv = rsqrtf(warp_sum(sum) / d + 1.e-6f);
+#pragma unroll
+    for (int t = 0; t < count; ++t) {
+        int j = threadIdx.x * 2 + t * 64;
+        if (j < d) {
+            float2 v;
+            if constexpr (Pairs != 0)
+                v = __half22float2(saved[t]);
+            else
+                v = read_pair(x, base + j, half_input);
+            float2 g = *reinterpret_cast<const float2 *>(w + j);
+            float ox = v.x * inv * g.x, oy = v.y * inv * g.y;
+            if (half_output)
+                *reinterpret_cast<half2 *>(static_cast<half *>(y) + base + j) = __floats2half2_rn(ox, oy);
+            else
+                *reinterpret_cast<float2 *>(static_cast<float *>(y) + base + j) = make_float2(ox, oy);
+        }
+    }
+}
+
+KERNEL void residual_rms(half *res, half *norm, const half *x, const half *delta, const float *w,
+                         int rows, int seq, int d, int start, int span) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows)
+        return;
+    int cell = row % seq - start;
+    const half *delta_row = unsigned(cell) < unsigned(span)
+                                ? delta + (row / seq * span + cell) * d : nullptr;
+    if (d <= 256)
+        rms_row<4>(norm, x, w, row * d, d, true, true, res, delta_row);
+    else if (d <= 512)
+        rms_row<8>(norm, x, w, row * d, d, true, true, res, delta_row);
+    else if (d <= 1024)
+        rms_row<16>(norm, x, w, row * d, d, true, true, res, delta_row);
+    else // Model::load caps the inner width at 2048.
+        rms_row<32>(norm, x, w, row * d, d, true, true, res, delta_row);
+}
+
 KERNEL void rms(void *y, const void *x, const float *w, int rows, int d, int half_input,
                 int half_output) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= rows)
         return;
     if ((d & 1) == 0) {
-        int base = row * d;
-        float sum = 0;
-        for (int j = threadIdx.x * 2; j < d; j += 64) {
-            if (half_input) {
-                float2 v = __half22float2(*reinterpret_cast<const half2 *>(
-                    static_cast<const half *>(x) + base + j));
-                sum += v.x * v.x + v.y * v.y;
-            } else {
-                float2 v = *reinterpret_cast<const float2 *>(
-                    static_cast<const float *>(x) + base + j);
-                sum += v.x * v.x + v.y * v.y;
-            }
-        }
-        float inv = rsqrtf(warp_sum(sum) / d + 1.e-6f);
-        for (int j = threadIdx.x * 2; j < d; j += 64) {
-            float2 v = half_input
-                           ? __half22float2(*reinterpret_cast<const half2 *>(
-                                 static_cast<const half *>(x) + base + j))
-                           : *reinterpret_cast<const float2 *>(
-                                 static_cast<const float *>(x) + base + j);
-            float2 g = *reinterpret_cast<const float2 *>(w + j);
-            float ox = v.x * inv * g.x, oy = v.y * inv * g.y;
-            if (half_output) {
-                *reinterpret_cast<half2 *>(static_cast<half *>(y) + base + j) =
-                    __floats2half2_rn(ox, oy);
-            } else {
-                *reinterpret_cast<float2 *>(static_cast<float *>(y) + base + j) =
-                    make_float2(ox, oy);
-            }
-        }
+        rms_row(y, x, w, row * d, d, half_input, half_output);
         return;
     }
     float sum = 0;
@@ -182,21 +219,8 @@ KERNEL void rope(half *y, const half *x, const float *gain_q, const float *gain_
     int row = hrow / heads, head = hrow % heads, dh = d / heads, j = threadIdx.x;
     int base = row * 3 * d + head * dh;
     int s = row % seq;
-    float q = x[base + j], k = x[base + d + j];
-    float qi = rsqrtf(warp_sum(q * q) / dh + 1e-6f), ki = rsqrtf(warp_sum(k * k) / dh + 1e-6f);
-    q = q * qi * gain_q[j];
-    k = k * ki * gain_k[j];
-    if (s >= 1 && s <= 90) {
-        int a = ((s - 1) * heads + head) * dh + 2 * (j % (dh / 2));
-        float cs = angles[a], sn = angles[a + 1];
-        float qp = __shfl_xor_sync(0xffffffff, q, dh / 2),
-              kp = __shfl_xor_sync(0xffffffff, k, dh / 2);
-        float sign = j < dh / 2 ? -1.f : 1.f;
-        q = fmaf(sign * qp, sn, q * cs);
-        k = fmaf(sign * kp, sn, k * cs);
-    }
-    y[base + j] = q;
-    y[base + d + j] = k;
+    y[base + j] = rope_channel(x[base + j], gain_q, angles, s, head, heads, dh, j);
+    y[base + d + j] = rope_channel(x[base + d + j], gain_k, angles, s, head, heads, dh, j);
     y[base + 2 * d + j] = x[base + 2 * d + j];
 }
 KERNEL void attention(half *y, const half *x, int n, int seq, int d, int heads) {
@@ -228,21 +252,10 @@ KERNEL void depthwise(half *y, const half *att, const half *qkv, const float *w,
     if (i >= len)
         return;
     int row = i / d % s - 1, ch = i % d, b = i / d / s;
-    float v = att[i];
-    if (row >= 0 && row < 90) {
-        float sum = 0;
-        for (int kr = 0; kr < 3; kr++)
-            for (int kc = 0; kc < 3; kc++) {
-                int rr = row / 9 + kr - 1, cc = row % 9 + kc - 1;
-                if (unsigned(rr) < 10 && unsigned(cc) < 9)
-                    sum = fmaf(qkv[((b * s + rr * 9 + cc + 1) * 3 + 2) * d + ch],
-                               w[ch * 9 + kr * 3 + kc], sum);
-            }
-        v = low(v + low(sum));
-    }
-    y[i] = v;
+    y[i] = depthwise_value(att[i], qkv + ((b * s + 1) * 3 + 2) * d + ch, 3 * d,
+                           w + ch * 9, row);
 }
-KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups) {
+KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups, int src_rows, int start) {
     int i = index1();
     if (i >= scan_len)
         return;
@@ -292,7 +305,7 @@ KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups) {
     while (unsigned(r) < 10 && unsigned(c) < 9) {
         int cell = r * 9 + c;
         int idx = b * 90 + cell;
-        int cur = idx * stride;
+        int cur = (b * src_rows + start + cell) * stride;
         y[idx * d + ch] =
             __float2half_rn(running * siluf(__half2float(vgd[cur + d + ch])));
         float dec = 1.f / (1.f + __expf(-__half2float(vgd[cur + 2 * d + group])));

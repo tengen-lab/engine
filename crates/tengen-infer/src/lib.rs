@@ -49,6 +49,14 @@ pub struct Output {
     pub draw: Vec<f32>,
 }
 
+impl Output {
+    fn clear(&mut self) {
+        self.log_pi.clear();
+        self.value.clear();
+        self.draw.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Precision {
@@ -123,7 +131,7 @@ pub fn open(backend: Backend, device: usize, weights: &Path) -> Result<Box<dyn I
 
 pub fn reference(weights: &Path, precision: Precision) -> Result<Box<dyn Inference>> {
     Ok(Box::new(cpu::Cpu::new(model::Model::load(
-        weights, precision, precision,
+        weights, precision, precision, false,
     )?)))
 }
 

@@ -298,7 +298,10 @@ impl ContextHandle {
             bytes,
         })
     }
-    pub fn upload_async_raw(&self, stream: &Stream, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+    /// Both ranges must survive every replay. The pinned source must stay immutable during transfer.
+    pub unsafe fn upload_async_raw(
+        &self, stream: &Stream, dst: u64, src: *const u8, bytes: usize,
+    ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
@@ -307,7 +310,10 @@ impl ContextHandle {
             "async HtoD copy",
         )
     }
-    pub fn download_async_raw(&self, stream: &Stream, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+    /// Both ranges must survive every replay. The pinned destination is exclusive to the transfer.
+    pub unsafe fn download_async_raw(
+        &self, stream: &Stream, dst: *mut u8, src: u64, bytes: usize,
+    ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }

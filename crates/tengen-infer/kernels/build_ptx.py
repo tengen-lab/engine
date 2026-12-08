@@ -13,7 +13,8 @@ def compile_kernel(lib, name, capability, include_dirs):
         raise RuntimeError(f"nvrtcCreateProgram returned {status}")
     try:
         flags = ["-DNDEBUG", "--device-as-default-execution-space", "--std=c++17",
-                 f"--gpu-architecture=compute_{capability}", *[f"-I{p}" for p in include_dirs]]
+                 f"--gpu-architecture=compute_{capability}", f"-I{folder.resolve()}",
+                 *[f"-I{p}" for p in include_dirs]]
         options = (ct.c_char_p * len(flags))(*(s.encode() for s in flags))
         status = lib.nvrtcCompileProgram(program, len(flags), options)
         size = ct.c_size_t()
