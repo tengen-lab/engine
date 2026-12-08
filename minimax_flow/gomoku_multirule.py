@@ -127,6 +127,15 @@ class Gomoku15MultiRuleGame(Game):
         rc = _require_rust()
         return rc.gomoku15_immediate_win(state)
 
+    def admissible_fast_masks(self, states: list[bytes], legal_masks: np.ndarray) -> np.ndarray:
+        n = len(states)
+        if n == 0:
+            return np.empty((0, self.n_actions), dtype=bool)
+        rc = _require_rust()
+        leg_u8 = np.ascontiguousarray(legal_masks, dtype=np.uint8)
+        raw = rc.gomoku15_admissible_fast_masks(states, leg_u8.tobytes())
+        return np.frombuffer(raw, dtype=bool).reshape(n, self.n_actions).copy()
+
     def filter_symmetry_moves(self, state: bytes, candidates: list[int]) -> list[int]:
         rc = _require_rust()
         return [int(x) for x in rc.gomoku15_filter_symmetry_moves(state, [int(c) for c in candidates])]

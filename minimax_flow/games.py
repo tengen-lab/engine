@@ -104,6 +104,41 @@ class Game:
         """Total number of pieces currently on the board."""
         return int(np.count_nonzero(self.terminal_field_tokens(state)))
 
+    def admissible_fast_masks(self, states: list, legal_masks: np.ndarray) -> np.ndarray:
+        """Universal 1-ply terminal-rule admissibility mask D(s) for M=1 fast moves and e1 evaluation.
+
+        Returns a bool array of shape `(len(states), self.n_actions)`:
+        - Immediate 1-ply wins (`child.terminal_value < -0.5`) take priority if any exist.
+        - Otherwise immediate 1-ply losses (`child.terminal_value > 0.5`) are excluded if any safe/draw move exists.
+        - Otherwise (every legal action loses immediately in 1 ply) the full legal mask is preserved.
+        """
+        masks = np.asarray(legal_masks, dtype=bool)
+        n = len(states)
+        if n == 0:
+            return np.empty((0, self.n_actions), dtype=bool)
+        out = np.zeros((n, self.n_actions), dtype=bool)
+        for row_i, st in enumerate(states):
+            row_mask = masks[row_i]
+            acts = np.flatnonzero(row_mask).tolist()
+            if len(acts) <= 1:
+                out[row_i] = row_mask
+                continue
+            wins: list[int] = []
+            safe: list[int] = []
+            for a in acts:
+                tv = self.terminal_value(self.step(st, a))
+                if tv is not None and tv < -0.5:
+                    wins.append(a)
+                elif tv is None or tv <= 0.5:
+                    safe.append(a)
+            if wins:
+                out[row_i, wins] = True
+            elif safe:
+                out[row_i, safe] = True
+            else:
+                out[row_i] = row_mask
+        return out
+
 
 @dataclass
 class LineGame(Game):

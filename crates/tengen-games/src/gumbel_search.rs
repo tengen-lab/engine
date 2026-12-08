@@ -2885,12 +2885,20 @@ impl StatefulGumbelSearcher {
             state.legal_mask_into(self.max_moves, &mut msks);
             let (lp, _) = eval_batch(1, &toks, &msks)?;
             self.stats.actual_nn_evals += 1;
+            let mut d_msks = msks;
+            if self.use_proof_bounds {
+                let mut filtered = vec![0u8; n_acts];
+                state.admissible_fast_mask_into(self.max_moves, self.komi, &d_msks, &mut filtered);
+                d_msks = filtered;
+            }
             let mut best_a = acts[0];
             let mut best_lp = f32::NEG_INFINITY;
+            let mut found = false;
             for &a in &acts {
-                if lp[a] > best_lp {
+                if d_msks[a] != 0 && (!found || lp[a] > best_lp) {
                     best_lp = lp[a];
                     best_a = a;
+                    found = true;
                 }
             }
             return Ok((best_a, false));

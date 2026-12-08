@@ -902,6 +902,73 @@ fn xiangqi_state_info(state: &[u8]) -> PyResult<(u8, u16, u16, u16, u16, bool)> 
     Ok((s.stm, s.rule60, s.check10[0], s.check10[1], s.ply, s.in_check))
 }
 
+#[pyfunction]
+fn xiangqi_admissible_fast_masks<'py>(
+    py: Python<'py>,
+    states: Vec<Bound<'py, PyBytes>>,
+    legal_masks: &[u8],
+    max_moves: u16,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let state_slices: Vec<&[u8]> = states.iter().map(|b| b.as_bytes()).collect();
+    let n = state_slices.len();
+    let n_acts = crate::xiangqi::N_ACTIONS;
+    if legal_masks.len() != n * n_acts {
+        return Err(PyValueError::new_err(format!(
+            "legal_masks length {} != {} * {}",
+            legal_masks.len(),
+            n,
+            n_acts
+        )));
+    }
+    let mut out = vec![0u8; n * n_acts];
+    py.allow_threads(|| {
+        state_slices
+            .par_iter()
+            .zip(legal_masks.par_chunks_exact(n_acts))
+            .zip(out.par_chunks_exact_mut(n_acts))
+            .try_for_each(|((&raw, leg), dst)| -> Result<(), String> {
+                let st = XiangqiState::from_bytes(raw)?;
+                st.admissible_fast_mask_into(max_moves, leg, dst);
+                Ok(())
+            })
+    })
+    .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &out))
+}
+
+#[pyfunction]
+fn gomoku15_admissible_fast_masks<'py>(
+    py: Python<'py>,
+    states: Vec<Bound<'py, PyBytes>>,
+    legal_masks: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let state_slices: Vec<&[u8]> = states.iter().map(|b| b.as_bytes()).collect();
+    let n = state_slices.len();
+    let n_acts = crate::gomoku15::N_ACTIONS;
+    if legal_masks.len() != n * n_acts {
+        return Err(PyValueError::new_err(format!(
+            "legal_masks length {} != {} * {}",
+            legal_masks.len(),
+            n,
+            n_acts
+        )));
+    }
+    let mut out = vec![0u8; n * n_acts];
+    py.allow_threads(|| {
+        state_slices
+            .par_iter()
+            .zip(legal_masks.par_chunks_exact(n_acts))
+            .zip(out.par_chunks_exact_mut(n_acts))
+            .try_for_each(|((&raw, leg), dst)| -> Result<(), String> {
+                let st = Gomoku15State::from_bytes(raw)?;
+                st.admissible_fast_mask_into(leg, dst);
+                Ok(())
+            })
+    })
+    .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &out))
+}
+
 
 #[pyfunction]
 #[pyo3(signature = (rule=0))]
@@ -1071,6 +1138,8 @@ fn pgrm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xiangqi_uci_to_action, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_action_to_uci, m)?)?;
     m.add_function(wrap_pyfunction!(xiangqi_state_info, m)?)?;
+    m.add_function(wrap_pyfunction!(xiangqi_admissible_fast_masks, m)?)?;
+    m.add_function(wrap_pyfunction!(gomoku15_admissible_fast_masks, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_initial_state, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_from_moves, m)?)?;
     m.add_function(wrap_pyfunction!(gomoku15_legal_actions, m)?)?;

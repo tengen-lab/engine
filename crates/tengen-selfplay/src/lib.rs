@@ -328,23 +328,15 @@ fn turns(
     tick(states.len())?;
     if !full {
         let seeds: Vec<_> = states.iter().map(|_| rng.u64(..)).collect();
-        return output
-            .log_pi
-            .par_chunks_exact(spec.n_actions)
+        return states
+            .par_iter()
+            .zip(output.log_pi.par_chunks_exact(spec.n_actions))
             .zip(legal.par_chunks_exact(spec.n_actions))
             .zip(seeds)
             .zip(output.value.par_iter().copied())
-            .map(|(((lp, mask), seed), raw)| {
+            .map(|((((state, lp), mask), seed), raw)| {
                 let mut rng = Rng::with_seed(seed);
-                let mut legal_weights = lp
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| mask[*i] != 0)
-                    .map(|(i, p)| (i, p.exp() as f64));
-                let action = sample(legal_weights.clone().map(|(_, w)| w), &mut rng)
-                    .and_then(|i| legal_weights.nth(i))
-                    .ok_or_else(|| anyhow!("empty fast policy"))?
-                    .0;
+                let action = sample_fast_action(state, spec, lp, mask, &mut rng)?;
                 Ok(Turn {
                     action,
                     step: Step {
@@ -420,6 +412,41 @@ fn turns(
             },
         )
         .collect())
+}
+
+/// Sample an M=1 fast move restricted to the universal 1-ply rule-admissible set D(s),
+/// subtracting the max admissible log-probability before exponentiating to prevent FP32 underflow
+/// when D(s) excludes a high-logit losing move.
+fn sample_fast_action(
+    state: &GameState,
+    spec: GameSpec,
+    lp: &[f32],
+    mask: &[u8],
+    rng: &mut Rng,
+) -> Result<usize> {
+    let mut d_mask = vec![0u8; spec.n_actions];
+    let n_adm = state.admissible_fast_mask_into(spec.limit, spec.komi, mask, &mut d_mask);
+    if n_adm == 0 {
+        anyhow::bail!("empty fast policy");
+    }
+    let mut max_lp = f32::NEG_INFINITY;
+    for (i, &m) in d_mask.iter().enumerate() {
+        if m != 0 && lp[i] > max_lp {
+            max_lp = lp[i];
+        }
+    }
+    if !max_lp.is_finite() {
+        anyhow::bail!("empty fast policy");
+    }
+    let mut admissible_weights = lp
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| d_mask[*i] != 0)
+        .map(|(i, &p)| (i, f64::from(p - max_lp).exp()));
+    sample(admissible_weights.clone().map(|(_, w)| w), rng)
+        .and_then(|i| admissible_weights.nth(i))
+        .ok_or_else(|| anyhow!("empty fast policy"))
+        .map(|(a, _)| a)
 }
 
 /// Inference buffers reused across every `turns` call of one `play` run.
@@ -836,6 +863,55 @@ mod tests {
             assert_eq!(s.legal.len(), gomoku15::N_ACTIONS);
             assert_eq!(s.log_pi.len(), gomoku15::N_ACTIONS);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_move_filters_1ply_forfeit_without_underflow() -> Result<()> {
+        let mut xq = xiangqi::XiangqiState::from_fen("5k3/9/9/9/2p6/2r6/C8/N2NB4/9/C3K4 b - - 0 1")
+            .map_err(|e| anyhow!(e))?;
+        for uci in ["c4a4", "a3d3", "a4c4", "d3a3", "c4a4", "a3d3", "a4c4"] {
+            let a = xq.uci_to_action(uci).map_err(|e| anyhow!(e))?;
+            xq.step_in_place(a);
+        }
+        let forfeit = xq.uci_to_action("d3a3").map_err(|e| anyhow!(e))?;
+        let state = GameState::Xiangqi(Box::new(xq));
+        let spec = GameSpec::XIANGQI;
+        let mut mask = vec![0u8; spec.n_actions];
+        let _ = state.legal_mask_into(spec.limit, &mut mask);
+        let safe_acts: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| (m != 0 && i != forfeit).then_some(i))
+            .collect();
+        assert!(safe_acts.len() >= 2);
+        let a_hi = safe_acts[0];
+        let a_lo = safe_acts[1];
+        // Forfeit dominates raw policy (lp = -1e-6); remaining safe moves are <= -120 (FP32 exp underflow).
+        let mut lp = vec![-200.0_f32; spec.n_actions];
+        lp[forfeit] = -1e-6;
+        lp[a_hi] = -120.0;
+        lp[a_lo] = -124.0;
+        let mut rng = Rng::with_seed(12345);
+        let mut cnt_hi = 0usize;
+        let mut cnt_lo = 0usize;
+        let draws = 2000;
+        for _ in 0..draws {
+            let chosen = sample_fast_action(&state, spec, &lp, &mask, &mut rng)?;
+            assert_ne!(chosen, forfeit, "avoidable 1-ply self-forfeit must never be sampled");
+            if chosen == a_hi {
+                cnt_hi += 1;
+            } else if chosen == a_lo {
+                cnt_lo += 1;
+            }
+        }
+        // True ratio is 1 / (1 + exp(-4)) ≈ 98.20% on a_hi vs 1.80% on a_lo.
+        assert_eq!(cnt_hi + cnt_lo, draws);
+        let frac_hi = cnt_hi as f64 / draws as f64;
+        assert!(
+            (0.965..=0.995).contains(&frac_hi),
+            "expected ~98.2% on a_hi (not uniform fallback), got {frac_hi:.4}"
+        );
         Ok(())
     }
 }
