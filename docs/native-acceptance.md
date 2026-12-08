@@ -1,16 +1,19 @@
 # 原生象棋客户端验收
 
-标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy、safetensors 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向学习机发布的 1,600 万评估 BF16 safetensors 权重。
+标准来自 Python Hub actor、学习机的 `verify_games` 和[分片校验说明](hub-data-verification.md)。工具在仓库根目录运行，使用引擎的 Python 环境、PyTorch、NumPy、safetensors 和与当前规则匹配的 `pgrm_core`。CPU 可完成小样本校验，CUDA 用于真实权重的对局与低精度对照。下文的 `W` 指向学习机发布的 1,600 万评估 BF16 safetensors 权重，`REF` 指向已保存的 Python 基准目录。在待验收的提交上运行以下命令。
 
 ## 推理
 
 `tests/native/data/xiangqi-512.json.gz` 包含 512 个不重复的真实自对弈输入、行棋记录指纹和手数、合法着法上的 CPU float32 输出、容差和 Python CUDA float16 对照结果。标准数据对应 XQ_b4c384，权重 SHA-256 为 `491744a3d403d3ce3b0d8367f9365ddae60c5cf5db19086b6b3c9cc07497ae46`。两个温度 1 和 0.25 各占一半。107 个局面在前 12 手，182 个在 12 手后且棋子多于 14 枚，223 个最多剩 14 枚棋子，170 个正在被将军，184 个至多有 3 个合法着法。类别有重叠。
 
 ```sh
-python tests/native/fixture.py unpack tests/native/data/xiangqi-512.json.gz fixture
-# 用待测程序读取 fixture 并把三份输出写入 candidate
-python tests/native/inference.py compare --fixture fixture --candidate candidate \
-  --precision float16 --report inference.json
+OUT="$(mktemp -d)"
+cargo build --locked --release -p tengen-worker -p tengen-infer --bins --example infer
+python tests/native/fixture.py unpack tests/native/data/xiangqi-512.json.gz "$OUT/input"
+target/release/examples/infer --backend cuda --device 0 --precision float16 \
+  --weights "$W" --input "$OUT/input" --output "$OUT/infer"
+python tests/native/inference.py compare --fixture "$OUT/input" --candidate "$OUT/infer" \
+  --precision float16 --report "$OUT/inference.json"
 ```
 
 `manifest.json` 的 `n`、`n_cells`、`n_actions` 定义维度。本组维度为 512、90、2062。各文件按 C 行序连续排列、无文件头，四字节浮点数使用小端。按相同温度分批调用后恢复原行序。
@@ -39,14 +42,18 @@ python tests/native/fixture.py pack new-fixture new-fixture/cuda-fp16.json new-s
 每份基准调用 Python Hub 的完整租约流程，独立设种、从空 RGSC 池开始。使用目标 150,000 次评估，按预估成本一次开盘，下完该批才交付，实际花费随盘长变化。参考组和候选组要使用相同权重、配方、轮次、目标预算和开局池历史。跨多个租约复用一个开局池时，独立实验单位应取整个会话，此处的单租约置换检验适用于独立启动的租约。分片自身不含独立可核对的权重指纹。
 
 ```sh
-python tests/native/baseline.py "$W" baseline/python-01.npz --lease 1
-python tests/native/client.py --binary target/release/tengen --weights "$W" --lease 1 \
-  --out native/lease-01.npz --report native/delivery-01.json
-python tests/native/compare_games.py --python baseline/*.npz --candidate native/*.npz --report games.json
-python tests/native/verify.py --weights "$W" --device cuda:0 --shards native/*.npz --repeats 2 --report learner.json
+mkdir -p "$OUT/native"
+for i in 1 2 3 4 5 6 7 8; do
+  python tests/native/client.py --binary target/release/tengen --weights "$W" --lease "$i" \
+    --target 150000 --out "$OUT/native/lease-$i.npz" --report "$OUT/native/delivery-$i.json" || exit 1
+done
+python tests/native/compare_games.py --python "$REF"/python-0[1-8].npz \
+  --candidate "$OUT"/native/lease-*.npz --report "$OUT/games.json"
+python tests/native/verify.py --weights "$W" --device cuda:0 --shards "$OUT"/native/lease-*.npz \
+  --repeats 2 --report "$OUT/learner.json"
 ```
 
-环回验收需要命令行工具 zstd。真实客户端用 `join --driver native --roles actor --device cuda:0 --once` 对接本进程的环回 Hub。工具按正式传输格式准备权重，保存客户端实际上传的分片，核对注册与交付的后端名称、轮次、评估数、行数、盘数和签名。加上 `--check-unsupported` 可先派发一份新结构权重，检查客户端交回该租约、在下次领单时排除这条训练线，并交付另一条线的完局。CPU 小样本可设 `OMP_NUM_THREADS=1` 运行校验。
+需要新建 Python 对照时，按独立租约调用 `python tests/native/baseline.py "$W" "$REF/python-01.npz" --lease 1`，每份更换输出名和租约号。环回验收需要命令行工具 zstd。真实客户端用 `join --driver native --roles actor --device cuda:0 --once` 对接本进程的环回 Hub。工具按正式传输格式准备权重，保存客户端实际上传的分片，核对注册与交付的后端名称、轮次、评估数、行数、盘数和签名。加上 `--check-unsupported` 可先派发一份新结构权重，检查客户端交回该租约、在下次领单时排除这条训练线，并交付另一条线的完局。CPU 小样本可设 `OMP_NUM_THREADS=1` 运行校验。
 
 默认轮次为 1。若实际租约不同，用 `--round` 和 `--target` 指定租约值。对照默认要求两组提交的每手精度标记均为 float16。`--reference-precision` 和 `--precision` 可指定实际使用的精度。输入为解压后的 schema 3 NPZ。每次运行均读取原件，不消费分片。
 
