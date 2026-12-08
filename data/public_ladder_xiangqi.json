@@ -138,6 +138,58 @@
     "depth 6"
    ],
    "method": "alpha-beta + 手写评估"
+  },
+  {
+   "id": "px0-295",
+   "name": "Px0",
+   "version": "0.34.0-8ac3f53 (#295)",
+   "author": "The PXZero Authors",
+   "source": "https://github.com/official-pikafish/px0",
+   "license": "GPL-3.0",
+   "optional": true,
+   "device": "gpu",
+   "max_instances": 2,
+   "dir": "px0-295",
+   "command": [
+    "{dir}/lc0",
+    "--weights={dir}/weights_run1_295.pb.gz",
+    "--backend=onnx-cuda",
+    "--threads=2",
+    "--nncache=200000",
+    "--minibatch-size=64",
+    "--max-prefetch=32",
+    "--temperature=0",
+    "--noise-epsilon=0",
+    "--fpu-strategy=reduction",
+    "--fpu-value=0.23",
+    "--fpu-strategy-at-root=absolute",
+    "--fpu-value-at-root=1.0",
+    "--cpuct=1.00",
+    "--cpuct-at-root=1.9",
+    "--root-has-own-cpuct-params=true",
+    "--policy-softmax-temp=1.4",
+    "--out-of-order-eval=true",
+    "--max-collision-visits=9999",
+    "--max-collision-events=32",
+    "--cache-history-length=0",
+    "--smart-pruning-factor=1.33",
+    "--sticky-endgames=true",
+    "--moves-left-max-effect=0.2",
+    "--moves-left-threshold=0.0",
+    "--moves-left-slope=0.007",
+    "--moves-left-quadratic-factor=0.85",
+    "--moves-left-scaled-factor=0.15",
+    "--moves-left-constant-factor=0.0"
+   ],
+   "limits": [
+    "nodes 1",
+    "nodes 32",
+    "nodes 129",
+    "nodes 1025",
+    "nodes 4096",
+    "nodes 8192"
+   ],
+   "method": "83M Transformer (20b×512d Smolgen) + PUCT"
   }
  ]
 }

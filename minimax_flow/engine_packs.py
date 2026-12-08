@@ -43,6 +43,7 @@ class EnginePackArtifact:
     license: str = ""
     source: str = ""
     requires_system_node: bool = False
+    requires_cuda: bool = False
 
 
 def default_engines_cache_dir() -> Path:
@@ -101,6 +102,7 @@ def _artifact_from_entry(chosen: dict) -> EnginePackArtifact:
         license=str(chosen.get("license", "")),
         source=str(chosen.get("source", "")),
         requires_system_node=bool(chosen.get("requires_system_node", False)),
+        requires_cuda=bool(chosen.get("requires_cuda", False)),
     )
 
 
@@ -110,13 +112,18 @@ def candidate_pack_artifacts(
     *,
     target_platform: str | None = None,
     has_system_node: bool | None = None,
+    has_cuda: bool | None = None,
 ) -> list[EnginePackArtifact]:
     """Return runnable artifacts for `engine_id` ordered by preference."""
     plat = target_platform or host_platform()
     if has_system_node is None:
         has_system_node = shutil.which("node") is not None
 
-    matches = [p for p in manifest.get("packs", []) if p.get("engine_id") == engine_id]
+    matches = [
+        p
+        for p in manifest.get("packs", [])
+        if p.get("engine_id") == engine_id and (has_cuda is not False or not bool(p.get("requires_cuda", False)))
+    ]
     if not matches:
         return []
 
@@ -144,6 +151,7 @@ def select_pack_artifact(
     *,
     target_platform: str | None = None,
     has_system_node: bool | None = None,
+    has_cuda: bool | None = None,
 ) -> EnginePackArtifact | None:
     """Pick the best matching artifact for `engine_id` on `target_platform`."""
     candidates = candidate_pack_artifacts(
@@ -151,6 +159,7 @@ def select_pack_artifact(
         engine_id,
         target_platform=target_platform,
         has_system_node=has_system_node,
+        has_cuda=has_cuda,
     )
     return candidates[0] if candidates else None
 
@@ -357,6 +366,32 @@ def ensure_engine_pack(
             shutil.rmtree(stage_root, ignore_errors=True)
 
 
+def _dir_referenced_path(raw: str, home: Path) -> Path | None:
+    idx = raw.find("{dir}")
+    if idx < 0:
+        return None
+    return Path(raw[idx:].replace("{dir}", str(home)))
+
+
+def _local_engine_ready(home: Path, engine: dict) -> bool:
+    if not home.is_dir():
+        return False
+    for idx, part in enumerate(engine.get("command", ())):
+        resolved = _dir_referenced_path(str(part), home)
+        if resolved is None:
+            continue
+        if idx == 0 and str(part).startswith("{dir}"):
+            if not resolved.is_file() or resolved.stat().st_size <= 0 or not os.access(resolved, os.X_OK):
+                return False
+        elif not resolved.is_file() or resolved.stat().st_size <= 0:
+            return False
+    for val in engine.get("options", {}).values():
+        resolved = _dir_referenced_path(str(val), home)
+        if resolved is not None and (not resolved.is_file() or resolved.stat().st_size <= 0):
+            return False
+    return True
+
+
 def resolve_engine_homes(
     catalog_path: Path,
     *,
@@ -368,6 +403,7 @@ def resolve_engine_homes(
     allow_download: bool = True,
     target_platform: str | None = None,
     has_system_node: bool | None = None,
+    has_cuda: bool | None = None,
     timeout: float = 300.0,
 ) -> tuple[dict[str, Path], list[str]]:
     """Resolve home directories for each engine in `catalog_path`.
@@ -380,23 +416,41 @@ def resolve_engine_homes(
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     if root is not None:
         resolved_root = root.expanduser().resolve()
-        homes = {
-            str(e["id"]): resolved_root / e["dir"]
-            for e in catalog["engines"]
-            if engine_ids is None or str(e["id"]) in engine_ids
-        }
-        return homes, []
+        homes: dict[str, Path] = {}
+        skipped: list[str] = []
+        for e in catalog["engines"]:
+            eid = str(e["id"])
+            if engine_ids is not None and eid not in engine_ids:
+                continue
+            if e.get("device", "cpu") == "gpu" and has_cuda is False:
+                skipped.append(eid)
+                continue
+            local_dir = resolved_root / e["dir"]
+            if bool(e.get("optional", False)) and not _local_engine_ready(local_dir, e):
+                skipped.append(eid)
+                continue
+            homes[eid] = local_dir
+        return homes, skipped
 
     manifest = load_pack_manifest(manifest_path) if manifest_path and manifest_path.is_file() else None
     resolved_mirrors = resolve_mirrors(manifest, mirrors) if manifest else []
+    base_cache_dir = (cache_dir or default_engines_cache_dir()).expanduser().resolve()
 
     homes = {}
-    skipped: list[str] = []
+    skipped = []
     for engine in catalog["engines"]:
         eid = str(engine["id"])
         if engine_ids is not None and eid not in engine_ids:
             continue
+        if engine.get("device", "cpu") == "gpu" and has_cuda is False:
+            skipped.append(eid)
+            continue
         if manifest is None:
+            if bool(engine.get("optional", False)):
+                local_dir = (base_cache_dir / engine["dir"]).resolve()
+                if _local_engine_ready(local_dir, engine):
+                    homes[eid] = local_dir
+                    continue
             skipped.append(eid)
             continue
         candidates = candidate_pack_artifacts(
@@ -404,8 +458,14 @@ def resolve_engine_homes(
             eid,
             target_platform=target_platform,
             has_system_node=has_system_node,
+            has_cuda=has_cuda,
         )
         if not candidates:
+            if bool(engine.get("optional", False)):
+                local_dir = (base_cache_dir / engine["dir"]).resolve()
+                if _local_engine_ready(local_dir, engine):
+                    homes[eid] = local_dir
+                    continue
             skipped.append(eid)
             continue
         # 若已有任一可运行候选项命中本地缓存（例如已缓存带 node 的包），直接复用，避免离线跳过或多余下载。
