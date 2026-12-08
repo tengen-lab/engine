@@ -90,6 +90,14 @@ class XiangqiGame(Game):
         msks = np.frombuffer(raw_msks, dtype=bool).reshape(n, self.n_actions).copy()
         return toks, msks
 
+    def admissible_fast_masks(self, states: list[bytes], legal_masks: np.ndarray) -> np.ndarray:
+        n = len(states)
+        if n == 0:
+            return np.empty((0, self.n_actions), dtype=bool)
+        leg_u8 = np.ascontiguousarray(legal_masks, dtype=np.uint8)
+        raw = self._core.xiangqi_admissible_fast_masks(states, leg_u8.tobytes(), self.max_moves)
+        return np.frombuffer(raw, dtype=bool).reshape(n, self.n_actions).copy()
+
     def flip_tokens(self, tokens: np.ndarray) -> np.ndarray:
         """Flip canonical 3-class `{0, 1, 2}` ownership tokens (`terminal_field_tokens`) and 180-deg orientation."""
         return super().flip_tokens(tokens)[::-1].copy()

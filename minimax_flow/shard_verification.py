@@ -571,7 +571,8 @@ def search_p(
 
 
 def fast_p(game, cfg, st, action, ply, lp, tau, rng, delta):
-    acts = np.flatnonzero(game.legal_mask(st))
+    legal_mask = game.legal_mask(st)
+    acts = np.flatnonzero(legal_mask)
     if cfg.fast_move_temp_early > 0 or cfg.fast_move_temp_end > 0:
         tau = compute_fast_move_temp(
             ply,
@@ -581,17 +582,32 @@ def fast_p(game, cfg, st, action, ply, lp, tau, rng, delta):
             board_rows=game.rows,
             board_cols=game.cols,
         )
-    valid = np.ones(len(acts), dtype=bool)
+    if cfg.use_proof_bounds:
+        d_valid = np.asarray(
+            game.admissible_fast_masks([st], legal_mask[None, :])[0][acts],
+            dtype=bool,
+        )
+    else:
+        d_valid = np.ones(len(acts), dtype=bool)
     if cfg.promote_voluntary_end_fast:
-        valid = np.asarray([not game.is_voluntary_end_step(st, int(a)) for a in acts])
+        vol_end = np.asarray(
+            [game.is_voluntary_end_step(st, int(a), legal_mask) for a in acts],
+            dtype=bool,
+        )
+        unpromoted = d_valid & (~vol_end)
+    else:
+        unpromoted = d_valid
     k = int(np.searchsorted(acts, action))
-    require(valid[k], "unpromoted voluntary end")
+    require(
+        0 <= k < len(acts) and int(acts[k]) == int(action) and bool(unpromoted[k]),
+        "unpromoted voluntary end or disproven fast move",
+    )
     if tau <= 1e-4:
-        close(lp[k], float(lp.max()), delta, cfg, "greedy fast move")
+        close(lp[k], float(lp[d_valid].max()), delta, cfg, "greedy fast move")
         return None
     probs = np.zeros(len(acts))
-    scaled = lp[valid] / tau
-    probs[valid] = np.exp(scaled - scaled.max())
+    scaled = lp[unpromoted] / tau
+    probs[unpromoted] = np.exp(scaled - scaled.max())
     probs /= probs.sum()
     sample = rng.choice(len(acts), 255, p=probs)
     return rank_p(-lp[np.r_[k, sample]], rng, two_sided=True)
@@ -706,10 +722,15 @@ def unpack_games(arrays, game, cfg, *, digests=None, cancel_event=None):
                 if cfg.promote_voluntary_end_fast:
                     mask = game.legal_mask(st)
                 if mode == 2:
+                    d_mask = (
+                        game.admissible_fast_masks([st], mask[None, :])[0]
+                        if cfg.use_proof_bounds
+                        else mask
+                    )
                     require(
                         any(
-                            game.is_voluntary_end_step(st, a, mask)
-                            for a in np.flatnonzero(mask)
+                            game.is_voluntary_end_step(st, int(a), mask)
+                            for a in np.flatnonzero(d_mask).tolist()
                         ),
                         "no move eligible for promotion",
                     )
@@ -787,10 +808,15 @@ def unpack_games(arrays, game, cfg, *, digests=None, cancel_event=None):
                     if cfg.promote_voluntary_end_fast:
                         mask = game.legal_mask(st)
                     if mode == 2:
+                        d_mask = (
+                            game.admissible_fast_masks([st], mask[None, :])[0]
+                            if cfg.use_proof_bounds
+                            else mask
+                        )
                         require(
                             any(
-                                game.is_voluntary_end_step(st, a, mask)
-                                for a in np.flatnonzero(mask)
+                                game.is_voluntary_end_step(st, int(a), mask)
+                                for a in np.flatnonzero(d_mask).tolist()
                             ),
                             "no move eligible for promotion",
                         )

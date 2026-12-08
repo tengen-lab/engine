@@ -1391,13 +1391,19 @@ impl NativeNetworkPlayer {
                 .eval_wave(&self.ckpt_key, 1, &root_tokens, &root_legal)?;
 
         let chosen = if self.evals <= 1 {
+            let mut d_legal = vec![0u8; N_ACTIONS];
+            state.admissible_fast_mask_into(EVAL_MAX_MOVES, &root_legal, &mut d_legal);
             let mut best_a = acts[0];
             let mut best_v = f32::NEG_INFINITY;
+            let mut found = false;
             for &a in &acts {
-                let v = root_lp[a];
-                if v > best_v {
-                    best_v = v;
-                    best_a = a;
+                if d_legal[a] != 0 {
+                    let v = root_lp[a];
+                    if !found || v > best_v {
+                        best_v = v;
+                        best_a = a;
+                        found = true;
+                    }
                 }
             }
             best_a

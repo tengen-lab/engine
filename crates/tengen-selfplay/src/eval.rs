@@ -449,32 +449,21 @@ impl EvalAgent {
                         .zip(legal.chunks_exact(self.spec.n_actions))
                         .enumerate()
                         .map(|(row_i, (lp, mask))| {
+                            let mut d_mask = vec![0u8; self.spec.n_actions];
+                            chunk_states[row_i].admissible_fast_mask_into(
+                                EVAL_MAX_MOVES,
+                                self.spec.komi,
+                                mask,
+                                &mut d_mask,
+                            );
                             let mut best_a = 0usize;
                             let mut best_v = f32::NEG_INFINITY;
                             let mut found = false;
-                            for (a, (&v, &m)) in lp.iter().zip(mask).enumerate() {
+                            for (a, (&v, &m)) in lp.iter().zip(&d_mask).enumerate() {
                                 if m != 0 && (!found || v > best_v) {
                                     best_v = v;
                                     best_a = a;
                                     found = true;
-                                }
-                            }
-                            if let GameState::Gomoku15(g) = chunk_states[row_i] {
-                                if g.immediate_winning_action().is_some() {
-                                    let mut best_win: Option<(usize, f32)> = None;
-                                    for (a, (&v, &m)) in lp.iter().zip(mask).enumerate() {
-                                        if m != 0
-                                            && g.step_clone(a)
-                                                .terminal_value()
-                                                .is_some_and(|tv| tv < -0.5)
-                                            && best_win.is_none_or(|(_, bv)| v > bv)
-                                        {
-                                            best_win = Some((a, v));
-                                        }
-                                    }
-                                    if let Some((a, _)) = best_win {
-                                        best_a = a;
-                                    }
                                 }
                             }
                             best_a

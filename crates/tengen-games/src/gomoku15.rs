@@ -975,6 +975,34 @@ impl Gomoku15State {
         cnt
     }
 
+    /// Universal 1-ply terminal-rule admissibility mask D(s) for M=1 fast moves and e1 evaluation.
+    /// Because `legal_mask` already excludes Renju Black forbidden moves, no legal action is an
+    /// immediate 1-ply loss (L = empty); `is_immediate_win_with_probe` matches exact 1-ply wins.
+    pub fn admissible_fast_mask_into(&self, legal_mask: &[u8], out_mask: &mut [u8]) -> usize {
+        debug_assert_eq!(legal_mask.len(), N_ACTIONS);
+        debug_assert_eq!(out_mask.len(), N_ACTIONS);
+        let legal_cnt = legal_mask.iter().filter(|&&m| m != 0).count();
+        if legal_cnt <= 1 {
+            out_mask.copy_from_slice(legal_mask);
+            return legal_cnt;
+        }
+        out_mask.fill(0);
+        let mut probe = self.clone();
+        let mut win_cnt = 0usize;
+        for (a, &m) in legal_mask.iter().enumerate() {
+            if m != 0 && self.is_immediate_win_with_probe(a, &mut probe) {
+                out_mask[a] = 1;
+                win_cnt += 1;
+            }
+        }
+        if win_cnt > 0 {
+            win_cnt
+        } else {
+            out_mask.copy_from_slice(legal_mask);
+            legal_cnt
+        }
+    }
+
     pub fn legal_actions(&self) -> Vec<usize> {
         let mut msk = [0u8; N_ACTIONS];
         let _ = self.legal_mask_into(&mut msk);
@@ -1338,5 +1366,32 @@ mod tests {
         let mut probe = s.clone();
         assert!(s.is_immediate_win_with_probe(118, &mut probe));
         assert!(!s.is_immediate_win_with_probe(109, &mut probe));
+        let mut legal = [0u8; N_ACTIONS];
+        let mut adm = [0u8; N_ACTIONS];
+        let n_legal = s.legal_mask_into(&mut legal);
+        assert_eq!(n_legal, 2);
+        let n_adm = s.admissible_fast_mask_into(&legal, &mut adm);
+        assert_eq!(n_adm, 1);
+        assert_eq!(adm[118], 1);
+        assert_eq!(adm[109], 0);
+    }
+
+    #[test]
+    fn test_admissible_fast_mask_two_way_win_all_rules() {
+        for rule in [RULE_FREESTYLE, RULE_STANDARD, RULE_RENJU] {
+            let mut s = Gomoku15State::initial_with_rule(rule);
+            // Build Black open-4 on row 7 cols 5..8 -> cells 109 (7,4) and 114 (7,9) both win.
+            for (b, w) in [(110, 0), (111, 1), (112, 2), (113, 3)] {
+                s.step_in_place(b);
+                s.step_in_place(w);
+            }
+            let mut legal = [0u8; N_ACTIONS];
+            let mut adm = [0u8; N_ACTIONS];
+            let _ = s.legal_mask_into(&mut legal);
+            let n_adm = s.admissible_fast_mask_into(&legal, &mut adm);
+            assert_eq!(n_adm, 2, "rule={rule}");
+            assert_eq!(adm[109], 1);
+            assert_eq!(adm[114], 1);
+        }
     }
 }

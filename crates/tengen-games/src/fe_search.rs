@@ -128,6 +128,55 @@ impl GameState {
         }
     }
 
+    /// Universal 1-ply terminal-rule admissibility mask D(s) for M=1 fast moves and e1 evaluation.
+    pub fn admissible_fast_mask_into(
+        &self,
+        max_moves: u16,
+        komi: f64,
+        legal_mask: &[u8],
+        out_mask: &mut [u8],
+    ) -> usize {
+        match self {
+            GameState::Xiangqi(s) => s.admissible_fast_mask_into(max_moves, legal_mask, out_mask),
+            GameState::Gomoku15(s) => s.admissible_fast_mask_into(legal_mask, out_mask),
+            GameState::Go9(_) | GameState::Othello8(_) => {
+                debug_assert_eq!(legal_mask.len(), out_mask.len());
+                let legal_cnt = legal_mask.iter().filter(|&&m| m != 0).count();
+                if legal_cnt <= 1 {
+                    out_mask.copy_from_slice(legal_mask);
+                    return legal_cnt;
+                }
+                out_mask.fill(0);
+                let mut wins = Vec::new();
+                let mut safe = Vec::with_capacity(legal_cnt);
+                for (a, &m) in legal_mask.iter().enumerate() {
+                    if m == 0 {
+                        continue;
+                    }
+                    match self.step_tree(a).terminal_value(max_moves, komi) {
+                        Some(tv) if tv < -0.5 => wins.push(a),
+                        Some(tv) if tv > 0.5 => {}
+                        _ => safe.push(a),
+                    }
+                }
+                if !wins.is_empty() {
+                    for &a in &wins {
+                        out_mask[a] = 1;
+                    }
+                    wins.len()
+                } else if !safe.is_empty() {
+                    for &a in &safe {
+                        out_mask[a] = 1;
+                    }
+                    safe.len()
+                } else {
+                    out_mask.copy_from_slice(legal_mask);
+                    legal_cnt
+                }
+            }
+        }
+    }
+
     pub fn legal_actions(&self, max_moves: u16) -> Vec<usize> {
         let n_acts = match self {
             GameState::Go9(_) => go9::N_ACTIONS,
@@ -643,5 +692,44 @@ mod tests {
         assert_eq!(evals, 1);
         assert!((fs[0] - 0.0).abs() < 1e-9, "expected exact 0.0 draw value, got {}", fs[0]);
         assert!((pis[0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn admissible_fast_mask_go9_and_othello8() {
+        // Go9 max_moves=1 on empty board: Black playing any board cell gets 81 - 7.5 > 0 (win),
+        // while PASS yields 0 - 7.5 < 0 (loss) -> D is the 81 board cells only.
+        let go_init = GameState::initial(GameKind::Go9);
+        let mut legal = vec![0u8; go9::N_ACTIONS];
+        let mut adm = vec![0u8; go9::N_ACTIONS];
+        assert_eq!(go_init.legal_mask_into(1, &mut legal), 82);
+        let n_adm = go_init.admissible_fast_mask_into(1, 7.5, &legal, &mut adm);
+        assert_eq!(n_adm, 81);
+        assert_eq!(adm[go9::PASS_ACTION], 0);
+
+        // Go9 after Black plays PASS on empty board: White's 2nd PASS immediately wins by komi 7.5.
+        let mut go_pass = GameState::initial(GameKind::Go9);
+        go_pass.step_in_place(go9::PASS_ACTION);
+        assert_eq!(go_pass.legal_mask_into(162, &mut legal), 82);
+        let n_adm_w = go_pass.admissible_fast_mask_into(162, 7.5, &legal, &mut adm);
+        assert_eq!(n_adm_w, 1);
+        assert_eq!(adm[go9::PASS_ACTION], 1);
+
+        // Go9 after [0, 80, 1, PASS]: Black's 2nd PASS loses by komi 7.5 -> PASS excluded.
+        let mut go_loss_pass = GameState::initial(GameKind::Go9);
+        for a in [0, 80, 1, go9::PASS_ACTION] {
+            go_loss_pass.step_in_place(a);
+        }
+        let n_leg_lp = go_loss_pass.legal_mask_into(162, &mut legal);
+        let n_adm_lp = go_loss_pass.admissible_fast_mask_into(162, 7.5, &legal, &mut adm);
+        assert_eq!(n_adm_lp, n_leg_lp - 1);
+        assert_eq!(adm[go9::PASS_ACTION], 0);
+
+        // Othello8: initial position has no 1-ply terminal moves -> D == A.
+        let oth = GameState::initial(GameKind::Othello8);
+        let mut o_leg = vec![0u8; othello8::N_ACTIONS];
+        let mut o_adm = vec![0u8; othello8::N_ACTIONS];
+        let n_o = oth.legal_mask_into(0, &mut o_leg);
+        assert_eq!(oth.admissible_fast_mask_into(0, 0.0, &o_leg, &mut o_adm), n_o);
+        assert_eq!(o_adm, o_leg);
     }
 }

@@ -1533,6 +1533,52 @@ impl XiangqiState {
         cnt
     }
 
+    /// Universal 1-ply terminal-rule admissibility mask D(s) for M=1 fast moves and e1 evaluation:
+    /// - If any legal action wins immediately (child terminal_value < -0.5), keep only wins.
+    /// - Else if any legal action does not lose immediately (child terminal_value <= 0.5 or None), keep non-losses.
+    /// - Else (every legal action loses immediately in 1 ply), keep all legal actions.
+    pub fn admissible_fast_mask_into(
+        &self,
+        max_moves: u16,
+        legal_mask: &[u8],
+        out_mask: &mut [u8],
+    ) -> usize {
+        debug_assert_eq!(legal_mask.len(), N_ACTIONS);
+        debug_assert_eq!(out_mask.len(), N_ACTIONS);
+        let legal_cnt = legal_mask.iter().filter(|&&m| m != 0).count();
+        if legal_cnt <= 1 {
+            out_mask.copy_from_slice(legal_mask);
+            return legal_cnt;
+        }
+        out_mask.fill(0);
+        let mut wins = Vec::new();
+        let mut safe = Vec::with_capacity(legal_cnt);
+        for (a, &m) in legal_mask.iter().enumerate() {
+            if m == 0 {
+                continue;
+            }
+            match self.step_clone(a).terminal_value(max_moves) {
+                Some(tv) if tv < -0.5 => wins.push(a),
+                Some(tv) if tv > 0.5 => {}
+                _ => safe.push(a),
+            }
+        }
+        if !wins.is_empty() {
+            for &a in &wins {
+                out_mask[a] = 1;
+            }
+            wins.len()
+        } else if !safe.is_empty() {
+            for &a in &safe {
+                out_mask[a] = 1;
+            }
+            safe.len()
+        } else {
+            out_mask.copy_from_slice(legal_mask);
+            legal_cnt
+        }
+    }
+
     pub fn legal_actions(&self, max_moves: u16) -> Vec<usize> {
         if self.terminal_value(max_moves).is_some() {
             return Vec::new();
@@ -2035,5 +2081,61 @@ mod tests {
         h.clear();
         assert_eq!(h.len(), 0);
         let _ = h[0];
+    }
+
+    #[test]
+    fn admissible_fast_mask_filters_forfeit_and_takes_1ply_wins() {
+        // 1) Official Pikafish repetition case #4: avoidable 3rd-repetition self-forfeit (`d3a3`) is excluded
+        // while all safe alternatives remain admissible.
+        let mut s = XiangqiState::from_fen("5k3/9/9/9/2p6/2r6/C8/N2NB4/9/C3K4 b - - 0 1").unwrap();
+        for uci in ["c4a4", "a3d3", "a4c4", "d3a3", "c4a4", "a3d3", "a4c4"] {
+            let a = s.uci_to_action(uci).unwrap();
+            s.step_in_place(a);
+        }
+        let forfeit = s.uci_to_action("d3a3").unwrap();
+        assert_eq!(s.step_clone(forfeit).terminal_value(400), Some(1.0));
+        let mut legal = [0u8; N_ACTIONS];
+        let mut adm = [0u8; N_ACTIONS];
+        let n_legal = s.legal_mask_into(400, &mut legal);
+        let n_adm = s.admissible_fast_mask_into(400, &legal, &mut adm);
+        assert!(n_legal > 2);
+        assert_eq!(adm[forfeit], 0, "1-ply self-forfeit must be filtered out");
+        assert_eq!(n_adm, n_legal - 1);
+
+        // 2) Opponent perpetual-check violation lets Black close the 3rd repetition for an immediate 1-ply win
+        // even when Black also has a legal blocking move (`f7e8`).
+        let mut s_win = XiangqiState::from_fen("3k5/9/5a3/9/9/9/9/9/4R4/5K3 w - - 0 1").unwrap();
+        for uci in ["e1d1", "d9e9", "d1e1", "e9d9", "e1d1", "d9e9", "d1e1"] {
+            let a = s_win.uci_to_action(uci).unwrap();
+            s_win.step_in_place(a);
+        }
+        let claim = s_win.uci_to_action("e9d9").unwrap();
+        assert_eq!(s_win.step_clone(claim).terminal_value(400), Some(-1.0));
+        let n_legal_w = s_win.legal_mask_into(400, &mut legal);
+        let n_adm_w = s_win.admissible_fast_mask_into(400, &legal, &mut adm);
+        assert!(n_legal_w > 1);
+        assert_eq!(n_adm_w, 1);
+        assert_eq!(adm[claim], 1, "1-ply repetition win must be selected");
+
+        // 3) Mate-in-1 selects only mating moves (a8 rook cuts off rank 8, b1b9 mates d9).
+        let s_mate = XiangqiState::from_fen("3k5/R8/9/9/9/9/9/9/1R7/5K3 w - - 0 1").unwrap();
+        let mate_mv = s_mate.uci_to_action("b1b9").unwrap();
+        assert_eq!(s_mate.step_clone(mate_mv).terminal_value(400), Some(-1.0));
+        let _ = s_mate.legal_mask_into(400, &mut legal);
+        let n_adm_m = s_mate.admissible_fast_mask_into(400, &legal, &mut adm);
+        assert!(n_adm_m >= 1);
+        assert_eq!(adm[mate_mv], 1);
+        for (a, &m) in adm.iter().enumerate() {
+            if m != 0 {
+                assert_eq!(s_mate.step_clone(a).terminal_value(400), Some(-1.0));
+            }
+        }
+
+        // 4) Draw at ply == max_moves - 1 remains admissible (not filtered as loss).
+        let s_draw = XiangqiState::initial();
+        let n_legal_d = s_draw.legal_mask_into(1, &mut legal);
+        let n_adm_d = s_draw.admissible_fast_mask_into(1, &legal, &mut adm);
+        assert_eq!(n_adm_d, n_legal_d);
+        assert_eq!(adm, legal);
     }
 }

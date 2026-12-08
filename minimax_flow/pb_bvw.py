@@ -1620,7 +1620,10 @@ def train_pbbvw(
 
     for r in range(rounds):
         frac = r / max(1, rounds - 1)
-        tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
+        if math.isclose(float(cfg.tau_play_start), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
+            tau_play = float(cfg.tau_play_start)
+        else:
+            tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
         wave_frac = min(1.0, 0.18 + 0.82 * (r / max(1, int(0.60 * rounds))))
 
         # 1. Allocate exact round budget between mixed self-play and backward-wave Reanalyze
@@ -1671,18 +1674,28 @@ def train_pbbvw(
             if fast_idxs:
                 f_toks = np.stack([game.encode_tokens(cur_states[i]) for i in fast_idxs], axis=0)
                 f_msks = np.stack([game.legal_mask(cur_states[i]) for i in fast_idxs], axis=0)
+                fast_net_tau = 1.0 if float(tau_play) <= 1e-4 else float(tau_play)
+                msk_dev = torch.from_numpy(f_msks).to(device)
                 with torch.no_grad():
                     out_fast = _forward_model(
-                        model, torch.from_numpy(f_toks).to(device), torch.from_numpy(f_msks).to(device),
-                        tau=tau_play, amp_dtype=amp_dtype,
+                        model, torch.from_numpy(f_toks).to(device), msk_dev,
+                        tau=fast_net_tau, amp_dtype=amp_dtype,
                     )
-                    probs_t = out_fast["pi"].float().masked_fill(~torch.from_numpy(f_msks).to(device), 0.0)
-                    row_s = probs_t.sum(dim=-1, keepdim=True)
-                    bad = row_s <= 0.0
-                    if bool(bad.any().item()):
-                        m_f = torch.from_numpy(f_msks).to(device).float()
-                        probs_t = torch.where(bad, m_f / m_f.sum(dim=-1, keepdim=True).clamp(min=1.0), probs_t)
-                    sampled = torch.multinomial(probs_t, 1).squeeze(1).cpu().tolist()
+                    sampled, _, _ = _sample_fast_moves_from_out(
+                        out_fast,
+                        msk_dev,
+                        [batch_slots[i] for i in fast_idxs],
+                        game,
+                        use_fast_temp=False,
+                        temp_early=0.0,
+                        temp_end=0.0,
+                        temp_halflife=1.0,
+                        track_draw_raw=False,
+                        states=[cur_states[i] for i in fast_idxs],
+                        legal_masks_np=f_msks,
+                        tau_play=tau_play,
+                        use_proof_bounds=bool(cfg.use_proof_bounds),
+                    )
                 round_evals += len(fast_idxs)
                 for row_k, i in enumerate(fast_idxs):
                     chosen_acts[i] = int(sampled[row_k])
@@ -2113,16 +2126,18 @@ class GumbelSearchAgent:
             try:
                 if self.budget_evals <= 1:
                     tok = torch.from_numpy(self.game.encode_tokens(state)).unsqueeze(0).to(self.device)
-                    msk = torch.from_numpy(self.game.legal_mask(state)).unsqueeze(0).to(self.device)
+                    msk_np = self.game.legal_mask(state)
+                    msk = torch.from_numpy(msk_np).unsqueeze(0).to(self.device)
                     r_it = getattr(self.model, "adaptive_loop_root_iters", None)
                     out = _forward_model(self.model, tok, msk, tau=self.tau, amp_dtype=self.amp_dtype, n_iters=r_it)
                     observe(self.game, [state], out, self.tau, self.amp_dtype)
-                    act = int(out["log_pi"].argmax(dim=-1).item())
-                    if self.use_proof_bounds and hasattr(self.game, "immediate_win") and self.game.immediate_win(state) is not None:
-                        lp = out["log_pi"].squeeze(0).float().cpu().numpy()
-                        wins = [int(a) for a in acts if (self.game.terminal_value(self.game.step(state, int(a))) or 0.0) < -0.5]
-                        if wins:
-                            act = max(wins, key=lambda a: float(lp[a]))
+                    if self.use_proof_bounds:
+                        d_msk = torch.from_numpy(
+                            self.game.admissible_fast_masks([state], msk_np[None, :])
+                        ).to(self.device)
+                        act = int(out["log_pi"].float().masked_fill(~d_msk, -float("inf")).argmax(dim=-1).item())
+                    else:
+                        act = int(out["log_pi"].argmax(dim=-1).item())
                     nn_rows_call = 1
                 else:
                     out_s: dict = {}
@@ -2204,19 +2219,20 @@ class GumbelSearchAgent:
                         chunk = uncached_order[start : start + step]
                         if self.budget_evals <= 1:
                             tok = torch.from_numpy(np.stack([self.game.encode_tokens(s) for s in chunk], axis=0)).to(self.device)
-                            msk = torch.from_numpy(np.stack([self.game.legal_mask(s) for s in chunk], axis=0)).to(self.device)
+                            msk_np = np.stack([self.game.legal_mask(s) for s in chunk], axis=0)
+                            msk = torch.from_numpy(msk_np).to(self.device)
                             r_it = getattr(self.model, "adaptive_loop_root_iters", None)
                             out = _forward_model(self.model, tok, msk, tau=self.tau, amp_dtype=self.amp_dtype, n_iters=r_it)
                             observe(self.game, chunk, out, self.tau, self.amp_dtype)
-                            best_acts = out["log_pi"].argmax(dim=-1).tolist()
-                            if self.use_proof_bounds and hasattr(self.game, "immediate_win"):
-                                lp_mat = out["log_pi"].float().cpu().numpy()
-                                for row_i, st_i in enumerate(chunk):
-                                    if self.game.immediate_win(st_i) is not None:
-                                        legal_i = self.game.legal_actions(st_i)
-                                        wins_i = [int(a) for a in legal_i if (self.game.terminal_value(self.game.step(st_i, int(a))) or 0.0) < -0.5]
-                                        if wins_i:
-                                            best_acts[row_i] = max(wins_i, key=lambda a: float(lp_mat[row_i, a]))
+                            if self.use_proof_bounds:
+                                d_msk = torch.from_numpy(
+                                    self.game.admissible_fast_masks(chunk, msk_np)
+                                ).to(self.device)
+                                best_acts = (
+                                    out["log_pi"].float().masked_fill(~d_msk, -float("inf")).argmax(dim=-1).tolist()
+                                )
+                            else:
+                                best_acts = out["log_pi"].argmax(dim=-1).tolist()
                             nn_rows_call += len(chunk)
                         else:
                             out_s: dict = {}
@@ -5946,6 +5962,10 @@ def _sample_fast_moves_from_out(
     temp_end: float,
     temp_halflife: float,
     track_draw_raw: bool,
+    states: list,
+    legal_masks_np: np.ndarray,
+    tau_play: float = 1.0,
+    use_proof_bounds: bool = False,
 ) -> tuple[list[int], list[float], list[float] | None]:
     """Sample M=1 fast-step actions and extract raw value/draw predictions from cached network output."""
     v_fast_list = out_fast["v"].float().cpu().tolist()
@@ -5954,6 +5974,10 @@ def _sample_fast_moves_from_out(
         if (track_draw_raw and "v_logits" in out_fast)
         else None
     )
+    if use_proof_bounds:
+        d_msk_dev = torch.from_numpy(game.admissible_fast_masks(states, legal_masks_np)).to(msk_dev.device)
+    else:
+        d_msk_dev = msk_dev
     if use_fast_temp:
         temps_np = np.array(
             [
@@ -5969,25 +5993,35 @@ def _sample_fast_moves_from_out(
             ],
             dtype=np.float32,
         )
-        temps_t = torch.from_numpy(temps_np).to(msk_dev.device).unsqueeze(1)
+        temps_t = torch.from_numpy(temps_np).to(d_msk_dev.device).unsqueeze(1)
         u_f = out_fast["u"].float()
-        scaled_u = (u_f / temps_t.clamp(min=1e-4)).masked_fill(~msk_dev, -float("inf"))
-        probs_t = torch.softmax(scaled_u, dim=-1).masked_fill(~msk_dev, 0.0)
+        scaled_u = (u_f / temps_t.clamp(min=1e-4)).masked_fill(~d_msk_dev, -float("inf"))
+        probs_t = torch.softmax(scaled_u, dim=-1).masked_fill(~d_msk_dev, 0.0)
         greedy_mask = temps_t.squeeze(1) <= 1e-4
         if bool(greedy_mask.any().item()):
-            g_acts = u_f.masked_fill(~msk_dev, -float("inf")).argmax(dim=-1)
+            g_acts = u_f.masked_fill(~d_msk_dev, -float("inf")).argmax(dim=-1)
             g_oh = torch.zeros_like(probs_t)
             g_oh.scatter_(1, g_acts.unsqueeze(1), 1.0)
-            g_oh = g_oh.masked_fill(~msk_dev, 0.0)
+            g_oh = g_oh.masked_fill(~d_msk_dev, 0.0)
             probs_t = torch.where(greedy_mask.unsqueeze(1), g_oh, probs_t)
         row_s = probs_t.sum(dim=-1, keepdim=True)
         bad = (row_s <= 0.0) | (~torch.isfinite(row_s))
     else:
-        probs_t = out_fast["pi"].float().masked_fill(~msk_dev, 0.0)
+        if float(tau_play) <= 1e-4:
+            scores = out_fast.get("u", out_fast["log_pi"]).float()
+            g_acts = scores.masked_fill(~d_msk_dev, -float("inf")).argmax(dim=-1)
+            probs_t = torch.zeros_like(scores)
+            probs_t.scatter_(1, g_acts.unsqueeze(1), 1.0)
+            probs_t = probs_t.masked_fill(~d_msk_dev, 0.0)
+        else:
+            lp_f = out_fast["log_pi"].float()
+            probs_t = torch.softmax(
+                lp_f.masked_fill(~d_msk_dev, -float("inf")), dim=-1
+            ).masked_fill(~d_msk_dev, 0.0)
         row_s = probs_t.sum(dim=-1, keepdim=True)
-        bad = row_s <= 0.0
+        bad = (row_s <= 0.0) | (~torch.isfinite(row_s))
     if bool(bad.any().item()):
-        m_f = msk_dev.float()
+        m_f = d_msk_dev.float()
         probs_t = torch.where(bad, m_f / m_f.sum(dim=-1, keepdim=True).clamp(min=1.0), probs_t)
     sampled = torch.multinomial(probs_t, 1).squeeze(1).cpu().tolist()
     return sampled, v_fast_list, dr_fast_list
@@ -6645,6 +6679,7 @@ def collect_gumbel_selfplay_batch(
                     ipi_map[i] = zero_ipi
                     iw_map[i] = 0.0
             else:
+                fast_net_tau = 1.0 if (use_fast_temp or float(tau_play) <= 1e-4) else float(tau_play)
                 if use_unc:
                     fast_t = torch.tensor(fast_idxs, dtype=torch.long, device=device)
                     sub_fast_out = {
@@ -6653,8 +6688,8 @@ def collect_gumbel_selfplay_batch(
                         if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == len(batch_slots)
                     }
                     msk_dev = msk_all_dev.index_select(0, fast_t)
-                    if not use_fast_temp:
-                        sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, tau_play)
+                    if fast_net_tau != 1.0:
+                        sub_fast_out = rescale_policy_outputs_for_tau(sub_fast_out, msk_dev, fast_net_tau)
                     f_toks = all_toks[fast_idxs]
                     f_msks = all_msks[fast_idxs]
                 else:
@@ -6668,11 +6703,11 @@ def collect_gumbel_selfplay_batch(
                             eval_model,
                             tok_dev,
                             msk_dev,
-                            tau=(1.0 if use_fast_temp else tau_play),
+                            tau=fast_net_tau,
                             amp_dtype=amp_dtype,
                             n_iters=root_it_fast,
                         )
-                observe(game, [cur_states[i] for i in fast_idxs], sub_fast_out, 1.0 if use_fast_temp else tau_play, amp_dtype)
+                observe(game, [cur_states[i] for i in fast_idxs], sub_fast_out, fast_net_tau, amp_dtype)
                 sampled, v_fast_list, dr_fast_list = _sample_fast_moves_from_out(
                     sub_fast_out,
                     msk_dev,
@@ -6683,6 +6718,10 @@ def collect_gumbel_selfplay_batch(
                     temp_end=cfg.fast_move_temp_end,
                     temp_halflife=cfg.fast_move_temp_halflife,
                     track_draw_raw=track_draw_raw,
+                    states=[cur_states[i] for i in fast_idxs],
+                    legal_masks_np=f_msks,
+                    tau_play=tau_play,
+                    use_proof_bounds=bool(cfg.use_proof_bounds),
                 )
                 sp_evals += len(fast_idxs)
                 sp_root_evals += len(fast_idxs)

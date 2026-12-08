@@ -1238,3 +1238,289 @@ class ShardChecks(unittest.TestCase):
         self.assertEqual(replay["shard_verdicts"][0]["games_verified"], 1)
         self.assertEqual(replay["history"][-1]["n_trajs"], 2)
         self.assertEqual(torch.load(checkpoint, weights_only=False)["recent_games"], [fp(a), fp(b)])
+
+    def test_fast_1ply_admissibility_go9_promotion_and_underflow_and_xiangqi_parity(self):
+        from minimax_flow.go9 import Go9Game, _PASS_ACTION
+        from minimax_flow.pb_bvw import GumbelSearchAgent, PBBVWConfig, _sample_fast_moves_from_out
+        from minimax_flow.shard_records import encode
+        from minimax_flow.shard_verification import fast_p, unpack_games, _numeric
+        from minimax_flow.xiangqi import XiangqiGame
+
+        # 1) Go9 greedy PASS promotion counterexample: PASS=0, cell0=-2, others=-3.
+        # Greedy proposal picks PASS -> mode 2; a mode 0 record claiming cell0 must fail greedy check!
+        go9 = Go9Game(komi=7.5, max_moves=162)
+        cfg_go = PBBVWConfig(
+            use_proof_bounds=True,
+            promote_voluntary_end_fast=True,
+            fast_move_temp_early=0.0,
+            fast_move_temp_end=0.0,
+            d_model=64,
+            depth=2,
+            n_heads=2,
+        )
+        st_init = go9.initial_state()
+        lp_go = np.full(go9.n_actions, -3.0, dtype=np.float64)
+        lp_go[0] = -2.0
+        lp_go[_PASS_ACTION] = 0.0
+        rng = np.random.default_rng(7)
+        err_box = {"max_ratio": 0.0, "reason": None, "precision": torch.float32}
+        tok = _numeric.set(err_box)
+        try:
+            fast_p(go9, cfg_go, st_init, 0, 0, lp_go, 0.0, rng, 0.0)
+            self.assertIsNotNone(err_box["reason"])
+            self.assertIn("greedy fast move", err_box["reason"])
+        finally:
+            _numeric.reset(tok)
+
+        # 2) Go9 [0, 80, 1, PASS]: Black's 2nd PASS loses immediately -> D excludes PASS -> D ∩ V = ∅.
+        st_loss_pass = st_init
+        for a in (0, 80, 1, _PASS_ACTION):
+            st_loss_pass = go9.step(st_loss_pass, a)
+        leg_lp = go9.legal_mask(st_loss_pass)
+        d_lp = go9.admissible_fast_masks([st_loss_pass], leg_lp[None, :])[0]
+        self.assertEqual(d_lp.dtype, np.bool_)
+        self.assertFalse(bool(d_lp[_PASS_ACTION]))
+        from minimax_flow.shard_records import DTYPES, encode
+        # A shard claiming mode=2 promotion on st_loss_pass must be rejected by unpack_games.
+        fake_rec = {
+            "games": np.asarray([(0, 3, 4, 5, 1)], dtype=DTYPES["games"]),
+            "moves": np.asarray([0, 80, 1, _PASS_ACTION, 2], dtype=DTYPES["moves"]),
+            "rounds": np.asarray([-1, -1, -1, -1, 0], dtype=DTYPES["rounds"]),
+            "steps": np.asarray([(2, 0, 0, 0, 0, 0, 0.0, 0.0)], dtype=DTYPES["steps"]),
+            "edges": np.empty(0, dtype=DTYPES["edges"]),
+            "root_q": np.empty(0, dtype=DTYPES["root_q"]),
+            "policies": np.empty(0, dtype=DTYPES["policies"]),
+        }
+        enc = encode(dict(schema_version=3, model_round=0, evals=1, actor_id="t", game_name="go9", arch="u_dw_ray", tau_play=1.0, model_rounds=[0], rows=1, n_trajs_added=1), [fake_rec])
+        with self.assertRaisesRegex(ValueError, "no move eligible for promotion"):
+            list(unpack_games(enc, go9, cfg_go))
+
+        # Opposite Go9 case: empty board after Black PASS -> White 2nd PASS immediately wins -> D = {PASS},
+        # but A still has 81 board moves so PASS is voluntary end (D ∩ V = {PASS}) and any mode 0 board move is rejected!
+        st_win_pass = go9.step(st_init, _PASS_ACTION)
+        leg_wp = go9.legal_mask(st_win_pass)
+        d_wp = go9.admissible_fast_masks([st_win_pass], leg_wp[None, :])[0]
+        self.assertEqual(int(d_wp.sum()), 1)
+        self.assertTrue(bool(d_wp[_PASS_ACTION]))
+        self.assertTrue(go9.is_voluntary_end_step(st_win_pass, _PASS_ACTION, leg_wp))
+        with self.assertRaisesRegex(ValueError, "disproven fast move"):
+            fast_p(go9, cfg_go, st_win_pass, 0, 1, lp_go, 0.25, rng, 0.0)
+
+        # 3) Xiangqi avoidable 1-ply self-forfeit: underflow stability (-1e-6 forfeit, -120 safe A, -124 safe B)
+        # + parity across _sample_fast_moves_from_out, fast_p, and GumbelSearchAgent(budget_evals=1).
+        xq = XiangqiGame(max_moves=400)
+        st_xq = xq.from_fen("5k3/9/9/9/2p6/2r6/C8/N2NB4/9/C3K4 b - - 0 1")
+        for uci in ("c4a4", "a3d3", "a4c4", "d3a3", "c4a4", "a3d3", "a4c4"):
+            st_xq = xq.step(st_xq, xq.uci_to_action(st_xq, uci))
+        forfeit = xq.uci_to_action(st_xq, "d3a3")
+        leg_xq = xq.legal_mask(st_xq)
+        acts_xq = np.flatnonzero(leg_xq)
+        safe_acts = [int(a) for a in acts_xq if int(a) != forfeit]
+        a_hi, a_lo = safe_acts[0], safe_acts[1]
+
+        lp_vec = torch.full((1, xq.n_actions), -200.0, dtype=torch.float32)
+        lp_vec[0, forfeit] = -1e-6
+        lp_vec[0, a_hi] = -120.0
+        lp_vec[0, a_lo] = -124.0
+        out_stub = {
+            "log_pi": lp_vec,
+            "u": lp_vec * 0.25,
+            "pi": torch.softmax(lp_vec, dim=-1),
+            "v": torch.zeros(1, dtype=torch.float32),
+        }
+        msk_t = torch.from_numpy(leg_xq[None, :])
+        torch.manual_seed(42)
+        draws = 800
+        sampled_counts = {a_hi: 0, a_lo: 0}
+        out_batch = {k: v.repeat(draws, *([1] * (v.ndim - 1))) for k, v in out_stub.items()}
+        acts_out, _, _ = _sample_fast_moves_from_out(
+            out_batch,
+            msk_t.repeat(draws, 1),
+            [{"start_ply": 0, "tokens": []}] * draws,
+            xq,
+            use_fast_temp=False,
+            temp_early=0.0,
+            temp_end=0.0,
+            temp_halflife=1.0,
+            track_draw_raw=False,
+            states=[st_xq] * draws,
+            legal_masks_np=np.repeat(leg_xq[None, :], draws, axis=0),
+            tau_play=0.25,
+            use_proof_bounds=True,
+        )
+        for chosen in acts_out:
+            self.assertNotEqual(chosen, forfeit)
+            self.assertIn(chosen, sampled_counts)
+            sampled_counts[chosen] += 1
+        frac_hi = sampled_counts[a_hi] / draws
+        self.assertGreater(frac_hi, 0.95)
+        self.assertLess(frac_hi, 0.998)
+
+        cfg_xq = PBBVWConfig(use_proof_bounds=True, d_model=64, depth=2, n_heads=2)
+        lp_legal_tau1 = (lp_vec[0, acts_xq].numpy() * 0.25).astype(np.float64)
+        with self.assertRaisesRegex(ValueError, "disproven fast move"):
+            fast_p(xq, cfg_xq, st_xq, forfeit, 7, lp_legal_tau1, 0.25, rng, 0.0)
+        p_ok = fast_p(xq, cfg_xq, st_xq, a_hi, 7, lp_legal_tau1, 0.25, rng, 0.0)
+        self.assertIsNotNone(p_ok)
+        self.assertGreaterEqual(p_ok, 0.0)
+        self.assertLessEqual(p_ok, 1.0)
+
+        # GumbelSearchAgent(budget_evals=1) parity: avoids forfeit and selects a_hi in both single & batch paths.
+        class _FixedModel(torch.nn.Module):
+            def __init__(self, log_pi_row):
+                super().__init__()
+                self.register_buffer("lp", log_pi_row)
+
+            def forward(self, tok, msk, tau=1.0, n_iters=None):
+                b = tok.shape[0]
+                lp = self.lp.expand(b, -1)
+                return {
+                    "log_pi": lp,
+                    "u": lp,
+                    "pi": torch.softmax(lp, dim=-1),
+                    "v": torch.zeros(b, dtype=torch.float32, device=tok.device),
+                }
+
+        fixed_model = _FixedModel(lp_vec)
+        agent = GumbelSearchAgent(xq, fixed_model, torch.device("cpu"), budget_evals=1, use_proof_bounds=True)
+        self.assertEqual(agent.select_action(st_xq), a_hi)
+        agent._cache.clear()
+        self.assertEqual(agent.select_actions_batch([st_xq]), [a_hi])
+
+    def test_fast_1ply_zero_temp_device_check_and_train_pbbvw_parity(self):
+        from minimax_flow.device_check import check_device, sample_roots
+        from minimax_flow.games import GAMES
+        from minimax_flow.go9 import Go9Game, _PASS_ACTION
+        from minimax_flow.model import BoardTransformer
+        from minimax_flow.pb_bvw import (
+            PBBVWConfig,
+            _new_sp_slot,
+            collect_gumbel_selfplay_batch,
+            train_pbbvw,
+        )
+        from minimax_flow.shard_records import encode
+        from minimax_flow.shard_verification import verify_games
+
+        # P1 regression: scalar tau_play=0.0 with use_fast_temp=False must forward/observe at finite
+        # tau=1.0 (passing check_device without NaN) while selecting greedy moves on D(s) and passing fast_p.
+        oth4 = GAMES["othello4"]
+        cfg_z = PBBVWConfig(
+            use_proof_bounds=True,
+            p_full_search=0.0,
+            n_evals_fast=1,
+            n_evals_full=4,
+            fast_move_temp_early=0.0,
+            fast_move_temp_end=0.0,
+            tau_play_start=0.0,
+            tau_play_end=0.0,
+            d_model=32,
+            depth=2,
+            n_heads=2,
+            arch="u_dw_ray",
+            value_bins=3,
+        )
+        torch.manual_seed(7)
+        model_z = BoardTransformer(oth4, d_model=32, n_heads=2, depth=2, arch="u_dw_ray", value_bins=3).eval()
+        slots = [_new_sp_slot(oth4.initial_state(), 0)]
+        records = []
+        rng = np.random.default_rng(7)
+        with sample_roots() as samples:
+            while not records:
+                collect_gumbel_selfplay_batch(
+                    oth4,
+                    cfg_z,
+                    model_z,
+                    torch.device("cpu"),
+                    None,
+                    slots,
+                    target_evals=32,
+                    tau_play=0.0,
+                    tau_m=1.0,
+                    model_round=0,
+                    rng=rng,
+                    out_records=records,
+                    emit_trajectory=lambda _: None,
+                )
+        self.assertGreater(len(samples), 0)
+        check_device(samples, model_z, cfg_z)
+        enc_z = encode(
+            dict(
+                schema_version=3,
+                model_round=0,
+                evals=len(records[0]["steps"]),
+                actor_id="zero-temp-test",
+                game_name=oth4.name,
+                arch=cfg_z.arch,
+                tau_play=0.0,
+                model_rounds=[0],
+                rows=0,
+                n_trajs_added=1,
+            ),
+            records[:1],
+        )
+        _, _, verdict_z, stats_z = verify_games(
+            enc_z,
+            oth4,
+            cfg_z,
+            lambda _: model_z,
+            {},
+            check_level="high",
+            tau_play=0.0,
+            rng=np.random.default_rng(13),
+        )
+        self.assertIsNone(stats_z["numeric_error"])
+        self.assertEqual(verdict_z["games_verified"], 1)
+
+        # P2 regression: train_pbbvw with explicit use_proof_bounds=True must apply D(s) on fast moves
+        # while still recording the full original legal mask A in the trajectory buffer.
+        class _StartAfterBlackPassGo9(Go9Game):
+            def __init__(self):
+                super().__init__(komi=7.5, max_moves=162)
+                self._start = super().step(super().initial_state(), _PASS_ACTION)
+                self._probing = False
+                self.played_first_actions = []
+
+            def initial_state(self):
+                return self._start
+
+            def admissible_fast_masks(self, states, legal_masks):
+                self._probing = True
+                try:
+                    return super().admissible_fast_masks(states, legal_masks)
+                finally:
+                    self._probing = False
+
+            def step(self, state, action):
+                if not self._probing and state == self._start:
+                    self.played_first_actions.append(int(action))
+                return super().step(state, action)
+
+        go9_pb = _StartAfterBlackPassGo9()
+        cfg_pb = PBBVWConfig(
+            use_proof_bounds=True,
+            p_full_search=0.0,
+            n_evals_fast=1,
+            n_evals_full=4,
+            n_parallel_sp=1,
+            d_model=32,
+            depth=1,
+            n_heads=2,
+            arch="u_dw_ray",
+            tau_play_start=0.0,
+            tau_play_end=0.0,
+            use_d4=False,
+        )
+        train_pbbvw(
+            go9_pb,
+            cfg_pb,
+            seed=42,
+            rounds=1,
+            evals_per_round=2,
+            train_steps_per_round=1,
+            device=torch.device("cpu"),
+        )
+        self.assertGreater(len(go9_pb.played_first_actions), 0)
+        self.assertTrue(
+            all(a == _PASS_ACTION for a in go9_pb.played_first_actions),
+            f"expected winning 2nd PASS ({_PASS_ACTION}) under use_proof_bounds=True, got {go9_pb.played_first_actions}",
+        )
