@@ -1488,6 +1488,25 @@ impl XiangqiState {
         }
     }
 
+    pub fn has_immediate_loss_reply(&self, max_moves: u16) -> bool {
+        if self.terminal_value(max_moves).is_some() {
+            return false;
+        }
+        let mt = get_move_table();
+        let mut board = self.board;
+        let mut kings = self.king_sq;
+        let mut found = false;
+        visit_legal_moves(&mut board, &mut kings, self.stm, self.in_check, |from, to| {
+            if !found {
+                let pair = canon_sq(from, self.stm) * N_CELLS + canon_sq(to, self.stm);
+                let action = mt.pair_to_act[pair];
+                found = action >= 0
+                    && self.step_clone(action as usize).terminal_value(max_moves) == Some(-1.0);
+            }
+        });
+        found
+    }
+
     pub fn legal_mask_into(&self, max_moves: u16, out_mask: &mut [u8]) -> usize {
         debug_assert_eq!(out_mask.len(), N_ACTIONS);
         out_mask.fill(0);
@@ -1843,6 +1862,25 @@ mod tests {
         assert_eq!(s.perft(2), 1920);
         assert_eq!(s.perft(3), 79666);
         assert_eq!(s.perft(4), 3290240);
+    }
+
+    #[test]
+    fn test_immediate_loss_reply_includes_stalemate() {
+        for (fen, reply, in_check) in [
+            ("3k5/9/9/9/9/9/9/9/r8/rR2K4 b - - 0 1", "a0b0", true),
+            ("4k4/9/9/9/9/9/9/1r7/9/3K5 b - - 0 1", "b2b1", false),
+        ] {
+            let state = XiangqiState::from_fen(fen).unwrap();
+            let action = state.uci_to_action(reply).unwrap();
+            assert!(state.is_legal_action(action));
+            let end = state.step_clone(action);
+            assert_eq!(end.in_check, in_check);
+            assert_eq!(end.terminal_value(0), Some(-1.0));
+            assert!(state.has_immediate_loss_reply(0));
+            assert!(!end.has_immediate_loss_reply(0));
+            assert!(!state.has_immediate_loss_reply(state.ply));
+        }
+        assert!(!XiangqiState::initial().has_immediate_loss_reply(0));
     }
 
     #[test]
