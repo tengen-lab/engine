@@ -1,6 +1,6 @@
 use anyhow::{ensure, Result};
 use std::path::Path;
-use tengen_games::xiangqi::{get_move_table, COLS, N_ACTIONS, N_CELLS, ROWS};
+use tengen_games::xiangqi::get_move_table;
 
 use crate::model::{finish, rounded, validate, Model, Op};
 use crate::{Batch, DeviceInfo, Inference, Output, Precision};
@@ -35,6 +35,7 @@ impl Cpu {
     // Evaluate one position at a time. The device check samples at most four roots.
     fn position(&self, tokens: &[u8], legal: &[u8], scratch: &mut [Vec<f32>]) {
         let m = &self.model;
+        let spec = m.spec;
         let p = m.precision;
         let cast = |x| rounded(x, p);
         let w = self.active_weights();
@@ -48,11 +49,22 @@ impl Cpu {
                 &scratch[m.slots[n]][..m.nodes[n].rows * m.nodes[n].cols]
             };
             match node.op {
-                Op::Embed { token, pos } => {
+                Op::Embed {
+                    token,
+                    pos,
+                    rule_cls,
+                } => {
                     out.copy_from_slice(&w[pos..pos + r * c]);
-                    for (row, &t) in tokens.iter().enumerate() {
+                    if let Some(rc) = rule_cls {
+                        let rule_id = (tokens[0] as usize) / spec.n_piece_types;
                         for j in 0..c {
-                            out[(row + 1) * c + j] += w[token + t as usize * c + j];
+                            out[j] += w[rc + rule_id * c + j];
+                        }
+                    }
+                    for (row, &t) in tokens.iter().enumerate() {
+                        let base = (t as usize) % spec.n_piece_types;
+                        for j in 0..c {
+                            out[(row + 1) * c + j] += w[token + base * c + j];
                         }
                     }
                 }
@@ -163,7 +175,7 @@ impl Cpu {
                                 for (j, y) in v.iter_mut().enumerate() {
                                     *y = cast(cast(*y * inv) * cast(w[gain + j]));
                                 }
-                                if (1..=N_CELLS).contains(&row) {
+                                if (1..=spec.n_cells).contains(&row) {
                                     for j in 0..dh / 2 {
                                         let t = angles + (row - 1) * d + h * dh + 2 * j;
                                         let (a, b) = (v[j], v[j + dh / 2]);
@@ -210,15 +222,15 @@ impl Cpu {
                 Op::Depthwise { w: offset } => {
                     out.copy_from_slice(input(0));
                     let qkv = input(1);
-                    for cell in 0..N_CELLS {
+                    for cell in 0..spec.n_cells {
                         for ch in 0..c {
                             let mut sum = 0.;
                             for kr in 0..3 {
                                 for kc in 0..3 {
-                                    let rr = (cell / COLS + kr).wrapping_sub(1);
-                                    let cc = (cell % COLS + kc).wrapping_sub(1);
-                                    if rr < ROWS && cc < COLS {
-                                        sum += qkv[((rr * COLS + cc + 1) * 3 + 2) * c + ch]
+                                    let rr = (cell / spec.cols + kr).wrapping_sub(1);
+                                    let cc = (cell % spec.cols + kc).wrapping_sub(1);
+                                    if rr < spec.rows && cc < spec.cols {
+                                        sum += qkv[((rr * spec.cols + cc + 1) * 3 + 2) * c + ch]
                                             * w[offset + ch * 9 + kr * 3 + kc];
                                     }
                                 }
@@ -242,15 +254,19 @@ impl Cpu {
                         (1, -1),
                         (-1, 1),
                     ];
-                    for cell in 0..N_CELLS {
+                    for cell in 0..spec.n_cells {
                         for ch in 0..c {
                             let group = ch / (c / width);
                             let (dr, dc) = dirs[group / groups];
-                            let (mut rr, mut cc) =
-                                ((cell / COLS) as i32 - dr, (cell % COLS) as i32 - dc);
+                            let (mut rr, mut cc) = (
+                                (cell / spec.cols) as i32 - dr,
+                                (cell % spec.cols) as i32 - dc,
+                            );
                             let (mut sum, mut factor) = (0., 1.);
-                            while (0..ROWS as i32).contains(&rr) && (0..COLS as i32).contains(&cc) {
-                                let prev = rr as usize * COLS + cc as usize;
+                            while (0..spec.rows as i32).contains(&rr)
+                                && (0..spec.cols as i32).contains(&cc)
+                            {
+                                let prev = rr as usize * spec.cols + cc as usize;
                                 sum += factor * vgd[prev * stride + ch];
                                 factor /= 1. + (-vgd[prev * stride + 2 * c + group]).exp();
                                 rr -= dr;
@@ -266,7 +282,7 @@ impl Cpu {
                     let a = input(0);
                     for j in 0..d {
                         let col = a[j..].iter().step_by(d);
-                        out[j] = col.clone().sum::<f32>() / N_CELLS as f32;
+                        out[j] = col.clone().sum::<f32>() / spec.n_cells as f32;
                         out[d + j] = col.copied().fold(f32::NEG_INFINITY, f32::max);
                     }
                 }
@@ -289,6 +305,16 @@ impl Cpu {
                             .map(|(a, b)| a * b)
                             .sum::<f32>()
                             * scale;
+                    }
+                }
+                Op::PlacePolicy => {
+                    let u = input(0);
+                    for (j, y) in out.iter_mut().enumerate() {
+                        *y = if legal[j] == 0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            u[j]
+                        };
                     }
                 }
             }
@@ -328,21 +354,22 @@ impl Inference for Cpu {
     }
 
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output> {
-        validate(batch, tau)?;
         let m = &self.model;
+        let spec = m.spec;
+        validate(spec, batch, tau)?;
         let mut scratch = m.sizes.iter().map(|&n| vec![0.; n]).collect::<Vec<_>>();
         let mut logits = Vec::with_capacity(batch.legal.len());
         let mut wdl = Vec::with_capacity(3 * batch.n);
         for (t, mask) in batch
             .tokens
-            .chunks_exact(N_CELLS)
-            .zip(batch.legal.chunks_exact(N_ACTIONS))
+            .chunks_exact(spec.n_cells)
+            .zip(batch.legal.chunks_exact(spec.n_actions))
         {
             self.position(t, mask, &mut scratch);
-            logits.extend_from_slice(&scratch[m.slots[m.logits]][..N_ACTIONS]);
+            logits.extend_from_slice(&scratch[m.slots[m.logits]][..spec.n_actions]);
             wdl.extend_from_slice(&scratch[m.slots[m.wdl]][..3]);
         }
-        Ok(finish(logits, &wdl, batch.legal, tau))
+        Ok(finish(spec, logits, &wdl, batch.legal, tau))
     }
 
     fn precision(&self) -> Precision {

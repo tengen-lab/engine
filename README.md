@@ -25,7 +25,7 @@ tengen login --hub YOUR_HUB
 tengen join
 ```
 
-程序装到当前用户的 `~/.local/bin`。`tengen join` 默认使用 `--driver auto`，支持的 GPU 可直接领取象棋自对弈任务。原生节点只需显卡驱动。已装 Python 引擎的机器也可领取其他棋种、学习和评测任务，具体取决于账号权限。训练线换用原生端尚不支持的网络时，已装训练环境的客户端会改用 Python 下棋。纯原生客户端交回这份任务，继续领取其他训练线，重启后重新检查网络。学习机和评测机用 `tengen setup --with-learner` 安装托管环境，也可以用 `--engine-dir` 和 `--python` 指定现有环境。系统要求、镜像、修复及离线签名见[安装与发布](docs/releases.md)。原生数值与棋谱的复测方法见[原生客户端验收](docs/native-acceptance.md)。
+程序装到当前用户的 `~/.local/bin`。`tengen join` 默认使用 `--driver auto`，支持的 GPU 可直接领取象棋和五子棋（`gomoku15_multirule`）的原生自对弈任务，纯原生节点只需显卡驱动。已装 Python 引擎的机器也可领取其他棋种、学习与评测任务（其中象棋纯内战天梯及象棋/五子棋预算探针同样走原生 CUDA 加速，五子棋对 Rapfi、象棋对 Pikafish、9 路围棋对 KataGo 走外部引擎评测），具体取决于账号权限。训练线换用原生端尚不支持的网络时，已装训练环境的客户端会改用 Python 下棋。纯原生客户端交回这份任务，继续领取其他训练线，重启后重新检查网络。学习机和评测机用 `tengen setup --with-learner` 安装托管环境，也可以用 `--engine-dir` 和 `--python` 指定现有环境。系统要求、镜像、修复及离线签名见[安装与发布](docs/releases.md)。原生数值与棋谱的复测方法见[原生客户端验收](docs/native-acceptance.md)。
 
 ## Hub 分布式任务
 

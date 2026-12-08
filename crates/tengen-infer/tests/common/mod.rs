@@ -9,6 +9,25 @@ pub fn fixture(
     omit_last_bias: bool,
     fields: serde_json::Value,
 ) -> Result<()> {
+    fixture_for_game(path, "xiangqi", win_logit, omit_last_bias, fields)
+}
+
+pub fn fixture_for_game(
+    path: &Path,
+    game: &str,
+    win_logit: Option<u16>,
+    omit_last_bias: bool,
+    fields: serde_json::Value,
+) -> Result<()> {
+    let is_gomoku = game == "gomoku15_multirule";
+    let mut config = json!({"arch":"u_dw_ray","d_model":32,"n_heads":1,"depth":3,"n_outer_override":1,
+        "d_inner_override":32,"ffn_hidden_override":32,"cond_mode":"sc_ada","cond_start_layer":1,
+        "cond_norm":false,"edge_dist_k":if is_gomoku { 8 } else { 9 },"pos_mode":"edge_dist","stem_mode":"none","loop_mid_iters":1,"value_bins":3});
+    for (key, value) in fields.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    let edge_dist_k = config["edge_dist_k"].as_u64().unwrap() as usize;
+
     let mut tensors = HashMap::new();
     let mut state = 42u32;
     let mut add = |name: &str, shape: &[usize]| {
@@ -31,11 +50,14 @@ pub fn fixture(
         }
         tensors.insert(name.to_owned(), (shape.to_vec(), data));
     };
-    add("token_emb.weight", &[15, 32]);
+    add("token_emb.weight", &[if is_gomoku { 3 } else { 15 }, 32]);
+    if is_gomoku {
+        add("rule_cls_emb.weight", &[4, 32]);
+    }
     add("cls_token", &[1, 1, 32]);
     add("registers", &[1, 2, 32]);
     for edge in ["top", "bot", "left", "right"] {
-        add(&format!("pos_emb.e_{edge}.weight"), &[10, 32]);
+        add(&format!("pos_emb.e_{edge}.weight"), &[edge_dist_k + 1, 32]);
     }
     for (key, shape) in [
         ("pre_norm.weight", &[32][..]),
@@ -74,23 +96,24 @@ pub fn fixture(
         ("final_norm.weight", &[32]),
         ("v_head.weight", &[3, 32]),
         ("v_head.bias", &[3]),
-        ("move_q.weight", &[32, 32]),
-        ("move_q.bias", &[32]),
-        ("move_k.weight", &[32, 32]),
     ] {
         add(key, shape);
     }
-    if !omit_last_bias {
-        add("move_k.bias", &[32]);
+    if is_gomoku {
+        add("place_head.weight", &[1, 32]);
+        if !omit_last_bias {
+            add("place_head.bias", &[1]);
+        }
+    } else {
+        add("move_q.weight", &[32, 32]);
+        add("move_q.bias", &[32]);
+        add("move_k.weight", &[32, 32]);
+        if !omit_last_bias {
+            add("move_k.bias", &[32]);
+        }
     }
     if let Some(bits) = win_logit {
         tensors.get_mut("v_head.bias").unwrap().1[4..].copy_from_slice(&bits.to_le_bytes());
-    }
-    let mut config = json!({"arch":"u_dw_ray","d_model":32,"n_heads":1,"depth":3,"n_outer_override":1,
-        "d_inner_override":32,"ffn_hidden_override":32,"cond_mode":"sc_ada","cond_start_layer":1,
-        "cond_norm":false,"edge_dist_k":9,"pos_mode":"edge_dist","stem_mode":"none","loop_mid_iters":1,"value_bins":3});
-    for (key, value) in fields.as_object().unwrap() {
-        config[key] = value.clone();
     }
     for i in 1..config["n_outer_override"].as_u64().unwrap() {
         let block: Vec<_> = tensors
@@ -106,7 +129,7 @@ pub fn fixture(
     }
     let metadata = HashMap::from([
         ("format".into(), "tengen-actor-1".into()),
-        ("game".into(), "xiangqi".into()),
+        ("game".into(), game.into()),
         ("arm".into(), "test".into()),
         ("config".into(), config.to_string()),
     ]);

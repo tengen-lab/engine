@@ -18,6 +18,9 @@ from scripts.run_hub_task import resolve_run_setup
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("serve", "verify"))
+    parser.add_argument("--game", default="xiangqi")
+    parser.add_argument("--arm", default="XQ_b4c384")
+    parser.add_argument("--check-level", default="normal", choices=("fast", "normal", "high"))
     parser.add_argument("--shard", type=Path)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--uniform", action="store_true")
@@ -28,7 +31,7 @@ def main():
     torch.manual_seed(37)
     cpu = torch.device("cpu")
     setup = resolve_run_setup(
-        dict(game="xiangqi", arm="XQ_b4c384", seed=17, samples_per_round=512),
+        dict(game=args.game, arm=args.arm, seed=17, samples_per_round=512),
         dict(n_evals_full=args.evals, compile_eval="off"), cpu,
     )
     cfg, game = setup.cfg, setup.game
@@ -44,7 +47,7 @@ def main():
         assert (meta["arch"], meta["d_model"], meta["depth"]) == (cfg.arch, cfg.d_model, cfg.depth)
         batches, _, verdict, stats = verify_games(
             arrays, game, cfg, lambda r: model, OrderedDict(),
-            check_level="normal", tau_play=meta["tau_play"], rng=np.random.default_rng(17),
+            check_level=args.check_level, tau_play=meta["tau_play"], rng=np.random.default_rng(17),
         )
         assert stats["numeric_error"] is None, stats["numeric_error"]
         assert sum(len(b["tokens"]) for b in batches if b is not None) == meta["rows"]
@@ -52,7 +55,7 @@ def main():
         if ROOT_OUTPUTS in arrays:
             # The learner's exempt path: the shard's own root outputs replace the root forward, same rows.
             own, _, own_verdict, own_stats = verify_games(
-                arrays, game, cfg, lambda r: model, OrderedDict(), check_level="normal", tau_play=meta["tau_play"],
+                arrays, game, cfg, lambda r: model, OrderedDict(), check_level=args.check_level, tau_play=meta["tau_play"],
                 rng=np.random.default_rng(17), audit=False, root_outputs=root_outputs_by_step(arrays),
             )
             assert own_stats["numeric_error"] is None, own_stats["numeric_error"]

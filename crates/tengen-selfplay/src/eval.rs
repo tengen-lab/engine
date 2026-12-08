@@ -1,4 +1,4 @@
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use fastrand::Rng;
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -6,12 +6,13 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use tengen_games::{
-    xiangqi::{XiangqiState, N_ACTIONS, N_CELLS},
+    gomoku15::{self, Gomoku15State},
+    xiangqi::XiangqiState,
     GameKind, GameState, RustGumbelForest,
 };
 use tengen_infer::{Batch, Inference};
 
-use crate::{Evaluator, Reservoir, RootSample, MAX_INFERENCE_BATCH};
+use crate::{Evaluator, GameSpec, Reservoir, RootSample, MAX_INFERENCE_BATCH};
 
 const EVAL_MAX_MOVES: u16 = 0;
 const EVAL_TAU: f32 = 1.0;
@@ -46,10 +47,25 @@ struct OpeningRow {
     moves: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct GomokuOpeningsFile {
+    openings: Vec<GomokuOpeningRow>,
+}
+
+#[derive(Deserialize)]
+struct GomokuOpeningRow {
+    moves: Vec<usize>,
+}
+
 struct PreparedOpening {
     state: XiangqiState,
     moves: Vec<usize>,
     coords: Vec<String>,
+}
+
+struct PreparedProbeOpening {
+    state: GameState,
+    plies: usize,
 }
 
 static LADDER: LazyLock<LadderFile> = LazyLock::new(|| {
@@ -86,6 +102,23 @@ fn parse_openings(raw: &str) -> Vec<PreparedOpening> {
         .collect()
 }
 
+fn parse_gomoku_openings(rule: u8, raw: &str) -> Vec<PreparedProbeOpening> {
+    let parsed: GomokuOpeningsFile =
+        serde_json::from_str(raw).expect("bundled gomoku15 openings json");
+    parsed
+        .openings
+        .into_iter()
+        .map(|row| {
+            let state = Gomoku15State::from_moves(rule, &row.moves)
+                .unwrap_or_else(|e| panic!("invalid gomoku opening for rule={rule}: {e}"));
+            PreparedProbeOpening {
+                state: GameState::Gomoku15(state),
+                plies: row.moves.len(),
+            }
+        })
+        .collect()
+}
+
 static OPENINGS_50: LazyLock<Vec<PreparedOpening>> = LazyLock::new(|| {
     parse_openings(include_str!("../../../data/xiangqi_balanced_eval_50.json"))
 });
@@ -94,19 +127,51 @@ static OPENINGS_124: LazyLock<Vec<PreparedOpening>> = LazyLock::new(|| {
     parse_openings(include_str!("../../../data/xiangqi_ladder_openings_124.json"))
 });
 
-/// Default Xiangqi per-move evaluation budget from `data/external_eval_ladder.json`.
-pub fn default_xiangqi_eval_budget() -> usize {
-    LADDER.games["xiangqi"].our_evals
+static GOMOKU_OPENINGS_FREESTYLE: LazyLock<Vec<PreparedProbeOpening>> = LazyLock::new(|| {
+    parse_gomoku_openings(
+        gomoku15::RULE_FREESTYLE,
+        include_str!("../../../data/gomoku15_eval_freestyle_50.json"),
+    )
+});
+
+static GOMOKU_OPENINGS_STANDARD: LazyLock<Vec<PreparedProbeOpening>> = LazyLock::new(|| {
+    parse_gomoku_openings(
+        gomoku15::RULE_STANDARD,
+        include_str!("../../../data/gomoku15_eval_standard_50.json"),
+    )
+});
+
+static GOMOKU_OPENINGS_RENJU: LazyLock<Vec<PreparedProbeOpening>> = LazyLock::new(|| {
+    parse_gomoku_openings(
+        gomoku15::RULE_RENJU,
+        include_str!("../../../data/gomoku15_eval_renju_50.json"),
+    )
+});
+
+/// Default per-move evaluation budget for `game` from `data/external_eval_ladder.json`.
+pub fn default_eval_budget(game: &str) -> Result<usize> {
+    Ok(LADDER
+        .games
+        .get(game)
+        .with_context(|| format!("unknown eval ladder game={game}"))?
+        .our_evals)
 }
 
-/// Default Xiangqi pairs per opponent from `data/external_eval_ladder.json`.
-pub fn default_xiangqi_eval_pairs() -> usize {
-    LADDER.games["xiangqi"].pairs
+/// Default pairs per opponent for `game` from `data/external_eval_ladder.json`.
+pub fn default_eval_pairs(game: &str) -> Result<usize> {
+    Ok(LADDER
+        .games
+        .get(game)
+        .with_context(|| format!("unknown eval ladder game={game}"))?
+        .pairs)
 }
 
-/// Whether Xiangqi skips external Pikafish games when opponents carry explicit `pairs`.
-pub fn xiangqi_skips_external_with_pairs() -> bool {
-    LADDER.games["xiangqi"].skip_external_with_internal_pairs
+/// Whether `game` skips external engine games when opponents carry explicit `pairs`.
+pub fn skips_external_with_pairs(game: &str) -> bool {
+    LADDER
+        .games
+        .get(game)
+        .is_some_and(|spec| spec.skip_external_with_internal_pairs)
 }
 
 pub struct EvalOpponentSpec {
@@ -134,7 +199,8 @@ pub struct InternalEvalOutput {
     pub average_inference_batch: f64,
 }
 
-pub struct BudgetProbeTask {
+pub struct BudgetProbeTask<'a> {
+    pub game: &'a str,
     pub from_evals: usize,
     pub to_evals: usize,
     pub pairs: usize,
@@ -224,7 +290,7 @@ fn numpy_pairwise_sum(xs: &[f64]) -> f64 {
         }
         return s;
     }
-    let m = n / 2;
+    let m = (n / 2) & !7;
     numpy_pairwise_sum(&xs[..m]) + numpy_pairwise_sum(&xs[m..])
 }
 
@@ -269,12 +335,12 @@ pub(crate) fn paired_stats_full(scores: &[f64]) -> PairedStats {
     }
 }
 
-fn encode_xiangqi(states: &[&XiangqiState]) -> (Vec<u8>, Vec<u8>) {
-    let mut tokens = vec![0u8; states.len() * N_CELLS];
-    let mut legal = vec![0u8; states.len() * N_ACTIONS];
+fn encode_eval(spec: GameSpec, states: &[&GameState]) -> (Vec<u8>, Vec<u8>) {
+    let mut tokens = vec![0u8; states.len() * spec.n_cells];
+    let mut legal = vec![0u8; states.len() * spec.n_actions];
     tokens
-        .par_chunks_mut(N_CELLS)
-        .zip(legal.par_chunks_mut(N_ACTIONS))
+        .par_chunks_mut(spec.n_cells)
+        .zip(legal.par_chunks_mut(spec.n_actions))
         .zip(states)
         .for_each(|((t, m), s)| {
             s.encode_tokens_into(t);
@@ -283,7 +349,16 @@ fn encode_xiangqi(states: &[&XiangqiState]) -> (Vec<u8>, Vec<u8>) {
     (tokens, legal)
 }
 
+fn state_cache_key(state: &GameState) -> Vec<u8> {
+    match state {
+        GameState::Xiangqi(s) => s.to_bytes(),
+        GameState::Gomoku15(s) => s.to_bytes(),
+        other => panic!("unsupported eval state {other:?}"),
+    }
+}
+
 struct EvalAgent {
+    spec: GameSpec,
     slot: usize,
     budget_evals: usize,
     cache: HashMap<Vec<u8>, usize>,
@@ -291,12 +366,14 @@ struct EvalAgent {
 }
 
 impl EvalAgent {
-    fn new(slot: usize, budget_evals: usize, seed: u64) -> Self {
+    fn new(spec: GameSpec, slot: usize, budget_evals: usize, seed: u64) -> Self {
         Self {
+            spec,
             slot,
             budget_evals,
             cache: HashMap::new(),
             reservoir: Reservoir {
+                spec,
                 rows: Vec::new(),
                 seen: 0,
                 rng: Rng::with_seed(seed),
@@ -307,7 +384,7 @@ impl EvalAgent {
     fn select_actions(
         &mut self,
         evaluator: &mut Evaluator<'_>,
-        states: &[&XiangqiState],
+        states: &[&GameState],
         mut on_evals: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<usize>> {
         if states.is_empty() {
@@ -319,7 +396,7 @@ impl EvalAgent {
         let mut seen_in_batch: HashMap<Vec<u8>, usize> = HashMap::new();
 
         for (i, state) in states.iter().enumerate() {
-            let key = state.to_bytes();
+            let key = state_cache_key(state);
             if let Some(&act) = self.cache.get(&key) {
                 results[i] = Some(act);
                 continue;
@@ -331,7 +408,11 @@ impl EvalAgent {
                 continue;
             }
             let acts = state.legal_actions(EVAL_MAX_MOVES);
-            ensure!(!acts.is_empty(), "non-terminal xiangqi state has no legal moves");
+            ensure!(
+                !acts.is_empty(),
+                "non-terminal {} state has no legal moves",
+                self.spec.name
+            );
             if acts.len() == 1 {
                 let act = acts[0];
                 self.cache.insert(key, act);
@@ -349,9 +430,9 @@ impl EvalAgent {
             let mut leaf_legal = Vec::new();
 
             for chunk_indices in uncached_indices.chunks(MAX_INFERENCE_BATCH) {
-                let chunk_states: Vec<&XiangqiState> =
+                let chunk_states: Vec<&GameState> =
                     chunk_indices.iter().map(|&i| states[i]).collect();
-                let (tokens, legal) = encode_xiangqi(&chunk_states);
+                let (tokens, legal) = encode_eval(self.spec, &chunk_states);
                 let root_batch = Batch {
                     n: chunk_states.len(),
                     tokens: &tokens,
@@ -364,9 +445,10 @@ impl EvalAgent {
                 let best_actions: Vec<usize> = if self.budget_evals <= 1 {
                     root_out
                         .log_pi
-                        .chunks_exact(N_ACTIONS)
-                        .zip(legal.chunks_exact(N_ACTIONS))
-                        .map(|(lp, mask)| {
+                        .chunks_exact(self.spec.n_actions)
+                        .zip(legal.chunks_exact(self.spec.n_actions))
+                        .enumerate()
+                        .map(|(row_i, (lp, mask))| {
                             let mut best_a = 0usize;
                             let mut best_v = f32::NEG_INFINITY;
                             let mut found = false;
@@ -377,21 +459,36 @@ impl EvalAgent {
                                     found = true;
                                 }
                             }
+                            if let GameState::Gomoku15(g) = chunk_states[row_i] {
+                                if g.immediate_winning_action().is_some() {
+                                    let mut best_win: Option<(usize, f32)> = None;
+                                    for (a, (&v, &m)) in lp.iter().zip(mask).enumerate() {
+                                        if m != 0
+                                            && g.step_clone(a)
+                                                .terminal_value()
+                                                .is_some_and(|tv| tv < -0.5)
+                                            && best_win.is_none_or(|(_, bv)| v > bv)
+                                        {
+                                            best_win = Some((a, v));
+                                        }
+                                    }
+                                    if let Some((a, _)) = best_win {
+                                        best_a = a;
+                                    }
+                                }
+                            }
                             best_a
                         })
                         .collect()
                 } else {
-                    let roots = chunk_states
-                        .iter()
-                        .map(|s| GameState::Xiangqi(Box::new((*s).clone())))
-                        .collect();
+                    let roots = chunk_states.iter().map(|s| (*s).clone()).collect();
                     let mut forest = RustGumbelForest::new(
-                        GameKind::Xiangqi,
+                        self.spec.kind,
                         roots,
                         &root_out.log_pi,
                         &root_out.value,
                         EVAL_MAX_MOVES,
-                        0.0,
+                        self.spec.komi,
                         self.budget_evals,
                         MAX_CONSIDERED_ACTIONS,
                         C_VISIT,
@@ -447,12 +544,19 @@ struct InternalGameSlot {
     opp_idx: usize,
     opening_id: usize,
     game_in_tier: usize,
-    state: XiangqiState,
+    state: GameState,
     opening_len: usize,
     moves: Vec<usize>,
     coords: Vec<String>,
     our_is_black: bool,
     result: Option<f32>,
+}
+
+fn xiangqi_state(state: &GameState) -> &XiangqiState {
+    match state {
+        GameState::Xiangqi(s) => s,
+        other => panic!("expected xiangqi state, got {other:?}"),
+    }
 }
 
 /// Play a pure-internal Xiangqi milestone evaluation using resident weight slots on `model`.
@@ -497,7 +601,7 @@ pub fn play_internal_eval(
                     opp_idx,
                     opening_id: i,
                     game_in_tier,
-                    state: opening.state.clone(),
+                    state: GameState::Xiangqi(Box::new(opening.state.clone())),
                     opening_len: opening.moves.len(),
                     moves: opening.moves.clone(),
                     coords: opening.coords.clone(),
@@ -527,17 +631,30 @@ pub fn play_internal_eval(
     }
 
     let mut evaluator = Evaluator {
+        spec: GameSpec::XIANGQI,
         model,
         calls: 0,
         rows: 0,
         elapsed: Default::default(),
     };
-    let mut current_agent = EvalAgent::new(0, task.our_evals, 0x9e37_79b9_7f4a_7c15);
+    let mut current_agent = EvalAgent::new(
+        GameSpec::XIANGQI,
+        0,
+        task.our_evals,
+        0x9e37_79b9_7f4a_7c15,
+    );
     let mut opp_agents: Vec<EvalAgent> = task
         .opponents
         .iter()
         .enumerate()
-        .map(|(i, opp)| EvalAgent::new(opp.slot, task.our_evals, 0x9e37_79b9_7f4a_7c16 + i as u64))
+        .map(|(i, opp)| {
+            EvalAgent::new(
+                GameSpec::XIANGQI,
+                opp.slot,
+                task.our_evals,
+                0x9e37_79b9_7f4a_7c16 + i as u64,
+            )
+        })
         .collect();
 
     let mut total_evals = 0usize;
@@ -545,7 +662,7 @@ pub fn play_internal_eval(
     while !our_turn.is_empty() || opp_turn.iter().any(|v| !v.is_empty()) {
         if !our_turn.is_empty() {
             let batch = std::mem::take(&mut our_turn);
-            let states: Vec<&XiangqiState> = batch.iter().map(|&idx| &games[idx].state).collect();
+            let states: Vec<&GameState> = batch.iter().map(|&idx| &games[idx].state).collect();
             let actions = current_agent.select_actions(&mut evaluator, &states, |n| {
                 total_evals += n;
                 progress(total_evals, done)
@@ -553,14 +670,13 @@ pub fn play_internal_eval(
             let prev_done = done;
             for (idx, action) in batch.into_iter().zip(actions) {
                 let slot = &mut games[idx];
-                let coord = slot
-                    .state
+                let coord = xiangqi_state(&slot.state)
                     .action_to_uci(action)
                     .map_err(|e| anyhow!("invalid action {action}: {e}"))?;
                 slot.coords.push(coord);
                 slot.moves.push(action);
                 slot.state.step_in_place(action);
-                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES) {
+                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES, 0.0) {
                     let black_to_move = slot.moves.len() % 2 == 0;
                     slot.result = Some(if black_to_move == slot.our_is_black {
                         tv
@@ -582,7 +698,7 @@ pub fn play_internal_eval(
                 continue;
             }
             let batch = std::mem::take(&mut opp_turn[opp_idx]);
-            let states: Vec<&XiangqiState> = batch.iter().map(|&idx| &games[idx].state).collect();
+            let states: Vec<&GameState> = batch.iter().map(|&idx| &games[idx].state).collect();
             let actions = opp_agents[opp_idx].select_actions(&mut evaluator, &states, |n| {
                 total_evals += n;
                 progress(total_evals, done)
@@ -590,14 +706,13 @@ pub fn play_internal_eval(
             let prev_done = done;
             for (idx, action) in batch.into_iter().zip(actions) {
                 let slot = &mut games[idx];
-                let coord = slot
-                    .state
+                let coord = xiangqi_state(&slot.state)
                     .action_to_uci(action)
                     .map_err(|e| anyhow!("invalid action {action}: {e}"))?;
                 slot.coords.push(coord);
                 slot.moves.push(action);
                 slot.state.step_in_place(action);
-                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES) {
+                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES, 0.0) {
                     let black_to_move = slot.moves.len() % 2 == 0;
                     slot.result = Some(if black_to_move == slot.our_is_black {
                         tv
@@ -763,50 +878,93 @@ pub fn play_internal_eval(
 }
 
 struct ProbeGameSlot {
-    state: XiangqiState,
+    state: GameState,
     plies: usize,
     next_is_black: bool,
     result: Option<f32>,
 }
 
-/// Play a same-model Xiangqi horizontal budget probe (`to_evals` vs `from_evals`) on slot 0.
+/// Play a same-model horizontal budget probe (`to_evals` vs `from_evals`) on slot 0.
 pub fn play_budget_probe(
-    task: &BudgetProbeTask,
+    task: &BudgetProbeTask<'_>,
     model: &mut dyn Inference,
     mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<BudgetProbeOutput> {
+    let spec = GameSpec::from_name(task.game)?;
     ensure!(
         task.from_evals > 0 && task.to_evals > 0 && task.from_evals != task.to_evals,
         "Expected distinct positive budgets, got from={}, to={}",
         task.from_evals,
         task.to_evals
     );
-    let openings = if task.pairs > 50 {
-        &*OPENINGS_124
-    } else {
-        &*OPENINGS_50
+    ensure!(task.pairs >= 1, "eval_budget_probe pairs must be >= 1");
+
+    let openings: Vec<(GameState, usize)> = match spec.kind {
+        GameKind::Xiangqi => {
+            let suite = if task.pairs > 50 {
+                &*OPENINGS_124
+            } else {
+                &*OPENINGS_50
+            };
+            ensure!(
+                task.pairs <= suite.len(),
+                "Requested {} openings for xiangqi budget probe, only {} available",
+                task.pairs,
+                suite.len()
+            );
+            suite[..task.pairs]
+                .iter()
+                .map(|o| (GameState::Xiangqi(Box::new(o.state.clone())), o.moves.len()))
+                .collect()
+        }
+        GameKind::Gomoku15 => {
+            let suites = [
+                ("freestyle", &*GOMOKU_OPENINGS_FREESTYLE),
+                ("standard", &*GOMOKU_OPENINGS_STANDARD),
+                ("renju", &*GOMOKU_OPENINGS_RENJU),
+            ];
+            let total_avail: usize = suites.iter().map(|(_, s)| s.len()).sum();
+            ensure!(
+                task.pairs <= total_avail,
+                "Requested {} pairs for {}, only {} available",
+                task.pairs,
+                spec.name,
+                total_avail
+            );
+            let base = task.pairs / suites.len();
+            let rem = task.pairs % suites.len();
+            let mut selected = Vec::with_capacity(task.pairs);
+            for (idx, (rule_name, suite)) in suites.into_iter().enumerate() {
+                let take = base + usize::from(idx < rem);
+                ensure!(
+                    take <= suite.len(),
+                    "Requested {take} openings for {}/{rule_name}, only {} available",
+                    spec.name,
+                    suite.len()
+                );
+                for o in &suite[..take] {
+                    selected.push((o.state.clone(), o.plies));
+                }
+            }
+            selected
+        }
+        _ => unreachable!(),
     };
-    ensure!(
-        task.pairs >= 1 && task.pairs <= openings.len(),
-        "Requested {} openings for xiangqi budget probe, only {} available",
-        task.pairs,
-        openings.len()
-    );
 
     let mut games: Vec<ProbeGameSlot> = Vec::with_capacity(2 * task.pairs);
     let mut next_turn: Vec<usize> = Vec::new();
     let mut curr_turn: Vec<usize> = Vec::new();
     let mut done = 0usize;
 
-    for opening in &openings[..task.pairs] {
-        let term = opening.state.terminal_value(EVAL_MAX_MOVES);
+    for (state, plies) in openings {
+        let term = state.terminal_value(EVAL_MAX_MOVES, spec.komi);
         for side in 0..2 {
             let first = side == 0;
-            let next_is_black = first == (opening.moves.len() % 2 == 0);
+            let next_is_black = first == (plies % 2 == 0);
             let idx = games.len();
             let mut slot = ProbeGameSlot {
-                state: opening.state.clone(),
-                plies: opening.moves.len(),
+                state: state.clone(),
+                plies,
                 next_is_black,
                 result: None,
             };
@@ -828,19 +986,20 @@ pub fn play_budget_probe(
     }
 
     let mut evaluator = Evaluator {
+        spec,
         model,
         calls: 0,
         rows: 0,
         elapsed: Default::default(),
     };
-    let mut agent_next = EvalAgent::new(0, task.to_evals, 0x517c_c1b7_2722_0a95);
-    let mut agent_curr = EvalAgent::new(0, task.from_evals, 0x517c_c1b7_2722_0a96);
+    let mut agent_next = EvalAgent::new(spec, 0, task.to_evals, 0x517c_c1b7_2722_0a95);
+    let mut agent_curr = EvalAgent::new(spec, 0, task.from_evals, 0x517c_c1b7_2722_0a96);
     let mut total_evals = 0usize;
 
     while !next_turn.is_empty() || !curr_turn.is_empty() {
         if !next_turn.is_empty() {
             let batch = std::mem::take(&mut next_turn);
-            let states: Vec<&XiangqiState> = batch.iter().map(|&idx| &games[idx].state).collect();
+            let states: Vec<&GameState> = batch.iter().map(|&idx| &games[idx].state).collect();
             let actions = agent_next.select_actions(&mut evaluator, &states, |n| {
                 total_evals += n;
                 progress(total_evals, done)
@@ -850,7 +1009,7 @@ pub fn play_budget_probe(
                 let slot = &mut games[idx];
                 slot.state.step_in_place(action);
                 slot.plies += 1;
-                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES) {
+                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES, spec.komi) {
                     let black_to_move = slot.plies % 2 == 0;
                     slot.result = Some(if black_to_move == slot.next_is_black {
                         tv
@@ -868,7 +1027,7 @@ pub fn play_budget_probe(
         }
         if !curr_turn.is_empty() {
             let batch = std::mem::take(&mut curr_turn);
-            let states: Vec<&XiangqiState> = batch.iter().map(|&idx| &games[idx].state).collect();
+            let states: Vec<&GameState> = batch.iter().map(|&idx| &games[idx].state).collect();
             let actions = agent_curr.select_actions(&mut evaluator, &states, |n| {
                 total_evals += n;
                 progress(total_evals, done)
@@ -878,7 +1037,7 @@ pub fn play_budget_probe(
                 let slot = &mut games[idx];
                 slot.state.step_in_place(action);
                 slot.plies += 1;
-                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES) {
+                if let Some(tv) = slot.state.terminal_value(EVAL_MAX_MOVES, spec.komi) {
                     let black_to_move = slot.plies % 2 == 0;
                     slot.result = Some(if black_to_move == slot.next_is_black {
                         tv
@@ -999,9 +1158,15 @@ mod tests {
     fn openings_parse_cleanly() {
         assert_eq!(OPENINGS_50.len(), 50);
         assert_eq!(OPENINGS_124.len(), 124);
-        assert_eq!(default_xiangqi_eval_budget(), 64);
-        assert_eq!(default_xiangqi_eval_pairs(), 20);
-        assert!(xiangqi_skips_external_with_pairs());
+        assert_eq!(GOMOKU_OPENINGS_FREESTYLE.len(), 50);
+        assert_eq!(GOMOKU_OPENINGS_STANDARD.len(), 50);
+        assert_eq!(GOMOKU_OPENINGS_RENJU.len(), 50);
+        assert_eq!(default_eval_budget("xiangqi").unwrap(), 64);
+        assert_eq!(default_eval_pairs("xiangqi").unwrap(), 20);
+        assert!(skips_external_with_pairs("xiangqi"));
+        assert_eq!(default_eval_budget("gomoku15_multirule").unwrap(), 64);
+        assert_eq!(default_eval_pairs("gomoku15_multirule").unwrap(), 20);
+        assert!(!skips_external_with_pairs("gomoku15_multirule"));
     }
 
     #[test]
@@ -1055,6 +1220,7 @@ mod tests {
         let mut model = MultiSlotUniform::new(0);
         let out = play_budget_probe(
             &BudgetProbeTask {
+                game: "xiangqi",
                 from_evals: 1,
                 to_evals: 2,
                 pairs: 2,
@@ -1072,6 +1238,41 @@ mod tests {
     }
 
     #[test]
+    fn gomoku_budget_probe_runs_across_all_three_rules() -> Result<()> {
+        let mut model = MultiSlotUniform::new(0);
+        let out = play_budget_probe(
+            &BudgetProbeTask {
+                game: "gomoku15_multirule",
+                from_evals: 1,
+                to_evals: 2,
+                pairs: 4,
+            },
+            &mut model,
+            |_, _| Ok(()),
+        )?;
+        assert_eq!(out.games, 8);
+        assert_eq!(out.pairs, 4);
+        assert_eq!(out.wins + out.draws + out.losses, 8);
+        assert!(out.paired_se.is_some());
+        assert!(out.paired_lcb95.is_some());
+        assert!(out.total_evals > 0);
+        assert!(
+            play_budget_probe(
+                &BudgetProbeTask {
+                    game: "gomoku15_multirule",
+                    from_evals: 1,
+                    to_evals: 2,
+                    pairs: 151,
+                },
+                &mut model,
+                |_, _| Ok(()),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn paired_stats_matches_numpy_pairwise_sum_rounding() {
         // n=10 case where linear sum differs from NumPy's 8-way pairwise_sum_DOUBLE by 1 ULP.
         let scores = [0.5, 0.25, 0.75, 1.0, 0.0, 0.5, 1.0, 0.75, 0.25, 0.5];
@@ -1084,5 +1285,39 @@ mod tests {
         assert!(single.paired_se.is_none());
         assert!(single.paired_lcb95.is_none());
         assert!(single.paired_lcb95_conservative.is_some());
+
+        // n=131 exercises recursive NumPy pairwise_sum split alignment (`(n / 2) & !7`).
+        let mut s131 = vec![1.0; 131];
+        s131[0] = 0.5;
+        s131[1] = 0.5;
+        let st131 = paired_stats_full(&s131);
+        assert_eq!(
+            serde_json::to_string(&st131.paired_lcb95.unwrap()).unwrap(),
+            "0.9835220985755718"
+        );
+    }
+
+    #[test]
+    fn gomoku_budget_one_takes_immediate_winning_move() -> Result<()> {
+        // Freestyle Black has four-in-a-row on (7,3..=6): both 107=(7,2) and 112=(7,7) win immediately.
+        let st = GameState::Gomoku15(
+            Gomoku15State::from_moves(
+                gomoku15::RULE_FREESTYLE,
+                &[108, 0, 109, 1, 110, 2, 111, 15],
+            )
+            .unwrap(),
+        );
+        let mut model = MultiSlotUniform::new(0);
+        let mut evaluator = Evaluator {
+            spec: GameSpec::GOMOKU15_MULTIRULE,
+            model: &mut model,
+            calls: 0,
+            rows: 0,
+            elapsed: Default::default(),
+        };
+        let mut agent = EvalAgent::new(GameSpec::GOMOKU15_MULTIRULE, 0, 1, 1);
+        let acts = agent.select_actions(&mut evaluator, &[&st], |_| Ok(()))?;
+        assert_eq!(acts, vec![107]);
+        Ok(())
     }
 }

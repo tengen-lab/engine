@@ -18,13 +18,20 @@ __device__ inline void write_value(void *p, int i, float v, bool fp16) {
         static_cast<float *>(p)[i] = v;
 }
 KERNEL void embed(float *y, const unsigned char *tokens, const float *table, const float *pos,
-                  int n, int rows, int d) {
+                  const float *rule_cls, int n, int rows, int d, int n_cells, int n_piece_types) {
     int i = index1();
     if (i >= n * rows * d)
         return;
-    int row = i / d % rows, ch = i % d;
-    y[i] = pos[row * d + ch] +
-           ((row >= 1 && row <= 90) ? table[tokens[(i / d / rows) * 90 + row - 1] * d + ch] : 0);
+    int b = i / d / rows, row = i / d % rows, ch = i % d;
+    float v = pos[row * d + ch];
+    if (row == 0 && rule_cls) {
+        int rule_id = tokens[b * n_cells] / n_piece_types;
+        v += rule_cls[rule_id * d + ch];
+    } else if (row >= 1 && row <= n_cells) {
+        int base = tokens[b * n_cells + row - 1] % n_piece_types;
+        v += table[base * d + ch];
+    }
+    y[i] = v;
 }
 __device__ __forceinline__ float2 read_pair(const void *x, int i, bool fp16) {
     return fp16 ? __half22float2(*reinterpret_cast<const half2 *>(static_cast<const half *>(x) + i))
@@ -212,20 +219,21 @@ KERNEL void activation(half *y, const half *x, int rows, int c, int gate) {
     }
 }
 KERNEL void rope(half *y, const half *x, const float *gain_q, const float *gain_k,
-                 const float *angles, int rows, int seq, int d, int heads) {
+                 const float *angles, int rows, int seq, int d, int heads, int n_cells) {
     int hrow = blockIdx.x * blockDim.y + threadIdx.y;
     if (hrow >= rows * heads)
         return;
     int row = hrow / heads, head = hrow % heads, dh = d / heads, j = threadIdx.x;
     int base = row * 3 * d + head * dh;
     int s = row % seq;
-    y[base + j] = rope_channel(x[base + j], gain_q, angles, s, head, heads, dh, j);
-    y[base + d + j] = rope_channel(x[base + d + j], gain_k, angles, s, head, heads, dh, j);
+    y[base + j] = rope_channel(x[base + j], gain_q, angles, s, head, heads, dh, j, n_cells);
+    y[base + d + j] = rope_channel(x[base + d + j], gain_k, angles, s, head, heads, dh, j, n_cells);
     y[base + 2 * d + j] = x[base + 2 * d + j];
 }
 KERNEL void attention(half *y, const half *x, int n, int seq, int d, int heads) {
-    // One block stages the keys and values of one head for all its queries.
-    extern __shared__ float kv[];
+    // One block stages the keys and values of one head for all its queries in FP16 so long boards
+    // (e.g. 15x15 Gomoku, seq=228..242) stay inside SM 6.x's 48 KiB shared-memory limit.
+    extern __shared__ half kv[];
     int b = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, warp = threadIdx.y;
     int dh = d / heads, base = b * seq * 3 * d + h * dh;
     for (int t = warp; t < seq; t += blockDim.y) {
@@ -234,34 +242,38 @@ KERNEL void attention(half *y, const half *x, int n, int seq, int d, int heads) 
     }
     __syncthreads();
     for (int row = warp; row < seq; row += blockDim.y) {
-        float q = x[base + row * 3 * d + lane], max_score = -CUDART_INF_F, den = 0, acc = 0;
+        float q = __half2float(x[base + row * 3 * d + lane]), max_score = -CUDART_INF_F, den = 0,
+              acc = 0;
         for (int t = 0; t < seq; t++) {
-            float score = warp_sum(q * kv[t * dh + lane]) * rsqrtf(float(dh));
+            float score = warp_sum(q * __half2float(kv[t * dh + lane])) * rsqrtf(float(dh));
             float next = fmaxf(score, max_score);
             float old = expf(max_score - next), p = expf(score - next);
             den = den * old + p;
-            acc = acc * old + p * kv[(seq + t) * dh + lane];
+            acc = acc * old + p * __half2float(kv[(seq + t) * dh + lane]);
             max_score = next;
         }
-        y[(b * seq + row) * d + h * dh + lane] = low(acc / den);
+        y[(b * seq + row) * d + h * dh + lane] = __float2half_rn(acc / den);
     }
 }
 KERNEL void depthwise(half *y, const half *att, const half *qkv, const float *w, int len, int s,
-                      int d) {
+                      int d, int board_rows, int board_cols) {
     int i = index1();
     if (i >= len)
         return;
     int row = i / d % s - 1, ch = i % d, b = i / d / s;
-    y[i] = depthwise_value(att[i], qkv + ((b * s + 1) * 3 + 2) * d + ch, 3 * d,
-                           w + ch * 9, row);
+    y[i] = depthwise_value(att[i], qkv + ((b * s + 1) * 3 + 2) * d + ch, 3 * d, w + ch * 9, row,
+                           board_rows, board_cols);
 }
-KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups, int src_rows, int start) {
+KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups, int src_rows, int start,
+                int board_rows, int board_cols) {
     int i = index1();
     if (i >= scan_len)
         return;
+    int lines = board_rows + board_cols - 1;
     int ch = i % d;
-    int line = (i / d) % 18;
-    int b = (i / d) / 18;
+    int line = (i / d) % lines;
+    int b = (i / d) / lines;
+    int n_cells = board_rows * board_cols;
     int width = 8 * groups;
     int stride = 2 * d + width;
     int group = ch / (d / width);
@@ -269,42 +281,42 @@ KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups, int s
     const int dr[8] = {0, 0, 1, -1, 1, -1, 1, -1}, dc[8] = {1, -1, 0, 0, 1, -1, -1, 1};
     int r = 0, c = 0;
     if (dir == 0) {
-        if (line >= 10)
+        if (line >= board_rows)
             return;
         r = line;
         c = 0;
     } else if (dir == 1) {
-        if (line >= 10)
+        if (line >= board_rows)
             return;
         r = line;
-        c = 8;
+        c = board_cols - 1;
     } else if (dir == 2) {
-        if (line >= 9)
+        if (line >= board_cols)
             return;
         r = 0;
         c = line;
     } else if (dir == 3) {
-        if (line >= 9)
+        if (line >= board_cols)
             return;
-        r = 9;
+        r = board_rows - 1;
         c = line;
     } else if (dir == 4) {
-        r = line < 9 ? 0 : line - 8;
-        c = line < 9 ? line : 0;
+        r = line < board_cols ? 0 : line - (board_cols - 1);
+        c = line < board_cols ? line : 0;
     } else if (dir == 5) {
-        r = line < 9 ? 9 : 17 - line;
-        c = line < 9 ? line : 8;
+        r = line < board_cols ? board_rows - 1 : (lines - 1) - line;
+        c = line < board_cols ? line : board_cols - 1;
     } else if (dir == 6) {
-        r = line < 9 ? 0 : line - 8;
-        c = line < 9 ? line : 8;
+        r = line < board_cols ? 0 : line - (board_cols - 1);
+        c = line < board_cols ? line : board_cols - 1;
     } else {
-        r = line < 9 ? 9 : 17 - line;
-        c = line < 9 ? line : 0;
+        r = line < board_cols ? board_rows - 1 : (lines - 1) - line;
+        c = line < board_cols ? line : 0;
     }
     float running = 0.f;
-    while (unsigned(r) < 10 && unsigned(c) < 9) {
-        int cell = r * 9 + c;
-        int idx = b * 90 + cell;
+    while (unsigned(r) < unsigned(board_rows) && unsigned(c) < unsigned(board_cols)) {
+        int cell = r * board_cols + c;
+        int idx = b * n_cells + cell;
         int cur = (b * src_rows + start + cell) * stride;
         y[idx * d + ch] =
             __float2half_rn(running * siluf(__half2float(vgd[cur + d + ch])));
@@ -314,22 +326,22 @@ KERNEL void ray(half *y, const half *vgd, int scan_len, int d, int groups, int s
         c += dc[dir];
     }
 }
-KERNEL void pool(float *y, const float *cells, int len, int d) {
+KERNEL void pool(float *y, const float *cells, int len, int d, int n_cells) {
     int i = index1();
     if (i >= len)
         return;
     int j = i % d, b = i / (2 * d);
     float sum = 0, mx = -CUDART_INF_F;
-    for (int k = 0; k < 90; k++) {
-        float x = cells[(b * 90 + k) * d + j];
+    for (int k = 0; k < n_cells; k++) {
+        float x = cells[(b * n_cells + k) * d + j];
         sum += x;
         mx = fmaxf(mx, x);
     }
-    y[i] = i / d % 2 ? mx : sum / 90.f;
+    y[i] = i / d % 2 ? mx : sum / float(n_cells);
 }
 KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *legal,
                                const unsigned short *moves, const float *tau_ptr, int actions,
-                               int d) {
+                               int d, int n_cells) {
     __shared__ unsigned short s_acts[2062];
     __shared__ float s_logits[2062];
     __shared__ int s_n_legal;
@@ -363,8 +375,8 @@ KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *le
     float scale = rsqrtf(float(d));
     for (int idx = warp; idx < nl; idx += 8) {
         int a = s_acts[idx];
-        const half *q = qk + (b * 90 + moves[a * 2]) * stride;
-        const half *k = qk + (b * 90 + moves[a * 2 + 1]) * stride + d;
+        const half *q = qk + (b * n_cells + moves[a * 2]) * stride;
+        const half *k = qk + (b * n_cells + moves[a * 2 + 1]) * stride + d;
         float sum = 0.f;
         if ((d & 1) == 0) {
             for (int ch = lane * 2; ch < d; ch += 64) {
@@ -423,6 +435,78 @@ KERNEL void policy_log_softmax(float *y, const half *qk, const unsigned char *le
     for (int idx = tid; idx < nl; idx += 256) {
         int a = s_acts[idx];
         y[row_off + a] = (s_logits[idx] - raw_max) / tau - log_z;
+    }
+}
+KERNEL void place_policy_log_softmax(float *y, const half *u, const unsigned char *legal,
+                                     const float *tau_ptr, int actions) {
+    __shared__ float s_warp[8];
+    __shared__ int s_legal[8];
+    __shared__ float s_bcast;
+    __shared__ int s_any_legal;
+
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int row_off = b * actions;
+
+    int has_legal = 0;
+    float tmax = -CUDART_INF_F;
+    for (int a = tid; a < actions; a += 256) {
+        if (legal[row_off + a]) {
+            has_legal = 1;
+            tmax = fmaxf(tmax, __half2float(u[row_off + a]));
+        } else
+            y[row_off + a] = -CUDART_INF_F;
+    }
+    int warp_legal = __any_sync(0xffffffff, has_legal);
+    for (int s = 16; s; s >>= 1)
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, s));
+    if (lane == 0) {
+        s_warp[warp] = tmax;
+        s_legal[warp] = warp_legal;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? s_warp[lane] : -CUDART_INF_F;
+        int any = __any_sync(0xffffffff, lane < 8 && s_legal[lane]);
+        for (int s = 16; s; s >>= 1)
+            v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, s));
+        if (lane == 0) {
+            s_bcast = v;
+            s_any_legal = any;
+        }
+    }
+    __syncthreads();
+
+    if (!s_any_legal)
+        return;
+    float raw_max = s_bcast;
+
+    float tau = *tau_ptr;
+    float tsum = 0.f;
+    for (int a = tid; a < actions; a += 256) {
+        if (legal[row_off + a])
+            tsum += expf((__half2float(u[row_off + a]) - raw_max) / tau);
+    }
+    for (int s = 16; s; s >>= 1)
+        tsum += __shfl_xor_sync(0xffffffff, tsum, s);
+    if (lane == 0)
+        s_warp[warp] = tsum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? s_warp[lane] : 0.f;
+        for (int s = 16; s; s >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, s);
+        if (lane == 0)
+            s_bcast = logf(v);
+    }
+    __syncthreads();
+
+    float log_z = s_bcast;
+    for (int a = tid; a < actions; a += 256) {
+        if (legal[row_off + a])
+            y[row_off + a] = (__half2float(u[row_off + a]) - raw_max) / tau - log_z;
     }
 }
 KERNEL void wdl_finish(float *value, float *draw, const float *wdl, int n) {

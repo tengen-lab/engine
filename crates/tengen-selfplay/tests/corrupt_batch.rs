@@ -35,45 +35,55 @@ impl Inference for Fault {
 fn malformed_opening_and_leaf_never_reach_the_shard() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("bad.npz");
-    for (opening, expected) in [(true, "draw in opening"), (false, "log_pi in leaf")] {
-        let seed = (0..)
-            .find(|&s| {
-                let p = fastrand::Rng::with_seed(s).f64();
-                if opening {
-                    p < 0.35
-                } else {
-                    p >= 0.5
-                }
-            })
-            .unwrap();
-        let task = Task {
-            actor: "test",
-            epoch: 0,
-            round: 1,
-            seq: 1,
-            width: 384,
-            depth: 12,
-            parallel: 1,
-            full_evals: 32,
-            target: 1,
-            estimated_cost: None,
-            seed,
-            root_outputs: false,
-        };
-        let error = play(
-            &file,
-            &task,
-            &mut Fault { opening },
-            &mut RegretPool::default(),
-            |_, _| Ok(()),
-        )
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(
-            error.starts_with("device_self_check_failed") && error.contains(expected),
-            "{error}"
-        );
-        assert!(!file.exists());
+    for (game, bal_threshold, init_threshold, draw_rule) in [
+        ("xiangqi", 0.35, 0.50, false),
+        ("gomoku15_multirule", 0.60, 0.60, true),
+    ] {
+        for (opening, expected) in [(true, "draw in opening"), (false, "log_pi in leaf")] {
+            let seed = (0..)
+                .find(|&s| {
+                    let mut rng = fastrand::Rng::with_seed(s);
+                    if draw_rule {
+                        let _ = rng.u8(0..3);
+                    }
+                    let p = rng.f64();
+                    if opening {
+                        p < bal_threshold
+                    } else {
+                        p >= init_threshold
+                    }
+                })
+                .unwrap();
+            let task = Task {
+                game,
+                actor: "test",
+                epoch: 0,
+                round: 1,
+                seq: 1,
+                width: 384,
+                depth: 12,
+                parallel: 1,
+                full_evals: 32,
+                target: 1,
+                estimated_cost: None,
+                seed,
+                root_outputs: false,
+            };
+            let error = play(
+                &file,
+                &task,
+                &mut Fault { opening },
+                &mut RegretPool::default(),
+                |_, _| Ok(()),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                error.starts_with("device_self_check_failed") && error.contains(expected),
+                "{game}: {error}"
+            );
+            assert!(!file.exists());
+        }
     }
 }
