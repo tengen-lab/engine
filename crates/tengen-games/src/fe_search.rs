@@ -163,6 +163,22 @@ impl GameState {
             GameState::Xiangqi(s) => s.encode_terminal_field_pair(out_even, out_odd),
         }
     }
+
+    pub fn states_exact_equiv(&self, other: &Self) -> bool {
+        match (self, other) {
+            (GameState::Go9(a), GameState::Go9(b)) => a.exact_equiv(b),
+            (GameState::Gomoku15(a), GameState::Gomoku15(b)) => {
+                a.rule == b.rule
+                    && a.to_move == b.to_move
+                    && a.ply == b.ply
+                    && a.winner_curr == b.winner_curr
+                    && a.stones == b.stones
+            }
+            (GameState::Othello8(a), GameState::Othello8(b)) => a.me == b.me && a.opp == b.opp,
+            (GameState::Xiangqi(a), GameState::Xiangqi(b)) => a.to_bytes() == b.to_bytes(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]

@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tengen_games::{
     xiangqi::{XiangqiState, N_ACTIONS, N_CELLS},
-    GameKind, GameState, RustGumbelForest,
+    GameKind, GameState, RustGumbelForest, StatefulGumbelSearcher,
 };
 use tengen_infer::{Backend, Batch, DeviceInfo, Inference, NetworkChanged, OutOfMemory, Precision};
 
@@ -702,18 +702,114 @@ pub struct NativeNetworkPlayer {
     evals: usize,
     leaf_tokens: Vec<u8>,
     leaf_legal: Vec<u8>,
+    searcher: Option<StatefulGumbelSearcher>,
+    tracked_state: Option<XiangqiState>,
+    tracked_moves: Vec<String>,
+}
+
+fn derive_delta_actions(
+    tracked_state: Option<&XiangqiState>,
+    tracked_moves: &[String],
+    state: &XiangqiState,
+    moves: &[String],
+) -> Option<Vec<usize>> {
+    let prev = tracked_state?;
+    if moves.len() <= tracked_moves.len() || moves[..tracked_moves.len()] != *tracked_moves {
+        return None;
+    }
+    let mut cursor = prev.clone();
+    let mut delta = Vec::with_capacity(moves.len() - tracked_moves.len());
+    for mv in &moves[tracked_moves.len()..] {
+        let act = cursor.uci_to_action(mv).ok()?;
+        if !cursor.legal_actions(EVAL_MAX_MOVES).contains(&act) {
+            return None;
+        }
+        cursor.step_in_place(act);
+        delta.push(act);
+    }
+    if cursor.to_bytes() != state.to_bytes() {
+        return None;
+    }
+    Some(delta)
 }
 
 impl NativeNetworkPlayer {
     pub fn new(pool: Arc<InferPool>, ckpt_key: String, evals: usize) -> Self {
+        Self::with_tree_reuse(pool, ckpt_key, evals, true)
+    }
+
+    pub fn with_tree_reuse(
+        pool: Arc<InferPool>,
+        ckpt_key: String,
+        evals: usize,
+        tree_reuse: bool,
+    ) -> Self {
         pool.active_games.fetch_add(1, Ordering::Relaxed);
+        let searcher = tree_reuse.then(|| {
+            StatefulGumbelSearcher::new(
+                GameKind::Xiangqi,
+                EVAL_MAX_MOVES,
+                0.0,
+                MAX_CONSIDERED_ACTIONS,
+                C_VISIT,
+                C_SCALE,
+                true,
+                false,
+            )
+        });
         Self {
             pool,
             ckpt_key,
             evals,
             leaf_tokens: Vec::new(),
             leaf_legal: Vec::new(),
+            searcher,
+            tracked_state: None,
+            tracked_moves: Vec::new(),
         }
+    }
+
+    fn select_action_reused(&mut self, state: &XiangqiState, moves: &[String]) -> Result<usize> {
+        ensure!(
+            !self.pool.abort.load(Ordering::Relaxed),
+            "Native ladder player aborted"
+        );
+        ensure!(
+            !state.legal_actions(EVAL_MAX_MOVES).is_empty(),
+            "non-terminal Xiangqi state has no legal moves"
+        );
+        let delta = derive_delta_actions(
+            self.tracked_state.as_ref(),
+            &self.tracked_moves,
+            state,
+            moves,
+        );
+        let searcher = self
+            .searcher
+            .as_mut()
+            .expect("select_action_reused requires searcher");
+        let actions_since_last = match delta {
+            Some(ref d) => d.as_slice(),
+            None => {
+                searcher.reset();
+                &[]
+            }
+        };
+        let pool = &self.pool;
+        let ckpt_key = &self.ckpt_key;
+        let evals = self.evals;
+        let game_state = GameState::Xiangqi(Box::new(state.clone()));
+        let (chosen, _hit) = searcher.search_turn(
+            &game_state,
+            actions_since_last,
+            evals,
+            false,
+            0,
+            |n, toks, legal| pool.eval_wave(ckpt_key, n, toks, legal),
+        )?;
+        self.tracked_state = Some(state.clone());
+        self.tracked_moves = moves.to_vec();
+        Ok(chosen)
     }
 
     fn select_action(&mut self, state: &XiangqiState) -> Result<usize> {
@@ -810,11 +906,20 @@ impl Drop for NativeNetworkPlayer {
 
 impl LadderPlayer for NativeNetworkPlayer {
     fn new_game(&mut self) -> Result<()> {
+        if let Some(searcher) = &mut self.searcher {
+            searcher.reset();
+        }
+        self.tracked_state = None;
+        self.tracked_moves.clear();
         Ok(())
     }
 
-    fn best_move(&mut self, state: &XiangqiState, _moves: &[String]) -> Result<Option<String>> {
-        let act = self.select_action(state)?;
+    fn best_move(&mut self, state: &XiangqiState, moves: &[String]) -> Result<Option<String>> {
+        let act = if self.searcher.is_some() {
+            self.select_action_reused(state, moves)?
+        } else {
+            self.select_action(state)?
+        };
         let uci = state
             .action_to_uci(act)
             .map_err(|e| anyhow!("action_to_uci({act}) failed: {e}"))?;
@@ -880,5 +985,129 @@ mod tests {
         legal_c[10] = 1;
         legal_c[21] = 1;
         assert!(cache.get("run:r1", &tokens, &legal_c).is_none());
+    }
+
+    #[test]
+    fn test_derive_delta_actions_valid_and_mismatch_fallback() {
+        let mut s = XiangqiState::initial();
+        let mut moves = Vec::new();
+        for uci in ["b2e2", "b9c7"] {
+            let a = s.uci_to_action(uci).unwrap();
+            s.step_in_place(a);
+            moves.push(uci.to_string());
+        }
+        // Cold start: no tracked_state -> None
+        assert!(derive_delta_actions(None, &[], &s, &moves).is_none());
+
+        let tracked_state = s.clone();
+        let tracked_moves = moves.clone();
+
+        // Advance 2 plies -> returns exact 2 actions
+        let a2 = s.uci_to_action("h0g2").unwrap();
+        s.step_in_place(a2);
+        moves.push("h0g2".to_string());
+        let a3 = s.uci_to_action("h9g7").unwrap();
+        s.step_in_place(a3);
+        moves.push("h9g7".to_string());
+        assert_eq!(
+            derive_delta_actions(Some(&tracked_state), &tracked_moves, &s, &moves),
+            Some(vec![a2, a3])
+        );
+
+        // Advance another 2 plies (simulating a forced intermediate ply without updating cursor)
+        let a4 = s.uci_to_action("e3e4").unwrap();
+        assert!(s.legal_actions(EVAL_MAX_MOVES).contains(&a4));
+        s.step_in_place(a4);
+        moves.push("e3e4".to_string());
+        let a5 = s.uci_to_action("c6c5").unwrap();
+        assert!(s.legal_actions(EVAL_MAX_MOVES).contains(&a5));
+        s.step_in_place(a5);
+        moves.push("c6c5".to_string());
+        assert_eq!(
+            derive_delta_actions(Some(&tracked_state), &tracked_moves, &s, &moves),
+            Some(vec![a2, a3, a4, a5])
+        );
+
+        // Prefix mismatch or state mismatch must fall back cleanly to None (cold reset)
+        let mut bad_moves = moves.clone();
+        bad_moves[0] = "h2e2".to_string();
+        assert!(derive_delta_actions(Some(&tracked_state), &tracked_moves, &s, &bad_moves).is_none());
+        assert!(
+            derive_delta_actions(Some(&tracked_state), &tracked_moves, &tracked_state, &moves)
+                .is_none()
+        );
+        assert!(
+            derive_delta_actions(Some(&tracked_state), &tracked_moves, &tracked_state, &tracked_moves)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_stateful_ladder_reuse_hits_within_game_and_resets_across_games() {
+        let mut eval_fn = |n: usize, _toks: &[u8], legal: &[u8]| -> Result<(Vec<f32>, Vec<f32>)> {
+            let mut lp = vec![ILLEGAL_LOG_PI; n * N_ACTIONS];
+            for b in 0..n {
+                for a in 0..N_ACTIONS {
+                    if legal[b * N_ACTIONS + a] != 0 {
+                        lp[b * N_ACTIONS + a] = -(a as f32) * 0.001;
+                    }
+                }
+            }
+            Ok((lp, vec![0.1f32; n]))
+        };
+
+        let mut searcher = StatefulGumbelSearcher::new(
+            GameKind::Xiangqi,
+            EVAL_MAX_MOVES,
+            0.0,
+            MAX_CONSIDERED_ACTIONS,
+            C_VISIT,
+            C_SCALE,
+            true,
+            false,
+        );
+
+        let mut s = XiangqiState::initial();
+        let mut moves: Vec<String> = Vec::new();
+        let g0 = GameState::Xiangqi(Box::new(s.clone()));
+        let (a0, hit0) = searcher
+            .search_turn(&g0, &[], 129, false, 0, &mut eval_fn)
+            .unwrap();
+        assert!(!hit0);
+        let tracked_state0 = s.clone();
+        let tracked_moves0 = moves.clone();
+
+        let m0 = s.action_to_uci(a0).unwrap();
+        s.step_in_place(a0);
+        moves.push(m0);
+        let opp0 = *s.legal_actions(EVAL_MAX_MOVES).first().unwrap();
+        let m1 = s.action_to_uci(opp0).unwrap();
+        s.step_in_place(opp0);
+        moves.push(m1);
+
+        let delta1 = derive_delta_actions(Some(&tracked_state0), &tracked_moves0, &s, &moves)
+            .expect("delta over 2 plies should succeed");
+        assert_eq!(delta1, vec![a0, opp0]);
+        let g1 = GameState::Xiangqi(Box::new(s.clone()));
+        let (_a1, hit1) = searcher
+            .search_turn(&g1, &delta1, 129, false, 0, &mut eval_fn)
+            .unwrap();
+        assert!(hit1, "second turn in same game should hit subtree reuse");
+
+        let tracked_state1 = Some(s.clone());
+        let tracked_moves1 = moves.clone();
+        searcher.reset();
+        assert!(!searcher.has_tree());
+        let fresh = XiangqiState::initial();
+        let fresh_moves: Vec<String> = Vec::new();
+        assert!(
+            derive_delta_actions(tracked_state1.as_ref(), &tracked_moves1, &fresh, &fresh_moves)
+                .is_none()
+        );
+        let gf = GameState::Xiangqi(Box::new(fresh));
+        let (_af, hit_new) = searcher
+            .search_turn(&gf, &[], 129, false, 0, &mut eval_fn)
+            .unwrap();
+        assert!(!hit_new, "first turn after new_game reset must start cold");
     }
 }

@@ -175,6 +175,35 @@ impl Go9State {
         self.base_history.contains(key) || self.extra_history.iter().any(|k| k == key)
     }
 
+    pub fn consolidate_history_in_place(&mut self) {
+        if self.extra_history.is_empty() {
+            return;
+        }
+        let base = Arc::make_mut(&mut self.base_history);
+        for k in self.extra_history.drain(..) {
+            base.insert(k);
+        }
+    }
+
+    pub fn exact_equiv(&self, other: &Self) -> bool {
+        if self.me != other.me
+            || self.opp != other.opp
+            || self.is_black != other.is_black
+            || self.consec_passes != other.consec_passes
+            || self.ply != other.ply
+        {
+            return false;
+        }
+        if Arc::ptr_eq(&self.base_history, &other.base_history) {
+            return self.extra_history.iter().all(|k| other.history_contains(k))
+                && other.extra_history.iter().all(|k| self.history_contains(k));
+        }
+        self.base_history.iter().all(|k| other.history_contains(k))
+            && self.extra_history.iter().all(|k| other.history_contains(k))
+            && other.base_history.iter().all(|k| self.history_contains(k))
+            && other.extra_history.iter().all(|k| self.history_contains(k))
+    }
+
     #[inline]
     fn opp_atari_liberties(opp: u128, empty: u128) -> u128 {
         let mut atari_libs = 0u128;
