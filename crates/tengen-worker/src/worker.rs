@@ -529,8 +529,8 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         },
         is_new_config,
     )?;
-    if let Some(dir) = opts.cache_dir {
-        cfg.cache_dir = dir;
+    if let Some(dir) = opts.cache_dir.as_ref() {
+        cfg.cache_dir = dir.clone();
     }
     if cfg.api_token.trim().is_empty() {
         return Err(anyhow!(
@@ -566,7 +566,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             Err(e) => return Err(e),
         }
     } else { None };
-    let p2p_node = crate::p2p::P2pNode::start(cfg.cache_dir.clone(), opts.p2p).await;
+    let p2p_node = crate::p2p::P2pNode::start(cfg.cache_dir.clone(), opts.p2p.clone()).await;
     crate::p2p::set_active(p2p_node.clone());
     crate::p2p::set_blob_mirror(opts.blob_mirror.clone());
     struct P2pGuard;
@@ -607,7 +607,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
         (caps,uuid,python)
     };
-    let (mut capabilities,mut gpu_uuid,python) = describe();
+    let (capabilities, gpu_uuid, python) = describe();
     anyhow::ensure!(rollout || native.is_some() || python,
         "No supported native GPU or Python engine. Run tengen setup --with-learner or provide a working --engine-dir and --python");
     let actor_only = !rollout && !python;
@@ -620,7 +620,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             "Learning and evaluation require tengen setup --with-learner or a Python engine");
         opts.roles.clone()
     };
-    let mut next_probe = Instant::now()+Duration::from_secs(600);
+    let next_probe = Instant::now()+Duration::from_secs(600);
     let reg = register_node(
         &client,
         &mut cfg,
@@ -633,7 +633,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         p2p.configure_account_scope(&cfg.hub_url, &reg.owner_user_id);
         p2p.update_hub_peers(&reg.peers);
     }
-    let mut next_peer_refresh = Instant::now() + Duration::from_secs(900);
+    let next_peer_refresh = Instant::now() + Duration::from_secs(900);
 
     if reg.approval_status != "approved" {
         return Err(anyhow!(
@@ -704,9 +704,9 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         "Worker online and polling for tasks"
     );
 
-    let (mut shutdown_rx, mut force_abort_rx, signal_task) = spawn_shutdown_signals();
+    let (shutdown_rx, force_abort_rx, signal_task) = spawn_shutdown_signals();
 
-    let mut request = TaskLeaseRequest {
+    let request = TaskLeaseRequest {
         exclude_runs: vec![],
         node_id: node_id.clone(),
         roles,
@@ -715,6 +715,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         driver: driver.driver_name().to_owned(),
         live_sessions: vec![],
         finalizing_lease_id: None,
+        departing: false,
     };
     let idle_ladder_has_backend = (python && checkout.is_some())
         || opts.driver_kind == "native"
@@ -725,7 +726,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     .ok()
                     .flatten()
                     .is_some()));
-    let mut idle_ladder = if !opts.no_idle_ladder
+    let idle_ladder = if !opts.no_idle_ladder
         && !opts.once
         && !opts.once_if_available
         && idle_ladder_has_backend
@@ -753,42 +754,170 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         None
     };
 
+    run_worker_loop(
+        &client,
+        &mut cfg,
+        &opts,
+        &node_id,
+        &driver,
+        request,
+        &requested,
+        capabilities,
+        gpu_uuid,
+        describe,
+        p2p_node.as_deref(),
+        idle_ladder,
+        next_probe,
+        next_peer_refresh,
+        shutdown_rx,
+        force_abort_rx,
+        Some(signal_task),
+    )
+    .await
+}
+
+async fn has_unsaved_live_session(driver: &AnyDriver) -> bool {
+    driver
+        .live_sessions()
+        .await
+        .iter()
+        .any(|s| !driver.is_session_saved(&s.run_id, s.epoch, s.round))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_loop<F>(
+    client: &Client,
+    cfg: &mut WorkerConfig,
+    opts: &JoinOptions<'_>,
+    node_id: &str,
+    driver: &AnyDriver,
+    mut request: TaskLeaseRequest,
+    requested: &[WorkerRole],
+    mut capabilities: tengen_protocol::NodeCapabilities,
+    mut gpu_uuid: Option<String>,
+    describe: F,
+    p2p_node: Option<&crate::p2p::P2pNode>,
+    mut idle_ladder: Option<crate::ladder::IdleLadderRunner>,
+    mut next_probe: Instant,
+    mut next_peer_refresh: Instant,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut force_abort_rx: watch::Receiver<bool>,
+    signal_task: Option<tokio::task::JoinHandle<()>>,
+) -> Result<()>
+where
+    F: Fn() -> (tengen_protocol::NodeCapabilities, Option<String>, bool),
+{
     let mut supplied: Option<TaskLeaseResponse> = None;
     // Background work: the publish of the last learning round committed with a deferred actor model, and one
     // self-play shard whose self-check and upload run while the GPU plays the next lease.
     let mut learner = LearnerPipeline::new();
     let mut actor: Finalizer<()> = Finalizer::new("actor");
     let stop = Stop::new(shutdown_rx.clone(), force_abort_rx.clone());
+    let mut departing = false;
     let mut last_wait = None;
     let mut previous_end: Option<Instant> = None;
     let mut shutdown_sessions_to_release: Vec<tengen_protocol::LiveSession> = Vec::new();
     let loop_result: Result<()> = async {
         loop {
+            if *force_abort_rx.borrow() {
+                if let Some(il) = &mut idle_ladder {
+                    il.stop_and_drain(&mut force_abort_rx).await;
+                }
+                break;
+            }
             if *shutdown_rx.borrow() {
                 if let Some(il) = &mut idle_ladder {
                     il.stop_and_drain(&mut force_abort_rx).await;
                 }
-                if let Some(lease) = supplied.take().and_then(|r| r.lease) {
-                    report_fail(
-                        &client,
-                        &cfg,
-                        &node_id,
-                        &lease.lease_id,
-                        "Client stopped before starting the next task", None,
-                        Some(&stop),
-                    )
-                    .await?;
+                // Wait for any deferred publish (which may promote a staged resume) and flush background resume uploads
+                // for up to 30s before deciding whether an unarchived session still requires a handover round.
+                let settle_stop = if departing || has_unsaved_live_session(driver).await {
+                    Stop::new(force_abort_rx.clone(), force_abort_rx.clone())
+                } else {
+                    stop.clone()
+                };
+                learner.settle(driver, true, &settle_stop).await?;
+                if driver.has_pending_uploads() {
+                    let flush_deadline = tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT);
+                    tokio::pin!(flush_deadline);
+                    let aborted = tokio::select! {
+                        _ = driver.flush_pending_uploads() => false,
+                        _ = &mut flush_deadline => {
+                            tracing::warn!(
+                                timeout_secs = SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
+                                "Timed out waiting for background resume uploads while checking departure state"
+                            );
+                            false
+                        }
+                        _ = wait_true(&mut force_abort_rx) => {
+                            tracing::warn!("Aborting background resume uploads on second Ctrl+C");
+                            driver.abort_pending_uploads().await;
+                            true
+                        }
+                    };
+                    if aborted {
+                        break;
+                    }
                 }
-                break;
+                if *force_abort_rx.borrow() {
+                    break;
+                }
+                if !has_unsaved_live_session(driver).await {
+                    if let Some(lease) = supplied.take().and_then(|r| r.lease) {
+                        report_fail(
+                            client,
+                            cfg,
+                            node_id,
+                            &lease.lease_id,
+                            "Client stopped before starting the next task",
+                            None,
+                            Some(&stop),
+                        )
+                        .await?;
+                    }
+                    break;
+                }
+                if !departing {
+                    departing = true;
+                    request.departing = true;
+                    tracing::info!(
+                        "正在交接学习会话：训完下一轮并上传存档后退出；再按一次 Ctrl+C 立即退出，训练线会回退到上一次存档。"
+                    );
+                }
+                let keep_supplied = matches!(
+                    supplied.as_ref().and_then(|r| r.lease.as_ref()).map(|l| &l.payload),
+                    Some(TaskPayload::LearnRound { release_session: true, .. })
+                );
+                if !keep_supplied {
+                    if let Some(lease) = supplied.take().and_then(|r| r.lease) {
+                        report_fail(
+                            client,
+                            cfg,
+                            node_id,
+                            &lease.lease_id,
+                            "Client entering departure handover before starting chained task",
+                            None,
+                            Some(&stop),
+                        )
+                        .await?;
+                    }
+                }
             }
+            let active_stop = if departing {
+                Stop::new(force_abort_rx.clone(), force_abort_rx.clone())
+            } else {
+                stop.clone()
+            };
             actor_delivery_result(actor.settle_finished().await)?;
             let waiting = supplied.as_ref().is_none_or(|next| next.lease.is_none());
-            if opts.managed && waiting && crate::managed::due() {
+            if !departing && !*shutdown_rx.borrow() && opts.managed && waiting && crate::managed::due() {
                 // An update waits for deliveries in flight.
-                actor_delivery_result(actor.settle_or_abort(&stop).await?)?;
-                learner.settle(&driver, true, &stop).await?;
+                actor_delivery_result(actor.settle_or_abort(&active_stop).await?)?;
+                learner.settle(driver, true, &active_stop).await?;
             }
-            if opts.managed
+            if !departing
+                && !*shutdown_rx.borrow()
+                && opts.managed
                 && supplied.as_ref().is_none_or(|next| next.lease.is_none())
                 && crate::managed::due()
                 && !driver.has_pending_uploads()
@@ -803,21 +932,21 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 }
                 crate::managed::refresh(opts.device, opts.engine_dir.is_some(), false).await?;
             }
-            if Instant::now() >= next_probe {
+            if !departing && !*shutdown_rx.borrow() && Instant::now() >= next_probe {
                 let (current, uuid, _) = describe();
                 gpu_uuid = uuid;
                 if capabilities != current {
-                    let r = register_node(&client,&mut cfg,&requested,current.clone()).await?;
-                    if let Some(p2p) = &p2p_node {
+                    let r = register_node(client, cfg, requested, current.clone()).await?;
+                    if let Some(p2p) = p2p_node {
                         p2p.update_hub_peers(&r.peers);
                     }
-                    capabilities=current;
+                    capabilities = current;
                 }
-                next_probe=Instant::now()+Duration::from_secs(600);
+                next_probe = Instant::now() + Duration::from_secs(600);
             }
-            if Instant::now() >= next_peer_refresh {
-                if let Some(p2p) = &p2p_node {
-                    refresh_account_peers(&client, &cfg, &node_id, p2p).await;
+            if !departing && Instant::now() >= next_peer_refresh {
+                if let Some(p2p) = p2p_node {
+                    refresh_account_peers(client, cfg, node_id, p2p).await;
                 }
                 next_peer_refresh = Instant::now() + Duration::from_secs(900);
             }
@@ -826,15 +955,18 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 r
             } else {
                 // A publish that failed meanwhile drops its session before the Hub is told which sessions live.
-                learner.settle(&driver, false, &stop).await?;
+                learner.settle(driver, false, &active_stop).await?;
                 let mut current_live = driver.live_sessions().await;
                 if learner.is_publishing_missing_session(&current_live) {
                     tracing::info!(
                         "Settling in-flight deferred publish for dropped session before checking pending resume uploads"
                     );
-                    learner.settle(&driver, true, &stop).await?;
-                    if *shutdown_rx.borrow() {
+                    learner.settle(driver, true, &active_stop).await?;
+                    if *force_abort_rx.borrow() {
                         break;
+                    }
+                    if *shutdown_rx.borrow() && !departing {
+                        continue;
                     }
                     current_live = driver.live_sessions().await;
                 }
@@ -844,41 +976,57 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     );
                     let flush_deadline = tokio::time::sleep(SHUTDOWN_FLUSH_TIMEOUT);
                     tokio::pin!(flush_deadline);
-                    let stop_loop = tokio::select! {
-                        _ = driver.flush_pending_uploads() => false,
+                    enum FlushOutcome {
+                        Continue,
+                        ReenterLoop,
+                        Break,
+                    }
+                    let outcome = tokio::select! {
+                        _ = driver.flush_pending_uploads() => FlushOutcome::Continue,
                         _ = &mut flush_deadline => {
                             tracing::warn!(
                                 timeout_secs = SHUTDOWN_FLUSH_TIMEOUT.as_secs(),
                                 "Timed out waiting for dropped-session resume upload before polling next lease"
                             );
-                            false
+                            FlushOutcome::Continue
                         }
-                        _ = wait_true(&mut shutdown_rx) => true,
+                        _ = wait_true(&mut shutdown_rx), if !departing => FlushOutcome::ReenterLoop,
                         _ = wait_true(&mut force_abort_rx) => {
                             driver.abort_pending_uploads().await;
-                            true
+                            FlushOutcome::Break
                         }
                     };
-                    if stop_loop {
-                        break;
+                    match outcome {
+                        FlushOutcome::Continue => {}
+                        FlushOutcome::ReenterLoop => continue,
+                        FlushOutcome::Break => break,
                     }
                 }
                 let url = format!("{}/api/v1/tasks/lease", cfg.hub_url);
                 let finalizing = actor.active();
-                tokio::select! {
-                    res=connection::retry(||async {
-                        let mut live=request.clone();
-                        live.live_sessions=driver.live_sessions().await;
-                        live.finalizing_lease_id = finalizing.get();
-                        connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&live)).await
-                    })=>res?,
-                    _=wait_true(&mut shutdown_rx)=>break,
+                let poll = connection::retry(|| async {
+                    let mut live = request.clone();
+                    live.live_sessions = driver.live_sessions().await;
+                    live.finalizing_lease_id = finalizing.get();
+                    connection::json_once(client.post(&url).bearer_auth(&cfg.api_token).json(&live)).await
+                });
+                if departing {
+                    tokio::select! {
+                        res = poll => res?,
+                        _ = wait_true(&mut force_abort_rx) => break,
+                    }
+                } else {
+                    tokio::select! {
+                        res = poll => res?,
+                        _ = wait_true(&mut shutdown_rx) => continue,
+                    }
                 }
             };
             if !response.discard_sessions.is_empty() {
                 for run_id in &response.discard_sessions {
                     tracing::info!(run_id = %run_id, "Releasing superseded resident learning session");
                     driver.discard_learning_session_by_id(run_id, None).await;
+                    shutdown_sessions_to_release.retain(|s| s.run_id != *run_id);
                 }
             }
             let Some(lease) = response.lease else {
@@ -901,13 +1049,15 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     break;
                 }
                 let can_fill_ladder =
-                    matches!(reason, "enough_workers" | "waiting_for_work" | "no_active_runs")
+                    !departing
+                        && !*shutdown_rx.borrow()
+                        && matches!(reason, "enough_workers" | "waiting_for_work" | "no_active_runs")
                         && !driver.has_pending_uploads()
                         && driver.live_sessions().await.is_empty();
                 if let Some(il) = &mut idle_ladder {
                     if can_fill_ladder {
                         // The ladder takes the GPU and CPUs; the last self-play delivery finishes first.
-                        actor_delivery_result(actor.settle_or_abort(&stop).await?)?;
+                        actor_delivery_result(actor.settle_or_abort(&active_stop).await?)?;
                         if let Err(e) = il.ensure_running() {
                             tracing::warn!(error = %e, "Failed to start idle public-ladder runner");
                         }
@@ -915,9 +1065,16 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                         il.stop_and_drain(&mut force_abort_rx).await;
                     }
                 }
-                tokio::select! {
-                    _=tokio::time::sleep(connection::idle_wait(response.retry_after_sec))=>{},
-                    _=shutdown_rx.changed()=>break,
+                if departing {
+                    tokio::select! {
+                        _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
+                        _ = wait_true(&mut force_abort_rx) => break,
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
+                        _ = wait_true(&mut shutdown_rx) => continue,
+                    }
                 }
                 continue;
             };
@@ -927,17 +1084,23 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     previous_end = Some(Instant::now());
                 }
             }
-            if *shutdown_rx.borrow() {
+            if *force_abort_rx.borrow() {
+                break;
+            }
+            if *shutdown_rx.borrow()
+                && !matches!(lease.payload, TaskPayload::LearnRound { release_session: true, .. })
+            {
                 report_fail(
-                    &client,
-                    &cfg,
-                    &node_id,
+                    client,
+                    cfg,
+                    node_id,
                     &lease.lease_id,
-                    "Client stopped before starting the task", None,
-                    Some(&stop),
+                    "Client stopped before starting the task",
+                    None,
+                    Some(&active_stop),
                 )
                 .await?;
-                break;
+                continue;
             }
             let one = opts.once || opts.once_if_available;
             let metrics=crate::telemetry::new(previous_end.map(|t| if chained {0.} else {t.elapsed().as_secs_f64()}));
@@ -949,20 +1112,22 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
             // Older hubs can grant a run they were asked to skip. Return it without downloading again.
             let already_excluded = request.exclude_runs.contains(&lease.run_id);
             let skip_next = one
+                || departing
+                || *shutdown_rx.borrow()
                 || matches!(lease.payload, tengen_protocol::TaskPayload::LearnRound { release_session: true, .. })
                 || (opts.managed && crate::managed::due() && !driver.has_pending_uploads());
             let next = if skip_next { None } else { Some(&request) };
-            let hub = HubCtx::new(&client, &cfg, &node_id);
-            let record = TaskRecord::new(&lease, &metrics, &cfg);
+            let hub = HubCtx::new(client, cfg, node_id);
+            let record = TaskRecord::new(&lease, &metrics, cfg);
             let finalizing = actor.active();
             let result = if already_excluded {
                 Ok(TaskEnd::UnsupportedNetwork("Run previously excluded by this client".into()))
             } else {
                 crate::telemetry::TASK.scope(metrics.clone(),run_leased_task(
-                    &client,
-                    &cfg,
-                    &node_id,
-                    &driver,
+                    client,
+                    cfg,
+                    node_id,
+                    driver,
                     &lease,
                     shutdown_rx.clone(),
                     force_abort_rx.clone(),
@@ -983,7 +1148,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                     let defer = next.is_some() && session_continues(&lease);
                     let delivered = crate::telemetry::TASK.scope(
                         metrics.clone(),
-                        learner.deliver(&driver, *staged, defer, next, &finalizing, &shutdown_rx, &mut force_abort_rx, record.clone(), &stop),
+                        learner.deliver(driver, *staged, defer, next, &finalizing, &shutdown_rx, &mut force_abort_rx, record.clone(), &active_stop),
                     );
                     match delivered.await? {
                         LearnEnd::Deferred(next) => {
@@ -995,14 +1160,14 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 }
                 Ok(TaskEnd::Played(staged)) => {
                     let StagedPlay { held, played } = *staged;
-                    let previous = actor.settle_or_abort(&stop).await;
+                    let previous = actor.settle_or_abort(&active_stop).await;
                     if let Err(e) = previous.and_then(actor_delivery_result) {
-                        release_held(&hub, held, "The previous self-play delivery did not finish", &stop).await?;
+                        release_held(&hub, held, "The previous self-play delivery did not finish", &active_stop).await?;
                         return Err(e);
                     }
                     if *shutdown_rx.borrow() {
                         Some(crate::telemetry::TASK.scope(metrics.clone(), deliver_in_foreground(
-                            &hub, &driver, held, played.deliver(), None, None, &shutdown_rx, &mut force_abort_rx,
+                            &hub, driver, held, played.deliver(), None, None, &shutdown_rx, &mut force_abort_rx,
                         )).await)
                     } else {
                         let job = deliver_in_background(
@@ -1065,6 +1230,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                         }
                         if !*upload_resume || driver.is_session_saved(&run.id, run.epoch, *target_round) {
                             driver.discard_learning_session(run).await;
+                            shutdown_sessions_to_release.retain(|s| s.run_id != run.id);
                         } else {
                             tracing::warn!(
                                 run_id = %run.id,
@@ -1084,12 +1250,19 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                 }
                 TaskEnd::UnsupportedNetwork(reason) => {
                     driver.discard_staged_resume(&lease.lease_id).await;
-                    report_fail(&client, &cfg, &node_id, &lease.lease_id, "unsupported_network", Some(times), Some(&stop)).await?;
+                    report_fail(client, cfg, node_id, &lease.lease_id, "unsupported_network", Some(times), Some(&active_stop)).await?;
                     if already_excluded {
                         if one { break; }
-                        tokio::select! {
-                            _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
-                            _ = shutdown_rx.changed() => break,
+                        if departing {
+                            tokio::select! {
+                                _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
+                                _ = wait_true(&mut force_abort_rx) => break,
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = tokio::time::sleep(connection::idle_wait(response.retry_after_sec)) => {},
+                                _ = wait_true(&mut shutdown_rx) => continue,
+                            }
                         }
                     } else {
                         tracing::warn!(run_id=%lease.run_id, %reason, "这条训练线使用了新的网络结构，请更新客户端。已交回任务，继续领取其他训练线。");
@@ -1125,7 +1298,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
                         continue;
                     }
                     let msg = e.to_string();
-                    report_fail(&client, &cfg, &node_id, &lease.lease_id, &msg, Some(times), Some(&stop)).await?;
+                    report_fail(client, cfg, node_id, &lease.lease_id, &msg, Some(times), Some(&active_stop)).await?;
                     if msg.starts_with("verifier_self_test_failed")
                         || msg.starts_with("device_self_check_failed")
                     {
@@ -1153,7 +1326,7 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
     // Deliveries commit staged resumes, so they finish before the resume uploads are flushed.
     flush_finalizers(&mut learner.slot, &mut actor, loop_result.is_err(), &mut force_abort_rx, SHUTDOWN_FLUSH_TIMEOUT).await;
     finish_pending_uploads(
-        &driver,
+        driver,
         loop_result.is_err(),
         &mut shutdown_rx,
         &mut force_abort_rx,
@@ -1166,9 +1339,11 @@ pub async fn cmd_join(opts: JoinOptions<'_>) -> Result<()> {
         }
     }
     if !remaining_sessions.is_empty() {
-        release_hub_sessions(&client, &cfg, &node_id, &remaining_sessions).await;
+        release_hub_sessions(client, cfg, node_id, &remaining_sessions).await;
     }
-    signal_task.abort();
+    if let Some(signal_task) = signal_task {
+        signal_task.abort();
+    }
     loop_result
 }
 
@@ -1261,6 +1436,8 @@ pub(crate) async fn run_leased_task(
             None => std::future::pending().await,
         }
     };
+    let preserve_on_first_shutdown = matches!(lease.payload, TaskPayload::LearnRound { .. })
+        || has_unsaved_live_session(driver).await;
     let executed = tokio::select! {
         result = execute => match result {
             Ok(executed) => Ok(executed),
@@ -1271,7 +1448,12 @@ pub(crate) async fn run_leased_task(
             Ok(reason) => TaskEnd::Cancelled(reason),
             Err(e) => TaskEnd::Failed(e),
         }),
-        _ = shutdown.changed() => Err(TaskEnd::Failed(anyhow!("Client stopped while executing task"))),
+        _ = shutdown.changed(), if !preserve_on_first_shutdown => {
+            Err(TaskEnd::Failed(anyhow!("Client stopped while executing task")))
+        }
+        _ = wait_true(&mut force_abort) => {
+            Err(TaskEnd::Failed(anyhow!("Aborted on second Ctrl+C while executing task")))
+        }
         _ = predecessor => Err(TaskEnd::Failed(anyhow!("Publishing the previous learning round failed"))),
     };
     match executed {
@@ -1494,7 +1676,7 @@ mod tests {
         let (abort, force_abort) = watch::channel(false);
         let next = TaskLeaseRequest {
             exclude_runs: vec![], live_sessions: vec![], node_id: "node_1".into(), roles: vec![WorkerRole::Learner],
-            games: vec![], run_id: None, driver: "rust-rollout".into(), finalizing_lease_id: None,
+            games: vec![], run_id: None, driver: "rust-rollout".into(), finalizing_lease_id: None, departing: false,
         };
         Fixture { server, rules, dir: tempfile::tempdir().unwrap(), hub, stop: Stop::new(shutdown, force_abort), shutdown: shutdown_tx, abort, next }
     }
@@ -1899,5 +2081,425 @@ mod tests {
         flush_finalizers(&mut learner, &mut actor, true, &mut force_abort, Duration::from_secs(600)).await;
         assert!(begun.elapsed() < Duration::from_secs(1), "a failed loop does not wait");
         assert!(!learner.is_busy());
+    }
+
+    fn test_capabilities() -> tengen_protocol::NodeCapabilities {
+        tengen_protocol::NodeCapabilities {
+            client_version: 20,
+            engine_commit: None,
+            engine_dirty: None,
+            actor_backend: Some("rust-rollout".into()),
+            torch_version: None,
+            driver_version: None,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            gpu_name: None,
+            gpu_vram_mb: None,
+            cpu_cores: 4,
+            python_available: false,
+            supported_games: vec!["xiangqi".into()],
+            worker_version: "0.31.0".into(),
+            external_engines: vec![],
+            internal_eval: false,
+            eval_opponent_pairs: false,
+            budget_probe: false,
+            p2p_addrs: vec![],
+            shard_formats: vec![3],
+        }
+    }
+
+    fn test_join_opts<'a>(cfg_path: &'a Path, engines: &'a EnginePaths) -> JoinOptions<'a> {
+        JoinOptions {
+            managed: false,
+            config_path: cfg_path,
+            slot: None,
+            machine_fingerprint: None,
+            roles: vec![WorkerRole::Learner],
+            run_id: None,
+            games: vec!["xiangqi".into()],
+            driver_kind: "rust-rollout",
+            python_bin: "python3",
+            engines,
+            engine_dir: None,
+            device: "cpu",
+            cache_dir: None,
+            blob_mirror: None,
+            p2p: crate::p2p::P2pOptions { enabled: false, ..Default::default() },
+            once: false,
+            once_if_available: false,
+            no_idle_ladder: true,
+            idle_ladder_workers: None,
+            idle_ladder_gpu_workers: 0,
+        }
+    }
+
+    fn shard_input_json(id: &str, url: &str) -> Value {
+        json!({
+            "producer_epoch": 3,
+            "node_id": "actor_1",
+            "target_evals": 64,
+            "model_rounds": [10],
+            "check_level": "normal",
+            "shard_id": id,
+            "url": url,
+            "sha256": "0".repeat(64),
+            "size_bytes": 2,
+            "model_round": 10,
+            "actor_id": "actor_1",
+            "evals_spent": 64,
+            "games_count": 1,
+            "rows_count": 16,
+            "signature_json": "{}",
+            "config_overrides": {}
+        })
+    }
+
+    fn learn_lease_with_opts(
+        id: &str,
+        from_round: i64,
+        session: Option<&str>,
+        upload_resume: bool,
+        release_session: bool,
+        shards: Vec<Value>,
+    ) -> TaskLease {
+        let mut v = serde_json::to_value(learn_lease(id, from_round, session, 60)).unwrap();
+        v["payload"]["run"]["arm"] = json!("mini");
+        v["payload"]["upload_resume"] = json!(upload_resume);
+        v["payload"]["release_session"] = json!(release_session);
+        v["payload"]["shards"] = json!(shards);
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn test_worker_config(dir: &Path, hub_url: &str) -> WorkerConfig {
+        WorkerConfig {
+            hub_url: hub_url.into(),
+            api_token: "tok".into(),
+            node_id: Some("node_1".into()),
+            node_name: "node_1".into(),
+            machine_fingerprint: "fp_1".into(),
+            cache_dir: dir.join("cache"),
+            work_dir: dir.join("work"),
+        }
+    }
+
+    async fn run_departure_loop(
+        server_url: &str,
+        dir: &Path,
+        driver: AnyDriver,
+        shutdown_rx: watch::Receiver<bool>,
+        force_abort_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut cfg = test_worker_config(dir, server_url);
+        let cfg_path = dir.join("config.json");
+        let engines = EnginePaths::default();
+        let opts = test_join_opts(&cfg_path, &engines);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let req = TaskLeaseRequest {
+            exclude_runs: vec![],
+            live_sessions: vec![],
+            node_id: "node_1".into(),
+            roles: vec![WorkerRole::Learner],
+            games: vec!["xiangqi".into()],
+            run_id: None,
+            driver: "rust-rollout".into(),
+            finalizing_lease_id: None,
+            departing: false,
+        };
+        let far_future = Instant::now() + Duration::from_secs(3600);
+        run_worker_loop(
+            &client,
+            &mut cfg,
+            &opts,
+            "node_1",
+            &driver,
+            req,
+            &[WorkerRole::Learner],
+            test_capabilities(),
+            None,
+            || (test_capabilities(), None, false),
+            None,
+            None,
+            far_future,
+            far_future,
+            shutdown_rx,
+            force_abort_rx,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn first_ctrl_c_mid_learn_finishes_round_polls_departing_and_exits_after_handover_resume() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_abort_tx, force_abort_rx) = watch::channel(false);
+        let lease_calls = Arc::new(Mutex::new(0usize));
+        let lease_calls_h = lease_calls.clone();
+        let shutdown_h = shutdown_tx.clone();
+        let server = MockHub::start(move |r| {
+            if r.path == "/shard/r1" {
+                // Trigger 1st Ctrl+C while round 1 is actively running inside train_learn.
+                shutdown_h.send_replace(true);
+                return Reply::status(200).after(Duration::from_millis(120));
+            }
+            if r.path.ends_with("/tasks/lease") {
+                let mut n = lease_calls_h.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    let l1 = learn_lease_with_opts(
+                        "L1",
+                        10,
+                        Some("sess"),
+                        false,
+                        false,
+                        vec![shard_input_json("sh1", "/shard/r1")],
+                    );
+                    return Reply::json(json!({"lease": l1, "retry_after_sec": 0, "reason": null}));
+                }
+                let body = r.json();
+                assert_eq!(body["departing"], json!(true), "second lease request must carry departing:true: {body}");
+                let l2 = learn_lease_with_opts("L2", 11, Some("sess"), true, true, vec![]);
+                return Reply::json(json!({"lease": l2, "retry_after_sec": 0, "reason": null}));
+            }
+            if r.path.ends_with("/uploads") {
+                let lease = lease_of(r);
+                return Reply::json(json!({"url": format!("/put/{lease}"), "headers": {}, "expires_in": 60}));
+            }
+            if r.method == "PUT" {
+                return Reply::status(200);
+            }
+            if r.path.ends_with("/complete") {
+                return Reply::json(json!({"ok": true, "next": null}));
+            }
+            if r.path.ends_with("/resume") || r.path.ends_with("/heartbeat") {
+                return Reply::json(json!({"ok": true}));
+            }
+            Reply::json(json!({"ok": true}))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = AnyDriver::RustRollout(rollout());
+        if let AnyDriver::RustRollout(d) = &driver {
+            d.sessions.lock().await.insert(
+                "r1".into(),
+                tengen_protocol::LiveSession { run_id: "r1".into(), epoch: 3, round: 10, session_id: "sess".into() },
+            );
+        }
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_departure_loop(&server.url, dir.path(), driver, shutdown_rx, force_abort_rx),
+        )
+        .await
+        .expect("worker must exit cleanly after handover")
+        .unwrap();
+
+        assert_eq!(server.calls("/L1/complete").len(), 1, "in-flight learn round must complete");
+        let c1 = server.calls("/L1/complete")[0].json();
+        assert!(c1["report"].get("actor_model").is_none(), "stopping round uploads synchronously");
+        assert!(c1["next"].is_null(), "stopping round does not chain next on /complete");
+        assert_eq!(server.calls("/L2/complete").len(), 1, "handover round must complete");
+        assert_eq!(server.calls("/L2/resume").len(), 1, "handover resume must commit before exit");
+        let leases = server.calls("/tasks/lease");
+        assert_eq!(leases.len(), 2);
+        assert!(leases[0].json().get("departing").is_none());
+        assert_eq!(leases[1].json()["departing"], json!(true));
+        assert!(server.calls("/fail").is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_ctrl_c_with_no_live_session_exits_immediately_without_departing() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_abort_tx, force_abort_rx) = watch::channel(false);
+        let shutdown_h = shutdown_tx.clone();
+        let server = MockHub::start(move |r| {
+            if r.path.ends_with("/tasks/lease") {
+                shutdown_h.send_replace(true);
+                return Reply::json(json!({"lease": null, "retry_after_sec": 30, "reason": "waiting_for_work"}));
+            }
+            Reply::json(json!({"ok": true}))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = AnyDriver::RustRollout(rollout());
+        let begun = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_departure_loop(&server.url, dir.path(), driver, shutdown_rx, force_abort_rx),
+        )
+        .await
+        .expect("idle worker with no session must exit immediately")
+        .unwrap();
+
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        let leases = server.calls("/tasks/lease");
+        assert_eq!(leases.len(), 1);
+        assert!(leases[0].json().get("departing").is_none());
+    }
+
+    #[tokio::test]
+    async fn first_ctrl_c_flushes_inflight_resume_and_exits_when_session_becomes_saved() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_abort_tx, force_abort_rx) = watch::channel(false);
+        let server = MockHub::start(move |r| {
+            if r.path.ends_with("/uploads") {
+                let lease = lease_of(r);
+                return Reply::json(json!({"url": format!("/put/{lease}"), "headers": {}, "expires_in": 60}));
+            }
+            if r.method == "PUT" {
+                return Reply::status(200).after(Duration::from_millis(120));
+            }
+            if r.path.ends_with("/resume") {
+                return Reply::json(json!({"ok": true}));
+            }
+            Reply::json(json!({"ok": true}))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = AnyDriver::RustRollout(rollout());
+        if let AnyDriver::RustRollout(d) = &driver {
+            d.sessions.lock().await.insert(
+                "r1".into(),
+                tengen_protocol::LiveSession { run_id: "r1".into(), epoch: 3, round: 11, session_id: "sess".into() },
+            );
+        }
+        let staged = dir.path().join("staged_resume.pt");
+        std::fs::write(&staged, b"resume-bytes").unwrap();
+        driver
+            .resume_uploader()
+            .stage(crate::resume_uploader::ResumeUploadJob {
+                lease_id: "L_prev".into(),
+                run_id: "r1".into(),
+                epoch: 3,
+                target_round: 11,
+                staged_path: staged,
+                replay_chunks_dir: None,
+                replay_chunk_ids: vec![],
+                client: Client::builder().no_proxy().build().unwrap(),
+                hub_url: server.url.clone(),
+                api_token: "tok".into(),
+                cache_dir: dir.path().join("cache"),
+                node_id: "node_1".into(),
+            })
+            .await;
+        driver.commit_staged_resume("L_prev").await;
+
+        // First Ctrl+C arrives while L_prev's resume is uploading in the background.
+        shutdown_tx.send_replace(true);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_departure_loop(&server.url, dir.path(), driver, shutdown_rx, force_abort_rx),
+        )
+        .await
+        .expect("worker must flush pending resume and exit without extra round")
+        .unwrap();
+
+        assert_eq!(server.calls("/L_prev/resume").len(), 1, "in-flight resume must finish committing");
+        assert!(server.calls("/tasks/lease").is_empty(), "must not poll for another round once saved");
+    }
+
+    #[tokio::test]
+    async fn first_ctrl_c_during_idle_wait_with_unsaved_session_enters_departure_handover() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_abort_tx, force_abort_rx) = watch::channel(false);
+        let lease_calls = Arc::new(Mutex::new(0usize));
+        let lease_calls_h = lease_calls.clone();
+        let shutdown_h = shutdown_tx.clone();
+        let server = MockHub::start(move |r| {
+            if r.path.ends_with("/tasks/lease") {
+                let mut n = lease_calls_h.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    let tx = shutdown_h.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tx.send_replace(true);
+                    });
+                    return Reply::json(json!({"lease": null, "retry_after_sec": 30, "reason": "waiting_for_work"}));
+                }
+                assert_eq!(r.json()["departing"], json!(true));
+                let l2 = learn_lease_with_opts("L_ho", 11, Some("sess"), true, true, vec![]);
+                return Reply::json(json!({"lease": l2, "retry_after_sec": 0, "reason": null}));
+            }
+            if r.path.ends_with("/uploads") {
+                let lease = lease_of(r);
+                return Reply::json(json!({"url": format!("/put/{lease}"), "headers": {}, "expires_in": 60}));
+            }
+            if r.method == "PUT" {
+                return Reply::status(200);
+            }
+            Reply::json(json!({"ok": true, "next": null}))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = AnyDriver::RustRollout(rollout());
+        if let AnyDriver::RustRollout(d) = &driver {
+            d.sessions.lock().await.insert(
+                "r1".into(),
+                tengen_protocol::LiveSession { run_id: "r1".into(), epoch: 3, round: 11, session_id: "sess".into() },
+            );
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_departure_loop(&server.url, dir.path(), driver, shutdown_rx, force_abort_rx),
+        )
+        .await
+        .expect("worker in idle wait with unsaved session must wake and hand over")
+        .unwrap();
+
+        assert_eq!(server.calls("/L_ho/complete").len(), 1);
+        assert_eq!(server.calls("/L_ho/resume").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn second_ctrl_c_during_handover_round_aborts_immediately() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (abort_tx, force_abort_rx) = watch::channel(false);
+        let abort_h = abort_tx.clone();
+        let server = MockHub::start(move |r| {
+            if r.path == "/shard/handover_slow" {
+                abort_h.send_replace(true);
+                return Reply::status(200).after(Duration::from_secs(30));
+            }
+            if r.path.ends_with("/tasks/lease") {
+                assert_eq!(r.json()["departing"], json!(true));
+                let l_ho = learn_lease_with_opts(
+                    "L_ho",
+                    11,
+                    Some("sess"),
+                    true,
+                    true,
+                    vec![shard_input_json("sh_ho", "/shard/handover_slow")],
+                );
+                return Reply::json(json!({"lease": l_ho, "retry_after_sec": 0, "reason": null}));
+            }
+            Reply::json(json!({"ok": true}))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let driver = AnyDriver::RustRollout(rollout());
+        if let AnyDriver::RustRollout(d) = &driver {
+            d.sessions.lock().await.insert(
+                "r1".into(),
+                tengen_protocol::LiveSession { run_id: "r1".into(), epoch: 3, round: 11, session_id: "sess".into() },
+            );
+        }
+        shutdown_tx.send_replace(true);
+
+        let begun = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_departure_loop(&server.url, dir.path(), driver, shutdown_rx, force_abort_rx),
+        )
+        .await
+        .expect("second Ctrl+C must abort handover immediately")
+        .expect_err("second Ctrl+C returns error");
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("second Ctrl+C"), "{err:#}");
+        assert!(server.calls("/L_ho/complete").is_empty());
     }
 }

@@ -389,6 +389,10 @@ pub struct TaskLeaseRequest {
     /// reclaim it while granting the next lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalizing_lease_id: Option<String>,
+    /// True once a learner received a first shutdown signal and is running a final handover round to save its
+    /// unarchived resident session before exiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub departing: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -980,14 +984,19 @@ mod tests {
             run_id: None,
             driver: "pytorch".into(),
             finalizing_lease_id: None,
+            departing: false,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert!(v.get("finalizing_lease_id").is_none());
+        assert!(v.get("departing").is_none());
         let legacy: TaskLeaseRequest = serde_json::from_value(v).unwrap();
         assert_eq!(legacy.finalizing_lease_id, None);
+        assert!(!legacy.departing);
         req.finalizing_lease_id = Some("lease_b".into());
+        req.departing = true;
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["finalizing_lease_id"], json!("lease_b"));
+        assert_eq!(v["departing"], json!(true));
     }
 
     #[test]
