@@ -1506,8 +1506,8 @@ class ShardChecks(unittest.TestCase):
             depth=1,
             n_heads=2,
             arch="u_dw_ray",
-            tau_play_start=1.0,
-            tau_play_end=1.0,
+            tau_play_start=0.0,
+            tau_play_end=0.0,
             use_d4=False,
         )
         train_pbbvw(

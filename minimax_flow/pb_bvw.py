@@ -1620,7 +1620,10 @@ def train_pbbvw(
 
     for r in range(rounds):
         frac = r / max(1, rounds - 1)
-        tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
+        if math.isclose(float(cfg.tau_play_start), float(cfg.tau_play_end), rel_tol=1e-9, abs_tol=1e-12):
+            tau_play = float(cfg.tau_play_start)
+        else:
+            tau_play = cfg.tau_play_start * ((cfg.tau_play_end / cfg.tau_play_start) ** frac)
         wave_frac = min(1.0, 0.18 + 0.82 * (r / max(1, int(0.60 * rounds))))
 
         # 1. Allocate exact round budget between mixed self-play and backward-wave Reanalyze
