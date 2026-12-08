@@ -97,6 +97,7 @@ class Hub(BaseHTTPRequestHandler):
                 store.lease_snapshots.setdefault(node, []).append(
                     (list(data.get("live_sessions", [])), set(store.committed_resumes.keys()))
                 )
+                store.lease_departing.setdefault(node, []).append(bool(data.get("departing")))
             if node == "cancel-execute" and endpoint_count == 2:
                 store.cancel_sent.wait()
                 store.done[node].put({"cancelled": True})
@@ -420,6 +421,7 @@ def main():
         hub.resume_commit_faults = {}
         hub.resume_conflicts_seen = []
         hub.lease_snapshots = {}
+        hub.lease_departing = {}
         hub.complete_503_entered = threading.Event()
         hub.put_gates = {}
         hub.active_resume_puts, hub.max_concurrent_resume_puts = 0, 0
@@ -571,7 +573,17 @@ def main():
 
         idle_nodes = set()
 
-        def learn(r, prev, node="a", remote=None, shards=None, models=None, upload_resume=None, test_tag=None):
+        def learn(
+            r,
+            prev,
+            node="a",
+            remote=None,
+            shards=None,
+            models=None,
+            upload_resume=None,
+            test_tag=None,
+            release_session=False,
+        ):
             run["current_round"] = r - 1
             if upload_resume is None:
                 upload_resume = r == 1 or r % 8 == 0 or r % 16 == 0
@@ -583,6 +595,7 @@ def main():
                 verify_models=models or [],
                 is_milestone=r % 8 == 0,
                 upload_resume=upload_resume,
+                release_session=release_session,
                 session_id=prev,
                 resume_download=remote,
             )
@@ -699,8 +712,14 @@ def main():
             time.sleep(0.25)
             assert procs["async"].poll() is None, "worker exited before flushing pending resume"
             release.set()
+            wait_resume_committed(lease_r1)
+            assert procs["async"].poll() is None, "worker exited with unsaved r3 instead of entering departure handover"
+            r4 = learn(4, r3["session_id"], "async", upload_resume=True, release_session=True, test_tag="handover_r4")
+            assert r4["new_round"] == 4
             assert procs["async"].wait(timeout=15) == 0
             assert lease_r1 in hub.committed_resumes
+            assert hub.tag_to_lease["handover_r4"] in hub.committed_resumes
+            assert any(hub.lease_departing.get("async", [])), hub.lease_departing
             assert pending_resume_files("async") == [], pending_resume_files("async")
 
             # 2. Verify --once flushes pending resume upload before exiting 0.

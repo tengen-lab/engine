@@ -655,7 +655,7 @@ mod tests {
         let mut held = HeldLease::hold(&hub, lease.clone(), LeaseClock::for_lease(&lease).unwrap());
         let next = TaskLeaseRequest {
             exclude_runs: vec![], live_sessions: vec![], node_id: "node_1".into(), roles: vec![],
-            games: vec![], run_id: None, driver: "pytorch".into(), finalizing_lease_id: Some("B".into()),
+            games: vec![], run_id: None, driver: "pytorch".into(), finalizing_lease_id: Some("B".into()), departing: false,
         };
         match deliver(&hub, &mut held, async { Ok((report.clone(), 5u8)) }, || async { Some(next.clone()) }).await {
             Delivered::Completed { next, extra } => assert_eq!((next.is_none(), extra), (true, 5)),
