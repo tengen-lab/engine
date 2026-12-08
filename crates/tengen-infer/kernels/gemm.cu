@@ -193,6 +193,7 @@ extern "C" __global__ void tiled_attention_full(half *y, const half *qkv, int n,
 
 // Long-sequence (112 < seq <= 256, e.g. 15x15 Gomoku) tiled attention fitting in 39,168 B static SMEM
 // by aliasing K and V staging across the two phases and processing Q=16 query rows per CTA.
+// Launch grid is (q_tiles, heads, batch) so all Q-tiles of a board co-schedule while QKV stays L2-hot.
 extern "C" __global__ void tiled_attention_256(half *y, const half *qkv, int n, int seq, int d,
                                                int heads, const float *gain_q, const float *gain_k,
                                                const float *angles, const float *dw,
@@ -223,11 +224,11 @@ extern "C" __global__ void tiled_attention_256(half *y, const half *qkv, int n, 
                   "256-token attention shared memory budget");
 
     Rows *weights = shared_scratch.weights;
-    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, b = blockIdx.x, h = blockIdx.y;
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, b = blockIdx.z, h = blockIdx.y;
     int end = (seq + 15) / 16 * 16, offset = b * seq * 3 * d + h * D;
     int n_cells = board_rows * board_cols;
     constexpr int vectors = D / 8;
-    int begin = blockIdx.z * Q;
+    int begin = blockIdx.x * Q;
 
     for (int i = tid; i < end * vectors; i += blockDim.x) {
         int row = i / vectors, j = (i % vectors) * 8;
