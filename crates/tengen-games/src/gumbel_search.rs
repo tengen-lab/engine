@@ -645,7 +645,6 @@ fn select_non_root_edge_excluding(
     let is_blocked = |k: usize| queued_edges.map_or(false, |blk| blk.contains(&(node_idx, k)));
     let mut best_k = None;
     let mut best_sc = f64::NEG_INFINITY;
-    let mut any_unsolved = false;
 
     for k in 0..node.acts.len() {
         let is_adm = adm.as_ref().map_or(true, |a| a[k]);
@@ -656,31 +655,23 @@ fn select_non_root_edge_excluding(
         if solved {
             continue;
         }
-        any_unsolved = true;
-        if is_blocked(k) {
-            continue;
-        }
         let sc = pi_imp[k] - (node.visits[k] as f64) / denom;
         if best_k.is_none() || sc > best_sc {
             best_sc = sc;
             best_k = Some(k);
         }
     }
-    if best_k.is_some() {
-        return best_k;
-    }
-    // When multi-leaf batching is active and unsolved admissible edges exist (all currently busy in
-    // this wave), return None rather than diverting extra simulations to an already-solved sibling.
-    if queued_edges.is_some() && any_unsolved {
-        return None;
+    if let Some(k) = best_k {
+        return (!is_blocked(k)).then_some(k);
     }
 
-    // Fallback: all admissible edges are already solved, pick best unblocked admissible edge
+    // Fallback: all admissible edges are already solved; pick highest-deficit admissible edge
+    // unless it is currently blocked in this wave.
     let mut best_fb = None;
     let mut best_fb_sc = f64::NEG_INFINITY;
     for k in 0..node.acts.len() {
         let is_adm = adm.as_ref().map_or(true, |a| a[k]);
-        if !is_adm || is_blocked(k) {
+        if !is_adm {
             continue;
         }
         let sc = pi_imp[k] - (node.visits[k] as f64) / denom;
@@ -689,7 +680,7 @@ fn select_non_root_edge_excluding(
             best_fb = Some(k);
         }
     }
-    best_fb
+    best_fb.filter(|&k| !is_blocked(k))
 }
 
 #[cfg(test)]
@@ -764,7 +755,7 @@ fn maybe_smart_prune_final_phase(
     } else if dominates(e1, e0) {
         e1
     } else {
-        let n_min = (tree.phase_target / 2).max(16);
+        let n_min = (tree.phase_target / 2).max(32);
         if root.visits[e0] < n_min || root.visits[e1] < n_min {
             return false;
         }
@@ -787,6 +778,9 @@ fn maybe_smart_prune_final_phase(
         let q1 = completed_q_edge(root, e1, root.v_raw, tree.use_proof_bounds);
         let (a, b) =
             if score(e0, scale_end, q0) >= score(e1, scale_end, q1) { (e0, e1) } else { (e1, e0) };
+        if root.visits[a] < root.visits[b] {
+            return false;
+        }
         if tree.use_proof_bounds
             && (root.u_child[a] <= -1.0 + BOUND_EPS
                 || root.l_child[b] >= root.u_child[b] - BOUND_EPS)
@@ -794,21 +788,14 @@ fn maybe_smart_prune_final_phase(
             return false;
         }
 
-        let z = 2.5 / tree.smart_pruning_factor;
-        let shifted_q = |k: usize, direction: f64| {
+        let shifted_q = |k: usize, bound_val: f64| {
             let n = root.visits[k] as f64;
-            let q = root.q_sum[k] / n;
-            let eff = remaining(k) as f64;
-            let delta = if eff > 0.0 {
-                let sigma = (tree.root_q2[k] / n - q * q).max(0.05 * 0.05).sqrt();
-                z * sigma * (eff / (n + eff)) * (1.0 / n + 1.0 / eff).sqrt()
-            } else {
-                0.0
-            };
-            (q + direction * delta).clamp(root.l_child[k], root.u_child[k])
+            let eff = (remaining(k) as f64) / tree.smart_pruning_factor;
+            ((root.q_sum[k] + eff * bound_val) / (n + eff))
+                .clamp(root.l_child[k], root.u_child[k])
         };
-        let low = shifted_q(a, -1.0);
-        let high = shifted_q(b, 1.0);
+        let low = shifted_q(a, root.l_child[a]);
+        let high = shifted_q(b, root.u_child[b]);
         if ![scale_now, scale_end].iter().all(|&s| score(a, s, low) > score(b, s, high)) {
             return false;
         }
@@ -1696,7 +1683,7 @@ impl RustGumbelForest {
             wave_iters: 0,
             max_iters: n_evals_per_root * 6 + 16,
         };
-        if opts.max_leaves_per_wave > 1 || opts.smart_pruning_factor >= 1.0 {
+        if opts.max_leaves_per_wave >= 1 || opts.smart_pruning_factor >= 1.0 {
             forest.set_ladder_fast_search(opts.max_leaves_per_wave, opts.smart_pruning_factor);
         }
         forest
@@ -1845,7 +1832,7 @@ impl RustGumbelForest {
                     if maybe_smart_prune_final_phase(tree, budget_left, max_moves) {
                         return (false, Vec::new());
                     }
-                    let multi_leaf = tree.max_leaves_per_wave > 1;
+                    let multi_leaf = tree.max_leaves_per_wave >= 1;
                     let wave_cap = if multi_leaf {
                         tree.max_leaves_per_wave.min(budget_left)
                     } else {
@@ -2102,13 +2089,12 @@ impl RustGumbelForest {
                                                         pn,
                                                     );
                                                     let nd = &mut tree.nodes[pn];
-                                                    let q_virt = if nd.visits[pe] > 0 {
-                                                        (nd.q_sum[pe] / (nd.visits[pe] as f64)
-                                                            - 0.05)
-                                                            .clamp(-1.0, 1.0)
+                                                    let base_q = if nd.visits[pe] > 0 {
+                                                        nd.q_sum[pe] / (nd.visits[pe] as f64)
                                                     } else {
-                                                        (nd.v_raw - 0.05).clamp(-1.0, 1.0)
+                                                        nd.node_v_sum / (nd.node_n.max(1) as f64)
                                                     };
+                                                    let q_virt = (base_q - 0.05).clamp(-1.0, 1.0);
                                                     nd.visits[pe] += 1;
                                                     nd.q_sum[pe] += q_virt;
                                                     nd.node_n += 1;
@@ -4913,7 +4899,7 @@ mod tests {
             false,
             false,
         );
-        searcher.set_ladder_fast_search(32, 1.0);
+        searcher.set_ladder_fast_search(16, 1.0);
 
         let mut cold_tok = vec![0u8; GameKind::Xiangqi.n_cells()];
         state.encode_tokens_into(&mut cold_tok);
@@ -5091,20 +5077,20 @@ mod tests {
             tree.nodes[0].visits[k] = 32;
             tree.root_q2[k] = 8.0;
         }
-        tree.nodes[0].q_sum[trap] = 16.0;
-        tree.nodes[0].q_sum[safe] = -16.0;
+        tree.nodes[0].q_sum[trap] = 28.0;
+        tree.nodes[0].q_sum[safe] = -28.0;
         assert!(!maybe_smart_prune_final_phase(tree, 64, 0));
         assert_eq!(tree.active_edges, [safe, trap]);
-        // The same narrow lead is inconclusive at high variance and sufficient at low variance.
+        // Narrow leads at 32/64 visits never pass the worst-case minimax bound even with zero empirical variance.
         tree.nodes[0].q_sum[safe] = 1.0;
         tree.nodes[0].q_sum[trap] = -1.0;
         for k in [safe, trap] {
-            tree.root_q2[k] = 32.0;
-        }
-        assert!(!maybe_smart_prune_final_phase(tree, 64, 0));
-        for k in [safe, trap] {
             tree.root_q2[k] = 1.0 / 32.0;
         }
+        assert!(!maybe_smart_prune_final_phase(tree, 64, 0));
+        // An insurmountable minimax lead (under remaining / smart_pruning_factor) prunes cleanly to `safe`.
+        tree.nodes[0].q_sum[safe] = 28.0;
+        tree.nodes[0].q_sum[trap] = -28.0;
         assert!(maybe_smart_prune_final_phase(tree, 64, 0));
         assert_eq!(f.finish().0, [legal[safe]]);
 
@@ -5119,6 +5105,37 @@ mod tests {
         tree.smart_pruning_factor = 1.33;
         assert!(maybe_smart_prune_final_phase(tree, 64, 0));
         assert_eq!(tree.active_edges, [safe]);
+    }
+
+    #[test]
+    fn test_non_root_collision_stalls_sharp_prior_instead_of_spraying() {
+        let kind = GameKind::Xiangqi;
+        let state = GameState::initial(kind);
+        let node = GNode {
+            state,
+            is_terminal: false,
+            v_raw: 0.0,
+            node_v_sum: 0.0,
+            node_n: 2,
+            l: -1.0,
+            u: 1.0,
+            acts: vec![0, 1, 2],
+            logits: vec![10.0, 0.0, -1.0],
+            pi_prior: vec![0.9999, 0.00005, 0.00005],
+            q_sum: vec![0.0, 0.0, 0.0],
+            visits: vec![1, 0, 0],
+            l_child: vec![-1.0; 3],
+            u_child: vec![1.0; 3],
+            children: vec![None; 3],
+        };
+        assert_eq!(
+            select_non_root_edge_excluding(&node, 1, 50.0, 1.0, true, Some(&[(1, 0)])),
+            None
+        );
+        assert_eq!(
+            select_non_root_edge_excluding(&node, 1, 50.0, 1.0, true, None),
+            Some(0)
+        );
     }
 
     #[test]
@@ -5267,5 +5284,46 @@ mod tests {
             (act, seq, s.stats().actual_nn_evals)
         };
         assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn test_max_leaves_per_wave_one_emits_single_leaf() {
+        let state = GameState::initial(GameKind::Xiangqi);
+        let n_acts = GameKind::Xiangqi.n_actions();
+        let mut s = StatefulGumbelSearcher::new(
+            GameKind::Xiangqi,
+            0,
+            0.0,
+            16,
+            50.0,
+            1.0,
+            true,
+            false,
+        );
+        s.set_search_options(SearchOptions {
+            reuse_budget_mode: ReuseBudgetMode::NewEvals,
+            max_leaves_per_wave: 1,
+            smart_pruning_factor: 0.0,
+        });
+        let mut wave_sizes = Vec::new();
+        let _ = s
+            .search_turn(&state, &[], 33, false, 1, |n, _, m| {
+                wave_sizes.push(n);
+                let mut lp = vec![-4.0f32; n * n_acts];
+                for b in 0..n {
+                    for a in 0..n_acts {
+                        if m[b * n_acts + a] != 0 {
+                            lp[b * n_acts + a] = -(a as f32) * 0.002;
+                        }
+                    }
+                }
+                Ok::<_, ()>((lp, vec![0.12f32; n]))
+            })
+            .unwrap();
+        assert!(
+            wave_sizes.iter().all(|&w| w == 1),
+            "max_leaves_per_wave=1 must dispatch at most 1 leaf per wave, got {wave_sizes:?}"
+        );
+        assert_eq!(wave_sizes.len(), 33);
     }
 }

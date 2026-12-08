@@ -1,10 +1,10 @@
 //! Hub-free native ladder benchmark: \`InferPool\` + \`NativeNetworkPlayer\` on the bundled 124
 //! ladder openings.
 //!
-//! Throughput mode plays \`--games\` self-games per evaluation budget with the configured search
-//! options. \`--elo-vs-ref\` instead plays \`--pairs\` colour-swapped opening pairs of the configured
-//! options against the Wave 1 baseline (\`new-evals\`, 32 leaves per wave, smart pruning off) and
-//! reports W/D/L plus the Elo difference.
+//! Throughput mode plays `--games` self-games per evaluation budget with the configured search
+//! options. `--elo-vs-ref` instead plays `--pairs` colour-swapped opening pairs of the configured
+//! options against an independent reference config (default: exact single-leaf `new-evals`, 1 leaf
+//! per wave, smart pruning off) and reports W/D/L plus paired-variance Elo.
 //!
 //! \`\`\`text
 //! cargo build --release --example bench_ladder
@@ -78,9 +78,18 @@ struct Args {
     /// Colour-swapped opening pairs per budget with --elo-vs-ref
     #[arg(long, default_value_t = 16)]
     pairs: usize,
-    /// Play the configured options against the Wave 1 baseline and report W/D/L + Elo
+    /// Play the configured options against the reference config and report W/D/L + Elo
     #[arg(long, default_value_t = false)]
     elo_vs_ref: bool,
+    /// Reference player tree-reuse budget mode for --elo-vs-ref: new-evals | total-nodes
+    #[arg(long, default_value = "new-evals", value_parser = parse_mode_arg)]
+    ref_reuse_budget_mode: ReuseBudgetMode,
+    /// Reference player max leaves per wave for --elo-vs-ref (>= 1)
+    #[arg(long, default_value_t = 1)]
+    ref_max_leaves_per_wave: usize,
+    /// Reference player smart-pruning factor for --elo-vs-ref (0 disables; otherwise >= 1.0)
+    #[arg(long, default_value_t = 0.0)]
+    ref_smart_pruning_factor: f64,
 }
 
 fn parse_mode_arg(raw: &str) -> Result<ReuseBudgetMode, String> {
@@ -241,20 +250,53 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-/// Elo difference for score fraction \`s\` and its 95% half-width (delta method on the per-game
-/// score variance).
-fn elo_from_results(w: usize, d: usize, l: usize) -> (f64, f64, f64) {
-    let n = (w + d + l) as f64;
-    if n == 0.0 {
+/// Elo difference for pair-mean scores and its 95% half-width using between-pair variance
+/// (eliminating Red/Black first-mover color skew from the CI).
+fn elo_from_pair_scores(pair_scores: &[f64]) -> (f64, f64, f64) {
+    let n_pairs = pair_scores.len() as f64;
+    if pair_scores.is_empty() {
         return (0.5, 0.0, f64::INFINITY);
     }
-    let s = (w as f64 + 0.5 * d as f64) / n;
-    let sc = s.clamp(0.5 / n, 1.0 - 0.5 / n);
+    let s = pair_scores.iter().sum::<f64>() / n_pairs;
+    let total_games = 2.0 * n_pairs;
+    let sc = s.clamp(0.5 / total_games, 1.0 - 0.5 / total_games);
     let elo = -400.0 * (1.0 / sc - 1.0).log10();
-    let var = (w as f64 * (1.0 - s).powi(2) + d as f64 * (0.5 - s).powi(2) + l as f64 * s.powi(2)) / n;
-    let se = (var / n).sqrt();
+    let var_pair = pair_scores
+        .iter()
+        .map(|&p| (p - s).powi(2))
+        .sum::<f64>()
+        / n_pairs;
+    let se = (var_pair / n_pairs).sqrt();
     let slope = 400.0 / (std::f64::consts::LN_10 * sc * (1.0 - sc));
     (s, elo, 1.96 * se * slope)
+}
+
+fn pair_scores_from_games(pairs: &[(f64, f64)]) -> Vec<f64> {
+    pairs
+        .iter()
+        .map(|&(red, black)| 0.5 * (red + black))
+        .collect()
+}
+
+fn opening_index_for_game(game_idx: usize, elo: bool, num_openings: usize) -> usize {
+    let idx = if elo { game_idx / 2 } else { game_idx };
+    idx % num_openings
+}
+
+fn build_search_options(
+    reuse_budget_mode: ReuseBudgetMode,
+    max_leaves_per_wave: usize,
+    smart_pruning_factor: f64,
+) -> Result<SearchOptions> {
+    ensure!(max_leaves_per_wave >= 1, "max_leaves_per_wave must be >= 1");
+    validate_smart_pruning_factor(smart_pruning_factor)?;
+    let params = LadderSearchParams {
+        reuse_budget_mode,
+        max_leaves_per_wave,
+        smart_pruning_factor,
+    };
+    params.validate()?;
+    Ok(params.search_options())
 }
 
 fn open_pool(args: &Args) -> Result<Arc<InferPool>> {
@@ -286,6 +328,16 @@ struct BudgetRun {
     reference: SideTotals,
     /// Test player's (wins, draws, losses) in --elo-vs-ref mode.
     wdl: (usize, usize, usize),
+    /// Per-pair mean score `(s_red + s_black) / 2.0` in --elo-vs-ref mode.
+    pair_scores: Vec<f64>,
+}
+
+#[derive(Default)]
+struct RunAccum {
+    test: SideTotals,
+    reference: SideTotals,
+    wdl: (usize, usize, usize),
+    pair_games: Vec<[Option<f64>; 2]>,
 }
 
 fn run_budget(
@@ -298,7 +350,14 @@ fn run_budget(
     let pool = open_pool(args)?;
     let games = if args.elo_vs_ref { 2 * args.pairs } else { args.games };
     let next = Arc::new(AtomicUsize::new(0));
-    let totals = Arc::new(Mutex::new((SideTotals::default(), SideTotals::default(), (0, 0, 0))));
+    let totals = Arc::new(Mutex::new(RunAccum {
+        pair_games: if args.elo_vs_ref {
+            vec![[None; 2]; args.pairs]
+        } else {
+            Vec::new()
+        },
+        ..RunAccum::default()
+    }));
     let elo = args.elo_vs_ref;
     let started = Instant::now();
     let before = pool.stats();
@@ -323,12 +382,13 @@ fn run_budget(
             let mut test = mk(test_opts);
             let mut other = mk(if elo { ref_opts } else { test_opts });
             let mut wdl = (0usize, 0usize, 0usize);
+            let mut local_pair_scores = Vec::new();
             loop {
                 let g = next.fetch_add(1, Ordering::Relaxed);
                 if g >= games {
                     break;
                 }
-                let opening = &openings[(g / 2) % openings.len()];
+                let opening = &openings[opening_index_for_game(g, elo, openings.len())];
                 let test_is_red = !elo || g % 2 == 0;
                 let outcome = if test_is_red {
                     play_game(&mut test, &mut other, opening)?
@@ -340,6 +400,9 @@ fn run_budget(
                 } else {
                     1.0 - outcome.red_score
                 };
+                if elo {
+                    local_pair_scores.push((g / 2, g % 2, test_score));
+                }
                 if test_score > 0.75 {
                     wdl.0 += 1;
                 } else if test_score < 0.25 {
@@ -349,15 +412,18 @@ fn run_budget(
                 }
             }
             let mut t = totals.lock().unwrap();
-            t.0.absorb(test);
+            t.test.absorb(test);
             if elo {
-                t.1.absorb(other);
+                t.reference.absorb(other);
+                for (pair_idx, slot, score) in local_pair_scores {
+                    t.pair_games[pair_idx][slot] = Some(score);
+                }
             } else {
-                t.0.absorb(other);
+                t.test.absorb(other);
             }
-            t.2 .0 += wdl.0;
-            t.2 .1 += wdl.1;
-            t.2 .2 += wdl.2;
+            t.wdl.0 += wdl.0;
+            t.wdl.1 += wdl.1;
+            t.wdl.2 += wdl.2;
             Ok(())
         }));
     }
@@ -367,18 +433,25 @@ fn run_budget(
     let wall_secs = started.elapsed().as_secs_f64();
     let stats = pool.stats().since(&before);
     pool.shutdown();
-    let (test, reference, wdl) = Arc::try_unwrap(totals)
+    let accum = Arc::try_unwrap(totals)
         .map_err(|_| anyhow!("bench totals still shared"))?
         .into_inner()
         .unwrap();
+    let pair_pairs: Vec<(f64, f64)> = accum
+        .pair_games
+        .into_iter()
+        .map(|[red, black]| (red.expect("red pair game"), black.expect("black pair game")))
+        .collect();
+    let pair_scores = pair_scores_from_games(&pair_pairs);
     Ok(BudgetRun {
         evals,
         wall_secs,
         games,
         stats,
-        test,
-        reference,
-        wdl,
+        test: accum.test,
+        reference: accum.reference,
+        wdl: accum.wdl,
+        pair_scores,
     })
 }
 
@@ -388,13 +461,16 @@ fn main() -> Result<()> {
         args.mock || args.weights.is_some(),
         "--weights <PATH> is required (or pass --mock for a CPU smoke test)"
     );
-    let search = LadderSearchParams {
-        reuse_budget_mode: args.reuse_budget_mode,
-        max_leaves_per_wave: args.max_leaves_per_wave,
-        smart_pruning_factor: args.smart_pruning_factor,
-    };
-    validate_smart_pruning_factor(args.smart_pruning_factor)?;
-    search.validate()?;
+    let test_opts = build_search_options(
+        args.reuse_budget_mode,
+        args.max_leaves_per_wave,
+        args.smart_pruning_factor,
+    )?;
+    let ref_opts = build_search_options(
+        args.ref_reuse_budget_mode,
+        args.ref_max_leaves_per_wave,
+        args.ref_smart_pruning_factor,
+    )?;
     let mut evals = Vec::new();
     for item in args.evals.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let v: usize = item
@@ -414,8 +490,6 @@ fn main() -> Result<()> {
         .into_iter()
         .map(|o| o.moves)
         .collect();
-    let test_opts = search.search_options();
-    let ref_opts = LadderSearchParams::default().search_options();
 
     println!(
         "{:>6} {:>6} {:>9} {:>9} {:>9} {:>10} {:>9} {:>8} {:>8}  {}",
@@ -459,7 +533,7 @@ fn main() -> Result<()> {
         let mut result_label = String::from("-");
         if args.elo_vs_ref {
             let (w, d, l) = run.wdl;
-            let (score, elo, ci) = elo_from_results(w, d, l);
+            let (score, elo, ci) = elo_from_pair_scores(&run.pair_scores);
             result_label = format!("W{w}/D{d}/L{l} elo {elo:+.1} ±{ci:.1}");
             row["elo_vs_ref"] = json!({
                 "wins": w, "draws": d, "losses": l,
@@ -491,4 +565,46 @@ fn main() -> Result<()> {
     }
     println!("{}", serde_json::to_string_pretty(&results)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_opening_index_advances_per_game_in_throughput_mode() {
+        let indices: Vec<usize> = (0..6).map(|g| opening_index_for_game(g, false, 4)).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3, 0, 1]);
+
+        let paired: Vec<usize> = (0..6).map(|g| opening_index_for_game(g, true, 4)).collect();
+        assert_eq!(paired, vec![0, 0, 1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn test_elo_from_pair_scores_distinct_ci_for_zero_and_mixed_variance() {
+        let (s0, elo0, ci0) = elo_from_pair_scores(&[0.5, 0.5]);
+        let (s1, elo1, ci1) = elo_from_pair_scores(&[1.0, 0.0]);
+        assert!((s0 - 0.5).abs() < 1e-12 && (s1 - 0.5).abs() < 1e-12);
+        assert!(elo0.abs() < 1e-12 && elo1.abs() < 1e-12);
+        assert_eq!(ci0, 0.0);
+        assert!(ci1 > 100.0);
+
+        // Identical W1/D2/L1 totals have different paired CIs depending on opening variance.
+        let flat_split = pair_scores_from_games(&[(1.0, 0.0), (0.5, 0.5)]);
+        let skewed_split = pair_scores_from_games(&[(1.0, 0.5), (0.0, 0.5)]);
+        let (_, _, ci_flat) = elo_from_pair_scores(&flat_split);
+        let (_, _, ci_skewed) = elo_from_pair_scores(&skewed_split);
+        assert_eq!(ci_flat, 0.0);
+        assert!(ci_skewed > 50.0);
+    }
+
+    #[test]
+    fn test_build_search_options_validation() {
+        assert!(build_search_options(ReuseBudgetMode::NewEvals, 0, 0.0).is_err());
+        assert!(build_search_options(ReuseBudgetMode::NewEvals, 1, 0.5).is_err());
+        let ok = build_search_options(ReuseBudgetMode::TotalVisits, 1, 0.0).unwrap();
+        assert_eq!(ok.reuse_budget_mode, ReuseBudgetMode::TotalVisits);
+        assert_eq!(ok.max_leaves_per_wave, 1);
+        assert_eq!(ok.smart_pruning_factor, 0.0);
+    }
 }

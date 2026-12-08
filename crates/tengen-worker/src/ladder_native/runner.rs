@@ -160,6 +160,8 @@ struct GameRecord {
     red_ms: f64,
     black_ms: f64,
     at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conditions: Option<serde_json::Value>,
 }
 
 impl GameRecord {
@@ -576,7 +578,7 @@ impl PendingUploadQueue {
         &mut self,
         hub: &HubLadderClient,
         players: &[LadderPlayerMeta],
-        conditions: &serde_json::Value,
+        fallback_conditions: &serde_json::Value,
     ) -> Result<usize> {
         let mut sent = 0usize;
         loop {
@@ -585,9 +587,19 @@ impl PendingUploadQueue {
             if self.records.is_empty() {
                 return Ok(sent);
             }
-            let batch: Vec<GameRecord> = self.records.iter().take(UPLOAD_GAMES).cloned().collect();
+            let batch_cond = self.records[0]
+                .conditions
+                .clone()
+                .unwrap_or_else(|| fallback_conditions.clone());
+            let batch: Vec<GameRecord> = self
+                .records
+                .iter()
+                .filter(|r| r.conditions.as_ref().unwrap_or(fallback_conditions) == &batch_cond)
+                .take(UPLOAD_GAMES)
+                .cloned()
+                .collect();
             let (added, _) = self
-                .upload_with_isolation(hub, batch, players, conditions, false)
+                .upload_with_isolation(hub, batch, players, &batch_cond, false)
                 .await?;
             sent += added;
         }
@@ -896,6 +908,7 @@ fn play_leased_group_blocking(
     engine_pool: Arc<EnginePool>,
     pool: Option<Arc<InferPool>>,
     search: SearchOptions,
+    conditions: serde_json::Value,
     abort: Arc<AtomicBool>,
 ) -> (LeasedGroup, Vec<GameRecord>, Option<String>) {
     let mut out = Vec::with_capacity(group.sides.len());
@@ -930,6 +943,7 @@ fn play_leased_group_blocking(
                 red_ms: outcome.red_ms,
                 black_ms: outcome.black_ms,
                 at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                conditions: Some(conditions.clone()),
             });
         }
         Ok(())
@@ -1326,9 +1340,11 @@ pub async fn run_native_ladder(
             let ep = Arc::clone(&engine_pool);
             let pl = pool.clone();
             let ab = Arc::clone(&abort);
+            let cond = build_conditions(pl.as_ref());
             job_meta.insert(jid, group.clone());
             active_jobs.spawn_blocking(move || {
-                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, search_opts, ab);
+                let (g, recs, err) =
+                    play_leased_group_blocking(group, op, ep, pl, search_opts, cond, ab);
                 (jid, g, recs, err)
             });
         }
@@ -1346,9 +1362,11 @@ pub async fn run_native_ladder(
             let ep = Arc::clone(&engine_pool);
             let pl = pool.clone();
             let ab = Arc::clone(&abort);
+            let cond = build_conditions(pl.as_ref());
             job_meta.insert(jid, group.clone());
             active_jobs.spawn_blocking(move || {
-                let (g, recs, err) = play_leased_group_blocking(group, op, ep, pl, search_opts, ab);
+                let (g, recs, err) =
+                    play_leased_group_blocking(group, op, ep, pl, search_opts, cond, ab);
                 (jid, g, recs, err)
             });
         }
@@ -1532,9 +1550,18 @@ pub async fn run_native_ladder(
                         let ep = Arc::clone(&engine_pool);
                         let pl = pool.clone();
                         let ab = Arc::clone(&abort);
+                        let cond = build_conditions(pl.as_ref());
                         job_meta.insert(jid, g.clone());
                         active_jobs.spawn_blocking(move || {
-                            let (grp, recs, err) = play_leased_group_blocking(g, op, ep, pl, search_opts, ab);
+                            let (grp, recs, err) = play_leased_group_blocking(
+                                g,
+                                op,
+                                ep,
+                                pl,
+                                search_opts,
+                                cond,
+                                ab,
+                            );
                             (jid, grp, recs, err)
                         });
                     }
@@ -1828,5 +1855,46 @@ mod tests {
             compute_lease_want_count(false, 4, 10, 8, false, 0, 0, 1, false),
             Some(1)
         );
+    }
+
+    #[test]
+    fn test_pending_upload_queue_partitions_batches_by_recorded_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = PendingUploadQueue::open(dir.path(), "test-node");
+        let cond_a = serde_json::json!({"reuse_budget_mode": "total-nodes", "smart_pruning_factor": 1.33});
+        let cond_b = serde_json::json!({"reuse_budget_mode": "new-evals", "smart_pruning_factor": 0.0});
+        let mk = |name: &str, op: usize, cond: Option<serde_json::Value>| GameRecord {
+            red: name.into(),
+            black: "opp".into(),
+            opening: op,
+            red_score: 1.0,
+            end: "checkmate".into(),
+            moves: vec!["b2e2".into()],
+            actions: vec![1],
+            red_ms: 10.0,
+            black_ms: 10.0,
+            at: "2026-12-08T00:00:00Z".into(),
+            conditions: cond,
+        };
+        q.append(&[
+            mk("g1", 0, Some(cond_a.clone())),
+            mk("g2", 1, Some(cond_b.clone())),
+            mk("g3", 2, None),
+        ])
+        .unwrap();
+        let reopened = PendingUploadQueue::open(dir.path(), "test-node");
+        assert_eq!(reopened.records.len(), 3);
+        let batch0_cond = reopened.records[0]
+            .conditions
+            .clone()
+            .unwrap_or_else(|| cond_b.clone());
+        assert_eq!(batch0_cond, cond_a);
+        let batch0: Vec<_> = reopened
+            .records
+            .iter()
+            .filter(|r| r.conditions.as_ref().unwrap_or(&cond_b) == &batch0_cond)
+            .collect();
+        assert_eq!(batch0.len(), 1);
+        assert_eq!(batch0[0].red, "g1");
     }
 }

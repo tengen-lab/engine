@@ -178,5 +178,47 @@ fn fused_and_unfused_cuda_outputs_match_byte_for_byte() -> Result<()> {
             assert!(out.log_pi.is_empty() && out.value.is_empty() && out.draw.is_empty());
         }
     }
+
+    // Exercise realistic 44-legal-move Xiangqi startpos under fused vs unfused CUDA kernels.
+    let initial = tengen_games::xiangqi::XiangqiState::initial();
+    let mut tok44 = vec![0u8; 4 * N_CELLS];
+    let mut leg44 = vec![0u8; 4 * N_ACTIONS];
+    let mut tok1 = [0u8; N_CELLS];
+    let mut leg1 = [0u8; N_ACTIONS];
+    initial.encode_and_legal_into(0, &mut tok1, &mut leg1, &mut Vec::new());
+    for row in 0..4 {
+        tok44[row * N_CELLS..(row + 1) * N_CELLS].copy_from_slice(&tok1);
+        leg44[row * N_ACTIONS..(row + 1) * N_ACTIONS].copy_from_slice(&leg1);
+    }
+    let real_batch = Batch {
+        n: 4,
+        tokens: &tok44,
+        legal: &leg44,
+    };
+    let exp44 = unfused.run(&real_batch, 1.0)?;
+    fused.run_into(&real_batch, 1.0, &mut out)?;
+    let max_lp_diff = out
+        .log_pi
+        .iter()
+        .zip(&exp44.log_pi)
+        .zip(&leg44)
+        .filter(|(_, &m)| m != 0)
+        .map(|((&a, &b), _)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_lp_diff <= 1e-6,
+        "fused vs unfused real 44-legal startpos log_pi diff {max_lp_diff}"
+    );
+    for (v, &m) in out.log_pi.iter().zip(&leg44) {
+        if m == 0 {
+            assert_eq!(v.to_bits(), f32::NEG_INFINITY.to_bits());
+        }
+    }
+    for (a, b) in out.value.iter().zip(&exp44.value) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    for (a, b) in out.draw.iter().zip(&exp44.draw) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
     Ok(())
 }
