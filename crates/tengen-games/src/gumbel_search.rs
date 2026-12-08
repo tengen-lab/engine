@@ -5,6 +5,24 @@ use crate::fe_search::{GameKind, GameState};
 
 const BOUND_EPS: f64 = 1e-6;
 
+/// How warm-reused root subtrees account for inherited node visits against the search budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReuseBudgetMode {
+    /// Warm subtree visits are free bonus information; up to N new evaluations may run per move.
+    #[default]
+    NewEvals,
+    /// Inherited root visits count toward the total N-node budget (matching Lc0 UCI `go nodes N`).
+    TotalVisits,
+}
+
+/// Optional construction-time search controls (defaults reproduce exact baseline training/eval).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct SearchOptions {
+    pub reuse_budget_mode: ReuseBudgetMode,
+    pub max_leaves_per_wave: usize,
+    pub smart_pruning_factor: f64,
+}
+
 #[inline]
 fn node_backup_value_from(node: &GNode, v_sum: f64, node_n: usize, use_pb: bool) -> f64 {
     let raw_mean = v_sum / (node_n.max(1) as f64);
@@ -1359,6 +1377,39 @@ impl RustGumbelForest {
         use_dag: bool,
         seed: u64,
     ) -> Self {
+        Self::new_with_subtrees_opts(
+            kind,
+            root_inits,
+            max_moves,
+            komi,
+            n_evals_per_root,
+            max_considered_actions,
+            c_visit,
+            c_scale,
+            add_gumbel,
+            use_proof_bounds,
+            use_dag,
+            seed,
+            SearchOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_subtrees_opts(
+        kind: GameKind,
+        root_inits: Vec<RootInit<'_>>,
+        max_moves: u16,
+        komi: f64,
+        n_evals_per_root: usize,
+        max_considered_actions: usize,
+        c_visit: f64,
+        c_scale: f64,
+        add_gumbel: bool,
+        use_proof_bounds: bool,
+        use_dag: bool,
+        seed: u64,
+        opts: SearchOptions,
+    ) -> Self {
         let n_trees = root_inits.len();
         let n_acts = kind.n_actions();
         let mut trees = Vec::with_capacity(n_trees);
@@ -1570,7 +1621,7 @@ impl RustGumbelForest {
                 }
             }
         }
-        Self {
+        let mut forest = Self {
             kind,
             max_moves,
             komi,
@@ -1580,7 +1631,11 @@ impl RustGumbelForest {
             total_evals: initial_evals,
             wave_iters: 0,
             max_iters: n_evals_per_root * 6 + 16,
+        };
+        if opts.max_leaves_per_wave > 1 || opts.smart_pruning_factor >= 1.0 {
+            forest.set_ladder_fast_search(opts.max_leaves_per_wave, opts.smart_pruning_factor);
         }
+        forest
     }
 
     pub fn set_ladder_fast_search(&mut self, max_leaves_per_wave: usize, smart_pruning_factor: f64) {
@@ -2633,6 +2688,7 @@ pub struct StatefulGumbelSearcher {
     pub use_dag: bool,
     max_leaves_per_wave: usize,
     smart_pruning_factor: f64,
+    reuse_budget_mode: ReuseBudgetMode,
     last_forest: Option<RustGumbelForest>,
     pending_actions: Vec<usize>,
     stats: ReuseStats,
@@ -2661,6 +2717,7 @@ impl StatefulGumbelSearcher {
             use_dag,
             max_leaves_per_wave: 0,
             smart_pruning_factor: 0.0,
+            reuse_budget_mode: ReuseBudgetMode::NewEvals,
             last_forest: None,
             pending_actions: Vec::new(),
             stats: ReuseStats::default(),
@@ -2670,6 +2727,16 @@ impl StatefulGumbelSearcher {
     pub fn set_ladder_fast_search(&mut self, max_leaves_per_wave: usize, smart_pruning_factor: f64) {
         self.max_leaves_per_wave = max_leaves_per_wave;
         self.smart_pruning_factor = smart_pruning_factor;
+    }
+
+    pub fn set_reuse_budget_mode(&mut self, mode: ReuseBudgetMode) {
+        self.reuse_budget_mode = mode;
+    }
+
+    pub fn set_search_options(&mut self, opts: SearchOptions) {
+        self.max_leaves_per_wave = opts.max_leaves_per_wave;
+        self.smart_pruning_factor = opts.smart_pruning_factor;
+        self.reuse_budget_mode = opts.reuse_budget_mode;
     }
 
     pub fn reset(&mut self) {
@@ -2756,7 +2823,7 @@ impl StatefulGumbelSearcher {
             self.stats.inherited_visits += sub.root_visits_sum();
             self.stats.inherited_nodes += sub.node_count();
             (
-                RustGumbelForest::new_with_subtrees(
+                RustGumbelForest::new_with_subtrees_opts(
                     self.kind,
                     vec![RootInit::Warm(sub)],
                     self.max_moves,
@@ -2769,6 +2836,11 @@ impl StatefulGumbelSearcher {
                     self.use_proof_bounds,
                     self.use_dag,
                     seed,
+                    SearchOptions {
+                        reuse_budget_mode: self.reuse_budget_mode,
+                        max_leaves_per_wave: self.max_leaves_per_wave,
+                        smart_pruning_factor: self.smart_pruning_factor,
+                    },
                 ),
                 true,
             )
@@ -2783,7 +2855,7 @@ impl StatefulGumbelSearcher {
             let (lp, val) = eval_batch(1, &toks, &msks)?;
             self.stats.actual_nn_evals += 1;
             (
-                RustGumbelForest::new_with_subtrees(
+                RustGumbelForest::new_with_subtrees_opts(
                     self.kind,
                     vec![RootInit::Cold {
                         state: state.clone(),
@@ -2800,6 +2872,11 @@ impl StatefulGumbelSearcher {
                     self.use_proof_bounds,
                     self.use_dag,
                     seed,
+                    SearchOptions {
+                        reuse_budget_mode: self.reuse_budget_mode,
+                        max_leaves_per_wave: self.max_leaves_per_wave,
+                        smart_pruning_factor: self.smart_pruning_factor,
+                    },
                 ),
                 false,
             )

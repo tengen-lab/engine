@@ -10,7 +10,8 @@ pub mod xiangqi;
 
 pub use fe_search::{GameKind, GameState, RustFEForest};
 pub use gumbel_search::{
-    ExtractedSubtree, ReuseStats, RootInit, RustGumbelForest, StatefulGumbelSearcher,
+    ExtractedSubtree, ReuseBudgetMode, ReuseStats, RootInit, RustGumbelForest, SearchOptions,
+    StatefulGumbelSearcher,
 };
 pub use pb_search::RustPBForest;
 pub use spec::{

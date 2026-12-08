@@ -80,6 +80,10 @@ pub fn inspect_cuda(ordinal: usize) -> Result<Option<CudaDevice>> {
 pub trait Inference: Send {
     fn load(&mut self, weights: &Path) -> Result<()>;
     fn run(&mut self, batch: &Batch, tau: f32) -> Result<Output>;
+    fn run_into(&mut self, batch: &Batch, tau: f32, out: &mut Output) -> Result<()> {
+        *out = self.run(batch, tau)?;
+        Ok(())
+    }
     fn precision(&self) -> Precision;
     fn device(&self) -> DeviceInfo;
 
