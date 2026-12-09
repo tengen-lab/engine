@@ -313,6 +313,8 @@ struct Recipe {
     depth: usize,
     parallel: usize,
     full_evals: usize,
+    fast_evals: usize,
+    max_considered_actions: usize,
 }
 
 #[derive(Debug)]
@@ -385,6 +387,14 @@ fn parse_i64_arg(v: &Value, k: &str) -> Result<i64> {
         .with_context(|| format!("Invalid integer config_overrides.{k}"))
 }
 
+fn parse_override_uint_min(v: &Value, k: &str, min: u64) -> Result<usize> {
+    let n = v
+        .as_u64()
+        .filter(|&n| n >= min)
+        .with_context(|| format!("config_overrides.{k} must be an integer >= {min}, got {v}"))?;
+    Ok(usize::try_from(n)?)
+}
+
 /// Validates `config_overrides` identically to `scripts/run_hub_task.py:resolve_run_setup` and
 /// `run_ladder` so native eval never silently accepts malformed overrides that Python would reject.
 fn validate_eval_overrides(game: &str, overrides: &Value, allow_eval_budget: bool) -> Result<usize> {
@@ -399,6 +409,12 @@ fn validate_eval_overrides(game: &str, overrides: &Value, allow_eval_budget: boo
         match key.as_str() {
             "n_parallel_sp" | "n_evals_full" | "root_buf_cap" | "lr_decay_rounds" => {
                 let _ = parse_i64_arg(val, key)?;
+            }
+            "n_evals_fast" => {
+                let _ = parse_override_uint_min(val, key, 1)?;
+            }
+            "max_considered_actions" => {
+                let _ = parse_override_uint_min(val, key, 2)?;
             }
             "swa_scale" => {
                 ensure!(
@@ -483,7 +499,7 @@ fn read_eval_recipe(
 fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<Recipe> {
     let cfg = read_actor_header(path, game, arm)?;
     let expected = json!({ "replay_window_enabled":true, "p_full_mode":"uniform",
-        "p_full_search":0.25,"n_evals_fast":1,"max_considered_actions":16,"c_visit":50.,"c_scale":1.,
+        "p_full_search":0.25,"c_visit":50.,"c_scale":1.,
         "use_proof_bounds":true,"use_dag":false,"intra_tree_policy":true,"intra_tree_min_visits":2,"intra_scale_mode":"prop",
         "tau_play_start":0.25,"tau_play_end":0.25,"fast_move_temp_early":0.,"fast_move_temp_end":0.,
         "promote_voluntary_end_fast":false,"train_fast_value_field":false,
@@ -497,6 +513,13 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
                 Unsupported(format!("Unsupported self-play config {key}={}", cfg[key])).into(),
             );
         }
+    }
+    if cfg.get("fast_search_add_gumbel").is_some_and(|v| v != &json!(false)) {
+        return Err(Unsupported(format!(
+            "Unsupported self-play config fast_search_add_gumbel={}",
+            cfg["fast_search_add_gumbel"]
+        ))
+        .into());
     }
     let opening_expected = match game {
         "xiangqi" => json!({
@@ -527,6 +550,8 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
                 key.as_str(),
                 "n_parallel_sp"
                     | "n_evals_full"
+                    | "n_evals_fast"
+                    | "max_considered_actions"
                     | "root_buf_cap"
                     | "lr_decay_rounds"
                     | "swa_scale"
@@ -570,6 +595,16 @@ fn read_recipe(path: &Path, game: &str, arm: &str, overrides: &Value) -> Result<
             .map(|v| integer(v, "n_evals_full"))
             .transpose()?
             .unwrap_or(model_full_evals),
+        fast_evals: overrides
+            .get("n_evals_fast")
+            .map(|v| parse_override_uint_min(v, "n_evals_fast", 1))
+            .transpose()?
+            .unwrap_or(1),
+        max_considered_actions: overrides
+            .get("max_considered_actions")
+            .map(|v| parse_override_uint_min(v, "max_considered_actions", 2))
+            .transpose()?
+            .unwrap_or(16),
     })
 }
 
@@ -887,6 +922,8 @@ impl Session {
             depth: recipe.depth,
             parallel: recipe.parallel,
             full_evals: recipe.full_evals,
+            fast_evals: recipe.fast_evals,
+            max_considered_actions: recipe.max_considered_actions,
             target: usize::try_from(*target_evals)?,
             estimated_cost: estimate,
             seed,
@@ -1411,10 +1448,66 @@ mod tests {
         std::fs::write(&weights, &bytes).unwrap();
 
         let auto_recipe = read_recipe(&weights, "xiangqi", "XQ_b4c384", &json!({})).unwrap();
-        assert_eq!(auto_recipe.full_evals, 96);
+        assert_eq!(
+            (
+                auto_recipe.full_evals,
+                auto_recipe.fast_evals,
+                auto_recipe.max_considered_actions
+            ),
+            (96, 1, 16)
+        );
 
-        let pinned = read_recipe(&weights, "xiangqi", "XQ_b4c384", &json!({"n_evals_full": 128})).unwrap();
-        assert_eq!(pinned.full_evals, 128);
+        let pinned = read_recipe(
+            &weights,
+            "xiangqi",
+            "XQ_b4c384",
+            &json!({"n_evals_full": 128, "n_evals_fast": 4, "max_considered_actions": 8}),
+        )
+        .unwrap();
+        assert_eq!(
+            (pinned.full_evals, pinned.fast_evals, pinned.max_considered_actions),
+            (128, 4, 8)
+        );
+
+        // Removing overrides after a model was published with 8/4 must revert to 16/1, matching Python verifier.
+        let mut published_8_4_cfg = cfg.clone();
+        published_8_4_cfg["n_evals_fast"] = json!(4);
+        published_8_4_cfg["max_considered_actions"] = json!(8);
+        let weights_8_4 = dir.path().join("actor_8_4.safetensors");
+        let h_8_4 = serde_json::to_vec(&json!({
+            "__metadata__": {
+                "format": "tengen-actor-1",
+                "game": "xiangqi",
+                "arm": "XQ_b4c384",
+                "config": published_8_4_cfg.to_string(),
+            }
+        }))
+        .unwrap();
+        let mut b_8_4 = (h_8_4.len() as u64).to_le_bytes().to_vec();
+        b_8_4.extend_from_slice(&h_8_4);
+        std::fs::write(&weights_8_4, &b_8_4).unwrap();
+        let reverted = read_recipe(&weights_8_4, "xiangqi", "XQ_b4c384", &json!({})).unwrap();
+        assert_eq!(
+            (reverted.full_evals, reverted.fast_evals, reverted.max_considered_actions),
+            (96, 1, 16)
+        );
+
+        for bad in [
+            json!({"n_evals_fast": 0}),
+            json!({"n_evals_fast": -1}),
+            json!({"n_evals_fast": 1.5}),
+            json!({"n_evals_fast": "4"}),
+            json!({"n_evals_fast": true}),
+            json!({"max_considered_actions": 0}),
+            json!({"max_considered_actions": 1}),
+            json!({"max_considered_actions": "8"}),
+            json!({"max_considered_actions": false}),
+        ] {
+            assert!(
+                read_recipe(&weights, "xiangqi", "XQ_b4c384", &bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
 
         let with_swa_overrides = read_recipe(
             &weights,
@@ -1482,7 +1575,13 @@ mod tests {
             &weights,
             "xiangqi",
             "XQ_b6c512",
-            &json!({"eval_mcts_evals": 129, "swa_scale": 0, "compile_eval": "default"}),
+            &json!({
+                "eval_mcts_evals": 129,
+                "swa_scale": 0,
+                "compile_eval": "default",
+                "n_evals_fast": 4,
+                "max_considered_actions": 8
+            }),
             true,
         )
         .unwrap();
@@ -1493,7 +1592,7 @@ mod tests {
             &weights,
             "xiangqi",
             "XQ_b6c512",
-            &json!({"eval_mcts_evals": 129, "swa_scale": 0}),
+            &json!({"eval_mcts_evals": 129, "swa_scale": 0, "max_considered_actions": 8, "n_evals_fast": 4}),
             false,
         )
         .unwrap();
@@ -1506,6 +1605,12 @@ mod tests {
             json!({"eval_mcts_evals": null}),
             json!({"eval_mcts_evals": 0}),
             json!({"publish_swa_actor": "on", "swa_scale": 0}),
+            json!({"n_evals_fast": 0}),
+            json!({"n_evals_fast": "4"}),
+            json!({"n_evals_fast": true}),
+            json!({"max_considered_actions": 1}),
+            json!({"max_considered_actions": 0}),
+            json!({"max_considered_actions": "8"}),
         ] {
             assert!(
                 read_eval_recipe(&weights, "xiangqi", "XQ_b6c512", &bad, true).is_err(),

@@ -267,6 +267,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "stop_after_round": stop_after_round,
             "n_evals_full": int(cfg.n_evals_full),
             "n_evals_fast": int(cfg.n_evals_fast),
+            "max_considered_actions": int(cfg.max_considered_actions),
             "external_restart_file": (str(args.train_openings_file) if ext_prob > 0.0 else ""),
             "external_restart_count": len(train_restarts),
             "external_restart_prob": float(ext_prob),

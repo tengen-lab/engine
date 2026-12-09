@@ -459,6 +459,23 @@ fn replay_fast_one(
     }
 
     if !has_witness {
+        let act_k = root
+            .acts
+            .binary_search(&act)
+            .map_err(|_| "illegal move".to_string())?;
+        if proof {
+            let lower_f64: Vec<f64> = lower.iter().map(|&v| v as f64).collect();
+            let upper_f64: Vec<f64> = upper.iter().map(|&v| v as f64).collect();
+            let adm = tengen_games::gumbel_search::admissible_gumbel_edges_from_bounds(
+                bounds[0].0 as f64,
+                bounds[0].1 as f64,
+                &lower_f64,
+                &upper_f64,
+            );
+            if !adm[act_k] {
+                return Err("played a disproven move".into());
+            }
+        }
         return Ok(FastTreeOut {
             nn_evals: nn_evals as u32,
             max_visits: 0,

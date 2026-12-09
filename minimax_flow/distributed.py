@@ -131,6 +131,8 @@ def _actor_model_meta(
         "weights_source": str(weights_source),
         "swa_count": int(swa_count),
         "swa_scale": int(cfg.swa_scale if swa_scale is None else swa_scale),
+        "n_evals_fast": int(cfg.n_evals_fast),
+        "max_considered_actions": int(cfg.max_considered_actions),
         "game_name": str(game_name),
         "arm_name": str(arm_name),
         "arch": str(cfg.arch),
@@ -904,6 +906,15 @@ class SelfPlayActorWorker:
             self.loaded_cum_evals = int(meta.get("cum_evals", self.loaded_cum_evals))
             if meta.get("tau_play") is not None:
                 self.loaded_tau_play = float(meta["tau_play"])
+            next_fast = int(meta["n_evals_fast"]) if meta.get("n_evals_fast") is not None else self.cfg.n_evals_fast
+            next_k = (
+                int(meta["max_considered_actions"])
+                if meta.get("max_considered_actions") is not None
+                else self.cfg.max_considered_actions
+            )
+            if next_fast != self.cfg.n_evals_fast or next_k != self.cfg.max_considered_actions:
+                self.cfg = replace(self.cfg, n_evals_fast=next_fast, max_considered_actions=next_k)
+                self.sp_slots.clear()
             return False
 
         if meta.get("parts_dir") and (not pt_fp.is_file() or compute_file_sha256(pt_fp) != target_sha):
@@ -934,6 +945,15 @@ class SelfPlayActorWorker:
             mcfg = read_actor_config(raw_bytes)
             if mcfg is not None and "n_evals_full" in mcfg:
                 self.cfg = replace(self.cfg, n_evals_full=int(mcfg["n_evals_full"]))
+        next_fast = int(meta["n_evals_fast"]) if meta.get("n_evals_fast") is not None else self.cfg.n_evals_fast
+        next_k = (
+            int(meta["max_considered_actions"])
+            if meta.get("max_considered_actions") is not None
+            else self.cfg.max_considered_actions
+        )
+        if next_fast != self.cfg.n_evals_fast or next_k != self.cfg.max_considered_actions:
+            self.cfg = replace(self.cfg, n_evals_fast=next_fast, max_considered_actions=next_k)
+            self.sp_slots.clear()
         self.loaded_sha256 = target_sha
         self.loaded_round = int(meta.get("round", 0))
         self.loaded_cum_evals = int(meta.get("cum_evals", 0))

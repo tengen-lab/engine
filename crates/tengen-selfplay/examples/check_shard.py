@@ -26,13 +26,20 @@ def main():
     parser.add_argument("--uniform", action="store_true")
     parser.add_argument("--target", type=int, default=1)
     parser.add_argument("--evals", type=int, default=32)
+    parser.add_argument("--fast-evals", type=int, default=1)
+    parser.add_argument("--max-considered-actions", type=int, default=16)
     args = parser.parse_args()
     torch.set_num_threads(2)
     torch.manual_seed(37)
     cpu = torch.device("cpu")
+    overrides = dict(n_evals_full=args.evals, compile_eval="off")
+    if args.fast_evals != 1:
+        overrides["n_evals_fast"] = args.fast_evals
+    if args.max_considered_actions != 16:
+        overrides["max_considered_actions"] = args.max_considered_actions
     setup = resolve_run_setup(
         dict(game=args.game, arm=args.arm, seed=17, samples_per_round=512),
-        dict(n_evals_full=args.evals, compile_eval="off"), cpu,
+        overrides, cpu,
     )
     cfg, game = setup.cfg, setup.game
     model = _build_gumbel_model_and_eval(game, cfg, cpu)[0].eval()
