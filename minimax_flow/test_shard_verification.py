@@ -1524,3 +1524,144 @@ class ShardChecks(unittest.TestCase):
             all(a == _PASS_ACTION for a in go9_pb.played_first_actions),
             f"expected winning 2nd PASS ({_PASS_ACTION}) under use_proof_bounds=True, got {go9_pb.played_first_actions}",
         )
+
+    def test_fast_micro_search_and_root_width_verify_across_xiangqi_and_gomoku(self):
+        from minimax_flow.games import GAMES
+        from minimax_flow.pb_bvw import PBBVWConfig, _build_gumbel_model_and_eval, _new_sp_slot, collect_gumbel_selfplay_batch
+        from minimax_flow.shard_records import encode, read_shard
+        from minimax_flow.shard_verification import verifier_self_test, verify_games
+
+        cpu = torch.device("cpu")
+        for game_name in ("xiangqi", "gomoku15_multirule"):
+            game = GAMES[game_name]
+            cfg = PBBVWConfig(
+                arch="u_dw_ray",
+                d_model=32,
+                n_heads=2,
+                depth=2,
+                d_inner_override=32,
+                n_outer_override=1,
+                ffn_hidden_override=64,
+                cond_mode="sc_ada",
+                cond_start_layer=1,
+                n_evals_full=8,
+                n_evals_fast=4,
+                max_considered_actions=8,
+                p_full_search=0.25,
+                tau_play_start=0.25,
+                tau_play_end=0.25,
+                fast_move_temp_early=0.0,
+                fast_move_temp_end=0.0,
+                use_proof_bounds=True,
+                use_dag=False,
+                value_bins=3,
+                allow_fp16=False,
+                compile_eval=False,
+                compile_train=False,
+            )
+            torch.manual_seed(11)
+            model = _build_gumbel_model_and_eval(game, cfg, cpu)[0].eval()
+            verifier_self_test(game, cfg, model, cpu)
+
+            # Confirm high-level verification audits sampled fast micro-search trees & catches corrupted fast root_q.
+            rng = np.random.default_rng(77)
+            initial = game.sample_initial_state(rng)
+            states, history = [initial], []
+            while game.terminal_value(states[-1]) is None:
+                a = int(rng.choice(game.legal_actions(states[-1])))
+                history.append(a)
+                states.append(game.step(states[-1], a))
+            start = max(0, len(history) - 10)
+            slots = [_new_sp_slot(states[start], start, source="book", opening=history[:start], opening_rounds=[-1] * start)]
+            records = []
+            budget = 256
+            while not records:
+                collect_gumbel_selfplay_batch(
+                    game,
+                    cfg,
+                    model,
+                    cpu,
+                    None,
+                    slots,
+                    target_evals=budget,
+                    tau_play=0.25,
+                    tau_m=1.0,
+                    model_round=1,
+                    rng=rng,
+                    out_records=records,
+                    emit_trajectory=lambda _: None,
+                )
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / f"{game_name}_fast.npz"
+                data = encode(
+                    dict(
+                        schema_version=3,
+                        model_round=1,
+                        evals=0,
+                        actor_id="fast-test",
+                        game_name=game.name,
+                        arch=cfg.arch,
+                        tau_play=0.25,
+                        model_rounds=[1],
+                        rows=len(records[0]["steps"]),
+                        n_trajs_added=1,
+                    ),
+                    records[:1],
+                )
+                np.savez(p, **data)
+                _, arrays = read_shard(p, game, cfg, budget)
+                _, _, credit, stats = verify_games(
+                    arrays,
+                    game,
+                    cfg,
+                    lambda _: model,
+                    {},
+                    check_level="high",
+                    tau_play=0.25,
+                    rng=np.random.default_rng(123),
+                )
+                self.assertIsNone(stats["numeric_error"])
+                self.assertIsNotNone(credit["log_e"])
+                fast_steps_cnt = int((arrays["steps"]["mode"] == 0).sum())
+                if fast_steps_cnt > 0:
+                    self.assertGreater(stats["trees_recomputed"], stats["spotcheck_moves"])
+                    # Corrupt unproven fast-step root_q values (strictly inside proof bounds) and confirm audited fast tree catches it.
+                    from minimax_flow.shard_verification import SearchTree, unpack_games
+                    bad_data = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in data.items()}
+                    q_cur = 0
+                    mutated = False
+                    for steps_u, *_ in unpack_games(arrays, game, cfg):
+                        for step_u in steps_u:
+                            _, st_u, _, _, mode_u, _, edges_u, *_, rq_u = step_u
+                            nq = len(rq_u)
+                            if mode_u == 0 and nq > 0:
+                                tree_u = SearchTree(game, cfg, st_u, edges_u, cfg.n_evals_fast)
+                                nd0 = tree_u.nodes[0]
+                                keys_u = [nd0.acts.index(a) for p, a, _, n in edges_u.tolist() if p == 0 and n]
+                                for offset_k, k_edge in enumerate(keys_u):
+                                    lo, hi = nd0.l_child[k_edge], nd0.u_child[k_edge]
+                                    if hi - lo > 0.5:
+                                        mid = 0.5 * (lo + hi)
+                                        cur_q = float(bad_data["root_q"][q_cur + offset_k])
+                                        bad_data["root_q"][q_cur + offset_k] = np.float32(
+                                            lo + 0.1 * (hi - lo) if cur_q >= mid else hi - 0.1 * (hi - lo)
+                                        )
+                                        mutated = True
+                            q_cur += nq
+                    if mutated:
+                        p_bad = Path(td) / f"{game_name}_fast_bad_q.npz"
+                        np.savez(p_bad, **bad_data)
+                        _, bad_arrays = read_shard(p_bad, game, cfg, budget)
+                        _, _, _, bad_stats = verify_games(
+                            bad_arrays,
+                            game,
+                            cfg,
+                            lambda _: model,
+                            {},
+                            check_level="high",
+                            tau_play=0.25,
+                            rng=np.random.default_rng(123),
+                        )
+                        self.assertIsNotNone(bad_stats["numeric_error"])
+                        self.assertIn("audited root Q", bad_stats["numeric_error"])
+

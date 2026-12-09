@@ -108,6 +108,8 @@ pub struct Task<'a> {
     pub depth: usize,
     pub parallel: usize,
     pub full_evals: usize,
+    pub fast_evals: usize,
+    pub max_considered_actions: usize,
     pub target: usize,
     pub estimated_cost: Option<f64>,
     pub seed: u64,
@@ -298,7 +300,8 @@ fn turns(
     buffers: &mut TurnBuffers,
     states: &[&GameState],
     full: bool,
-    full_evals: usize,
+    evals: usize,
+    max_considered_actions: usize,
     root_outputs: bool,
     samples: &mut Reservoir,
     rng: &mut Rng,
@@ -313,7 +316,8 @@ fn turns(
         tokens: &tokens,
         legal: &legal,
     };
-    let tau = if full { 1. } else { 0.25 };
+    let search = full || evals > 1;
+    let tau = if search { 1. } else { 0.25 };
     // Root and leaf outputs live in separate persistent buffers: the root output must stay
     // intact through every leaf wave below (it seeds the forest and feeds the shard targets).
     let TurnBuffers {
@@ -326,7 +330,7 @@ fn turns(
     let output: &Output = out_root;
     samples.observe(&root, tau, output);
     tick(states.len())?;
-    if !full {
+    if !search {
         let seeds: Vec<_> = states.iter().map(|_| rng.u64(..)).collect();
         return states
             .par_iter()
@@ -355,11 +359,11 @@ fn turns(
         &output.value,
         spec.limit,
         spec.komi,
-        full_evals,
-        16,
+        evals,
+        max_considered_actions,
         50.,
         1.,
-        true,
+        full,
         true,
         false,
         rng.u64(..),
@@ -377,6 +381,32 @@ fn turns(
         )?;
         forest.apply_evals(&out_leaf.log_pi, &out_leaf.value);
         tick(n)?;
+    }
+    if !full {
+        let seeds: Vec<_> = states.iter().map(|_| rng.u64(..)).collect();
+        let (actions, pi, _, _) = forest.finish();
+        return Ok(forest
+            .tree_edges()
+            .into_par_iter()
+            .zip(legal.par_chunks_exact(spec.n_actions))
+            .zip(pi.par_chunks_exact(spec.n_actions))
+            .zip(seeds)
+            .enumerate()
+            .map(|(i, ((((edges, root_q), mask), pi_row), seed))| {
+                let mut rng = Rng::with_seed(seed);
+                let action = sample_fast_search_action(pi_row, mask, actions[i], &mut rng);
+                Turn {
+                    action,
+                    step: Step {
+                        full: false,
+                        edges,
+                        root_q,
+                        raw: output.value[i],
+                        ..Step::default()
+                    },
+                }
+            })
+            .collect());
     }
     let intra = forest.intra_for_shard(rng.u64(..));
     let (actions, pi, values, _) = forest.finish();
@@ -412,6 +442,34 @@ fn turns(
             },
         )
         .collect())
+}
+
+/// Sample a fast micro-search move (`n_evals_fast > 1`) from the search-completed policy at `tau=0.25`,
+/// matching `pb_bvw.py::collect_gumbel_selfplay_batch` and falling back to `fallback` when degenerate.
+fn sample_fast_search_action(
+    pi: &[f64],
+    mask: &[u8],
+    fallback: usize,
+    rng: &mut Rng,
+) -> usize {
+    const TAU: f64 = 0.25;
+    let mut max_scaled = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for (&p, &m) in pi.iter().zip(mask) {
+        if m != 0 && p > 0.0 && p.is_finite() {
+            max_scaled = max_scaled.max(p.ln() / TAU);
+            count += 1;
+        }
+    }
+    if count <= 1 {
+        return fallback;
+    }
+    let mut weights = pi.iter().zip(mask).enumerate().filter_map(|(i, (&p, &m))| {
+        (m != 0 && p > 0.0 && p.is_finite()).then(|| (i, ((p.ln() / TAU) - max_scaled).exp()))
+    });
+    sample(weights.clone().map(|(_, w)| w), rng)
+        .and_then(|idx| weights.nth(idx))
+        .map_or(fallback, |(a, _)| a)
 }
 
 /// Sample an M=1 fast move restricted to the universal 1-ply rule-admissible set D(s),
@@ -524,8 +582,12 @@ pub fn play(
 ) -> Result<Shard> {
     let spec = GameSpec::from_name(task.game)?;
     ensure!(
-        task.parallel > 0 && task.target > 0 && task.full_evals > 0,
-        "self-play budgets must be positive"
+        task.parallel > 0
+            && task.target > 0
+            && task.full_evals > 0
+            && task.fast_evals > 0
+            && task.max_considered_actions >= 2,
+        "self-play budgets must be positive and max_considered_actions >= 2"
     );
     let precision = model.precision();
     let mut model = Evaluator {
@@ -548,7 +610,8 @@ pub fn play(
     // Conservative full-game ply upper bound per cold game prevents a short lucky first game from
     // exploding Cohort 2 before 4+ completed games stabilize the empirical mean.
     let worst_game_evals =
-        ((f64::from(spec.limit) * (1.0 + 0.30 * task.full_evals as f64)) + 44.0).ceil() as usize;
+        ((f64::from(spec.limit) * (task.fast_evals as f64 + 0.30 * task.full_evals as f64)) + 44.0)
+            .ceil() as usize;
     let (mut evals, mut roots, mut steps, mut batches, mut rows, mut plies) = (0, 0, 0, 0, 0, 0);
     let mut games = Vec::new();
     while evals < task.target {
@@ -604,7 +667,8 @@ pub fn play(
                     &mut buffers,
                     &states,
                     false,
-                    task.full_evals,
+                    task.fast_evals,
+                    task.max_considered_actions,
                     task.root_outputs,
                     &mut reservoir,
                     &mut rng,
@@ -647,6 +711,7 @@ pub fn play(
                     &states,
                     true,
                     task.full_evals,
+                    task.max_considered_actions,
                     task.root_outputs,
                     &mut reservoir,
                     &mut rng,
@@ -771,6 +836,8 @@ mod tests {
                 depth: 3,
                 parallel: 256,
                 full_evals,
+                fast_evals: 1,
+                max_considered_actions: 16,
                 target: 4096,
                 estimated_cost: None,
                 seed: 1,
@@ -846,6 +913,8 @@ mod tests {
             depth: 9,
             parallel: 8,
             full_evals: 8,
+            fast_evals: 1,
+            max_considered_actions: 16,
             target: 600,
             estimated_cost: None,
             seed: 42,
@@ -912,6 +981,64 @@ mod tests {
             (0.965..=0.995).contains(&frac_hi),
             "expected ~98.2% on a_hi (not uniform fallback), got {frac_hi:.4}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fast_micro_search_and_root_width_produce_valid_fast_trees() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (game, width, depth, target) in [
+            ("xiangqi", 32, 3, 800usize),
+            ("gomoku15_multirule", 320, 9, 600usize),
+        ] {
+            let shard_path = dir.path().join(format!("{game}_fast4_k8.npz"));
+            let task = Task {
+                game,
+                actor: "test",
+                epoch: 0,
+                round: 1,
+                seq: 1,
+                width,
+                depth,
+                parallel: 8,
+                full_evals: 16,
+                fast_evals: 4,
+                max_considered_actions: 8,
+                target,
+                estimated_cost: None,
+                seed: 7,
+                root_outputs: true,
+            };
+            let mut pool = RegretPool::default();
+            let mut model = Uniform;
+            let shard = play(&shard_path, &task, &mut model, &mut pool, |_, _| Ok(()))?;
+            assert!(shard.meta["evals"].as_u64().unwrap() >= target as u64);
+            assert!(shard.meta["n_trajs_added"].as_u64().unwrap() > 0);
+            // Every reservoir sample must use tau=1.0 when fast_evals > 1.
+            assert!(!shard.samples.is_empty());
+            assert!(shard.samples.iter().all(|s| s.tau == 1.0));
+
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&shard_path)?)?;
+            let mut steps_raw = Vec::new();
+            std::io::Read::read_to_end(&mut archive.by_name("steps.npy")?, &mut steps_raw)?;
+            let header = u16::from_le_bytes([steps_raw[8], steps_raw[9]]) as usize;
+            let steps = &steps_raw[10 + header..];
+            let mut fast_with_edges = 0usize;
+            for step in steps.chunks_exact(30) {
+                let mode = step[0];
+                let n_edges = u32::from_le_bytes(step[2..6].try_into().unwrap()) as usize;
+                let intra = u32::from_le_bytes(step[6..10].try_into().unwrap()) as usize;
+                let pi_size = u32::from_le_bytes(step[10..14].try_into().unwrap()) as usize;
+                let intra_size = u32::from_le_bytes(step[14..18].try_into().unwrap()) as usize;
+                if mode == 0 {
+                    assert_eq!((intra, pi_size, intra_size), (0, 0, 0));
+                    if n_edges > 0 {
+                        fast_with_edges += 1;
+                    }
+                }
+            }
+            assert!(fast_with_edges > 0, "{game}: expected fast micro-search steps with tree edges");
+        }
         Ok(())
     }
 }

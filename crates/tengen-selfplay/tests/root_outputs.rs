@@ -28,6 +28,8 @@ fn root_outputs_follow_the_full_search_roots_only_when_asked() {
                 depth: 12,
                 parallel: 8,
                 full_evals: 16,
+                fast_evals: 1,
+                max_considered_actions: 16,
                 target: 400,
                 estimated_cost: None,
                 seed: 5,
@@ -77,5 +79,52 @@ fn root_outputs_follow_the_full_search_roots_only_when_asked() {
             assert!(full > 0);
             assert_eq!(at, outputs.len(), "one record per full-search root and nothing else");
         }
+    }
+}
+
+#[test]
+fn root_outputs_skip_fast_micro_search_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    for game in ["xiangqi", "gomoku15_multirule"] {
+        let path = dir.path().join(format!("{game}_fast4_ro.npz"));
+        let task = Task {
+            game,
+            actor: "test",
+            epoch: 0,
+            round: 1,
+            seq: 1,
+            width: 384,
+            depth: 12,
+            parallel: 8,
+            full_evals: 16,
+            fast_evals: 4,
+            max_considered_actions: 8,
+            target: 500,
+            estimated_cost: None,
+            seed: 9,
+            root_outputs: true,
+        };
+        play(&path, &task, &mut Uniform, &mut RegretPool::default(), |_, _| Ok(())).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let outputs: Vec<f32> = member(&mut archive, "root_outputs")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let steps = member(&mut archive, "steps").unwrap();
+        let mut at = 0;
+        let mut full = 0;
+        let mut fast = 0;
+        for step in steps.chunks_exact(30) {
+            if step[0] == 0 {
+                fast += 1;
+                continue;
+            }
+            full += 1;
+            let pi_size = u32::from_le_bytes(step[10..14].try_into().unwrap()) as usize;
+            at += 2 + pi_size;
+        }
+        assert!(full > 0 && fast > 0);
+        assert_eq!(at, outputs.len(), "{game}: root_outputs must cover full roots only");
     }
 }

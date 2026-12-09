@@ -270,6 +270,8 @@ _SMALL_ARMS: dict[str, dict[str, Any]] = {
 _TRAIN_OVERRIDE_FLAGS: dict[str, str] = {
     "n_parallel_sp": "--n-parallel-sp",
     "n_evals_full": "--n-evals-full",
+    "n_evals_fast": "--n-evals-fast",
+    "max_considered_actions": "--max-considered-actions",
     "root_buf_cap": "--root-buf-cap",
     "lr_decay_rounds": "--lr-decay-rounds",
     "swa_scale": "--swa-scale",
@@ -304,6 +306,16 @@ def resolve_run_setup(run: dict[str, Any], overrides: dict[str, Any], device: to
         raise ValueError(
             f"Unsupported config_overrides {unknown}; valid: {sorted({*_TRAIN_OVERRIDE_FLAGS, *_SMOKE_EVAL_OVERRIDES})}"
         )
+    if "n_evals_fast" in overrides:
+        raw_fast = overrides["n_evals_fast"]
+        if type(raw_fast) is not int or raw_fast < 1:
+            raise ValueError(f"config_overrides.n_evals_fast must be an integer >= 1, got {raw_fast!r}")
+    if "max_considered_actions" in overrides:
+        raw_k = overrides["max_considered_actions"]
+        if type(raw_k) is not int or raw_k < 2:
+            raise ValueError(
+                f"config_overrides.max_considered_actions must be an integer >= 2, got {raw_k!r}"
+            )
     if "swa_scale" in overrides:
         raw_swa = overrides["swa_scale"]
         if type(raw_swa) is not int or raw_swa < 0:

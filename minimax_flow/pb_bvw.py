@@ -5635,9 +5635,13 @@ def _validate_gumbel_resume(
             f"Resume promote_voluntary_end_fast mismatch: checkpoint={bool(ck.get('promote_voluntary_end_fast', False))} "
             f"vs configured={bool(cfg.promote_voluntary_end_fast)}"
         )
-    if int(ck.get("n_evals_fast", 1)) != int(cfg.n_evals_fast):
+    if not cfg.allow_schedule_migration and not allow_hot_patch and int(ck.get("n_evals_fast", 1)) != int(cfg.n_evals_fast):
         raise ValueError(
             f"Resume n_evals_fast mismatch: checkpoint={int(ck.get('n_evals_fast', 1))} vs configured={int(cfg.n_evals_fast)}"
+        )
+    if not cfg.allow_schedule_migration and not allow_hot_patch and int(ck.get("max_considered_actions", 16)) != int(cfg.max_considered_actions):
+        raise ValueError(
+            f"Resume max_considered_actions mismatch: checkpoint={int(ck.get('max_considered_actions', 16))} vs configured={int(cfg.max_considered_actions)}"
         )
     if str(ck.get("value_target_mode", "mix50")) != str(cfg.value_target_mode):
         raise ValueError(
@@ -6647,9 +6651,12 @@ def collect_gumbel_selfplay_batch(
                             board_rows=game.rows,
                             board_cols=game.cols,
                         )
+                    else:
+                        temp_i = float(tau_play)
+                    if temp_i > 1e-4:
                         pi_arr = np.asarray(kf_pis[row_k], dtype=np.float64)
                         valid_acts = np.flatnonzero(msk_i & (pi_arr > 0.0) & np.isfinite(pi_arr))
-                        if len(valid_acts) > 1 and temp_i > 1e-4:
+                        if len(valid_acts) > 1:
                             scaled_logits = np.log(pi_arr[valid_acts]) / temp_i
                             scaled_logits -= float(np.max(scaled_logits))
                             weights = np.exp(scaled_logits)
@@ -6955,12 +6962,16 @@ def train_gumbel_rounds(
         raise ValueError(f"Unsupported p_full_mode: {cfg.p_full_mode!r}")
     if int(cfg.n_evals_fast) < 1:
         raise ValueError(f"n_evals_fast must be >= 1, got {cfg.n_evals_fast!r}")
+    if int(cfg.max_considered_actions) < 2:
+        raise ValueError(f"max_considered_actions must be >= 2, got {cfg.max_considered_actions!r}")
     if cfg.adaptive_loop_root_iters is not None and int(cfg.adaptive_loop_root_iters) < 1:
         raise ValueError(f"adaptive_loop_root_iters must be >= 1, got {cfg.adaptive_loop_root_iters!r}")
     if cfg.adaptive_loop_leaf_iters is not None and int(cfg.adaptive_loop_leaf_iters) < 1:
         raise ValueError(f"adaptive_loop_leaf_iters must be >= 1, got {cfg.adaptive_loop_leaf_iters!r}")
     if str(cfg.p_full_mode) in ("uncertainty", "uncertainty_v2") and int(cfg.n_evals_fast) != 1:
         raise ValueError(f"p_full_mode='uncertainty' requires n_evals_fast == 1, got {cfg.n_evals_fast!r}")
+    if cfg.promote_voluntary_end_fast and int(cfg.n_evals_fast) != 1:
+        raise ValueError(f"promote_voluntary_end_fast requires n_evals_fast == 1, got {cfg.n_evals_fast!r}")
     lr_horizon = int(cfg.lr_total_rounds) if int(cfg.lr_total_rounds) > 0 else int(rounds)
     if cfg.lr_schedule != "inv_sqrt" and lr_horizon < int(rounds):
         raise ValueError(f"lr_total_rounds={lr_horizon} must be >= rounds={rounds}")
@@ -7614,6 +7625,8 @@ def train_gumbel_rounds(
             ck_obj["promote_voluntary_end_fast"] = True
         if int(cfg.n_evals_fast) != 1:
             ck_obj["n_evals_fast"] = int(cfg.n_evals_fast)
+        if int(cfg.max_considered_actions) != 16:
+            ck_obj["max_considered_actions"] = int(cfg.max_considered_actions)
         if cfg.fast_search_add_gumbel:
             ck_obj["fast_search_add_gumbel"] = True
         if float(cfg.fast_move_temp_early) != 0.0:

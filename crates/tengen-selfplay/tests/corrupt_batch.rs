@@ -64,6 +64,8 @@ fn malformed_opening_and_leaf_never_reach_the_shard() {
                 depth: 12,
                 parallel: 1,
                 full_evals: 32,
+                fast_evals: 1,
+                max_considered_actions: 16,
                 target: 1,
                 estimated_cost: None,
                 seed,

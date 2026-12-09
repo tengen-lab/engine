@@ -276,6 +276,7 @@ def run_train(args: argparse.Namespace, device: torch.device) -> int:
             "stop_after_round": stop_after_round,
             "n_evals_full": int(cfg.n_evals_full),
             "n_evals_fast": int(cfg.n_evals_fast),
+            "max_considered_actions": int(cfg.max_considered_actions),
             "p_full_mode": str(cfg.p_full_mode),
             "intra_tree_min_visits": int(cfg.intra_tree_min_visits),
             "value_target_mode": str(cfg.value_target_mode),

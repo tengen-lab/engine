@@ -48,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tau-play", type=float, default=-1.0, help="Self-play temperature (<0 tracks Learner meta tau_play).")
     ap.add_argument("--n-parallel-sp", type=int, default=256)
     ap.add_argument("--n-evals-full", type=int, default=32)
+    ap.add_argument("--n-evals-fast", type=int, default=1)
+    ap.add_argument("--max-considered-actions", type=int, default=16)
     ap.add_argument("--external-restart-prob", type=float, default=-1.0)
     ap.add_argument("--train-openings-file", default="")
     ap.add_argument("--continual", action="store_true", help="Enable horizon-free continual self-play opening diversification and RGSC.")
@@ -56,6 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-sentinel", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args(argv)
+    if int(args.n_evals_fast) < 1:
+        raise ValueError(f"--n-evals-fast must be >= 1, got {args.n_evals_fast!r}")
+    if int(args.max_considered_actions) < 2:
+        raise ValueError(f"--max-considered-actions must be >= 2, got {args.max_considered_actions!r}")
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     compile_eval, compile_eval_mode = _resolve_compile_eval(args.compile_eval)
@@ -74,7 +80,8 @@ def main(argv: list[str] | None = None) -> int:
             spec,
             lr_total_rounds=int(spec["default_rounds"]),
             n_evals_full=int(args.n_evals_full),
-            n_evals_fast=1,
+            n_evals_fast=int(args.n_evals_fast),
+            max_considered_actions=int(args.max_considered_actions),
             compile_eval=compile_eval,
             compile_eval_mode=compile_eval_mode,
             compile_train=False,
@@ -98,7 +105,8 @@ def main(argv: list[str] | None = None) -> int:
             spec,
             lr_total_rounds=int(spec["default_rounds"]),
             n_evals_full=int(args.n_evals_full),
-            n_evals_fast=1,
+            n_evals_fast=int(args.n_evals_fast),
+            max_considered_actions=int(args.max_considered_actions),
             compile_eval=compile_eval,
             compile_eval_mode=compile_eval_mode,
             compile_train=False,

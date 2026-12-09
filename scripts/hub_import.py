@@ -117,6 +117,13 @@ def prepare_import(task, setup):
         "balanced_opening_prob",
     ):
         check(meta, key, getattr(cfg, key), "meta")
+    if "max_considered_actions" in meta or int(cfg.max_considered_actions) != 16:
+        check(
+            {"max_considered_actions": int(meta.get("max_considered_actions", 16))},
+            "max_considered_actions",
+            int(cfg.max_considered_actions),
+            "meta",
+        )
     if list(meta.get("loop_train_iters", [])) != list(cfg.loop_train_iters) or "loop_train_iters" not in meta:
         issues.append("meta.loop_train_iters")
     for key in ("compile_eval", "grad_checkpoint"):

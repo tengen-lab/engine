@@ -77,6 +77,14 @@ fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(12);
+    let fast_evals: usize = std::env::var("TENGEN_FAST_EVALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let max_considered_actions: usize = std::env::var("TENGEN_MAX_CONSIDERED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
     let t = Task {
         game: &game,
         actor: "native-cpu-fixture",
@@ -87,6 +95,8 @@ fn main() -> Result<()> {
         depth,
         parallel: 256,
         full_evals: args[2].parse()?,
+        fast_evals,
+        max_considered_actions,
         target: args[1].parse()?,
         estimated_cost: None,
         seed: args[3].parse()?,

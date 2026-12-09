@@ -443,23 +443,27 @@ fn softmax_slice(logits: &[f64]) -> Vec<f64> {
     out
 }
 
-fn admissible_gumbel_edges(node: &GNode) -> Vec<bool> {
-    let k_len = node.acts.len();
+pub fn admissible_gumbel_edges_from_bounds(
+    l: f64,
+    u: f64,
+    l_child: &[f64],
+    u_child: &[f64],
+) -> Vec<bool> {
+    let k_len = l_child.len();
     if k_len == 0 {
         return Vec::new();
     }
-    if node.l >= node.u - BOUND_EPS {
+    if l >= u - BOUND_EPS {
         let mut adm: Vec<bool> = (0..k_len)
-            .map(|k| node.l_child[k] >= node.u - BOUND_EPS)
+            .map(|k| l_child[k] >= u - BOUND_EPS)
             .collect();
         if !adm.iter().any(|&b| b) {
-            let best_l = node
-                .l_child
+            let best_l = l_child
                 .iter()
                 .copied()
                 .fold(f64::NEG_INFINITY, f64::max);
             for k in 0..k_len {
-                adm[k] = node.l_child[k] >= best_l - BOUND_EPS;
+                adm[k] = l_child[k] >= best_l - BOUND_EPS;
             }
         }
         return adm;
@@ -467,31 +471,34 @@ fn admissible_gumbel_edges(node: &GNode) -> Vec<bool> {
     let mut adm = vec![false; k_len];
     let mut any_not_lost = false;
     for k in 0..k_len {
-        if node.u_child[k] >= node.l - BOUND_EPS {
+        if u_child[k] >= l - BOUND_EPS {
             adm[k] = true;
-            if node.u_child[k] > -1.0 + BOUND_EPS {
+            if u_child[k] > -1.0 + BOUND_EPS {
                 any_not_lost = true;
             }
         }
     }
     if any_not_lost {
         for k in 0..k_len {
-            if adm[k] && node.u_child[k] <= -1.0 + BOUND_EPS {
+            if adm[k] && u_child[k] <= -1.0 + BOUND_EPS {
                 adm[k] = false;
             }
         }
     }
     if !adm.iter().any(|&b| b) {
-        let best_u = node
-            .u_child
+        let best_u = u_child
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
         for k in 0..k_len {
-            adm[k] = node.u_child[k] >= best_u - BOUND_EPS;
+            adm[k] = u_child[k] >= best_u - BOUND_EPS;
         }
     }
     adm
+}
+
+fn admissible_gumbel_edges(node: &GNode) -> Vec<bool> {
+    admissible_gumbel_edges_from_bounds(node.l, node.u, &node.l_child, &node.u_child)
 }
 
 fn compute_v_mix_and_completed(
