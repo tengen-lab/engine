@@ -705,6 +705,7 @@ def ingest_shards_for_round(
         verdict = _new_verdict(lease.get("shard_id", path.name))
         verdicts[path.name] = verdict
         audit_inline = lease.get("audit") != AUDIT_DEFERRED
+        is_exempt = lease.get("verification") == VERIFICATION_EXEMPT
         checked = _verify_leased_shard(
             path,
             lease,
@@ -723,7 +724,7 @@ def ingest_shards_for_round(
             audit=audit_inline,
             collect_outputs=True,
             costs=out,
-            exempt=lease.get("verification") == VERIFICATION_EXEMPT,
+            exempt=is_exempt,
             model_digests=verify_model_digests,
         )
         if checked is None:
@@ -751,8 +752,9 @@ def ingest_shards_for_round(
             games_skipped=skips,
             reason=f"Skipped {skips} duplicate games" if skips else None,
         )
-        if not audit_inline:
-            # The statistical evidence comes from the evaluator's later audit, not from this partial check.
+        if not audit_inline and not is_exempt:
+            # Non-exempt deferred shards get their statistical evidence from the evaluator's later sidecar audit;
+            # exempt shards have no subsequent evaluator audit, so their Bernoulli numeric pass evidence stands.
             verdict["log_e"] = None
         out["ingested_evals"] += verified["evals_verified"]
         out["n_trajs_added"] += len(batches)

@@ -1,6 +1,7 @@
 """Exempt shards: the learner checks a producer's own root outputs instead of repeating the root forward."""
 
 import json
+import math
 import tempfile
 import threading
 import unittest
@@ -22,6 +23,8 @@ from minimax_flow.xiangqi import XiangqiGame
 
 DIGEST = "ab" * 32
 SHA = "cd" * 32
+PASS_LOG_E = math.log(0.5 / 0.99)
+FAIL_LOG_E = math.log(50.0)
 
 
 def producer_outputs(arrays, game, cfg, model):
@@ -255,13 +258,15 @@ class ExemptShards(unittest.TestCase):
         for name, data, extra in (
             ("old hub", with_outputs, {}),
             ("full", with_outputs, {"verification": "full"}),
+            ("deferred full", with_outputs, {"verification": "full", "audit": "deferred"}),
+            ("exempt inline", with_outputs, {"verification": "exempt"}),
             ("exempt", with_outputs, {"verification": "exempt", "audit": "deferred"}),
             ("exempt without outputs", payload, {"verification": "exempt", "audit": "deferred"}),
         ):
             verdict, out, buf, calls = self.ingest(data, self.lease(data, 400, **extra), actor.model)
             self.assertEqual(verdict["outcome"], "ingested", (name, verdict))
             roots = sum(n for leaf, measure, _, n in calls if not leaf and not measure)
-            results[name] = (buf, roots, calls)
+            results[name] = (buf, roots, calls, verdict)
         # The lease says which format the file must declare; a schema-4 file under a format-3 lease (or one
         # without the field, an older Hub) is a violation, and so is the reverse.
         for data, leased in ((with_outputs, 3), (with_outputs, None), (payload, 4)):
@@ -274,11 +279,21 @@ class ExemptShards(unittest.TestCase):
         self.assertGreater(full_roots, shard_verification.SPOT_ROOTS)
         # Every full-search root (inline audits also forward a fast-move sample).
         self.assertGreaterEqual(results["full"][1], full_roots)
+        self.assertEqual(results["deferred full"][1], full_roots)
         self.assertEqual(results["exempt without outputs"][1], full_roots)
         exempt_calls = results["exempt"][2]
         self.assertEqual(results["exempt"][1], 0)
         self.assertLessEqual(sum(n for *_, n in exempt_calls), shard_verification.SPOT_ROOTS)
-        for name in ("full", "exempt", "exempt without outputs"):
+        # Exempt deferred shards have no later evaluator audit, so their Bernoulli numeric pass evidence stands;
+        # non-exempt deferred shards still defer log_e to the evaluator's sidecar audit, and inline audits combine
+        # re-search and numeric evidence.
+        self.assertAlmostEqual(results["exempt"][3]["log_e"], PASS_LOG_E)
+        self.assertLess(results["exempt"][3]["log_e"], 0.0)
+        self.assertAlmostEqual(results["exempt without outputs"][3]["log_e"], PASS_LOG_E)
+        self.assertIsNotNone(results["exempt inline"][3]["log_e"])
+        self.assertIsNone(results["deferred full"][3]["log_e"])
+        self.assertIsNotNone(results["full"][3]["log_e"])
+        for name in ("full", "deferred full", "exempt inline", "exempt", "exempt without outputs"):
             self.assert_same_buffer(results["old hub"][0], results[name][0])
 
     def test_background_check_stands_in_for_the_foreground_and_keeps_rejections(self):
@@ -304,6 +319,8 @@ class ExemptShards(unittest.TestCase):
         verdict, out, buf, calls = self.ingest(with_outputs, lease, actor.model, prepared=prepared,
                                                digests={1: DIGEST})
         self.assertEqual(verdict, reference)
+        self.assertAlmostEqual(reference["log_e"], PASS_LOG_E)
+        self.assertAlmostEqual(verdict["log_e"], PASS_LOG_E)
         self.assertEqual(calls, [], "a shard checked in the background needs no forward in its round")
         self.assert_same_buffer(ref_buf, buf)
         self.assertGreater(out["verify_background_sec"], 0)
@@ -322,15 +339,27 @@ class ExemptShards(unittest.TestCase):
                 self.assertEqual(v["outcome"], "ingested", v)
                 self.assertGreater(len(calls), 0)
                 self.assertEqual(o["verify_background_sec"], 0.0)
+                if name == "policy":
+                    self.assertIsNone(v["log_e"])
+                else:
+                    self.assertAlmostEqual(v["log_e"], PASS_LOG_E)
         # A game already in the history changes only what is admitted: the background verdict stands.
         duplicate = {prepared.background.check.games[0].digest: None}
         v, o, b, calls = self.ingest(with_outputs, lease, actor.model, prepared=prepared, digests={1: DIGEST},
                                      recent=dict(duplicate))
         self.assertEqual((v["outcome"], v["games_skipped"]), ("ingested", 1), v)
+        self.assertAlmostEqual(v["log_e"], PASS_LOG_E)
         self.assertEqual(calls, [])
         self.assertGreater(o["verify_background_sec"], 0)
         self.assertLess(b.total_rows_added, ref_buf.total_rows_added)
         self.assertEqual(v["games_verified"], reference["games_verified"] - 1)
+        # When 100% of games in a passing exempt shard are duplicates, log_e stays None so duplicates cannot farm
+        # negative CUSUM drift.
+        all_duplicates = {g.digest: None for g in prepared.background.check.games}
+        v_dup, _, b_dup, calls = self.ingest(with_outputs, lease, actor.model, prepared=prepared, digests={1: DIGEST},
+                                             recent=dict(all_duplicates))
+        self.assertEqual((v_dup["outcome"], v_dup["games_verified"], v_dup["log_e"]), ("ingested", 0, None), v_dup)
+        self.assertEqual((b_dup.total_rows_added, calls), (0, []))
 
         # A shard that fails its background check is rejected with the same verdict and quarantine as in the
         # foreground, although its round never forwarded it.
@@ -347,6 +376,7 @@ class ExemptShards(unittest.TestCase):
         got, got_out, got_buf, calls = self.ingest(bad, self.lease(bad, 400, **exempt), actor.model,
                                                    prepared=bad_prepared, digests={1: DIGEST})
         self.assertEqual((got["outcome"], got["reason_code"]), ("rejected", "numeric"), got)
+        self.assertAlmostEqual(got["log_e"], FAIL_LOG_E)
         self.assertEqual(got, expected)
         self.assertEqual(calls, [])
         self.assertEqual((got_out["shards_consumed"], got_buf.total_rows_added), (0, 0))
@@ -358,7 +388,46 @@ class ExemptShards(unittest.TestCase):
                                                          prepared=bad_prepared, digests={1: DIGEST}, recent=dups)
         self.assertEqual((again["outcome"], again["reason_code"], again["reason"]),
                          (got["outcome"], got["reason_code"], got["reason"]))
+        self.assertAlmostEqual(again["log_e"], FAIL_LOG_E)
         self.assertEqual((again_out["shards_consumed"], again_buf.total_rows_added, calls), (0, 0, []))
+
+    def test_exempt_cusum_heals_isolated_outliers_and_flags_persistent_faults(self):
+        actor, _, with_outputs = self.shard()
+        exempt = dict(verification="exempt", audit="deferred")
+        _, arrays = read_shard(self.write(with_outputs, "cusum.npz"), self.game, self.cfg, 400)
+        full = arrays["steps"]["mode"] != 0
+        sizes = arrays["steps"]["pi_size"][full].astype(int) + 2
+        starts = np.cumsum(sizes) - sizes
+        bad_outputs = arrays[ROOT_OUTPUTS].copy()
+        bad_outputs[starts + 1] = np.clip(bad_outputs[starts + 1] + 0.3, 0, 1)
+        bad = {**with_outputs, ROOT_OUTPUTS: bad_outputs}
+
+        threshold = math.log(1_000_000.0)
+
+        def step_cusum(evidence, data):
+            verdict, *_ = self.ingest(data, self.lease(data, 400, **exempt), actor.model)
+            if verdict["log_e"] is not None:
+                evidence = verdict["log_e"] + max(0.0, evidence)
+            return evidence, verdict
+
+        # One isolated numeric outlier (+ln(50)) followed by 6 passing exempt shards heals evidence back to <= 0.
+        evidence = 0.0
+        for _ in range(3):
+            evidence, v_bad = step_cusum(evidence, bad)
+            self.assertEqual((v_bad["outcome"], v_bad["reason_code"]), ("rejected", "numeric"))
+            self.assertAlmostEqual(v_bad["log_e"], FAIL_LOG_E)
+            self.assertLess(evidence, threshold)
+            for _ in range(6):
+                evidence, v_ok = step_cusum(evidence, with_outputs)
+                self.assertEqual(v_ok["outcome"], "ingested")
+                self.assertAlmostEqual(v_ok["log_e"], PASS_LOG_E)
+            self.assertLessEqual(evidence, 0.0)
+
+        # Persistent numeric failures still cross the quarantine threshold in 4 consecutive shards.
+        evidence = 0.0
+        for _ in range(4):
+            evidence, _ = step_cusum(evidence, bad)
+        self.assertGreater(evidence, threshold)
 
     def test_stage_batch_sees_only_the_rows_that_are_admitted(self):
         actor, payload, _ = self.shard()
@@ -596,6 +665,7 @@ class ExemptLearnRound(unittest.TestCase):
                     hub._measurements.reset(measured)
                 (verdict,) = learned["shard_verdicts"]
                 self.assertEqual(verdict["outcome"], "ingested", verdict)
+                self.assertAlmostEqual(verdict["log_e"], PASS_LOG_E)
                 self.assertGreater(learned["rows_added"], 0)
                 self.assertEqual(calls, [], "the round itself never forwards the prechecked shard")
                 self.assertGreater(metrics["verify_background"], 0.0)
