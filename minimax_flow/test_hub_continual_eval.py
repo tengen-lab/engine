@@ -969,6 +969,94 @@ class HubExternalEvalTests(unittest.TestCase):
                 self.assertIn(m, game.legal_actions(st))
                 st = game.step(st, m)
 
+    def test_eval_and_verify_propagate_max_considered_actions(self) -> None:
+        from scripts.hub_verify_eval import verify_report
+
+        game, arm = "xiangqi", "XQ_b3c320"
+        ckpt = self._checkpoint(game, arm, 3, "ms_k8.pt")
+        opp_ckpt = self._checkpoint(game, arm, 4, "opp_k8.pt")
+        opponents = [{"milestone": 4, "sha256": "a" * 64, "checkpoint_path": str(opp_ckpt), "pairs": 1}]
+        base_ladder = ladder_mod.load_ladder()
+        base_ladder["games"][game]["our_evals"] = 4
+        base_ladder["games"][game]["pairs"] = 1
+        base_ladder["games"][game]["skip_external_with_internal_pairs"] = True
+
+        task = self._eval_task(game, arm, ckpt)
+        task["config_overrides"] = {"eval_mcts_evals": 4, "max_considered_actions": 8}
+        task["opponents"] = opponents
+
+        seen_k: list[int] = []
+        orig_agent = ladder_mod.GumbelSearchAgent
+
+        def spy_agent(*args, **kwargs):
+            seen_k.append(int(kwargs.get("max_considered_actions", 16)))
+            return orig_agent(*args, **kwargs)
+
+        with mock.patch.object(hub, "load_ladder", return_value=json.loads(json.dumps(base_ladder))):
+            with mock.patch.object(ladder_mod, "GumbelSearchAgent", side_effect=spy_agent):
+                hub._handle_eval(task, CPU)
+
+        self.assertEqual(seen_k, [8, 8])
+        path = self.root / "out" / "report.json"
+        report = json.loads(path.read_text())
+        self.assertEqual(report["max_considered_actions"], 8)
+
+        setup = hub.resolve_run_setup(task["run"], task["config_overrides"], CPU)
+        model = hub._load_eval_model(setup, ckpt, CPU)
+        with mock.patch.object(hub, "load_ladder", side_effect=lambda: json.loads(json.dumps(base_ladder))):
+            ladder_k8 = hub.run_ladder(task["config_overrides"])
+            ladder_default = hub.run_ladder({"eval_mcts_evals": 4})
+
+        verify_k: list[int] = []
+        import scripts.hub_verify_eval as verify_mod
+
+        def spy_verify_agent(*args, **kwargs):
+            verify_k.append(int(kwargs.get("max_considered_actions", 16)))
+            return orig_agent(*args, **kwargs)
+
+        with mock.patch.object(verify_mod, "GumbelSearchAgent", side_effect=spy_verify_agent):
+            verdict = verify_report(
+                path, game, task["run"]["id"], 8, ladder_k8, model, CPU,
+                opponents=opponents, load_opponent=lambda opp: hub._load_opponent_model(setup, opp, CPU),
+            )
+        self.assertEqual(verdict["outcome"], "accepted", verdict)
+        self.assertTrue(verify_k and all(k == 8 for k in verify_k), verify_k)
+
+        # Reject invalid or mismatched max_considered_actions (including redundant 16 or out-of-policy K=2).
+        for bad_k in (2, 16, "8", True):
+            altered = json.loads(json.dumps(report))
+            altered["max_considered_actions"] = bad_k
+            path.write_text(json.dumps(altered))
+            bad_verdict = verify_report(
+                path, game, task["run"]["id"], 8, ladder_k8, model, CPU,
+                opponents=opponents, load_opponent=lambda opp: hub._load_opponent_model(setup, opp, CPU),
+            )
+            self.assertEqual(bad_verdict["reason_code"], "violation", bad_k)
+
+        # Report with K=8 must be rejected when run's ladder only allows default 16.
+        path.write_text(json.dumps(report))
+        mismatch_verdict = verify_report(
+            path, game, task["run"]["id"], 8, ladder_default, model, CPU,
+            opponents=opponents, load_opponent=lambda opp: hub._load_opponent_model(setup, opp, CPU),
+        )
+        self.assertEqual(mismatch_verdict["reason_code"], "violation")
+
+        # Legacy report omitting max_considered_actions is accepted under K=8 override and verified with K=16.
+        legacy = json.loads(json.dumps(report))
+        legacy.pop("max_considered_actions")
+        path.write_text(json.dumps(legacy))
+        legacy_k: list[int] = []
+        with mock.patch.object(
+            verify_mod, "GumbelSearchAgent",
+            side_effect=lambda *a, **kw: (legacy_k.append(int(kw.get("max_considered_actions", 16))), orig_agent(*a, **kw))[1],
+        ):
+            legacy_verdict = verify_report(
+                path, game, task["run"]["id"], 8, ladder_k8, model, CPU,
+                opponents=opponents, load_opponent=lambda opp: hub._load_opponent_model(setup, opp, CPU),
+            )
+        self.assertEqual(legacy_verdict["outcome"], "accepted", legacy_verdict)
+        self.assertTrue(legacy_k and all(k == 16 for k in legacy_k), legacy_k)
+
 
 if __name__ == "__main__":
     unittest.main()

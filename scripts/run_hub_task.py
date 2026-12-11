@@ -1045,7 +1045,7 @@ def _load_opponent_model(setup, opponent, device):
 
 
 def run_ladder(overrides: dict[str, Any]) -> dict[str, Any]:
-    """The evaluation ladder with this run's `eval_mcts_evals` as our per-move budget, so evaluation and verification agree."""
+    """The evaluation ladder with this run's `eval_mcts_evals` and `max_considered_actions`, so evaluation and verification agree."""
     ladder = load_ladder()
     if "eval_mcts_evals" in overrides:
         evals = int(overrides["eval_mcts_evals"])
@@ -1055,6 +1055,14 @@ def run_ladder(overrides: dict[str, Any]) -> dict[str, Any]:
             # A milestone evaluated just before the budget changed may be verified just after: accept either budget.
             spec["our_evals_allowed"] = sorted({int(spec["our_evals"]), evals})
             spec["our_evals"] = evals
+    if "max_considered_actions" in overrides:
+        raw_k = overrides["max_considered_actions"]
+        if type(raw_k) is not int or raw_k < 2:
+            raise ValueError(f"max_considered_actions must be an integer >= 2, got {raw_k!r}")
+        for spec in ladder["games"].values():
+            # A milestone evaluated just before K changed (or by an older default-16 evaluator) may be verified after: accept either.
+            spec["max_considered_actions_allowed"] = sorted({16, raw_k})
+            spec["max_considered_actions"] = raw_k
     return ladder
 
 
@@ -1086,6 +1094,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                 ladder=ladder,
                 game_id_prefix=game_id_prefix,
                 opponents=opponents,
+                max_considered_actions=int(setup.cfg.max_considered_actions),
                 on_tier_done=lambda games, evals: _print_progress(evals, games, perf_counter() - t0),
             )
             if opponents:
@@ -1095,6 +1104,7 @@ def _handle_eval(task: dict[str, Any], device: torch.device) -> dict[str, Any]:
                     opponent_models=[_load_opponent_model(setup, opp, device) for opp in opponents],
                     game_id_prefix=game_id_prefix, first_tier=len(report[spec["rows_key"]]),
                     inference_counts=inference_counts,
+                    max_considered_actions=int(setup.cfg.max_considered_actions),
                     on_batch_done=lambda games, evals: _print_progress(
                         external_evals + evals, report["games_played"] + games, perf_counter() - t0,
                     ),
@@ -1197,6 +1207,7 @@ def _handle_budget_probe(task: dict[str, Any], device: torch.device) -> dict[str
         openings_by_rule=openings_by_rule,
         min_pairs=16,
         max_batch=INTERNAL_BATCH_SIZE,
+        max_considered_actions=int(setup.cfg.max_considered_actions),
         select_actions_fn=lambda agent, states, max_batch: inference.select_actions(agent, states, max_batch=max_batch),
         on_batch_done=lambda done, _total, nn_evals: _print_progress(nn_evals, done, perf_counter() - t0),
     )
@@ -1229,8 +1240,9 @@ def _eval_vs_untrained(
 
     evals_per_move = int(overrides.get("eval_mcts_evals", 8))
     n_pairs = int(overrides.get("eval_pairs", 2))
-    agent_cand = GumbelSearchAgent(game, model, device, budget_evals=evals_per_move)
-    agent_base = GumbelSearchAgent(game, rand_model, device, budget_evals=evals_per_move)
+    k_width = int(setup.cfg.max_considered_actions)
+    agent_cand = GumbelSearchAgent(game, model, device, budget_evals=evals_per_move, max_considered_actions=k_width)
+    agent_base = GumbelSearchAgent(game, rand_model, device, budget_evals=evals_per_move, max_considered_actions=k_width)
 
     wins = 0
     draws = 0
@@ -1289,6 +1301,8 @@ def _eval_vs_untrained(
         "win_rate": win_rate,
         "elo_estimate": elo_est,
     }
+    if k_width != 16:
+        report["max_considered_actions"] = k_width
     report["games"] = games
     return report, [{k: v for k, v in g.items() if k not in ("tier", "opening_id")} for g in games[:2]], samples
 

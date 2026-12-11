@@ -43,22 +43,28 @@ def evals_per_row_scale_factor(
     new_evals_full: int,
     *,
     full_search_prob: float = 0.25,
+    old_evals_fast: int = 1,
+    new_evals_fast: int = 1,
 ) -> float:
-    """Expected `rows_per_eval` ratio `(old_cost / new_cost)` when `n_evals_full` changes.
+    """Expected `rows_per_eval` ratio `(old_cost / new_cost)` when `n_evals_full` or `n_evals_fast` changes.
 
-    Under playout-cap randomization with full-search rate `p` and `M_fast = 1`,
-    each full-search root row consumes `M_full + (1 - p) / p` evals on average
-    (`M_full + 3` for `p = 0.25`). Multiplying historical EMA `actor_rows` by
-    this factor instantaneously rescales `evalsPerRow` and `actor_rows_per_sec`
+    Under playout-cap randomization with full-search rate `p`, each full-search
+    root row consumes `M_full + ((1 - p) / p) * M_fast` evals on average
+    (`M_full + 3 * M_fast` for `p = 0.25`). Multiplying historical EMA `actor_rows`
+    by this factor instantaneously rescales `evalsPerRow` and `actor_rows_per_sec`
     without waiting ~10 shards for EMA decay.
     """
     if old_evals_full <= 0 or new_evals_full <= 0:
         raise ValueError(f"Budgets must be positive, got {old_evals_full} -> {new_evals_full}")
+    if old_evals_fast < 1 or new_evals_fast < 1:
+        raise ValueError(f"Fast budgets must be >= 1, got {old_evals_fast} -> {new_evals_fast}")
     p = float(full_search_prob)
     if not (0.0 < p <= 1.0):
         raise ValueError(f"full_search_prob must be in (0, 1], got {full_search_prob}")
-    fast_overhead = (1.0 - p) / p
-    return (float(old_evals_full) + fast_overhead) / (float(new_evals_full) + fast_overhead)
+    fast_ratio = (1.0 - p) / p
+    return (float(old_evals_full) + fast_ratio * float(old_evals_fast)) / (
+        float(new_evals_full) + fast_ratio * float(new_evals_fast)
+    )
 
 
 @dataclass(frozen=True)
@@ -84,16 +90,18 @@ class LongitudinalCheck:
     consecutive_saturated: int
     evaluated_milestones: tuple[int, ...]
     recent_lcb95: tuple[float, ...]
+    pooled_lcb95: float
     reason: str
 
 
 def check_longitudinal_saturation(
     milestones: Sequence[LongitudinalMilestone],
     *,
-    consecutive_k: int = 2,
+    consecutive_k: int = 3,
     min_games: int = 16,
 ) -> LongitudinalCheck:
-    """Gate 1: true iff the latest `consecutive_k` milestones all have LCB95 <= 0.50."""
+    """Gate 1: true iff the latest `consecutive_k` milestones all have LCB95 <= 0.50
+    AND their pooled sufficient-statistic Wilson LCB95 <= 0.50."""
     k = int(consecutive_k)
     if k <= 0:
         raise ValueError(f"consecutive_k must be >= 1, got {consecutive_k}")
@@ -105,6 +113,7 @@ def check_longitudinal_saturation(
             consecutive_saturated=0,
             evaluated_milestones=tuple(int(m.milestone) for m in eligible),
             recent_lcb95=tuple(m.effective_lcb95() for m in eligible),
+            pooled_lcb95=1.0,
             reason=f"insufficient_milestones({len(eligible)}<{k})",
         )
 
@@ -116,13 +125,18 @@ def check_longitudinal_saturation(
             consec += 1
         else:
             break
-    saturated = consec >= k
+    total_points = sum(float(m.score) * float(m.games) for m in tail)
+    total_games = sum(int(m.games) for m in tail)
+    pooled_lcb95 = float(wilson_one_sided_lcb(total_points, total_games))
+    saturated = consec >= k and pooled_lcb95 <= 0.50
+    reason = "saturated" if saturated else ("pooled_still_improving" if consec >= k else "still_improving")
     return LongitudinalCheck(
         saturated=saturated,
         consecutive_saturated=consec,
         evaluated_milestones=tuple(int(m.milestone) for m in tail),
         recent_lcb95=lcbs,
-        reason="saturated" if saturated else "still_improving",
+        pooled_lcb95=pooled_lcb95,
+        reason=reason,
     )
 
 
@@ -246,6 +260,7 @@ def run_budget_probe(
     openings_by_rule: Sequence[tuple[str, Any, Sequence[Sequence[int]]]],
     min_pairs: int = 16,
     max_batch: int = 128,
+    max_considered_actions: int = 16,
     use_proof_bounds: bool | None = None,
     select_actions_fn: Callable[[GumbelSearchAgent, list[Any], int], list[int]] | None = None,
     on_batch_done: Callable[[int, int, int], None] | None = None,
@@ -258,13 +273,20 @@ def run_budget_probe(
     """
     m_curr = int(from_evals)
     m_next = int(to_evals)
+    k_width = int(max_considered_actions)
     if m_curr <= 0 or m_next <= 0 or m_next == m_curr:
         raise ValueError(f"Expected distinct positive budgets, got from={m_curr}, to={m_next}")
+    if k_width < 2:
+        raise ValueError(f"max_considered_actions must be >= 2, got {k_width}")
 
     started = perf_counter()
     proof = (game.name != "go9") if use_proof_bounds is None else bool(use_proof_bounds)
-    agent_next = GumbelSearchAgent(game, model, device, budget_evals=m_next, use_proof_bounds=proof)
-    agent_curr = GumbelSearchAgent(game, model, device, budget_evals=m_curr, use_proof_bounds=proof)
+    agent_next = GumbelSearchAgent(
+        game, model, device, budget_evals=m_next, max_considered_actions=k_width, use_proof_bounds=proof
+    )
+    agent_curr = GumbelSearchAgent(
+        game, model, device, budget_evals=m_curr, max_considered_actions=k_width, use_proof_bounds=proof
+    )
     selector = select_actions_fn or _default_select_actions
 
     slots: list[_ProbeSlot] = []

@@ -322,6 +322,7 @@ struct EvalRecipe {
     width: usize,
     depth: usize,
     our_evals: usize,
+    max_considered_actions: usize,
 }
 
 fn read_actor_header(path: &Path, game: &str, arm: &str) -> Result<Value> {
@@ -397,10 +398,15 @@ fn parse_override_uint_min(v: &Value, k: &str, min: u64) -> Result<usize> {
 
 /// Validates `config_overrides` identically to `scripts/run_hub_task.py:resolve_run_setup` and
 /// `run_ladder` so native eval never silently accepts malformed overrides that Python would reject.
-fn validate_eval_overrides(game: &str, overrides: &Value, allow_eval_budget: bool) -> Result<usize> {
+fn validate_eval_overrides(
+    game: &str,
+    overrides: &Value,
+    allow_eval_budget: bool,
+) -> Result<(usize, usize)> {
     let mut our_evals = default_eval_budget(game)?;
+    let mut max_considered_actions = 16usize;
     if overrides.is_null() {
-        return Ok(our_evals);
+        return Ok((our_evals, max_considered_actions));
     }
     let map = overrides
         .as_object()
@@ -414,7 +420,7 @@ fn validate_eval_overrides(game: &str, overrides: &Value, allow_eval_budget: boo
                 let _ = parse_override_uint_min(val, key, 1)?;
             }
             "max_considered_actions" => {
-                let _ = parse_override_uint_min(val, key, 2)?;
+                max_considered_actions = parse_override_uint_min(val, key, 2)?;
             }
             "swa_scale" => {
                 ensure!(
@@ -470,7 +476,7 @@ fn validate_eval_overrides(game: &str, overrides: &Value, allow_eval_budget: boo
             other => bail!("Unsupported config_overrides key {other}"),
         }
     }
-    Ok(our_evals)
+    Ok((our_evals, max_considered_actions))
 }
 
 fn read_eval_recipe(
@@ -488,11 +494,13 @@ fn read_eval_recipe(
             }
         }
     }
-    let our_evals = validate_eval_overrides(game, overrides, allow_eval_budget)?;
+    let (our_evals, max_considered_actions) =
+        validate_eval_overrides(game, overrides, allow_eval_budget)?;
     Ok(EvalRecipe {
         width: parse_pos_int(&cfg["d_model"], "d_model")?,
         depth: parse_pos_int(&cfg["depth"], "depth")?,
         our_evals,
+        max_considered_actions,
     })
 }
 
@@ -1078,6 +1086,7 @@ impl Session {
             run_id: &run.id,
             milestone: *milestone,
             our_evals: recipe.our_evals,
+            max_considered_actions: recipe.max_considered_actions,
             opponents: &specs,
         };
         let running = Instant::now();
@@ -1212,7 +1221,7 @@ impl Session {
         };
         ensure!(cancel.has_changed().is_ok(), "Budget probe lease cancelled");
         let started = Instant::now();
-        let _recipe = read_eval_recipe(weights, &run.game, &run.arm, config_overrides, false)?;
+        let recipe = read_eval_recipe(weights, &run.game, &run.arm, config_overrides, false)?;
         let digest = checkpoint_download
             .sha256
             .as_deref()
@@ -1224,6 +1233,7 @@ impl Session {
             game: &run.game,
             from_evals: usize::try_from(*from_evals).context("Invalid from_evals")?,
             to_evals: usize::try_from(*to_evals).context("Invalid to_evals")?,
+            max_considered_actions: recipe.max_considered_actions,
             pairs: usize::try_from(*pairs).context("Invalid pairs")?,
         };
         let running = Instant::now();
@@ -1569,7 +1579,15 @@ mod tests {
 
         let default_r =
             read_eval_recipe(&weights, "xiangqi", "XQ_b6c512", &json!({}), true).unwrap();
-        assert_eq!((default_r.width, default_r.depth, default_r.our_evals), (512, 18, 64));
+        assert_eq!(
+            (
+                default_r.width,
+                default_r.depth,
+                default_r.our_evals,
+                default_r.max_considered_actions
+            ),
+            (512, 18, 64, 16)
+        );
 
         let custom_r = read_eval_recipe(
             &weights,
@@ -1586,6 +1604,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(custom_r.our_evals, 129);
+        assert_eq!(custom_r.max_considered_actions, 8);
 
         // Budget probe ignores eval_mcts_evals as budget while still validating override schema.
         let probe_r = read_eval_recipe(
@@ -1597,6 +1616,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(probe_r.our_evals, 64);
+        assert_eq!(probe_r.max_considered_actions, 8);
 
         // Invalid overrides must be rejected just like Python resolve_run_setup / run_ladder.
         for bad in [

@@ -87,6 +87,7 @@ def main() -> int:
     ap.add_argument("--min-pairs", type=int, default=16)
     ap.add_argument("--opening-file", default=None)
     ap.add_argument("--batch-size", type=int, default=128)
+    ap.add_argument("--max-considered-actions", type=int, default=16)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--no-cuda-graphs", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
@@ -110,6 +111,7 @@ def main() -> int:
         openings_by_rule=openings_by_rule,
         min_pairs=args.min_pairs,
         max_batch=args.batch_size,
+        max_considered_actions=args.max_considered_actions,
         select_actions_fn=_select,
     )
     res["arm"] = args.arm
