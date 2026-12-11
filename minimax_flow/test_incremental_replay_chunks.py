@@ -82,6 +82,41 @@ def _assert_buffers_bit_exact(tc: unittest.TestCase, a: RootReplayBuffer, b: Roo
 
 
 class IncrementalReplayChunksTest(unittest.TestCase):
+    def test_sparse_restore_without_action_space_expansion(self) -> None:
+        from unittest.mock import patch
+        from minimax_flow import pb_bvw
+
+        rng = np.random.default_rng(122)
+        with tempfile.TemporaryDirectory() as td:
+            buf = RootReplayBuffer(79, 90, 2062, store_opp_pi=True, store_intra=True)
+            _populate_batch(buf, rng, 79, 0)
+            _populate_batch(buf, rng, 31, 79)
+            for row in (0, 1, 30, 31, 78):
+                pi = np.zeros(2062, np.float32)
+                pi[::31] = 1 / len(pi[::31])
+                pi[17] = -0.0
+                buf.pi_tgt[row] = pi
+            manifest = buf.export_incremental_chunks(Path(td), max_chunk_rows=19)
+            paths = {p.stem: p for p in Path(td).glob("*.rc")}
+            unpack = pb_bvw._unpack_replay_array
+
+            def check_packed(val, shape, dtype):
+                self.assertNotIn(val["__enc__"], ("csr_zlib_v1", "packbits_zlib_v1"))
+                return unpack(val, shape, dtype)
+
+            for size in (79, 53, 101):
+                restored = RootReplayBuffer(size, 90, 2062, store_opp_pi=True, store_intra=True)
+                _populate_batch(restored, rng, size, 500)
+                restored.pi_tgt[2] = pi
+                with patch.object(pb_bvw, "_unpack_replay_array", check_packed):
+                    restored.load_state_dict(manifest, chunk_paths=paths, allow_resize=True)
+                n = min(79, size)
+                src = (buf.cursor + np.arange(-n, 0)) % buf.maxlen
+                dst = (restored.cursor + np.arange(-n, 0)) % restored.maxlen
+                for name in _REPLAY_ARRAY_NAMES:
+                    self.assertEqual(getattr(buf, name)[src].tobytes(),
+                                     getattr(restored, name)[dst].tobytes(), name)
+
     def test_incremental_export_reuses_old_chunks_and_restores_bit_exact_through_wraparound(self) -> None:
         rng = np.random.default_rng(12345)
         with tempfile.TemporaryDirectory() as td:
