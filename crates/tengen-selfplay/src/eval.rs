@@ -185,6 +185,7 @@ pub struct InternalEvalTask<'a> {
     pub run_id: &'a str,
     pub milestone: i64,
     pub our_evals: usize,
+    pub max_considered_actions: usize,
     pub opponents: &'a [EvalOpponentSpec],
 }
 
@@ -203,6 +204,7 @@ pub struct BudgetProbeTask<'a> {
     pub game: &'a str,
     pub from_evals: usize,
     pub to_evals: usize,
+    pub max_considered_actions: usize,
     pub pairs: usize,
 }
 
@@ -361,16 +363,24 @@ struct EvalAgent {
     spec: GameSpec,
     slot: usize,
     budget_evals: usize,
+    max_considered_actions: usize,
     cache: HashMap<Vec<u8>, usize>,
     reservoir: Reservoir,
 }
 
 impl EvalAgent {
-    fn new(spec: GameSpec, slot: usize, budget_evals: usize, seed: u64) -> Self {
+    fn new(
+        spec: GameSpec,
+        slot: usize,
+        budget_evals: usize,
+        max_considered_actions: usize,
+        seed: u64,
+    ) -> Self {
         Self {
             spec,
             slot,
             budget_evals,
+            max_considered_actions,
             cache: HashMap::new(),
             reservoir: Reservoir {
                 spec,
@@ -479,7 +489,7 @@ impl EvalAgent {
                         EVAL_MAX_MOVES,
                         self.spec.komi,
                         self.budget_evals,
-                        MAX_CONSIDERED_ACTIONS,
+                        self.max_considered_actions,
                         C_VISIT,
                         C_SCALE,
                         false,
@@ -559,6 +569,10 @@ pub fn play_internal_eval(
     mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<InternalEvalOutput> {
     ensure!(task.our_evals > 0, "eval_mcts_evals must be positive");
+    ensure!(
+        task.max_considered_actions >= 2,
+        "max_considered_actions must be >= 2"
+    );
     ensure!(!task.opponents.is_empty(), "internal eval requires opponents");
 
     let spec = &LADDER.games["xiangqi"];
@@ -630,6 +644,7 @@ pub fn play_internal_eval(
         GameSpec::XIANGQI,
         0,
         task.our_evals,
+        task.max_considered_actions,
         0x9e37_79b9_7f4a_7c15,
     );
     let mut opp_agents: Vec<EvalAgent> = task
@@ -641,6 +656,7 @@ pub fn play_internal_eval(
                 GameSpec::XIANGQI,
                 opp.slot,
                 task.our_evals,
+                task.max_considered_actions,
                 0x9e37_79b9_7f4a_7c16 + i as u64,
             )
         })
@@ -838,6 +854,12 @@ pub fn play_internal_eval(
     report.insert("internal_rows".into(), Value::Array(internal_rows));
     report.insert("games".into(), Value::Array(game_records));
     report.insert("sample_games".into(), Value::Array(sample_games));
+    if task.max_considered_actions != MAX_CONSIDERED_ACTIONS {
+        report.insert(
+            "max_considered_actions".into(),
+            json!(task.max_considered_actions),
+        );
+    }
 
     let total_games = games.len();
     let avg_game_length = if total_games > 0 {
@@ -885,6 +907,10 @@ pub fn play_budget_probe(
         "Expected distinct positive budgets, got from={}, to={}",
         task.from_evals,
         task.to_evals
+    );
+    ensure!(
+        task.max_considered_actions >= 2,
+        "max_considered_actions must be >= 2"
     );
     ensure!(task.pairs >= 1, "eval_budget_probe pairs must be >= 1");
 
@@ -981,8 +1007,20 @@ pub fn play_budget_probe(
         rows: 0,
         elapsed: Default::default(),
     };
-    let mut agent_next = EvalAgent::new(spec, 0, task.to_evals, 0x517c_c1b7_2722_0a95);
-    let mut agent_curr = EvalAgent::new(spec, 0, task.from_evals, 0x517c_c1b7_2722_0a96);
+    let mut agent_next = EvalAgent::new(
+        spec,
+        0,
+        task.to_evals,
+        task.max_considered_actions,
+        0x517c_c1b7_2722_0a95,
+    );
+    let mut agent_curr = EvalAgent::new(
+        spec,
+        0,
+        task.from_evals,
+        task.max_considered_actions,
+        0x517c_c1b7_2722_0a96,
+    );
     let mut total_evals = 0usize;
 
     while !next_turn.is_empty() || !curr_turn.is_empty() {
@@ -1179,6 +1217,7 @@ mod tests {
             run_id: "run_test",
             milestone: 300,
             our_evals: 2,
+            max_considered_actions: 16,
             opponents: &opponents,
         };
         let out = play_internal_eval(&task, &mut model, |_, _| Ok(()))?;
@@ -1201,6 +1240,17 @@ mod tests {
         assert_eq!(r["internal_rows"].as_array().unwrap().len(), 2);
         assert_eq!(r["games"].as_array().unwrap().len(), 4);
         assert_eq!(r["sample_games"].as_array().unwrap().len(), 2);
+        assert!(r.get("max_considered_actions").is_none());
+
+        let task_k8 = InternalEvalTask {
+            run_id: "run_test",
+            milestone: 300,
+            our_evals: 2,
+            max_considered_actions: 8,
+            opponents: &opponents,
+        };
+        let out_k8 = play_internal_eval(&task_k8, &mut model, |_, _| Ok(()))?;
+        assert_eq!(out_k8.report["max_considered_actions"], 8);
         Ok(())
     }
 
@@ -1212,6 +1262,7 @@ mod tests {
                 game: "xiangqi",
                 from_evals: 1,
                 to_evals: 2,
+                max_considered_actions: 8,
                 pairs: 2,
             },
             &mut model,
@@ -1234,6 +1285,7 @@ mod tests {
                 game: "gomoku15_multirule",
                 from_evals: 1,
                 to_evals: 2,
+                max_considered_actions: 16,
                 pairs: 4,
             },
             &mut model,
@@ -1251,6 +1303,7 @@ mod tests {
                     game: "gomoku15_multirule",
                     from_evals: 1,
                     to_evals: 2,
+                    max_considered_actions: 16,
                     pairs: 151,
                 },
                 &mut model,
@@ -1304,7 +1357,7 @@ mod tests {
             rows: 0,
             elapsed: Default::default(),
         };
-        let mut agent = EvalAgent::new(GameSpec::GOMOKU15_MULTIRULE, 0, 1, 1);
+        let mut agent = EvalAgent::new(GameSpec::GOMOKU15_MULTIRULE, 0, 1, 16, 1);
         let acts = agent.select_actions(&mut evaluator, &[&st], |_| Ok(()))?;
         assert_eq!(acts, vec![107]);
         Ok(())

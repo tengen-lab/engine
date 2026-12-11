@@ -33,13 +33,25 @@ class TestAutoBudgetGridAndScaling(unittest.TestCase):
         self.assertEqual(next_budget_on_grid(20, max_evals=257), 32)
 
     def test_evals_per_row_scale_factor(self) -> None:
-        # At p_full = 0.25, fast_overhead = 3.0 -> 32->65 ratio is 35/68.
+        # At p_full = 0.25, fast_ratio = 3.0 -> 32->65 ratio is 35/68, fast 1->4 at M=129 is 132/141.
         self.assertAlmostEqual(evals_per_row_scale_factor(32, 65), 35.0 / 68.0, places=9)
         self.assertAlmostEqual(evals_per_row_scale_factor(32, 32), 1.0, places=9)
+        self.assertAlmostEqual(
+            evals_per_row_scale_factor(129, 129, old_evals_fast=1, new_evals_fast=4),
+            132.0 / 141.0,
+            places=9,
+        )
+        self.assertAlmostEqual(
+            evals_per_row_scale_factor(129, 193, old_evals_fast=4, new_evals_fast=4),
+            141.0 / 205.0,
+            places=9,
+        )
         with self.assertRaises(ValueError):
             evals_per_row_scale_factor(0, 32)
         with self.assertRaises(ValueError):
             evals_per_row_scale_factor(32, 65, full_search_prob=0.0)
+        with self.assertRaises(ValueError):
+            evals_per_row_scale_factor(129, 129, old_evals_fast=0, new_evals_fast=1)
 
 
 class TestLongitudinalSaturationGate(unittest.TestCase):
@@ -81,6 +93,26 @@ class TestLongitudinalSaturationGate(unittest.TestCase):
         chk = check_longitudinal_saturation(only_one, consecutive_k=2)
         self.assertFalse(chk.saturated)
         self.assertIn("insufficient_milestones", chk.reason)
+
+    def test_pooled_k3_blocks_slow_climb_and_triggers_plateau(self) -> None:
+        # 3 consecutive milestones at 54% (160g each): individual LCB95=0.474 <= 0.50,
+        # but pooled over 480g LCB95=0.5024 > 0.50 -> still improving.
+        slow_climb = [LongitudinalMilestone(r, 160, 0.54) for r in (5696, 5728, 5760)]
+        chk = check_longitudinal_saturation(slow_climb)
+        self.assertFalse(chk.saturated)
+        self.assertEqual(chk.consecutive_saturated, 3)
+        self.assertGreater(chk.pooled_lcb95, 0.50)
+        self.assertEqual(chk.reason, "pooled_still_improving")
+
+        plateau = [
+            LongitudinalMilestone(5088, 160, 0.51875),
+            LongitudinalMilestone(5120, 160, 0.50625),
+            LongitudinalMilestone(5152, 160, 0.525),
+        ]
+        sat = check_longitudinal_saturation(plateau)
+        self.assertTrue(sat.saturated)
+        self.assertLessEqual(sat.pooled_lcb95, 0.50)
+        self.assertEqual(sat.reason, "saturated")
 
 
 class TestHorizontalElasticityGate0(unittest.TestCase):
@@ -215,9 +247,20 @@ class TestHorizontalElasticityGate0(unittest.TestCase):
             openings_by_rule=[("standard", init, openings)],
             min_pairs=16,
             max_batch=32,
+            max_considered_actions=8,
             use_proof_bounds=True,
             on_batch_done=lambda done, total, nn_evals: progress_events.append((done, total, nn_evals)),
         )
+        with self.assertRaises(ValueError):
+            run_budget_probe(
+                game,
+                model,
+                torch.device("cpu"),
+                from_evals=17,
+                to_evals=32,
+                openings_by_rule=[("standard", init, openings)],
+                max_considered_actions=1,
+            )
         self.assertEqual(res["pairs"], 16)
         self.assertFalse(res["promote"])
         self.assertLessEqual(res["paired_lcb95"], 0.50 + 1e-9)

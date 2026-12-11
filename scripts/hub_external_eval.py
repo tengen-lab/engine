@@ -165,14 +165,19 @@ def _physical_gpu(device: torch.device) -> int | str:
     return visible[idx] if idx < len(visible) else idx
 
 
-def _play_rapfi_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict], int]:
+def _play_rapfi_tier(
+    model, device, engine, tier, spec, *, max_considered_actions: int | None = None
+) -> tuple[dict, list[dict], int]:
     our_evals, pairs = spec["our_evals"], spec["pairs"]
+    k_width = int(spec.get("max_considered_actions", 16) if max_considered_actions is None else max_considered_actions)
     game = GAMES["gomoku15_multirule"]
     rule_name = str(tier["rule_name"])
     rule_id = _GOMOKU_RULES[rule_name][0]
     nodes = int(tier["rapfi_max_node"])
     openings = load_rule_eval_moves(REPO / "data" / f"gomoku15_eval_{rule_name}_50.json", expected_rule=rule_id)[:pairs]
-    agent = GumbelSearchAgent(game, model, device, budget_evals=our_evals, max_considered_actions=16, use_proof_bounds=True)
+    agent = GumbelSearchAgent(
+        game, model, device, budget_evals=our_evals, max_considered_actions=k_width, use_proof_bounds=True
+    )
     games: list[dict] = []
     res = play_paired_rapfi_multirule_batched(
         agent, rule=rule_id, openings_moves=openings, binary_path=engine["binary"], max_node=nodes,
@@ -184,12 +189,17 @@ def _play_rapfi_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict
     return {"rule_name": rule_name, "rapfi_max_node": nodes, **res}, games, agent.stats_nn_rows
 
 
-def _play_pikafish_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict], int]:
+def _play_pikafish_tier(
+    model, device, engine, tier, spec, *, max_considered_actions: int | None = None
+) -> tuple[dict, list[dict], int]:
     our_evals, pairs = spec["our_evals"], spec["pairs"]
+    k_width = int(spec.get("max_considered_actions", 16) if max_considered_actions is None else max_considered_actions)
     game = XiangqiGame(max_moves=0)
     nodes = int(tier["pikafish_nodes"])
     _, op_moves = load_xq_eval_openings(REPO / "data" / "xiangqi_balanced_eval_50.json")
-    agent = GumbelSearchAgent(game, model, device, budget_evals=our_evals, max_considered_actions=16, use_proof_bounds=True)
+    agent = GumbelSearchAgent(
+        game, model, device, budget_evals=our_evals, max_considered_actions=k_width, use_proof_bounds=True
+    )
     games: list[dict] = []
     res = play_paired_pikafish_openings_batched(
         agent, op_moves[:pairs], binary_path=engine["binary"], nodes=nodes,
@@ -200,13 +210,16 @@ def _play_pikafish_tier(model, device, engine, tier, spec) -> tuple[dict, list[d
     return {"pikafish_nodes": nodes, **res}, games, agent.stats_nn_rows
 
 
-def _play_katago_tier(model, device, engine, tier, spec) -> tuple[dict, list[dict], int]:
+def _play_katago_tier(
+    model, device, engine, tier, spec, *, max_considered_actions: int | None = None
+) -> tuple[dict, list[dict], int]:
     our_evals, pairs = spec["our_evals"], spec["pairs"]
+    k_width = int(spec.get("max_considered_actions", 16) if max_considered_actions is None else max_considered_actions)
     game = Go9Game(max_moves=200)
     label, visits = str(tier["opponent_label"]), int(tier["opponent_visits"])
     payload = json.loads((REPO / "data" / "go9_eval_50.json").read_text(encoding="utf-8"))
     openings = [[int(m) for m in rec["moves"]] for rec in payload["openings"]][:pairs]
-    agent = GumbelSearchAgent(game, model, device, budget_evals=our_evals, max_considered_actions=16)
+    agent = GumbelSearchAgent(game, model, device, budget_evals=our_evals, max_considered_actions=k_width)
     with KataGoGTPPlayer(
         katago_bin=engine["binary"],
         model_path=engine["nets"][str(tier["net"])],
@@ -286,9 +299,12 @@ class _InternalGame:
 
 def run_internal_ladder(
     name, model, device, *, spec, opponents, opponent_models, game_id_prefix,
-    first_tier, inference_counts, on_batch_done, use_cuda_graphs=True,
+    first_tier, inference_counts, on_batch_done, use_cuda_graphs=True, max_considered_actions: int = 16,
 ):
     """Batch current-weight decisions across all opponents, and reply in batches per checkpoint."""
+    k_width = int(max_considered_actions)
+    if k_width < 2:
+        raise ValueError(f"max_considered_actions must be >= 2, got {k_width}")
     started = perf_counter()
     before_rows, before_calls = inference_counts
     tiers = internal_tiers(name, opponents)
@@ -314,7 +330,10 @@ def run_internal_ladder(
         groups.append((opponent_index, rule, games))
 
     agents = [
-        GumbelSearchAgent(game, weights, device, budget_evals=spec["our_evals"], use_proof_bounds=name != "go9")
+        GumbelSearchAgent(
+            game, weights, device, budget_evals=spec["our_evals"],
+            max_considered_actions=k_width, use_proof_bounds=name != "go9",
+        )
         for weights in (model, *opponent_models)
     ]
     inference = LadderInference(name, device, enabled=use_cuda_graphs)
@@ -385,17 +404,22 @@ def run_external_ladder(
     ladder: dict[str, Any],
     game_id_prefix: str,
     opponents=(),
+    max_considered_actions: int | None = None,
     on_tier_done: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Play the external ladder and return the report body and selected sample games."""
     spec = ladder["games"][game_name]
+    k_width = int(spec.get("max_considered_actions", 16) if max_considered_actions is None else max_considered_actions)
+    if k_width < 2:
+        raise ValueError(f"max_considered_actions must be >= 2, got {k_width}")
+    tier_spec = {**spec, "max_considered_actions": k_width}
     our_evals, pairs = int(spec["our_evals"]), int(spec["pairs"])
     rows: list[dict[str, Any]] = []
     samples: list[dict[str, Any]] = []
     records: list[dict[str, Any]] = []
     games_done = evals_done = 0
     for idx, tier in enumerate(spec["tiers"] if engine is not None else []):
-        row, games, nn_rows = _PLAY_TIER[engine["name"]](model, device, engine, tier, spec)
+        row, games, nn_rows = _PLAY_TIER[engine["name"]](model, device, engine, tier, tier_spec)
         if int(row["games"]) != 2 * pairs or len(games) != 2 * pairs:
             raise RuntimeError(f"{game_name} tier {tier} played {row['games']} games, expected {2 * pairs}")
         wins_eq = float(row["wins"]) + 0.5 * float(row["draws"])
@@ -434,4 +458,6 @@ def run_external_ladder(
         "win_rate": (wins + 0.5 * draws) / games_done if games_done else None,
         str(spec["rows_key"]): rows,
     }
+    if k_width != 16:
+        report["max_considered_actions"] = k_width
     return report, samples

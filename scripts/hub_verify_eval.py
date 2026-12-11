@@ -99,6 +99,19 @@ def reported_budget(report, spec):
     return spec["our_evals"]
 
 
+def reported_max_considered_actions(report, spec) -> int:
+    """The root action width a report was played at, defaulting to 16 when omitted."""
+    if not isinstance(report, dict) or "max_considered_actions" not in report:
+        return 16
+    k = report["max_considered_actions"]
+    allowed = spec.get("max_considered_actions_allowed", [spec.get("max_considered_actions", 16)])
+    require(
+        type(k) is int and k >= 2 and k != 16 and k in allowed,
+        f"unexpected max_considered_actions: {k!r}",
+    )
+    return k
+
+
 def verify_report(
     path: Path, name, run_id, milestone, ladder, model, device, *,
     opponents=(), load_opponent=None, timings=None,
@@ -119,7 +132,18 @@ def verify_report(
         )
     try:
         spec = ladder["games"][name]
-        ladder = {**ladder, "games": {**ladder["games"], name: {**spec, "our_evals": reported_budget(report, spec)}}}
+        k_reported = reported_max_considered_actions(report, spec)
+        ladder = {
+            **ladder,
+            "games": {
+                **ladder["games"],
+                name: {
+                    **spec,
+                    "our_evals": reported_budget(report, spec),
+                    "max_considered_actions": k_reported,
+                },
+            },
+        }
         game, tiers, groups = _verify(report, name, run_id, milestone, ladder, opponents)
     except (ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError) as exc:
         if timings is not None:
@@ -138,8 +162,11 @@ def verify_report(
 
     def research(weights, samples, max_batch):
         nonlocal evals
-        agent = GumbelSearchAgent(game, weights, device, budget_evals=spec["our_evals"],
-                                 use_proof_bounds=name != "go9")
+        agent = GumbelSearchAgent(
+            game, weights, device, budget_evals=spec["our_evals"],
+            max_considered_actions=spec.get("max_considered_actions", 16),
+            use_proof_bounds=name != "go9",
+        )
         states = [state for sample in samples for _, state, _ in sample.moves]
         actions = iter(inference.select_actions(agent, states, max_batch=max_batch))
         evals += agent.stats_nn_rows
@@ -387,6 +414,8 @@ def _verify(report, name, run_id, milestone, ladder, opponents):
     fields = set(expected) | {"engine", "games", "sample_games", spec["rows_key"]}
     if opponents:
         fields.add("internal_rows")
+    if "max_considered_actions" in report:
+        fields.add("max_considered_actions")
     require(set(report) == fields, "unexpected report fields")
     samples = report["sample_games"]
     require(
