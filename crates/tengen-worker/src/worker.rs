@@ -1821,9 +1821,10 @@ mod tests {
         let declared = f.server.calls("/A/uploads");
         assert_eq!(declared[0].json(), declared[1].json(), "the same record is granted again");
         let t = &f.body("A", "publish")["timings"];
-        let (upload, regrant) = (t["upload"].as_f64().unwrap(), t["upload_regrant"].as_f64().unwrap());
-        assert!(regrant > 0.0, "{t}");
-        assert_eq!(t["background"].as_f64().unwrap(), upload + regrant);
+        // Each duration and their sum passed through JSON separately. Compare at the timer's nanosecond resolution.
+        let elapsed = |field: &str| Duration::from_secs_f64(t[field].as_f64().unwrap());
+        assert!(!elapsed("upload_regrant").is_zero(), "{t}");
+        assert_eq!(elapsed("background"), elapsed("upload") + elapsed("upload_regrant"));
     }
 
     #[tokio::test]
