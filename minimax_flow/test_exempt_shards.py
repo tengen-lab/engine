@@ -254,9 +254,12 @@ class ExemptShards(unittest.TestCase):
         with mock.patch.object(shard_verification, "SPOT_ROOTS", 10**6):
             for bad_roots, rejected in ((1, False), (shard_verification.DEVICE_CHECK_RULE["outliers_to_fail"], True)):
                 some = arrays[ROOT_OUTPUTS].copy()
-                some[starts[:bad_roots] + 1] = np.where(some[starts[:bad_roots] + 1] > 0.5, 0.0, 1.0)
+                some[starts[-bad_roots:] + 1] = np.where(some[starts[-bad_roots:] + 1] > 0.5, 0.0, 1.0)
                 error = verify(some)["numeric_error"]
                 self.assertEqual(error is not None, rejected, (bad_roots, error))
+                if rejected:
+                    steps = ",".join(map(str, np.flatnonzero(full)[-bad_roots:]))
+                    self.assertIn(f"outlier steps=[{steps}]", error)
         # Cross-device rounding (here up to 1e-3 on every output of every root) stays inside the tolerance.
         noise = np.random.default_rng(11).uniform(-1e-3, 1e-3, len(arrays[ROOT_OUTPUTS])).astype(np.float32)
         noisy = arrays[ROOT_OUTPUTS] + noise

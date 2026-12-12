@@ -1366,7 +1366,7 @@ def _verify_games(
     def compare_spot_roots():
         # Like the producer's device self-check: a lone root beyond tolerance is cross-device rounding, so it is
         # neither a rejection nor folded into max_numeric_ratio; outliers_to_fail such roots reject the shard.
-        outliers, first = 0, None
+        outlier_steps, first = [], None
         changed_best = 0
         probability_gap = value_gap = draw_gap = 0.0
         for i in sorted(spot_outputs):
@@ -1385,7 +1385,7 @@ def _verify_games(
             if d <= tol:
                 errors["max_ratio"] = max(errors["max_ratio"], ratio)
                 continue
-            outliers += 1
+            outlier_steps.append(i)
             # A large log-policy gap can correspond to a very small change in probability.
             changed_best += int(np.argmax(claimed_lp) != np.argmax(lp))
             probability_gap = max(probability_gap, float(np.max(np.abs(np.exp(claimed_lp) - np.exp(lp)))))
@@ -1393,12 +1393,13 @@ def _verify_games(
             draw_gap = max(draw_gap, abs(claimed_draw - draw))
             if first is None or ratio > first[0]:
                 first = (ratio, field, d, measured, tol)
-        if outliers >= DEVICE_CHECK_RULE["outliers_to_fail"]:
+        if len(outlier_steps) >= DEVICE_CHECK_RULE["outliers_to_fail"]:
             ratio, field, d, measured, tol = first
             errors["max_ratio"] = max(errors["max_ratio"], ratio)
             errors["reason"] = (
                 f"{field}: difference={d:.8g}, measured={measured:.8g}, tolerance={tol:.8g}, "
-                f"outlier roots={outliers}/{len(spot_outputs)}, changed best={changed_best}, "
+                f"outlier roots={len(outlier_steps)}/{len(spot_outputs)}, changed best={changed_best}, "
+                f"outlier steps=[{','.join(map(str, outlier_steps))}], "
                 f"max probability gap={probability_gap:.8g}, max value gap={value_gap:.8g}, max draw gap={draw_gap:.8g}"
             )
 
