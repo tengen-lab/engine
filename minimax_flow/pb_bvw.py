@@ -2641,7 +2641,9 @@ class _PackedBoolMatrix:
             "data": zlib.compress(np.ascontiguousarray(self.packed[:n]).tobytes(), level=1),
         }
 
-    def load_packed_dict(self, val: Any, n_raw: int, keep: np.ndarray | None = None) -> None:
+    def load_packed_dict(
+        self, val: Any, n_raw: int, keep: np.ndarray | None = None, *, start: int = 0,
+    ) -> None:
         n_raw = int(n_raw)
         if n_raw == 0:
             _unpack_replay_array(val, (0, self.cols), self.dtype)
@@ -2652,13 +2654,13 @@ class _PackedBoolMatrix:
             data = _replay_bytes(val["data"], n_raw * self.packed_cols)
             src = np.frombuffer(data, dtype=np.uint8).reshape(n_raw, self.packed_cols)
             if keep is not None:
-                self.packed[: len(keep)] = src[keep]
+                self.packed[start:start + len(keep)] = src[keep]
             else:
-                self.packed[:n_raw] = src[:n_raw]
+                self.packed[start:start + n_raw] = src
             return
         dense = _unpack_replay_array(val, (n_raw, self.cols), self.dtype)
         sel = dense[keep] if keep is not None else dense[:n_raw]
-        self[: len(sel)] = sel
+        self[start:start + len(sel)] = sel
 
 
 class _SparsePolicyMatrix:
@@ -2955,18 +2957,21 @@ class _SparsePolicyMatrix:
             "data": b"".join(raw_chunks),
         }
 
-    def load_packed_dict(self, val: Any, n_raw: int, keep: np.ndarray | None = None) -> None:
+    def load_packed_dict(
+        self, val: Any, n_raw: int, keep: np.ndarray | None = None, *, start: int = 0,
+    ) -> None:
         n_raw = int(n_raw)
         if n_raw == 0:
             _unpack_replay_array(val, (0, self.cols), self.dtype)
             return
         n_keep = len(keep) if keep is not None else n_raw
-        self.counts[:n_keep] = 0
+        dest = slice(start, start + n_keep)
+        self.counts[dest] = 0
         if self.inline_k > 0:
-            self.inline_idx[:n_keep] = 0
-            self.inline_val[:n_keep] = 0.0
+            self.inline_idx[dest] = 0
+            self.inline_val[dest] = 0.0
         if self.overflow:
-            for k_row in [r for r in self.overflow if r < n_keep]:
+            for k_row in [r for r in self.overflow if start <= r < start + n_keep]:
                 self.overflow.pop(k_row, None)
         if n_keep == 0:
             if not isinstance(val, np.ndarray):
@@ -2992,7 +2997,7 @@ class _SparsePolicyMatrix:
             np.cumsum(counts, out=offsets[1:])
             src_rows = np.arange(n_raw, dtype=np.int64) if keep is None else np.asarray(keep, dtype=np.int64)
             sel_counts = counts[src_rows]
-            self.counts[:n_keep] = sel_counts
+            self.counts[dest] = sel_counts
             for d0 in range(0, n_keep, 65536):
                 d1 = min(n_keep, d0 + 65536)
                 srows = src_rows[d0:d1]
@@ -3005,14 +3010,14 @@ class _SparsePolicyMatrix:
                     flat_src = (offsets[srows][:, None] + slots)[valid]
                     dst_mask = np.zeros((len(srows), self.inline_k), dtype=np.bool_)
                     dst_mask[:, :max_c] = valid
-                    self.inline_idx[d0:d1][dst_mask] = indices[flat_src]
-                    self.inline_val[d0:d1][dst_mask] = values[flat_src]
+                    self.inline_idx[start + d0:start + d1][dst_mask] = indices[flat_src]
+                    self.inline_val[start + d0:start + d1][dst_mask] = values[flat_src]
                 ov_pos = np.flatnonzero(scounts > self.inline_k)
                 for p in ov_pos.tolist():
                     sr = int(srows[p])
                     st = int(offsets[sr]) + self.inline_k
                     en = int(offsets[sr + 1])
-                    self.overflow[d0 + p] = (
+                    self.overflow[start + d0 + p] = (
                         indices[st:en].astype(self.idx_dtype, copy=True),
                         values[st:en].astype(np.float32, copy=True),
                     )
@@ -3021,7 +3026,7 @@ class _SparsePolicyMatrix:
         sel = dense[keep] if keep is not None else dense[:n_raw]
         for s in range(0, len(sel), 65536):
             e = min(len(sel), s + 65536)
-            self[s:e] = sel[s:e]
+            self[start + s:start + e] = sel[s:e]
 
 
 _REPLAY_ARRAY_NAMES = (
@@ -3783,13 +3788,21 @@ class RootReplayBuffer:
                     dst_o0 = ov_start - keep_start
                     dst_o1 = ov_end - keep_start
                     dst_idxs = (dst_base + np.arange(dst_o0, dst_o1, dtype=np.int64)) % self.maxlen
+                    # A chunk spans at most two contiguous slices of the ring.
+                    split = min(len(dst_idxs), self.maxlen - int(dst_idxs[0]))
+                    src_rows = np.arange(src_lo, src_hi, dtype=np.int64)
                     fields = chunk["fields"]
                     for name in _REPLAY_ARRAY_NAMES:
                         dst = getattr(self, name, None)
                         src_raw = fields.get(name)
                         if dst is not None and src_raw is not None:
-                            src = _unpack_replay_array(src_raw, (c_n, *dst.shape[1:]), dst.dtype)
-                            dst[dst_idxs] = src[src_lo:src_hi]
+                            if isinstance(dst, (_PackedBoolMatrix, _SparsePolicyMatrix)):
+                                dst.load_packed_dict(src_raw, c_n, src_rows[:split], start=int(dst_idxs[0]))
+                                if split < len(dst_idxs):
+                                    dst.load_packed_dict(src_raw, c_n, src_rows[split:])
+                            else:
+                                src = _unpack_replay_array(src_raw, (c_n, *dst.shape[1:]), dst.dtype)
+                                dst[dst_idxs] = src[src_lo:src_hi]
                     covered = ov_end
                     kept_meta.append({"id": cid, "start_row": c_start, "end_row": c_end})
             if covered != live_end:

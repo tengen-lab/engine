@@ -224,18 +224,42 @@ class ExemptShards(unittest.TestCase):
 
         # The draw head is not part of the root formula: only the independent spot forward can catch it.
         draws = arrays[ROOT_OUTPUTS].copy()
-        draws[starts + 1] = np.clip(draws[starts + 1] + 0.3, 0, 1)
+        draws[starts + 1] += np.where(draws[starts + 1] > 0.5, -0.3, 0.3)
         stats = verify(draws)
         self.assertTrue(str(stats["numeric_error"]).startswith("spot root draw"), stats["numeric_error"])
         self.assertGreater(stats["max_numeric_ratio"], 1)
+        self.assertIn("changed best=0", stats["numeric_error"])
+        self.assertAlmostEqual(float(stats["numeric_error"].split("max draw gap=")[1]), 0.3, places=5)
+        self.assertLessEqual(len(stats["numeric_error"]), 500)
+
+        gaps = []
+
+        def disagree(*args, **kwargs):
+            results = forward(*args, **kwargs)
+            for i, (lp, raw, draw, delta) in enumerate(results):
+                if len(lp) > 1:
+                    other = np.full_like(lp, -30.0)
+                    other[(lp.argmax() + 1) % len(lp)] = 0.0
+                    results[i] = other, raw, draw, delta
+                    gaps.append(float(np.max(np.abs(np.exp(other) - np.exp(lp)))))
+            return results
+
+        with mock.patch.object(shard_verification, "forward", disagree):
+            error = verify(arrays[ROOT_OUTPUTS])["numeric_error"]
+        self.assertGreaterEqual(len(gaps), 2)
+        self.assertIn(f"changed best={len(gaps)}", error)
+        self.assertAlmostEqual(float(error.split("max probability gap=")[1].split(",")[0]), max(gaps), places=5)
         # With every root a spot root: one root beyond tolerance is rounding noise, as in the producer's device
         # self-check; outliers_to_fail of them reject.
         with mock.patch.object(shard_verification, "SPOT_ROOTS", 10**6):
             for bad_roots, rejected in ((1, False), (shard_verification.DEVICE_CHECK_RULE["outliers_to_fail"], True)):
                 some = arrays[ROOT_OUTPUTS].copy()
-                some[starts[:bad_roots] + 1] = np.where(some[starts[:bad_roots] + 1] > 0.5, 0.0, 1.0)
+                some[starts[-bad_roots:] + 1] = np.where(some[starts[-bad_roots:] + 1] > 0.5, 0.0, 1.0)
                 error = verify(some)["numeric_error"]
                 self.assertEqual(error is not None, rejected, (bad_roots, error))
+                if rejected:
+                    steps = ",".join(map(str, np.flatnonzero(full)[-bad_roots:]))
+                    self.assertIn(f"outlier steps=[{steps}]", error)
         # Cross-device rounding (here up to 1e-3 on every output of every root) stays inside the tolerance.
         noise = np.random.default_rng(11).uniform(-1e-3, 1e-3, len(arrays[ROOT_OUTPUTS])).astype(np.float32)
         noisy = arrays[ROOT_OUTPUTS] + noise
